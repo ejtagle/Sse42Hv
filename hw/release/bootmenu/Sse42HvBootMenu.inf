@@ -127,7 +127,13 @@
 
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid                ## CONSUMES (media enumeration)
-  gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
+  gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size;
+                                                  ##          the installer's boot-class
+                                                  ##          discriminator and the test-only
+                                                  ##          synthetic NVMe handle)
+  gEfiDevicePathProtocolGuid                      ## CONSUMES (device-path boot class)
+  gEfiComponentName2ProtocolGuid                  ## CONSUMES (which driver produced a
+                                                  ##          disk's BlockIo, for the log)
   gEfiLoadedImageProtocolGuid                     ## CONSUMES (own volume and path)
   gSse42HvProtocolGuid                            ## CONSUMES (hypervisor is live)
   gSse42HvRefusalProtocolGuid                     ## CONSUMES (WHY the hypervisor refused:

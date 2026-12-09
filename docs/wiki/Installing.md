@@ -265,6 +265,58 @@ chain itself is unaffected.  The exact wording and the install-time rules for
 
 ---
 
+## NVMe disks: install stage 1 where the firmware can start it
+
+An NVMe disk can hold every byte of this chain and still never run it.  The
+install writes stage 1 into **LBA 0** and the machine's **BIOS** executes that
+sector (`INT 19h` -> `INT 13h`), but a 2008-era BIOS has no NVMe driver and no
+option ROM for the drive: it never enumerates it, so an MBR written there is
+dead code.  That is a **firmware limitation, not a limitation of this project**.
+
+NVMe stays useful - it is a fine place for the **system**: by the time this
+menu runs, the UEFI world it was installed from provides the driver.  What the
+installer refuses to do is install there **silently**.
+
+When you select an NVMe disk and press `I`, you get this advisory before the
+confirmation, then `Enter` and the typed word `INSTALL` continue anyway:
+
+```
+This disk is an NVMe drive. This machine's firmware cannot start from NVMe:
+it has no driver for it, so a boot loader written here would never run. You
+can still use this disk for the system itself. Recommended: install the boot
+loader on a disk the firmware can start (marked below), and this menu will
+then start your system from the NVMe.
+```
+
+The install table marks every disk with `fw`: `boot` means the firmware can
+start a loader from it, `NO` means it cannot (NVMe), `?` means there is no
+evidence either way and the screen does not guess.  The advisory screen lists
+the `boot` disks, and `\SSE42HV\NONBOOTABLE.TXT` is written on the target when
+you continue, so the decision is recorded.  **Nothing is forbidden**: a disk
+with an existing OS on it keeps working, and you can still install to it.
+
+### The two-stage arrangement
+
+1. Install stage 1 (`A`, then `I`) on an **IDE/SATA/USB** disk marked `boot`.
+2. Install the OS on the **NVMe** disk as usual (UEFI mode).
+3. Boot from the stage-1 disk: the menu lists the NVMe volume too, marked
+   `[NVMe]` as a payload, and `C` -> `Default entry` points the countdown at
+   it.  That choice is stored in `\SSE42HV\BOOTMENU.CFG` on the stage-1 medium
+   as `<volume label>@nvme`, which keeps resolving to the NVMe entry even when
+   a stick appears or both ESPs share a label.
+
+The store is the **file on the stage-1 ESP**, not DUET's `\EFIVAR.BIN`: the
+NV-store runtime flush only matches IDE channels, so a variable written after
+`ExitBootServices` on an NVMe-only machine would not persist.  Limits: the
+settings belong to the medium that boots stage 1; the NVMe volume must be
+visible to the menu (a driver must publish it); and if the payload disk is
+absent, the menu falls back to entry 1 and logs it.  The full rules, the
+evidence and the Bochs arm (a synthetic NVMe device path, because Bochs has no
+NVMe controller) are in
+[`docs/INSTALL_FLOW.md` §10](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#10-nvme-disks-the-firmware-cannot-start-them-and-the-two-stage-arrangement).
+
+---
+
 *Sources:* [`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md),
 [`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
 [`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md),

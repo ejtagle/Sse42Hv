@@ -54,7 +54,49 @@ def sha256_of(path: str) -> str:
     return digest.hexdigest()
 
 
+def _read_shared_windows(path: str) -> str:
+    """Read a file Bochs is still writing, on Windows.
+
+    Bochs opens the serial capture lazily and denies sharing; a plain
+    open()/read()/close() from the probe takes the file exclusively for the
+    instant it reads, and if the guest writes in that window Bochs reports
+    "Could not open ... to write com1 output" and that capture stays empty
+    forever.  CreateFileW with FILE_SHARE_READ|FILE_SHARE_WRITE is the
+    read side that never blocks the writer.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    handle = kernel32.CreateFileW(
+        path,
+        0x80000000,  # GENERIC_READ
+        0x00000001 | 0x00000002,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        None,
+        3,  # OPEN_EXISTING
+        0,
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        return ""
+    try:
+        data = bytearray()
+        buffer = ctypes.create_string_buffer(1 << 16)
+        read = wintypes.DWORD(0)
+        while kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(read), None):
+            if read.value == 0:
+                break
+            data += buffer.raw[: read.value]
+        return data.decode("utf-8", "replace")
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def read_text(path: str) -> str:
+    if os.name == "nt":
+        return _read_shared_windows(path)
+
     for _ in range(10):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -66,6 +108,9 @@ def read_text(path: str) -> str:
 
 def read_text_now(path: str) -> str:
     """Non-blocking read for the poll loop: the log/serial file may not exist yet."""
+    if os.name == "nt":
+        return _read_shared_windows(path)
+
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             return handle.read()

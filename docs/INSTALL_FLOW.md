@@ -844,3 +844,138 @@ rig does not accept the emulator's injected PS/2 scancodes after it switches the
 controller to scan-code set 2, so the interactive key loop is not driven
 headlessly; the state machine is the shipped code and the save/load paths are
 exercised).
+
+## 10. NVMe disks: the firmware cannot start them, and the two-stage arrangement
+
+A disk can hold every byte of this boot chain and still never run it.  This
+section is the rule, the advisory the installer shows, and the supported
+arrangement that makes an NVMe disk useful anyway.
+
+### The firmware limitation, not ours
+
+The install writes stage 1 into bytes 0..445 of the disk's **LBA 0**, and the
+machine's BIOS is what executes that sector - through `INT 19h` -> `INT 13h`.
+On the board this project targets (a 2008-era Wolfdale machine) the BIOS has
+**no NVMe driver and no option ROM for one**: it never enumerates an NVMe disk,
+so an MBR written there is dead code that will never run.  The install would
+report success and produce a machine that cannot start.
+
+That is a **firmware limitation**, not a defect of this project.  NVMe remains
+usable, and is the fastest place to keep the operating system: by the time the
+boot menu runs, *our* UEFI world provides the driver, so the system is
+reachable.  What must not happen is a **silent** install of the boot loader
+there.
+
+### The discriminator: the device path, not a vendor list
+
+`InstallBootClassifyDevicePath()` (`hw/install/Sse42HvInstall.c`) answers one
+question per disk - can the firmware start a loader from it? - from the two
+facts the firmware exposes:
+
+| device path evidence | class | screen / log | meaning |
+|---|---|---|---|
+| a Messaging **NVMe namespace** node (`0x03/0x17`) | `cannot` | `NO` | an NVMe driver produced this block device; the firmware has none, so LBA 0 here never executes |
+| the **Int13BlockIoDxe** vendor node (the GUID patch 0008 publishes, carrying the BIOS drive number) | `boot` | `boot` | this device object *is* the firmware's own INT 13h view - bootable by construction |
+| a Messaging **ATA/AHCI** node (`0x01`/`0x12`) | `boot` | `boot` | the firmware owns the controller in this machine class |
+| anything else (native USB mass storage, a virtual or unknown producer) | `unknown` | `?` | **not guaranteed**; the screen says so instead of guessing "bootable" |
+
+The producing driver is also named, best effort, from the driver binding
+handle recorded on the `BlockIo` opening (component name), and logged.  It is
+evidence for a person; the *class* comes from the device path, so a native USB
+stack cannot be reported as firmware-bootable on the strength of a name.
+
+The check runs in the installer's read-only scan, before any byte is written,
+and the classification of every disk is logged
+(`SSE42HV-INSTALL: scan disk N: ... fw=boot|NO|? (driver, evidence) ...`).
+
+### The advisory, at the moment of install
+
+Selecting an NVMe disk and pressing `I` opens an advisory screen **before** the
+confirmation.  It is information, never a block: `Enter` continues to the
+ordinary typed confirmation, `Esc` cancels with nothing written.  The text is
+one paragraph, shown verbatim:
+
+```
+This disk is an NVMe drive. This machine's firmware cannot start from NVMe:
+it has no driver for it, so a boot loader written here would never run. You
+can still use this disk for the system itself. Recommended: install the boot
+loader on a disk the firmware can start (marked below), and this menu will
+then start your system from the NVMe.
+```
+
+The screen also lists the disks this firmware **can** start a loader from
+(`boot` in the install table; `?` is not offered), and says the limitation is
+the firmware's, not this project's.  The table marks every disk with its
+`fw` class, and the selected disk's detail row says
+`Firmware : CANNOT start this disk (NVMe): LBA 0 here would never run`.
+
+The confirmation screen then repeats `NVme: this firmware cannot start this
+disk.  Continuing anyway is a choice.` and its prompt is
+`Type INSTALL and press Enter to continue anyway.`  The typed word is the
+record of the decision; on success the installer writes
+`\SSE42HV\NONBOOTABLE.TXT` on the target ESP with the advisory, the evidence,
+the producing driver and the consequence, and the result screen says
+`NVMe: this firmware will never run the stage 1 just written here.`  The
+install itself is complete and verified: on a later boot the menu can start
+the system from that disk.
+
+**Default behaviour for a BIOS-bootable disk is unchanged**: no advisory
+screen, no extra key, the same one-word confirmation as before.
+
+### Two-stage: stage 1 where the firmware can start it, the system on NVMe
+
+1. Install stage 1 (`A`, then `I`) on an **IDE/SATA/USB** disk marked `boot`.
+2. Install the OS on the NVMe disk as usual (its own UEFI ESP and loader).
+3. Boot the machine from the stage-1 disk.  The menu enumerates the NVMe
+   volume too, marks its entries `[NVMe]` (a *payload*, not a firmware boot
+   candidate), and `C` -> `Default entry` can point at it.  The countdown then
+   starts the system on the NVMe.
+
+**The store is `\SSE42HV\BOOTMENU.CFG` on the stage-1 medium**, not the DUET
+NV variable store.  That is deliberate: `\EFIVAR.BIN`'s runtime flush only
+matches IDE channels (`NvRawWriteStore` compares the store's first sector with
+each of the four legacy-IDE channels), so a variable written after
+`ExitBootServices` on an NVMe-only machine would not persist; a file on the
+stage-1 ESP does not have that dependency.  The value written for an NVMe
+payload is `<volume label>@nvme` (for example `SYSTEM@nvme`), not a bare index
+and not a bare label:
+
+* an **index** moves when a USB stick appears or disappears;
+* a bare **label** can match the stage-1 ESP first when both ESPs are called
+  `SYSTEM`; the `@nvme` suffix restricts resolution to an entry on a disk the
+  firmware cannot start, which is exactly the payload.
+
+Limits, said plainly: the file lives on the medium that boots stage 1, so a
+different stage-1 copy has its own settings; the NVMe volume must be visible to
+the menu (a driver must publish it - the block-driver/`NvmExpressDxe` work);
+and if the payload disk is absent at boot, `DefaultEntry` matches no entry and
+the menu falls back to entry 1, logging it rather than refusing to boot.
+
+### What Bochs proves, and what a board must confirm
+
+`hw/install/probe_gptboot.py` arm 15 (`rig.yml`, job `bootmenu-gpt`) boots a
+test-only mode-5 build (`-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=5`).  Bochs 3.1
+has **no NVMe controller model**, so the arm publishes the already-booted GPT
+disk a second time under an NVMe-namespace device path, forwarding every
+read/write to the real ATA block device; PartitionDxe, EnhancedFatDxe and the
+installer run their normal code, only the transport label is synthetic.  The
+run requires, and the committed excerpt in
+`hw/docs/out/Sse42Hv_INSTALL_NVME_ADVISORY.md` records:
+
+* `autotest bootable disk=0 fw=boot advisory=0` - the firmware-bootable disk
+  gets **no** advisory;
+* `autotest nvme disk=1 fw=NO advisory=1` and the rendered advisory rows - the
+  NVMe-class disk does;
+* `nonboot-ack=1` - the install still ran and `\SSE42HV\NONBOOTABLE.TXT` was
+  written (inform, never forbid);
+* `two-stage token=NVME@nvme`, `two-stage save saved=1`,
+  `two-stage reload token=NVME@nvme resolved=1 fw=NO` - the choice persists in
+  `\SSE42HV\BOOTMENU.CFG` and resolves back to the NVMe-class entry.
+
+What the emulator cannot measure: a real NVMe controller, a real
+`NvmExpressDxe` device-path node (the UEFI value is fixed at `0x03/0x17`, and
+the synthetic node uses it), NVMe write timing, and whether the board's BIOS
+would find an NVMe option ROM (on this machine class it has none).  A first
+board attempt should watch: the install screen's `fw` column on the real
+disks, the advisory screen on the NVMe disk, `\SSE42HV\NONBOOTABLE.TXT` on the
+target, and `entry ... fw=?` in the menu log for the NVMe volume.

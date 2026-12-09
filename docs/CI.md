@@ -1943,6 +1943,7 @@ on ATA and then through an OHCI USB disk:
 | menu bypass (Arm 12) | the **shipped** menu stick plus the same patched target, booted to the menu | the menu's own check reports `HYPERVISOR BYPASSED: entry 1 ... \EFI\BOOT\BOOTX64.EFI was replaced`, paints the red banner (`bypass banner drawn`), logs `the timeout will not boot one`, and the timeout ends at `timeout - every entry is bypassed`; `timeout - booting entry` is **forbidden**, so a regression to silent auto-boot fails the arm |
 | config round trip (Arm 13) | a `-DSSE42HV_BOOTMENU_CONFIG_AUTOTEST=1` stick (test-only) with one extra `\shellx64.efi` loader, booted **twice on the same image file**, target attached so `DefaultEntry=2` resolves | boot 1 plants a deliberately broken file (`Timeout=banana`, empty `DefaultEntry`, unknown key), requires the logged fallbacks and `defaults kept`, then writes `Timeout=4`/`DefaultEntry=2`, reads it back and halts; boot 2 logs `config: loaded timeout=4 default=2 from \SSE42HV\BOOTMENU.CFG` and `DefaultEntry=2 -> entry 2` and asserts `restored ... -> PASS`.  This is the persistent-configuration proof, including the fail-open parse |
 | NVF persistence (Arm 14) | a `-DSSE42HV_BOOTMENU_NVF_AUTOTEST=2` stick (test-only), booted **three times in one Bochs run on the same image** | boot 1 writes `NvRtBoots` at boot services, leaves boot services, writes `NvRtCount` at runtime and cold-resets; boot 2 reads `NvRtCount=1` and increments both; boot 3 reports `NVTEST: PROVEN = 2`.  The arm requires `NVF: flush called rt=1` and `NVF: flush dirty=1 raw=[1-9]`, the `NvRtBoots` values 1/2/3 and `NVTEST: PROVEN`, and forbids `ExitBootServices FAILED`, `ResetSystem returned`, `store signature mismatch` and any `INT13: write ... REFUSED`.  `raw` non-zero is the proof that FSVariable's boot-time discovery found the store through the INT13-backed volume and that the ResetSystem raw-ATA flush ran |
+| NVMe advisory (Arm 15) | a GPT disk whose menu is the test-only mode-5 build (`-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=5`), booted on `ata0-master`.  The build publishes the already-booted disk a second time under an **NVMe-namespace device path** (`0x03/0x17`), forwarding reads/writes to the real ATA block device - Bochs 3.1 has no NVMe controller model, so the transport label is synthetic | `autotest bootable disk=0 fw=boot advisory=0` (the firmware-bootable disk gets **no** advisory), `autotest nvme disk=1 fw=NO advisory=1` plus the rendered advisory rows and the listed `boot` disks, `nonboot-ack=1` (the install still runs and writes `\SSE42HV\NONBOOTABLE.TXT`), and `two-stage token=NVME@nvme` / `save saved=1` / `reload token=NVME@nvme resolved=1 fw=NO` (the `DefaultEntry=<label>@nvme` value persists in `\SSE42HV\BOOTMENU.CFG` and resolves to the NVMe entry).  `autotest FAILED` and `bootable disk=.*advisory=1` are forbidden.  What it does not prove: a real NVMe controller, a real `NvmExpressDxe` node, or NVMe timing |
 | uninstall | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=2` stick plus the installed disk | `restored_mbr=1`, then `mkgptdisk.py --verify --require absent` |
 | FAT16 | a FAT16 ESP | the installer refuses it with the `FATSz16` reason and lists no installable disk |
 
@@ -1994,6 +1995,24 @@ fail-open parse (a planted broken file is logged and ignored), writes
 `Timeout=4`/`DefaultEntry=2` and reads it back; the second boot must restore
 both from `\SSE42HV\BOOTMENU.CFG`.  Both are green in the local Windows Bochs
 rig before being committed; they gate with the same job as the arms above.
+
+**The NVMe advisory (2026-12-09).**  Arm 15 adds the firmware-boot-class gate:
+the install screen now marks every disk `boot`/`NO`/`?`, and selecting an NVMe
+disk and pressing `I` shows an advisory before the typed confirmation.  It is
+information, never a block: the install runs if the user continues, and
+`\SSE42HV\NONBOOTABLE.TXT` records the choice.  The arm's first local Windows
+run (Bochs 3.1 + SeaBIOS 1.16, `slot1=pcivga`) passed with
+`autotest bootable disk=0 fw=boot advisory=0`,
+`autotest nvme disk=1 fw=NO advisory=1`, `nonboot-ack=1` and
+`two-stage reload token=NVME@nvme resolved=1 fw=NO`; the committed excerpt is
+`hw/docs/out/Sse42Hv_INSTALL_NVME_ADVISORY.md`.  Two limits of that evidence
+are stated in the document: Bochs has no NVMe controller, so the NVMe-class
+device path is synthetic (the UEFI node shape, `0x03/0x17`, is fixed by the
+specification), and a real `NvmExpressDxe` node plus a real NVMe write remain
+for a board attempt.  The arm also caught a real defect before commit: a
+`DefaultEntry` label without the `@nvme` tag resolved to the stage-1 disk when
+both ESPs shared a label, which is why the persisted value is
+`<label>@nvme`.
 
 **What a green `bootmenu-gpt` proves:** in Bochs 3.1 + SeaBIOS, with the
 target board's PCI-VGA topology, a GPT disk with a FAT32 ESP boots this

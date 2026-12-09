@@ -456,6 +456,38 @@ carries one (its ATA driver has no `ATA_PASS_THRU`); the device path, size and
 GPT GUID identification are what the firmware can actually prove, and the
 limitation is stated here rather than papered over.
 
+### NVMe: the firmware-boot class, and the advisory
+
+The scan also classifies each disk - **can the machine's firmware start a boot
+loader from it?** - in `InstallBootClassifyDevicePath()`, from the device path,
+never from a vendor or model list:
+
+* a Messaging **NVMe namespace** node (`0x03/0x17`) means an NVMe driver
+  produced the block device; a 2008-era BIOS has none, so stage 1 in that
+  disk's LBA 0 is dead code.  The class is `cannot` (table `NO`);
+* the **Int13BlockIoDxe** vendor node (the GUID patch 0008 publishes) means the
+  device object *is* the firmware's `INT 13h` view: `boot`, by construction;
+* an **ATA/AHCI** node means the firmware owns the controller: `boot`;
+* anything else (native USB mass storage, a virtual producer) is `unknown`
+  (table `?`) and the screen says "not guaranteed" instead of guessing.
+
+The producing driver's component name is logged next to the class.  Selecting
+an NVMe disk and pressing `I` opens the **advisory screen** before the
+confirmation; `Enter` continues to the ordinary typed confirmation and `Esc`
+cancels with nothing written.  On success
+`\SSE42HV\NONBOOTABLE.TXT` records the advisory, the evidence and the choice on
+the target ESP.  The install is never refused: the disk remains a valid
+SYSTEM/payload location, and the two-stage arrangement (stage 1 on a
+firmware-bootable disk, the menu starting the system from the NVMe) is the
+recommendation.  The exact text, the store (`\SSE42HV\BOOTMENU.CFG`,
+`DefaultEntry=<label>@nvme`) and the Bochs evidence are in
+[`../../docs/INSTALL_FLOW.md` section 10](../../docs/INSTALL_FLOW.md) and
+[`../docs/out/Sse42Hv_INSTALL_NVME_ADVISORY.md`](../docs/out/Sse42Hv_INSTALL_NVME_ADVISORY.md).
+The `bootmenu-gpt` job's arm 15 is the test-only mode-5 build
+(`-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=5`) that proves advisory-shown for an
+NVMe-class device path (synthetic: Bochs has no NVMe controller) and
+advisory-not-shown for the firmware-bootable disk.
+
 ---
 
 ## The NV-store caveat on a shared ESP

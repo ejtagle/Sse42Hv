@@ -1741,20 +1741,24 @@ jobs:
 
       # ------------------------------------------------------------------
       # TEST-ONLY builds for the GPT/ESP installer probe below: the same boot
-      # manager with -DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2|4, which runs the
+      # manager with -DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2|4|5, which runs the
       # install, the uninstall, or verify/repair/verify with no keyboard and
       # halts.  Mode 4 is the content-mismatch arm: it verifies a target whose
       # ESP file was rewritten with different bytes of the same size, repairs
-      # it, and verifies again.  The release image above is built WITHOUT the
-      # define and therefore does not contain the autotest; see
-      # hw/install/README.md.
-      # ------------------------------------------------------------------
+      # it, and verifies again.  Mode 5 is the NVMe advisory arm: it publishes
+      # the booted GPT disk a second time under an NVMe-namespace device path
+      # (Bochs 3.1 has no NVMe controller, so the label is synthetic), requires
+      # the advisory on that disk, requires NO advisory on the firmware-bootable
+      # one, installs anyway and proves the choice and the two-stage target are
+      # recorded.  The release image above is built WITHOUT the define and
+      # therefore does not contain the autotest; see hw/install/README.md.
+      # ----------------------------------------------------------------------
       - name: Build the installer autotest boot managers (test-only, never shipped)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
-          foreach ($mode in @(1, 2, 4)) {
+          foreach ($mode in @(1, 2, 4, 5)) {
             ./.github/scripts/build-bootmenu.ps1 `
               -EdkRoot (Resolve-Path edk2).Path `
               -RepoRoot (Resolve-Path .).Path `
@@ -1931,6 +1935,7 @@ jobs:
             out/gpt-autotest1/
             out/gpt-autotest2/
             out/gpt-autotest4/
+            out/gpt-autotest5/
             out/gpt-config-autotest/
             out/bootmenu-nvf-autotest/
             out/vtx-autotest1/
@@ -2804,6 +2809,16 @@ jobs:
             --driver "$DRIVER" --bootmenu "$MENU" --zero-stage1 --json rig/gpt/target.json
           python3 hw/install/mkgptdisk.py --out rig/gpt/target16.img --fat16 \
             --driver "$DRIVER" --bootmenu "$MENU" --json rig/gpt/target16.json
+          #
+          # The NVMe advisory arm: a bootable GPT disk whose own menu is the
+          # mode-5 test build.  It publishes itself a second time under an NVMe
+          # device path and must (a) mark the firmware-bootable disk `boot` with
+          # no advisory and (b) mark the NVMe one `NO`, paint the advisory, and
+          # install anyway with the choice + two-stage default recorded.
+          #
+          python3 hw/install/mkgptdisk.py --out rig/gpt/nvme-advisory.img \
+            --driver "$DRIVER" --bootmenu rig/bootusb/gpt-autotest5/Sse42HvBootMenu.efi \
+            --json rig/gpt/nvme-advisory.json
           python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
             --bootmenu rig/bootusb/gpt-autotest1/Sse42HvBootMenu.efi \
             --out rig/gpt/stick-install.img --no-blob-check
@@ -2936,6 +2951,43 @@ jobs:
             --image-b rig/swap/stick-empty.img --label-b SSE42HV \
             --old-entry '\shellx64.efi' --expect deep \
             --out-dir rig/swap --tag swap-reverse --seconds 300 --boot-deadline 200
+
+      # ------------------------------------------------------------------
+      # Arm 15: the NVMe advisory, in Bochs, with a SYNTHETIC device path.
+      #
+      # Bochs 3.1 has no NVMe controller model, so this arm cannot attach a
+      # real one.  The test-only mode-5 menu publishes the already-booted GPT
+      # disk a second time under an NVMe-namespace device path (UEFI
+      # MSG_NVME_NAMESPACE_DP = 0x17), forwarding every read/write to the real
+      # ATA block device.  PartitionDxe/EnhancedFatDxe/this installer then run
+      # their normal code; only the transport label is synthetic.  What is
+      # proved: the firmware-bootable disk shows `boot` and NO advisory; the
+      # NVMe-class disk shows `NO` and the exact advisory; pressing I (the
+      # autotest stands in for the key) reaches the advisory screen, the
+      # install still runs (inform, never forbid), \SSE42HV\NONBOOTABLE.TXT is
+      # written, and `DefaultEntry=<label>@nvme` saves and resolves back to the
+      # NVMe entry - the two-stage arrangement.  What a board must confirm
+      # later: the node a real NvmExpressDxe publishes and a real NVMe write.
+      # ------------------------------------------------------------------
+      - name: Arm 15 - an NVMe-class disk gets the advisory, a bootable one does not
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --target rig/gpt/nvme-advisory.img \
+            --out-dir rig/gpt --tag nvme-advisory --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'SSE42HV-INSTALL: autotest begin mode=5' \
+            --require 'autotest bootable disk=0 fw=boot advisory=0' \
+            --require 'autotest nvme disk=1 fw=NO advisory=1' \
+            --require 'advisory painted text=This disk is an NVMe drive' \
+            --require 'This firmware never enumerates an NVMe disk and has no option ROM' \
+            --require 'nonboot-ack=1' \
+            --require 'two-stage reload token=NVME@nvme resolved=1 fw=NO' \
+            --forbid 'autotest FAILED' \
+            --forbid 'bootable disk=.*advisory=1'
 
       - name: Arm 1+2 - a GPT disk with an ESP boots with no stick (ATA and USB)
         run: |

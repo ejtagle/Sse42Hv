@@ -286,6 +286,14 @@ typedef struct {
   CHAR16        Volume[24];
   UINT64        VolumeBytes;
   BOOLEAN       IsShell;
+  //
+  // Can the machine's firmware itself start a loader from the disk this entry
+  // lives on?  Filled from the volume's device path at enumeration; an entry on
+  // an NVMe disk is a supported PAYLOAD (we are already running, because stage 1
+  // on a firmware-bootable disk started us), never a boot candidate for the
+  // firmware.  The menu only labels it; it never refuses to boot it.
+  //
+  INSTALL_BOOT_CLASS BootClass;
 } MENU_ENTRY;
 
 //
@@ -2026,14 +2034,31 @@ EnumerateEntries (
       Entry->IsShell     = mCandidates[Candidate].Shell;
       CopyMem (Entry->Volume, mVolumes[Volume].Label, sizeof (Entry->Volume));
       UnicodeSPrint (Entry->Path, sizeof (Entry->Path), L"%s", mCandidates[Candidate].Path);
-      UnicodeSPrint (Entry->What, sizeof (Entry->What), L"%s", mCandidates[Candidate].What);
+
+      //
+      // Classify the volume's disk, not the file: the payload is on a disk the
+      // firmware cannot start, but that is not a defect - stage 1 on a disk the
+      // firmware CAN start brought us here, and this entry is what the menu is
+      // FOR.  The marker says so; nothing is refused.
+      //
+      Entry->BootClass = InstallBootClassifyDevicePath (
+                           DevicePathFromHandle (Entry->Handle),
+                           NULL,
+                           0
+                           );
+      if (Entry->BootClass == InstallBootFirmwareCant) {
+        UnicodeSPrint (Entry->What, sizeof (Entry->What), L"%s [NVMe]", mCandidates[Candidate].What);
+      } else {
+        UnicodeSPrint (Entry->What, sizeof (Entry->What), L"%s", mCandidates[Candidate].What);
+      }
 
       LogLine (
-        "SSE42HV-BOOTMENU: entry %d volume=%s path=%s what=%s",
+        "SSE42HV-BOOTMENU: entry %d volume=%s path=%s what=%s fw=%a",
         (UINT32)(mEntryCount + 1),
         mEntries[mEntryCount].Volume,
         mCandidates[Candidate].Path,
-        mCandidates[Candidate].What
+        mCandidates[Candidate].What,
+        InstallBootClassName (Entry->BootClass)
         );
 
       mEntryCount++;
@@ -5929,9 +5954,12 @@ ConfigResolveDefault (
   )
 {
   CHAR8  Ascii[MENU_CONFIG_VALUE_MAX];
+  CHAR16 MatchText[MENU_CONFIG_VALUE_MAX];
   UINTN  Index;
   UINTN  Number;
+  UINTN  Length;
   BOOLEAN Digits;
+  BOOLEAN NvmeOnly;
 
   mConfigDefaultIndex = 0;
 
@@ -5945,9 +5973,36 @@ ConfigResolveDefault (
   }
 
   Ascii[Index] = '\0';
+  Length       = Index;
   Digits       = ConfigAllDigits (Ascii);
 
-  if (Digits) {
+  //
+  // The two-stage payload tag: `<volume label>@nvme`.  An NVMe volume's label
+  // can legitimately repeat another ESP's ("SYSTEM" on both disks), and the
+  // stage-1 disk is enumerated before the payload; without the tag the label
+  // would resolve to the wrong entry.  The suffix says "this entry must be on
+  // a disk the firmware cannot boot", which is the entry the menu is FOR.
+  //
+  NvmeOnly = FALSE;
+  if ((Length > 5) && ConfigTextEquals (Ascii + Length - 5, "@nvme")) {
+    NvmeOnly          = TRUE;
+    Ascii[Length - 5] = '\0';
+    Length           -= 5;
+  }
+
+  //
+  // The matching text is the value WITHOUT the tag: a volume label or a path.
+  // (mConfigDefaultText keeps the tag so the settings screen shows what the
+  // file stores and ConfigSave writes it back unchanged.)
+  //
+  if (Length >= MENU_CONFIG_VALUE_MAX) {
+    Length = MENU_CONFIG_VALUE_MAX - 1;
+  }
+
+  CopyMem (MatchText, mConfigDefaultText, Length * sizeof (CHAR16));
+  MatchText[Length] = L'\0';
+
+  if (!NvmeOnly && Digits) {
     Number = ConfigParseNumber (Ascii, mEntryCount);
     if ((Number >= 1) && (Number <= mEntryCount)) {
       mConfigDefaultIndex = Number;
@@ -5970,13 +6025,18 @@ ConfigResolveDefault (
   }
 
   for (Index = 0; Index < mEntryCount; Index++) {
-    if (PathEquals (mEntries[Index].Volume, mConfigDefaultText) ||
-        PathEquals (mEntries[Index].Path, mConfigDefaultText))
+    if (NvmeOnly && (mEntries[Index].BootClass != InstallBootFirmwareCant)) {
+      continue;
+    }
+
+    if (PathEquals (mEntries[Index].Volume, MatchText) ||
+        PathEquals (mEntries[Index].Path, MatchText))
     {
       mConfigDefaultIndex = Index + 1;
       LogLine (
-        "SSE42HV-BOOTMENU: config: DefaultEntry='%s' -> entry %d (%s)",
+        "SSE42HV-BOOTMENU: config: DefaultEntry='%s'%a -> entry %d (%s)",
         mConfigDefaultText,
+        NvmeOnly ? " (two-stage NVMe payload)" : "",
         (UINT32)(Index + 1),
         mEntries[Index].Path
         );
@@ -5985,8 +6045,9 @@ ConfigResolveDefault (
   }
 
   LogLine (
-    "SSE42HV-BOOTMENU: config: DefaultEntry='%s' matches no entry - using entry 1",
-    mConfigDefaultText
+    "SSE42HV-BOOTMENU: config: DefaultEntry='%s'%a matches no entry - using entry 1",
+    mConfigDefaultText,
+    NvmeOnly ? " (two-stage NVMe payload)" : ""
     );
   mConfigDefaultIndex = 1;
 }
@@ -6584,7 +6645,7 @@ ShowSupport (
 
 #define INSTALL_ROW_TABLE       4
 #define INSTALL_ROW_TABLE_ROWS  8
-#define INSTALL_ROW_FIRST_DETAIL 13
+#define INSTALL_ROW_FIRST_DETAIL 12
 
 STATIC INSTALL_DISK  mInstallDisks[INSTALL_MAX_DISKS];
 STATIC UINTN         mInstallCount;
@@ -6911,7 +6972,7 @@ InstallBuildScreen (
   InstallLine (2, INSTALL_STYLE_DIM,
                "Writes: 446 bytes at LBA 0, the ESP boot sector, four files. Never a partition table.");
   InstallLine (3, INSTALL_STYLE_NORMAL,
-               "  #  disk                    table   ESP    stage1   files  verdict");
+               "  #  disk                 fw    table  ESP  stage1  files  verdict");
 
   for (Row = 0; Row < INSTALL_ROW_TABLE_ROWS; Row++) {
     if (Row >= mInstallCount) {
@@ -6926,11 +6987,17 @@ InstallBuildScreen (
     InstallLine (
       INSTALL_ROW_TABLE + Row,
       (Row == mInstallSelected) ? INSTALL_STYLE_SELECT : INSTALL_STYLE_NORMAL,
-      "  %a %-2d %-23a %-7a %-6a %-8a %-6a %a",
+      "  %a %-2d %-20a %-4a %-5a %-3a %-7a %-6a %a",
       (Row == mInstallSelected) ? ">" : " ",
       (UINT32)Row,
       Name,
-      Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
+      //
+      // The mark the advisory tells the user to look for: `boot` means the
+      // firmware can start a loader from this disk, `NO` means it cannot
+      // (NVMe), `?` means there is no evidence either way and we do not guess.
+      //
+      InstallBootClassName (Disk->BootClass),
+      Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hyb" : "?")),
       Disk->EspCount ? "yes" : "no",
       Disk->Stage1Present ? "present" : ((Disk->MbrKind == InstallMbrForeign) ? "other" : "absent"),
       Disk->FilesPresent
@@ -6941,13 +7008,12 @@ InstallBuildScreen (
   }
 
   if ((mInstallCount == 0) || (mInstallSelected >= mInstallCount)) {
+    for (Row = INSTALL_ROW_FIRST_DETAIL; Row < 22; Row++) {
+      InstallLine (Row, INSTALL_STYLE_DIM, "");
+    }
+
     InstallLine (INSTALL_ROW_FIRST_DETAIL, INSTALL_STYLE_WARN,
                  "  No installable block device was found.");
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 1, INSTALL_STYLE_DIM, "");
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 2, INSTALL_STYLE_DIM, "");
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 3, INSTALL_STYLE_DIM, "");
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_DIM, "");
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 5, INSTALL_STYLE_DIM, "");
   } else {
     Disk = &mInstallDisks[mInstallSelected];
 
@@ -7009,9 +7075,24 @@ InstallBuildScreen (
                     ? "no (no \\EFI\\BOOT\\BOOTX64.EFI)"
                     : "no (no ESP)"));
 
-    InstallVerdictSummary (Disk, Summary, sizeof (Summary));
+    //
+    // The firmware-boot verdict, in the same table the user is about to write
+    // to.  It is information, not a gate: the install key below still works.
+    //
     InstallLine (
       INSTALL_ROW_FIRST_DETAIL + 6,
+      (Disk->BootClass == InstallBootFirmwareCant) ? INSTALL_STYLE_WARN : INSTALL_STYLE_NORMAL,
+      "  Firmware : %a",
+      (Disk->BootClass == InstallBootFirmware)
+      ? "can start a loader from this disk"
+      : ((Disk->BootClass == InstallBootFirmwareCant)
+         ? "CANNOT start this disk (NVMe): LBA 0 here would never run"
+         : "not guaranteed: the device path is neither INT 13h nor ATA nor NVMe")
+      );
+
+    InstallVerdictSummary (Disk, Summary, sizeof (Summary));
+    InstallLine (
+      INSTALL_ROW_FIRST_DETAIL + 7,
       (Disk->Verdict == InstallVerdictHypervisorBypassed) ? INSTALL_STYLE_ALERT : INSTALL_STYLE_NORMAL,
       "  Verdict  : %a",
       (Disk->Verdict == InstallVerdictHypervisorBypassed)
@@ -7026,12 +7107,17 @@ InstallBuildScreen (
       // the mismatch, the consequence, the repair - over the two detail rows
       // below it, in the alert style.
       //
-      InstallWrap (Summary, INSTALL_ROW_FIRST_DETAIL + 7, 2, INSTALL_STYLE_ALERT);
+      InstallWrap (Summary, INSTALL_ROW_FIRST_DETAIL + 8, 2, INSTALL_STYLE_ALERT);
+    } else if (Disk->BootClass == InstallBootFirmwareCant) {
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 8, INSTALL_STYLE_WARN,
+                   "  NVMe     : usable as the SYSTEM location, never as stage 1.");
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 9, INSTALL_STYLE_WARN,
+                   "  Press I: the full advisory is shown before the confirmation.");
     } else if (Disk->Reason[0] != '\0') {
-      InstallWrap (Disk->Reason, INSTALL_ROW_FIRST_DETAIL + 7, 2, INSTALL_STYLE_WARN);
+      InstallWrap (Disk->Reason, INSTALL_ROW_FIRST_DETAIL + 8, 2, INSTALL_STYLE_WARN);
     } else {
-      InstallLine (INSTALL_ROW_FIRST_DETAIL + 7, INSTALL_STYLE_DIM, "");
       InstallLine (INSTALL_ROW_FIRST_DETAIL + 8, INSTALL_STYLE_DIM, "");
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 9, INSTALL_STYLE_DIM, "");
     }
   }
 
@@ -7108,6 +7194,125 @@ InstallCentered (
   }
 
   InstallLine (Row, Style, "%a", mLine);
+}
+
+/**
+  The NVMe advisory screen: the one place the user is told, BEFORE the write,
+  that stage 1 on this disk can never run on this machine's firmware - and the
+  whole recommendation, in the words the requirement fixed.
+
+  It is not a refusal.  Enter goes on to the ordinary INSTALL confirmation
+  (where the word is typed and the choice is recorded); Esc cancels with the
+  disk untouched.  It appears only for InstallBootFirmwareCant disks, so the
+  default install path for an IDE/SATA/USB disk is unchanged: selecting `I`
+  there still goes straight to the confirmation.
+**/
+STATIC
+VOID
+InstallBuildAdvisoryScreen (
+  IN INSTALL_DISK  *Disk
+  )
+{
+  UINTN          Row;
+  UINTN          Used;
+  UINTN          Listed;
+  CHAR8          Line[24];
+
+  InstallScreenReset ();
+
+  InstallLine (0, INSTALL_STYLE_ALERT,
+               "NVMe DISK - this machine's firmware cannot start from it");
+  InstallLine (1, INSTALL_STYLE_HEADER,
+               "Nothing has been written.  Read this, then choose.");
+
+  //
+  // The advisory paragraph, verbatim, wrapped over six rows.  The words are
+  // InstallAdvisoryText(), shared with the record written on the target, so the
+  // screen and the file cannot drift apart.
+  //
+  Used = InstallWrap (InstallAdvisoryText (), 3, 6, INSTALL_STYLE_NORMAL);
+  for (Row = 3 + Used; Row < 9; Row++) {
+    InstallLine (Row, INSTALL_STYLE_DIM, "");
+  }
+
+  InstallLine (9, INSTALL_STYLE_NORMAL,
+               "  Disks this firmware CAN start a loader from (marked 'boot' in the table):");
+
+  Listed = 0;
+  for (Row = 0; (Row < mInstallCount) && (Listed < 4); Row++) {
+    if ((mInstallDisks[Row].BootClass != InstallBootFirmware) ||
+        (mInstallDisks[Row].Verdict == InstallVerdictNotInstallable))
+    {
+      continue;
+    }
+
+    AsciiSPrint (Line, sizeof (Line), "%ld GiB %a", mInstallDisks[Row].Bytes >> 30,
+                 mInstallDisks[Row].ReadOnly ? "ro" : "rw");
+    InstallLine (10 + Listed, INSTALL_STYLE_KEY,
+                 "    disk %d  %-16a  stage 1 %a", (UINT32)Row, Line,
+                 mInstallDisks[Row].Stage1Present ? "present" : "absent");
+    Listed++;
+  }
+
+  if (Listed == 0) {
+    InstallLine (10, INSTALL_STYLE_WARN,
+                 "    none: attach/install an IDE, SATA or USB disk the firmware can start first.");
+  }
+
+  for (Row = 10 + Listed; Row < 15; Row++) {
+    InstallLine (Row, INSTALL_STYLE_DIM, "");
+  }
+
+  InstallLine (15, INSTALL_STYLE_DIM,
+               "  Stage 1 is 446 bytes at LBA 0 that the BIOS executes through INT 13h/INT 19h.");
+  InstallLine (16, INSTALL_STYLE_DIM,
+               "  This firmware never enumerates an NVMe disk and has no option ROM for it, so");
+  InstallLine (17, INSTALL_STYLE_DIM,
+               "  an MBR written here is dead code: that is a FIRMWARE limitation, not ours.");
+  InstallLine (18, INSTALL_STYLE_DIM,
+               "  The NVMe disk remains a supported SYSTEM/payload location for this menu.");
+
+  InstallLine (20, INSTALL_STYLE_KEY,
+               "  [Enter] continue anyway - the ordinary INSTALL confirmation comes next.");
+  InstallLine (21, INSTALL_STYLE_DIM,
+               "  The choice is recorded in \\SSE42HV\\NONBOOTABLE.TXT.   [Esc] cancels, nothing written.");
+  InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+
+  LogInstallScreen ();
+  InstallPaint ();
+  LogLine ("SSE42HV-INSTALL: advisory disk=%d fw=%a producer=%a evidence=%a",
+           (UINT32)(Disk - mInstallDisks), InstallBootClassName (Disk->BootClass),
+           Disk->Producer, Disk->BootEvidence);
+}
+
+STATIC
+BOOLEAN
+InstallBuildAdvisory (
+  IN INSTALL_DISK  *Disk
+  )
+{
+  EFI_INPUT_KEY  Key;
+
+  InstallBuildAdvisoryScreen (Disk);
+
+  for ( ; ; ) {
+    while (!WaitForKey (250, &Key)) {
+      //
+      // Keep waiting: this screen is the one place the advisory cannot be
+      // skipped by a timeout.
+      //
+    }
+
+    if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN) {
+      LogLine ("SSE42HV-INSTALL: advisory accepted - continuing to the confirmation");
+      return TRUE;
+    }
+
+    if (Key.ScanCode == SCAN_ESC) {
+      LogLine ("SSE42HV-INSTALL: advisory cancelled - nothing written");
+      return FALSE;
+    }
+  }
 }
 
 /**
@@ -7203,15 +7408,31 @@ InstallBuildConfirm (
   InstallLine (17, INSTALL_STYLE_DIM,
                "  partition's size, type or contents, and any file system structure.");
 
-  if (!Uninstall && (Disk->BitLocker || Disk->HybridMbr || Disk->DynamicDisk)) {
+  if (!Uninstall && (Disk->BootClass == InstallBootFirmwareCant)) {
+    //
+    // "Continue anyway" is explicit here: the advisory screen was shown, and
+    // this confirmation is the second, typed acknowledgement.  The install is
+    // allowed - the disk is a valid system location; only stage 1 is wasted.
+    //
+    InstallLine (18, INSTALL_STYLE_WARN,
+                 "  NVMe: this firmware cannot start this disk.  Continuing anyway is a choice.");
+    InstallLine (19, INSTALL_STYLE_DIM,
+                 "  It is recorded in \\SSE42HV\\NONBOOTABLE.TXT.  The system on this disk still works.");
+  } else if (!Uninstall && (Disk->BitLocker || Disk->HybridMbr || Disk->DynamicDisk)) {
     InstallLine (18, INSTALL_STYLE_WARN, "  WARNING: %a", Disk->Reason);
   } else {
     InstallLine (18, INSTALL_STYLE_DIM, "");
+    InstallLine (19, INSTALL_STYLE_DIM, "");
   }
 
-  InstallLine (20, INSTALL_STYLE_KEY,
-               "  Type %a and press Enter to proceed.   [Esc] cancels.",
-               Uninstall ? "UNINSTALL" : "INSTALL");
+  if (!Uninstall && (Disk->BootClass == InstallBootFirmwareCant)) {
+    InstallLine (20, INSTALL_STYLE_KEY,
+                 "  Type INSTALL and press Enter to continue anyway.   [Esc] cancels.");
+  } else {
+    InstallLine (20, INSTALL_STYLE_KEY,
+                 "  Type %a and press Enter to proceed.   [Esc] cancels.",
+                 Uninstall ? "UNINSTALL" : "INSTALL");
+  }
   InstallLine (21, INSTALL_STYLE_WARN, "  > ");
   InstallLine (22, INSTALL_STYLE_DIM, "");
   InstallLine (23, INSTALL_STYLE_DIM, "");
@@ -7279,11 +7500,38 @@ InstallBuildResult (
                Result->RestoredVbr ? "yes" : "no",
                (UINT32)Result->FilesRestored);
 
-  InstallLine (21, INSTALL_STYLE_KEY, "  [Any key] back to the disk table");
-  InstallLine (22, INSTALL_STYLE_DIM,
-               "  A boot of this disk now runs: stage 1 -> ESP VBR -> \\EFILDR20 -> DUET ->");
-  InstallLine (23, INSTALL_STYLE_DIM,
-               "  \\EFI\\BOOT\\BOOTX64.EFI -> \\Sse42HvDxe.efi -> the loader you select.");
+  if (Result->NonBootableAcknowledged) {
+    InstallLine (13, INSTALL_STYLE_WARN,
+                 "  NVMe: this firmware will never run the stage 1 just written here.");
+    InstallLine (14, INSTALL_STYLE_NORMAL,
+                 "  The advisory was shown and your choice is recorded in \\SSE42HV\\NONBOOTABLE.TXT.");
+    InstallLine (15, INSTALL_STYLE_NORMAL,
+                 "  Two-stage: keep stage 1 on a disk marked 'boot' and let its menu start this system.");
+    InstallLine (21, INSTALL_STYLE_KEY, "  [Any key] back to the disk table");
+    InstallLine (22, INSTALL_STYLE_DIM,
+                 "  This disk is a valid SYSTEM location: the menu can start it once a firmware-");
+    InstallLine (23, INSTALL_STYLE_DIM,
+                 "  bootable disk's stage 1 has started the menu (C -> DefaultEntry points at it).");
+  } else if (Disk->BootClass == InstallBootFirmware) {
+    InstallLine (13, INSTALL_STYLE_KEY,
+                 "  This disk can start the machine: stage 1 -> DUET -> this menu.");
+    InstallLine (14, INSTALL_STYLE_NORMAL,
+                 "  Two-stage: to start a system on another disk (NVMe), press C and set");
+    InstallLine (15, INSTALL_STYLE_NORMAL,
+                 "  DefaultEntry to that volume; the choice is stored in \\SSE42HV\\BOOTMENU.CFG.");
+    InstallLine (21, INSTALL_STYLE_KEY, "  [Any key] back to the disk table");
+    InstallLine (22, INSTALL_STYLE_DIM,
+                 "  A boot of this disk now runs: stage 1 -> ESP VBR -> \\EFILDR20 -> DUET ->");
+    InstallLine (23, INSTALL_STYLE_DIM,
+                 "  \\EFI\\BOOT\\BOOTX64.EFI -> \\Sse42HvDxe.efi -> the loader you select.");
+  } else {
+    InstallLine (21, INSTALL_STYLE_KEY, "  [Any key] back to the disk table");
+    InstallLine (22, INSTALL_STYLE_DIM,
+                 "  A boot of this disk now runs: stage 1 -> ESP VBR -> \\EFILDR20 -> DUET ->");
+    InstallLine (23, INSTALL_STYLE_DIM,
+                 "  \\EFI\\BOOT\\BOOTX64.EFI -> \\Sse42HvDxe.efi -> the loader you select.");
+  }
+
   InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
 
   LogInstallScreen ();
@@ -7530,6 +7778,14 @@ ShowInstall (
         continue;
       }
 
+      if (InstallNeedsFirmwareAdvisory (&mInstallDisks[mInstallSelected])) {
+        if (!InstallBuildAdvisory (&mInstallDisks[mInstallSelected])) {
+          InstallBuildScreen ();
+          InstallPaint ();
+          continue;
+        }
+      }
+
       InstallBuildConfirm (FALSE);
       InstallPaint ();
       if (InstallAskWord (L"INSTALL")) {
@@ -7604,6 +7860,13 @@ STATIC UINT8   mSettingsStatusStyle;
   Keep the text and the resolved number of DefaultEntry in step.  The text is
   what the file stores, so editing the value turns a hand-written label into
   the number it resolves to - visible and predictable.
+
+  The exception is the two-stage payload: an entry on an NVMe disk is selected
+  BY VOLUME LABEL, not by index, because the index depends on enumeration order
+  (a USB stick appearing or disappearing moves every later entry) while the
+  label is the identity the user chose.  BOOTMENU.CFG already accepts a label,
+  so the persistence needs no new key - and it is a file on the stage-1 disk,
+  not the DUET NV store (whose runtime flush only matches IDE channels).
 **/
 STATIC
 VOID
@@ -7613,6 +7876,18 @@ SettingsSyncDefaultText (
 {
   if (mConfigDefaultIndex == 0) {
     mConfigDefaultIndex = 1;
+  }
+
+  if ((mConfigDefaultIndex <= mEntryCount) &&
+      (mEntries[mConfigDefaultIndex - 1].BootClass == InstallBootFirmwareCant))
+  {
+    //
+    // `<label>@nvme`: the label the user chose, plus the class, so the value
+    // can never resolve to the stage-1 disk when both ESPs share a label.
+    //
+    UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"%s@nvme",
+                   mEntries[mConfigDefaultIndex - 1].Volume);
+    return;
   }
 
   UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"%d",
@@ -7678,6 +7953,14 @@ SettingsBuildScreen (
     );
 
   InstallLine (7, INSTALL_STYLE_DIM, "");
+
+  if ((DefaultNumber <= mEntryCount) && (mEntryCount != 0) &&
+      (mEntries[DefaultNumber - 1].BootClass == InstallBootFirmwareCant))
+  {
+    InstallLine (7, INSTALL_STYLE_WARN,
+                 "  Two-stage: entry %d is on NVMe - stage 1 boots it, the firmware cannot.",
+                 (UINT32)DefaultNumber);
+  }
 
   InstallLine (SETTINGS_ROW_STATUS, mSettingsStatusStyle, "  %a", mSettingsStatus);
 
@@ -8416,6 +8699,333 @@ ShowDiagnostics (
 }
 
 #if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)
+
+#if SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 5
+//
+// ---------------------------------------------------------------------------
+// TEST-ONLY synthetic NVMe disk (mode 5).
+// ---------------------------------------------------------------------------
+//
+// Bochs 3.1 has no NVMe controller model, so the NVMe DETECTION cannot be
+// exercised with a real device.  What can be exercised, and is, is the exact
+// thing the advisory keys on: a whole-disk EFI_BLOCK_IO_PROTOCOL whose device
+// path carries an NVMe namespace node, with a working ESP behind it.  The
+// wrapper below forwards every read/write/flush to a real ATA disk, so
+// PartitionDxe, EnhancedFatDxe and the installer all run their normal code;
+// only the transport label is synthetic.
+//
+// This is the same discriminator the shipped menu uses - the device path says
+// an NVMe driver produced the block device - so a screen that shows the
+// advisory here would show it on a board with a real NvmExpressDxe publishing
+// the same node.  What Bochs cannot prove is the real driver's node shape; the
+// UEFI specification fixes it (MSG_NVME_NAMESPACE_DP, 0x17).
+//
+STATIC EFI_BLOCK_IO_PROTOCOL  *mSyntheticReal;
+
+STATIC
+EFI_STATUS
+EFIAPI
+SyntheticReset (
+  IN EFI_BLOCK_IO_PROTOCOL  *This,
+  IN BOOLEAN                ExtendedVerification
+  )
+{
+  return mSyntheticReal->Reset (mSyntheticReal, ExtendedVerification);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+SyntheticReadBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *This,
+  IN UINT32                 MediaId,
+  IN EFI_LBA                Lba,
+  IN UINTN                  BufferSize,
+  OUT VOID                  *Buffer
+  )
+{
+  return mSyntheticReal->ReadBlocks (mSyntheticReal, MediaId, Lba, BufferSize, Buffer);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+SyntheticWriteBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *This,
+  IN UINT32                 MediaId,
+  IN EFI_LBA                Lba,
+  IN UINTN                  BufferSize,
+  IN VOID                   *Buffer
+  )
+{
+  return mSyntheticReal->WriteBlocks (mSyntheticReal, MediaId, Lba, BufferSize, Buffer);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+SyntheticFlushBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *This
+  )
+{
+  return mSyntheticReal->FlushBlocks (mSyntheticReal);
+}
+
+//
+// The synthetic protocol is filled in at install time, not by a static
+// initializer: the addresses are only valid inside the running image, and the
+// struct is read-only data otherwise (which some loaders relocate differently).
+//
+STATIC EFI_BLOCK_IO_PROTOCOL  mSyntheticBlockIo;
+
+STATIC
+VOID
+SyntheticProtocolInit (
+  IN EFI_BLOCK_IO_PROTOCOL  *Real
+  )
+{
+  mSyntheticReal = Real;
+  ZeroMem (&mSyntheticBlockIo, sizeof (mSyntheticBlockIo));
+  mSyntheticBlockIo.Revision     = Real->Revision;
+  mSyntheticBlockIo.Media        = Real->Media;
+  mSyntheticBlockIo.Reset        = SyntheticReset;
+  mSyntheticBlockIo.ReadBlocks   = SyntheticReadBlocks;
+  mSyntheticBlockIo.WriteBlocks  = SyntheticWriteBlocks;
+  mSyntheticBlockIo.FlushBlocks  = SyntheticFlushBlocks;
+}
+
+/**
+  Publish Real under a new handle whose device path is an NVMe namespace node.
+  Returns the handle, or NULL.  Read/write calls still go to Real.
+**/
+STATIC
+EFI_HANDLE
+InstallSyntheticNvmeDisk (
+  IN EFI_BLOCK_IO_PROTOCOL  *Real
+  )
+{
+  NVME_NAMESPACE_DEVICE_PATH  *Nvme;
+  EFI_DEVICE_PATH_PROTOCOL    *End;
+  EFI_HANDLE                  Handle;
+  EFI_STATUS                  Status;
+  UINTN                       Size;
+  UINT8                       *Cursor;
+
+  mSyntheticReal          = Real;
+  SyntheticProtocolInit (Real);
+
+  Size   = sizeof (NVME_NAMESPACE_DEVICE_PATH) + sizeof (EFI_DEVICE_PATH_PROTOCOL);
+  Nvme   = AllocatePool (Size);
+  if (Nvme == NULL) {
+    return NULL;
+  }
+
+  ZeroMem (Nvme, Size);
+  Nvme->Header.Type    = MESSAGING_DEVICE_PATH;
+  Nvme->Header.SubType = MSG_NVME_NAMESPACE_DP;
+  SetDevicePathNodeLength (&Nvme->Header, sizeof (NVME_NAMESPACE_DEVICE_PATH));
+  Nvme->NamespaceId   = 1;
+  Nvme->NamespaceUuid = 0x1122334455667788ULL;
+
+  Cursor = (UINT8 *)Nvme + sizeof (NVME_NAMESPACE_DEVICE_PATH);
+  End    = (EFI_DEVICE_PATH_PROTOCOL *)Cursor;
+  End->Type    = END_DEVICE_PATH_TYPE;
+  End->SubType = END_ENTIRE_DEVICE_PATH_SUBTYPE;
+  SetDevicePathNodeLength (End, sizeof (EFI_DEVICE_PATH_PROTOCOL));
+
+  Handle = NULL;
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &Handle,
+                  &gEfiDevicePathProtocolGuid, &Nvme->Header,
+                  &gEfiBlockIoProtocolGuid,    &mSyntheticBlockIo,
+                  NULL
+                  );
+  if (EFI_ERROR (Status)) {
+    FreePool (Nvme);
+    return NULL;
+  }
+
+  //
+  // The menu is an application: BDS's connect-all already ran, so the new
+  // handle is connected here for PartitionDxe and then EnhancedFatDxe.  The
+  // controller is the disk handle; recursive connect also starts the ESP's
+  // child handle, which is what publishes its SimpleFileSystem.
+  //
+  (VOID)gBS->ConnectController (Handle, NULL, NULL, TRUE);
+  return Handle;
+}
+
+/**
+  Mode 5: prove the advisory A/B with no keyboard.
+
+  One run paints both cases and installs on the NVMe-class disk:
+    * the real ATA target (firmware-bootable): no advisory;
+    * the same medium published under an NVMe namespace device path: the full
+      advisory is painted and the install still runs (continue anyway), and its
+      result records NonBootableAcknowledged.
+  The COM1 marker stream carries every screen row (`SSE42HV-INSTALL: | ...`) and
+  the machine lines the probe asserts on.
+**/
+STATIC
+VOID
+InstallAutotestNvme (
+  VOID
+  )
+{
+  INSTALL_RESULT  Result;
+  CHAR8           Buffer[INSTALL_DETAIL_CHARS];
+  UINTN           Index;
+  UINTN           Bootable;
+  UINTN           Nvme;
+  EFI_HANDLE      Synthetic;
+
+  InstallSetSelfVolume ((mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL);
+  LogLine ("SSE42HV-INSTALL: autotest begin mode=5");
+
+  InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
+  for (Index = 0; Index < mInstallCount; Index++) {
+    InstallDescribe (&mInstallDisks[Index], Index, Buffer, sizeof (Buffer));
+    LogLine ("SSE42HV-INSTALL: autotest scan %a", Buffer);
+  }
+
+  Bootable = INSTALL_MAX_DISKS;
+  for (Index = 0; Index < mInstallCount; Index++) {
+    if ((mInstallDisks[Index].BootClass == InstallBootFirmware) &&
+        (mInstallDisks[Index].Verdict != InstallVerdictNotInstallable))
+    {
+      Bootable = Index;
+      break;
+    }
+  }
+
+  if (Bootable == INSTALL_MAX_DISKS) {
+    LogLine ("SSE42HV-INSTALL: autotest FAILED - no firmware-bootable installable disk (the ATA target)");
+    CpuDeadLoop ();
+  }
+
+  //
+  // Case A: the firmware-bootable disk.  Same screen, and the advisory branch
+  // is FALSE - the default install path is untouched.
+  //
+  mInstallSelected = Bootable;
+  InstallBuildScreen ();
+  InstallPaint ();
+  LogLine ("SSE42HV-INSTALL: autotest bootable disk=%d fw=%a advisory=%d",
+           (UINT32)Bootable, InstallBootClassName (mInstallDisks[Bootable].BootClass),
+           InstallNeedsFirmwareAdvisory (&mInstallDisks[Bootable]) ? 1 : 0);
+
+  if (InstallNeedsFirmwareAdvisory (&mInstallDisks[Bootable])) {
+    LogLine ("SSE42HV-INSTALL: autotest FAILED - the bootable disk produced the NVMe advisory");
+    CpuDeadLoop ();
+  }
+
+  //
+  // Case B: the same medium behind an NVMe namespace device path.
+  //
+  Synthetic = InstallSyntheticNvmeDisk (mInstallDisks[Bootable].BlockIo);
+  if (Synthetic == NULL) {
+    LogLine ("SSE42HV-INSTALL: autotest FAILED - could not publish the synthetic NVMe handle");
+    CpuDeadLoop ();
+  }
+
+  InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
+  Nvme = INSTALL_MAX_DISKS;
+  for (Index = 0; Index < mInstallCount; Index++) {
+    InstallDescribe (&mInstallDisks[Index], Index, Buffer, sizeof (Buffer));
+    LogLine ("SSE42HV-INSTALL: autotest scan-after %a", Buffer);
+    if ((mInstallDisks[Index].BootClass == InstallBootFirmwareCant) &&
+        (mInstallDisks[Index].Verdict != InstallVerdictNotInstallable))
+    {
+      Nvme = Index;
+    }
+  }
+
+  if (Nvme == INSTALL_MAX_DISKS) {
+    LogLine ("SSE42HV-INSTALL: autotest FAILED - the synthetic NVMe disk was not seen as installable");
+    CpuDeadLoop ();
+  }
+
+  mInstallSelected = Nvme;
+  InstallBuildScreen ();
+  InstallPaint ();
+  LogLine ("SSE42HV-INSTALL: autotest nvme disk=%d fw=%a advisory=%d esp=%d",
+           (UINT32)Nvme, InstallBootClassName (mInstallDisks[Nvme].BootClass),
+           InstallNeedsFirmwareAdvisory (&mInstallDisks[Nvme]) ? 1 : 0,
+           (UINT32)mInstallDisks[Nvme].EspCount);
+
+  if (!InstallNeedsFirmwareAdvisory (&mInstallDisks[Nvme])) {
+    LogLine ("SSE42HV-INSTALL: autotest FAILED - the NVMe disk did not produce the advisory");
+    CpuDeadLoop ();
+  }
+
+  InstallBuildAdvisoryScreen (&mInstallDisks[Nvme]);
+  LogLine ("SSE42HV-INSTALL: autotest advisory painted text=%a", InstallAdvisoryText ());
+
+  //
+  // "Continue anyway": the autotest stands in for the typist, and the install
+  // must still run - the advisory is information, never a block.
+  //
+  ZeroMem (&Result, sizeof (Result));
+  (VOID)InstallApply (&mInstallDisks[Nvme], &Result);
+  LogLine ("SSE42HV-INSTALL: autotest nvme install verified=%d nonboot-ack=%d detail=%a",
+           Result.Verified, Result.NonBootableAcknowledged, Result.Detail);
+
+  //
+  // Two-stage persistence, through the shipped configuration code and the
+  // shipped store (`\SSE42HV\BOOTMENU.CFG` on the medium that booted this
+  // menu), not a mock:
+  //
+  //   1. the entry the menu would list for the NVMe payload (fabricated here
+  //      because mode 5 has no payload loader file to enumerate);
+  //   2. SettingsSyncDefaultText() must write `<label>@nvme`, not an index:
+  //      the index moves when a USB stick appears, and a bare label can hit
+  //      the stage-1 ESP first;
+  //   3. ConfigSave() writes the file, ConfigLoad() + ConfigResolveDefault()
+  //      read it back and resolve it to the NVMe-class entry.
+  //
+  {
+    EFI_STATUS  SaveStatus;
+    BOOLEAN     Saved;
+
+    ZeroMem (&mEntries[0], sizeof (mEntries[0]));
+    CopyMem (mEntries[0].Volume, L"NVME", 5 * sizeof (CHAR16));
+    UnicodeSPrint (mEntries[0].Path, sizeof (mEntries[0].Path),
+                   L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
+    mEntries[0].BootClass = InstallBootFirmwareCant;
+    mEntryCount           = 1;
+    mConfigDefaultIndex   = 1;
+
+    SettingsSyncDefaultText ();
+    LogLine ("SSE42HV-INSTALL: autotest two-stage token=%s", mConfigDefaultText);
+
+    SaveStatus = EFI_SUCCESS;
+    Saved      = ConfigSave (&SaveStatus);
+    LogLine ("SSE42HV-INSTALL: autotest two-stage save saved=%d status=%r", Saved, SaveStatus);
+
+    mConfigDefaultText[0] = L'\0';
+    mConfigDefaultIndex   = 0;
+    ConfigLoad ();
+    ConfigResolveDefault ();
+    LogLine (
+      "SSE42HV-INSTALL: autotest two-stage reload token=%s resolved=%d fw=%a",
+      mConfigDefaultText,
+      (UINT32)mConfigDefaultIndex,
+      ((mConfigDefaultIndex >= 1) && (mConfigDefaultIndex <= mEntryCount))
+      ? InstallBootClassName (mEntries[mConfigDefaultIndex - 1].BootClass)
+      : "none"
+      );
+  }
+
+  InstallDescribe (&mInstallDisks[Nvme], Nvme, Buffer, sizeof (Buffer));
+  LogLine ("SSE42HV-INSTALL: autotest after %a", Buffer);
+
+  InstallBuildResult (TRUE, "AUTOTEST", &Result, &mInstallDisks[Nvme]);
+  InstallPaint ();
+  LogLine ("SSE42HV-INSTALL: autotest done");
+  CpuDeadLoop ();
+}
+#endif // SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 5
+
 /**
   Test-only: run the install (or the uninstall) with no keyboard at all, so a
   Bochs run can prove the write path and the read-back.  NEVER part of a
@@ -8426,7 +9036,8 @@ ShowDiagnostics (
   4 = verify, repair, verify again (the content-mismatch arm: the target's ESP
   file has been rewritten with different bytes of the same size, so mode 4's
   first verify must report ESP files differ, the repair must rewrite it, and
-  its second verify must report healthy).
+  its second verify must report healthy), 5 = the synthetic NVMe advisory arm
+  above.
 **/
 STATIC
 VOID
@@ -8438,6 +9049,10 @@ InstallAutotest (
   CHAR8           Buffer[INSTALL_DETAIL_CHARS];
   UINTN           Index;
   UINTN           Target;
+
+#if SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 5
+  InstallAutotestNvme ();
+#endif
 
   InstallSetSelfVolume ((mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL);
   LogLine ("SSE42HV-INSTALL: autotest begin mode=%d", SSE42HV_BOOTMENU_INSTALL_AUTOTEST);

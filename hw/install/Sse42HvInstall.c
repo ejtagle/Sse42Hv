@@ -42,6 +42,7 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/DevicePath.h>
+#include <Protocol/ComponentName2.h>
 #include <Protocol/SimpleFileSystem.h>
 
 #include <Guid/FileInfo.h>
@@ -258,6 +259,235 @@ Reason (
   VA_END (Marker);
 }
 
+//
+// ---------------------------------------------------------------------------
+// The boot-class discriminator: can the FIRMWARE start a loader from this disk?
+// ---------------------------------------------------------------------------
+//
+// Read the enum comment in Sse42HvInstall.h first.  Two facts, no model list:
+// the device path nodes (NVMe / INT 13h vendor / ATA) and, for the log, the
+// driver that produced the BlockIo.  Everything else is "unknown", and the
+// screen says "not guaranteed" rather than guessing "bootable".
+//
+
+//
+// The vendor node Int13BlockIoDxe installs (patch 0008 of hw/duet), carrying
+// the BIOS drive number.  Its GUID is unique to that driver so the old
+// single-drive BiosBlockIoDxe node cannot collide with it.
+//
+STATIC CONST EFI_GUID  mInt13BlockIoDevicePathGuid = {
+  0x6f2a9c14, 0x3b7d, 0x4e58, { 0x9a, 0x61, 0x2c, 0x84, 0x7f, 0x05, 0xd3, 0x11 }
+};
+
+//
+// Device-path spellings.  Numeric, like the rest of this file: the MdePkg
+// macros have been renamed across releases, the UEFI values have not.
+//
+#define INSTALL_MESSAGING_DEVICE_PATH  0x03
+#define INSTALL_MSG_ATAPI_DP           0x01
+#define INSTALL_MSG_SATA_DP            0x12
+#define INSTALL_MSG_NVME_DP            0x17
+#define INSTALL_HARDWARE_DEVICE_PATH   0x01
+#define INSTALL_HW_VENDOR_DP           0x04
+#define INSTALL_VENDOR_GUID_BYTES      16
+
+CONST CHAR8 *
+InstallBootClassName (
+  IN INSTALL_BOOT_CLASS  Class
+  )
+{
+  switch (Class) {
+    case InstallBootFirmware:
+      return "boot";
+    case InstallBootFirmwareCant:
+      return "NO";
+    default:
+      return "?";
+  }
+}
+
+INSTALL_BOOT_CLASS
+InstallBootClassifyDevicePath (
+  IN  CONST EFI_DEVICE_PATH_PROTOCOL  *Path,
+  OUT CHAR8                           *Evidence  OPTIONAL,
+  IN  UINTN                           Size
+  )
+{
+  CONST EFI_DEVICE_PATH_PROTOCOL  *Node;
+  BOOLEAN                         Nvme;
+  BOOLEAN                         Int13;
+  BOOLEAN                         Ata;
+  UINT8                           DriveNumber;
+
+  Nvme        = FALSE;
+  Int13       = FALSE;
+  Ata         = FALSE;
+  DriveNumber = 0;
+
+  for (Node = Path; (Node != NULL) && !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
+    if (DevicePathNodeLength (Node) < sizeof (EFI_DEVICE_PATH_PROTOCOL)) {
+      break;                                  // malformed: stop, classify on what was seen
+    }
+
+    if (DevicePathType (Node) == INSTALL_MESSAGING_DEVICE_PATH) {
+      if (DevicePathSubType (Node) == INSTALL_MSG_NVME_DP) {
+        Nvme = TRUE;
+      } else if ((DevicePathSubType (Node) == INSTALL_MSG_ATAPI_DP) ||
+                 (DevicePathSubType (Node) == INSTALL_MSG_SATA_DP))
+      {
+        Ata = TRUE;
+      }
+    } else if ((DevicePathType (Node) == INSTALL_HARDWARE_DEVICE_PATH) &&
+               (DevicePathSubType (Node) == INSTALL_HW_VENDOR_DP) &&
+               (DevicePathNodeLength (Node) >=
+                (sizeof (EFI_DEVICE_PATH_PROTOCOL) + INSTALL_VENDOR_GUID_BYTES)) &&
+               (CompareMem (
+                  (CONST UINT8 *)Node + sizeof (EFI_DEVICE_PATH_PROTOCOL),
+                  &mInt13BlockIoDevicePathGuid,
+                  INSTALL_VENDOR_GUID_BYTES
+                  ) == 0))
+    {
+      Int13 = TRUE;
+      if (DevicePathNodeLength (Node) >=
+          (sizeof (EFI_DEVICE_PATH_PROTOCOL) + INSTALL_VENDOR_GUID_BYTES + 1))
+      {
+        DriveNumber = *((CONST UINT8 *)Node + sizeof (EFI_DEVICE_PATH_PROTOCOL) +
+                        INSTALL_VENDOR_GUID_BYTES);
+      }
+    }
+  }
+
+  //
+  // NVMe first, and deliberately: it is the one node that proves the producer
+  // is NOT the firmware.  Even if another node looked bootable, the disk this
+  // block device represents is reachable only through that NVMe driver.
+  //
+  if (Nvme) {
+    if (Evidence != NULL) {
+      AsciiSPrint (Evidence, Size,
+                   "NVMe namespace in the device path: an NVMe driver produced this disk "
+                   "and this firmware has none");
+    }
+
+    return InstallBootFirmwareCant;
+  }
+
+  if (Int13) {
+    if (Evidence != NULL) {
+      AsciiSPrint (Evidence, Size,
+                   "Int13BlockIoDxe device path: the firmware's own INT 13h view (BIOS drive 0x%02x)",
+                   (UINT32)DriveNumber);
+    }
+
+    return InstallBootFirmware;
+  }
+
+  if (Ata) {
+    if (Evidence != NULL) {
+      AsciiSPrint (Evidence, Size,
+                   "ATA/AHCI device path: the firmware owns the controller");
+    }
+
+    return InstallBootFirmware;
+  }
+
+  if (Evidence != NULL) {
+    AsciiSPrint (Evidence, Size,
+                 "no INT 13h, NVMe or ATA node: the firmware boot is NOT guaranteed");
+  }
+
+  return InstallBootUnknown;
+}
+
+VOID
+InstallProducerName (
+  IN  INSTALL_DISK  *Disk,
+  OUT CHAR8         *Buffer,
+  IN  UINTN         Size
+  )
+{
+  EFI_STATUS                             Status;
+  EFI_OPEN_PROTOCOL_INFORMATION_ENTRY    *Entries;
+  UINTN                                  Count;
+  UINTN                                  Index;
+  EFI_COMPONENT_NAME2_PROTOCOL           *Component;
+  CHAR16                                 *Name;
+
+  if ((Buffer == NULL) || (Size == 0)) {
+    return;
+  }
+
+  Buffer[0] = '\0';
+  Entries   = NULL;
+  Count     = 0;
+
+  Status = gBS->OpenProtocolInformation (
+                  Disk->Handle,
+                  &gEfiBlockIoProtocolGuid,
+                  &Entries,
+                  &Count
+                  );
+  if (EFI_ERROR (Status) || (Entries == NULL)) {
+    return;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    if ((Entries[Index].Attributes & EFI_OPEN_PROTOCOL_BY_DRIVER) == 0) {
+      continue;
+    }
+
+    Component = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (
+                         Entries[Index].AgentHandle,
+                         &gEfiComponentName2ProtocolGuid,
+                         (VOID **)&Component
+                         )) || (Component == NULL))
+    {
+      continue;
+    }
+
+    Name = NULL;
+    if (!EFI_ERROR (Component->GetDriverName (Component, "en-US", &Name)) && (Name != NULL)) {
+      AsciiSPrint (Buffer, Size, "%s", Name);
+      FreePool (Name);
+      break;
+    }
+
+    Name = NULL;
+    if (!EFI_ERROR (Component->GetDriverName (Component, "eng", &Name)) && (Name != NULL)) {
+      AsciiSPrint (Buffer, Size, "%s", Name);
+      FreePool (Name);
+      break;
+    }
+  }
+
+  FreePool (Entries);
+
+  if (Buffer[0] == '\0') {
+    AsciiSPrint (Buffer, Size, "%a", "unknown");
+  }
+}
+
+BOOLEAN
+InstallNeedsFirmwareAdvisory (
+  IN CONST INSTALL_DISK  *Disk
+  )
+{
+  return (BOOLEAN)(Disk->BootClass == InstallBootFirmwareCant);
+}
+
+CONST CHAR8 *
+InstallAdvisoryText (
+  VOID
+  )
+{
+  return "This disk is an NVMe drive. This machine's firmware cannot start from NVMe: "
+         "it has no driver for it, so a boot loader written here would never run. "
+         "You can still use this disk for the system itself. Recommended: install the "
+         "boot loader on a disk the firmware can start (marked below), and this menu "
+         "will then start your system from the NVMe.";
+}
+
 STATIC
 EFI_STATUS
 ReadSectors (
@@ -275,7 +505,6 @@ ReadSectors (
                             Buffer
                             );
 }
-
 STATIC
 EFI_STATUS
 WriteSectors (
@@ -1373,6 +1602,18 @@ InstallScan (
     Disk->BlockSize = BlockIo->Media->BlockSize;
     Disk->Bytes     = MultU64x64 ((UINT64)BlockIo->Media->LastBlock + 1, Disk->BlockSize);
     Disk->ReadOnly  = BlockIo->Media->ReadOnly;
+
+    //
+    // Can the firmware itself start a boot loader from this disk?  Asked of the
+    // device path before anything is read from the medium, and reported (never
+    // enforced) by the screen: the install is allowed on any installable disk.
+    //
+    Disk->BootClass = InstallBootClassifyDevicePath (
+                        DevicePathFromHandle (Disk->Handle),
+                        Disk->BootEvidence,
+                        sizeof (Disk->BootEvidence)
+                        );
+    InstallProducerName (Disk, Disk->Producer, sizeof (Disk->Producer));
 
     NameFromDevicePath (Disk, *Count);
     AnalyseDisk (Disk);
@@ -2528,6 +2769,58 @@ RootWindowHasBothEntries (
   return (BOOLEAN)(Loader && NvStore);
 }
 
+/**
+  Record, on the target ESP, that the advisory was shown and the user chose to
+  continue.  This is a note, never a second safety gate: a failure to write it
+  does not fail the install (the install itself was verified), it only means the
+  choice is not readable later.
+**/
+STATIC
+EFI_STATUS
+WriteNonBootableRecord (
+  IN  INSTALL_DISK   *Disk,
+  IN  EFI_FILE_PROTOCOL  *Root
+  )
+{
+  CHAR8   Text[1024];
+  UINTN   Length;
+
+  Length = AsciiSPrint (
+             Text,
+             sizeof (Text),
+             "Sse42Hv install record - non-bootable target\r\n"
+             "=============================================\r\n"
+             "\r\n"
+             "This stage 1 was installed on a disk the firmware of this machine cannot\r\n"
+             "start: an NVMe disk.  The firmware has no NVMe driver, so it never sees\r\n"
+             "this disk and never executes the boot loader written into its LBA 0.\r\n"
+             "\r\n"
+             "The user was shown, before the write, the advisory below and chose to\r\n"
+             "continue anyway.  The install is therefore complete and verified, and\r\n"
+             "this disk is a valid SYSTEM/PAYLOAD location.\r\n"
+             "\r\n"
+             "Advisory shown:\r\n"
+             "  %a\r\n"
+             "\r\n"
+             "Evidence: %a\r\n"
+             "Producing driver: %a\r\n"
+             "\r\n"
+             "To start this system, keep (or install) stage 1 on a disk the firmware can\r\n"
+             "start - an IDE/SATA/USB disk, marked 'boot' on the install screen - and let\r\n"
+             "that boot manager start the system from this NVMe disk.  That is the\r\n"
+             "two-stage arrangement this advisory recommends.\r\n",
+             InstallAdvisoryText (),
+             Disk->BootEvidence,
+             Disk->Producer
+             );
+
+  if (Length >= sizeof (Text)) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  return WriteFile (Root, INSTALL_NONBOOTABLE_RECORD, (CONST UINT8 *)Text, Length);
+}
+
 EFI_STATUS
 InstallApply (
   IN OUT INSTALL_DISK   *Disk,
@@ -2610,17 +2903,33 @@ InstallApply (
   }
 
   Result->Verified = TRUE;
+
+  //
+  // Inform, never forbid: the advisory was shown by the screen, the user typed
+  // the confirmation word, and the install ran.  Record the decision on the
+  // target so the two-stage arrangement can be read back later.  A failure to
+  // write the note does not undo the verified install.
+  //
+  if (InstallNeedsFirmwareAdvisory (Disk)) {
+    if (!EFI_ERROR (WriteNonBootableRecord (Disk, Root))) {
+      Result->NonBootableAcknowledged = TRUE;
+    }
+  }
+
   AsciiSPrint (
     Result->Detail,
     sizeof (Result->Detail),
     "backup %a, stage 1 %a, ESP boot sector %a, %d written, %d unchanged, %d backed up, "
-    "read-back verified",
+    "read-back verified%a",
     Result->BackupWritten ? "written" : "kept",
     Result->Stage1Written ? "written" : "unchanged",
     Result->VbrWritten ? "written" : "unchanged",
     (UINT32)Result->FilesWritten,
     (UINT32)Result->FilesUnchanged,
-    (UINT32)Result->FilesBackedUp
+    (UINT32)Result->FilesBackedUp,
+    Result->NonBootableAcknowledged
+    ? "; NVMe target: the firmware cannot start it, choice recorded in \\SSE42HV\\NONBOOTABLE.TXT"
+    : ""
     );
   Status = EFI_SUCCESS;
 
@@ -2903,13 +3212,16 @@ InstallDescribe (
     AsciiSPrint (
       Buffer,
       Size,
-      "disk %d: %ld GiB%a style=%a esp=%d uefi=%a verdict=%a%a%a",
+      "disk %d: %ld GiB%a style=%a esp=%d uefi=%a fw=%a (%a, %a) verdict=%a%a%a",
       (UINT32)Index,
       Disk->Bytes >> 30,
       Disk->ReadOnly ? " (ro)" : "",
       Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
       (UINT32)Disk->EspCount,
       Disk->UefiBootable ? "yes" : "no",
+      InstallBootClassName (Disk->BootClass),
+      Disk->Producer,
+      Disk->BootEvidence,
       InstallVerdictName (Disk->Verdict),
       (Disk->Reason[0] != '\0') ? " - " : "",
       Disk->Reason
@@ -2918,13 +3230,16 @@ InstallDescribe (
     AsciiSPrint (
       Buffer,
       Size,
-      "disk %d: %ld MiB%a style=%a esp=%d uefi=%a verdict=%a%a%a",
+      "disk %d: %ld MiB%a style=%a esp=%d uefi=%a fw=%a (%a, %a) verdict=%a%a%a",
       (UINT32)Index,
       Disk->Bytes >> 20,
       Disk->ReadOnly ? " (ro)" : "",
       Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
       (UINT32)Disk->EspCount,
       Disk->UefiBootable ? "yes" : "no",
+      InstallBootClassName (Disk->BootClass),
+      Disk->Producer,
+      Disk->BootEvidence,
       InstallVerdictName (Disk->Verdict),
       (Disk->Reason[0] != '\0') ? " - " : "",
       Disk->Reason

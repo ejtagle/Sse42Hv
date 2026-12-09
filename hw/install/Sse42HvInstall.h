@@ -61,6 +61,39 @@
 #define INSTALL_NAME_CHARS      72
 #define INSTALL_REASON_CHARS    160
 #define INSTALL_DETAIL_CHARS    160
+#define INSTALL_EVIDENCE_CHARS  72
+#define INSTALL_PRODUCER_CHARS  40
+
+//
+// Where the BIOS/firmware can start a boot loader from this disk.
+//
+// The install writes stage 1 into bytes 0..445 of LBA 0, and the firmware is
+// what executes it (INT 19h -> INT 13h).  A disk the firmware cannot see can
+// hold that MBR perfectly and still never run it, so the screen must say so
+// BEFORE the write, not after the machine fails to start.
+//
+// The classification uses the two facts the firmware exposes, never a vendor
+// or model list:
+//
+//   * the DEVICE PATH: a Messaging/NVMe namespace node means the block device
+//     was produced by an NVMe driver (ours, in this menu's UEFI world), not by
+//     the firmware's own INT 13h.  This machine class has no firmware NVMe
+//     driver and no option ROM for it, so LBA 0 there is dead code;
+//   * the PRODUCING DRIVER: Int13BlockIoDxe publishes a vendor node carrying
+//     the BIOS drive number - the disk is the firmware's own view of itself,
+//     and is bootable by construction.  ATA/AHCI pass-through is the other
+//     firmware-bootable shape (the board's BIOS owns the controller).
+//
+// Anything else is deliberately NOT called bootable.  "Unknown" is a real
+// answer: the advisory then says the firmware boot is not guaranteed instead
+// of guessing, because a wrong "bootable" is the failure this feature exists
+// to prevent.
+//
+typedef enum {
+  InstallBootUnknown = 0,   ///< no positive evidence: NOT guaranteed bootable
+  InstallBootFirmware,      ///< the firmware owns the device: bootable
+  InstallBootFirmwareCant   ///< NVMe: the firmware has no driver for it
+} INSTALL_BOOT_CLASS;
 
 //
 // Free space the install refuses to go below.  The four files are ~1.2 MiB and
@@ -85,6 +118,13 @@
 #define INSTALL_BACKUP_SECTORS_FILE  L"\\SSE42HV\\backup\\sector0-33.bin"
 #define INSTALL_BACKUP_VBR_FILE      L"\\SSE42HV\\backup\\esp-vbr.bin"
 #define INSTALL_BACKUP_MANIFEST      L"\\SSE42HV\\backup\\manifest.txt"
+//
+// The durable record of "the user was told this disk cannot be started by the
+// firmware, and chose to continue".  It lives on the target ESP next to the
+// installed files, so a later verify (or a person) can read what was decided
+// without the original screen.  Never a refusal: the install proceeds.
+//
+#define INSTALL_NONBOOTABLE_RECORD   L"\\SSE42HV\\NONBOOTABLE.TXT"
 
 #define INSTALL_LOADER_NAME    L"\\EFILDR20"
 #define INSTALL_NVSTORE_NAME   L"\\EFIVAR.BIN"
@@ -140,6 +180,16 @@ typedef struct {
   BOOLEAN                     ReadOnly;
   CHAR16                      Name[INSTALL_NAME_CHARS];
   CHAR16                      PathText[INSTALL_PATH_CHARS];
+
+  //
+  // Can the firmware itself start a boot loader from this disk?  See the enum
+  // comment above: the answer comes from the device path and the producing
+  // driver, never from a model list.  BootEvidence is the one-line reason the
+  // screen and COM1 show, so "unknown" is explained instead of hidden.
+  //
+  INSTALL_BOOT_CLASS          BootClass;
+  CHAR8                       BootEvidence[INSTALL_EVIDENCE_CHARS];
+  CHAR8                       Producer[INSTALL_PRODUCER_CHARS];
 
   //
   // Partition-table style.
@@ -232,6 +282,14 @@ typedef struct {
   BOOLEAN     RestoredMbr;
   BOOLEAN     RestoredVbr;
   UINTN       FilesRestored;
+  //
+  // TRUE when the target was an NVMe disk (the firmware cannot start from it)
+  // and the install continued because the user typed the confirmation word:
+  // the advisory was shown and the choice was recorded in
+  // \SSE42HV\NONBOOTABLE.TXT.  FALSE on every firmware-bootable target, so the
+  // default behaviour for those disks is bit-for-bit unchanged.
+  //
+  BOOLEAN     NonBootableAcknowledged;
   //
   // Verify-only cost, so the COM1 log records what the content comparison
   // streamed and how long the rescan took.  VerifyMs is 0 only when even the
@@ -345,6 +403,85 @@ CONST CHAR8 *
 InstallVerdictShortName (
   IN INSTALL_VERDICT  Verdict
   );
+
+/**
+  The boot class as the word the install table, the detail pane and COM1 use:
+  `boot` for firmware-bootable, `NO` for NVMe (the firmware cannot), `?` for
+  unknown (not guaranteed).  Short on purpose: the table is 79 columns.
+**/
+CONST CHAR8 *
+InstallBootClassName (
+  IN INSTALL_BOOT_CLASS  Class
+  );
+
+/**
+  Classify a block device by its device path alone.  This is the discriminator
+  the installer and the boot menu share; it writes nothing and allocates
+  nothing.
+
+  Order matters, and it is the conservative one:
+    1. a Messaging/NVMe namespace node  -> InstallBootFirmwareCant.  The device
+       path says an NVMe driver produced this block device, and the firmware of
+       this machine class has no NVMe driver, so it never enumerates the disk
+       and never executes its LBA 0;
+    2. the Int13BlockIoDxe vendor node (the GUID patch 0008 publishes, carrying
+       the BIOS drive number) -> InstallBootFirmware.  This device object IS the
+       firmware's own INT 13h view, so the firmware can start from it by
+       construction;
+    3. a Messaging/ATAPI (ATA/AHCI) node -> InstallBootFirmware.  The firmware
+       owns the controller in this machine class; the pass-through driver is
+       reporting what INT 13h already offered;
+    4. anything else (native USB mass storage, virtual/unknown producers) ->
+       InstallBootUnknown.  It is NOT called bootable: a USB disk is bootable
+       only when the firmware's own INT 13h owns it, which the device path
+       cannot prove here.
+
+  @param[in]  Path      Device path to classify (may be NULL).
+  @param[out] Evidence  Optional: one ASCII line naming the node that decided
+                        it, or why nothing did.
+  @param[in]  Size      Capacity of Evidence.
+**/
+INSTALL_BOOT_CLASS
+InstallBootClassifyDevicePath (
+  IN  CONST EFI_DEVICE_PATH_PROTOCOL  *Path,
+  OUT CHAR8                           *Evidence  OPTIONAL,
+  IN  UINTN                           Size
+  );
+
+/**
+  The producing driver's name for one disk, best effort: the driver binding
+  handle recorded on the BlockIo protocol opening, asked for its component
+  name.  Empty when the firmware keeps no such name (a virtual disk, a test
+  handle); the caller treats that as unknown, never as a verdict.
+**/
+VOID
+InstallProducerName (
+  IN  INSTALL_DISK  *Disk,
+  OUT CHAR8         *Buffer,
+  IN  UINTN         Size
+  );
+
+/**
+  Is this the exact advisory case?  TRUE only for InstallBootFirmwareCant,
+  i.e. the device path says NVMe.  Unknown disks get their own, weaker
+  sentence and deliberately no recommendation to install elsewhere: this
+  function is not "not bootable", it is "the firmware has no driver for it".
+**/
+BOOLEAN
+InstallNeedsFirmwareAdvisory (
+  IN CONST INSTALL_DISK  *Disk
+  );
+
+/**
+  The advisory text, unchanged from the words the requirement fixed.  It is one
+  paragraph; the caller wraps it.  Never a refusal: the caller offers the
+  continue-anyway path and the installer records the choice.
+**/
+CONST CHAR8 *
+InstallAdvisoryText (
+  VOID
+  );
+
 
 /**
   Is Volume's boot chain bypassed relative to the bytes the menu is running
