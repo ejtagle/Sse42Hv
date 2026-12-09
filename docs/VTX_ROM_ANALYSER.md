@@ -29,6 +29,7 @@ measured here.
 | Can the reader be tested? | **The protocols can, the silicon cannot.** Rung 0-3 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; all three SPI rungs have also been executed in Bochs (patch 0009 for ICH7, patch 0010 for AMD SB and nVidia MCP) and the unmodified reader's 1 MiB dump hashes equal the backing flash.  The first execution on real hardware is still on the board (§6). |
 | What does CI cover? | The analyser's whole path on **generated fixtures**, every refusal, the C-vs-Python LH5 differential, and the read ladder against the mock. It cannot cover the real ROMs (not redistributable) or silicon (§7). |
 | Does it handle AMD-V (SVM) too? | **Yes, since version 4.** The second target is **`VM_CR`, MSR `0xC0010114`** (bit 4 `SVMDIS`, bit 3 `LOCK`), its setup gate and that item's CMOS byte/bit. Real K8/K10 images answer: M2A-VM 5001/2302 extended `0x18`/0, M3A32-MVP Deluxe `0x4D`/1, Crosshair 1207 `0x43`/0. A BIOS that never writes `VM_CR` is the positive **`NO_GATE`** answer, not a refusal. See [`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md). |
+| Does it handle Phoenix/TrustedCore? | **Yes, since version 5 — and it refuses rather than answering.** The `.WPH` image, the BCP module chain, LZINT and the `TEMPLAT`/`STRINGS` item decode; on the three HP `sp48125` images the item's token `0x0120` is consumed by code that writes MSR **`0xC0011000`** bit 12, and no `VM_CR` write exists, so the result is `REFUSED_TC_GATE_NOT_VM_CR`. The token→CMOS map is not decoded, so a `VM_CR`-writing TrustedCore image would stop at `REFUSED_TC_TOKEN_UNRESOLVED` — the named open gap. See [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md) and §14. |
 
 ---
 
@@ -521,7 +522,8 @@ the emulator still cannot cover.
      negatives that only the System BIOS member is scanned
      (`award_amd_other_member`, writer in `_EN_CODE.BIN`) and that a generic
      title with no writer refuses (`award_amd_generic_no_writer`).  The fixture
-     matrix is now **856 checks, 0 failures**, and the LH5 differential is
+     matrix is now **928 checks, 0 failures** (885 before the TrustedCore
+     core, 856 before that), and the LH5 differential is
      **123 parts** byte-identical (from 75) because every new AMI fixture is
      decoded by both implementations;
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
@@ -843,9 +845,11 @@ images and the vendor/forum corroboration are in
   evidence offsets and wording; only the result `version` moved 3 → 4.  The
   gap-fix re-run against the pre-fix version-4 result has **0** summary-field,
   **0** common-value and **0** new-key differences on all 1288 cores.
-* **What it does not prove.**  No bit was flipped on hardware; the HP
-  Phoenix/TrustedCore WPH is an unsupported core and its reported `SVMDIS` +
-  `LOCK` is not visible in the clear image; on the `cmos-imm`/`cmos-inline`
+* **What it does not prove.**  No bit was flipped on hardware.  The HP
+  Phoenix/TrustedCore WPH used to be an unsupported core; version 5 decodes it,
+  and the bytes **falsify** the "HP sets `SVMDIS|LOCK`" claim: the image never
+  writes `VM_CR`, and its virtualization item writes MSR `0xC0011000` bit 12, so
+  the answer is `REFUSED_TC_GATE_NOT_VM_CR` (§14).  On the `cmos-imm`/`cmos-inline`
   Award shapes the item-table map is `UNKNOWN`, so the collision check is
   blinder there than on Intel (the `award-record` shape is different: it
   walks the image's own page table, so it does run a collision check and

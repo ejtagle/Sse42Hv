@@ -34,7 +34,7 @@ writer, the value it writes, and the setup item that selects it.
 | What shapes are accepted? | The AMI token shape (same arithmetic and same four gates as Intel), a direct call gate (`mov ax,(mask<<8)\|index; call <CMOS helper>`), and an inline read (`mov al,index; out 0x70; in 0x71; bt ax,bit`).  The bit operations may be `bts`/`btr` or `or`/`and` immediates; the lock/SVMDIS bits are the rule, not one encoding. |
 | What is the per-board answer? | M2A-VM 5001/2302: **extended CMOS `0x18`, bit 0** (`0x0001`), expected `VM_CR=0x18`.  Crosshair 1207: **standard CMOS `0x43`, bit 0**, expected `0x18`.  M3A32-MVP Deluxe: **standard CMOS `0x4D`, bit 1** (`0x0002`), expected `0x18` on the disabled path and `0x08` on the enabled path. |
 | Is there a `NO_GATE` answer? | **Yes, and it is positive**: an image that tests `CPUID.80000001H:ECX[2]` and never writes `VM_CR`.  It is `Target = AMD_SVM`, `Refused = FALSE`, no CMOS bit, and the wording says software can enable SVM with no CMOS change.  The fixtures exercise it on both cores; the K8/K10 batch proves it on seven real ALiveNF6G-DVI revisions, whose identity is the decoded `0x21` title because they do not carry `AuthenticAMD`. |
-| Are the Intel answers unchanged? | **Yes, byte for byte.** 1229 answers in the round-9 corpus, all 1229 still answer, and every compared field (including evidence offsets and wording) is identical; only `version` moved 3 → 4.  Fixture matrix: **856 checks, 0 failures** (was 647 before the AMD work, 791 after it); LH5 differential **123 parts** (75 before the AMD work, 111 after it). |
+| Are the Intel answers unchanged? | **Yes, byte for byte.** 1229 answers in the round-9 corpus, all 1229 still answer, and every compared field (including evidence offsets and wording) is identical; only `version` moved 3 → 4 (and → 5 with the TrustedCore core, whose `tc_*` fields are zero on every Intel core).  Fixture matrix: **928 checks, 0 failures** (was 647 before the AMD work, 791 after it, 885 before TrustedCore); LH5 differential **123 parts** (75 before the AMD work, 111 after it). |
 | Is the collision check less blind on AMD? | **No.** It inherits the same blindness and is blinder on Award AMD: M3A32's map is built (119 claims, 165 call sites, free), but the two Award AMD images have no item-table map, so their collision verdict is `UNKNOWN`.  A correct-looking wrong bit would still be free. |
 
 **Batch follow-up (2026-12-09).**  A 33-package K8/K10 batch (34 ROMs: ASRock
@@ -342,7 +342,7 @@ Corroboration, with the AMD-specific title:
 | M2A-VM | Xen-users archive, Feb 2008: *"Virtualization-Feature is available under 'Advanced / CPU Configuration'. It's called 'AMD Virtualization'"* ([archive](http://old-list-archives.xen.org/xen-users/2008-02/msg00339.html)) | **exact title** |
 | Crosshair | ASUS release notes for 0802: *"Enable support for AMD Virtualization Technology function for Rev.G2 CPU"*; a Computerbase BIOS thread for the same release: *"There is one visible change in CPU Configuration. AMD Virtualization [Disabled] / [Enabled]"* ([Computerbase](https://www.computerbase.de/forum/threads/bios-sammelthread-fuer-die-m2-serie-von-asus-bitte-post-1-beachten.238066/page-29)) | **exact title** |
 | Crosshair | ASUS Crosshair 1103 release note, shipped in the downloaded ZIP as `1103.txt`: **"3. Hidden virtualization Technilogy option when installed CPU does not support this feature."** ([ASUS support](https://www.asus.com/us/supportonly/crosshair/helpdesk_bios/)) | **hidden/absent lead, §6** |
-| HP dv6000/dv9000 | HP SoftPaq page describes the package for "Notebooks with AMD Processors"; no HP document found that names an SVM item or the `VM_CR` lock | **not corroborated** |
+| HP dv6000/dv9000 | **Correction.**  The brief and our external research carried "HP locks AMD-V with `SVMDIS\|LOCK`"; the decoded `sp48125` images **falsify** it.  The `Virtualization Technology` item exists (token `0x0120`), but its consumer writes MSR **`0xC0011000`** bit 12, and `VM_CR` (`0xC0010114`) appears nowhere in the 34 decoded modules or the raw 1 MiB.  This row is kept rather than deleted: what was believed, what the bytes show, and the evidence are in [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md) §6. | **falsified** |
 
 The Crosshair 1103 note is the direct lead the brief asked for, and it is quoted
 above verbatim (including ASUS's typo "Technilogy").
@@ -457,8 +457,11 @@ and `svm_cpuid_other_*` for the Award 80000008 test) and leaves `Presence` at
 ## 8. The HP case: decoded, and not a `VM_CR` lock
 
 The brief says HP reportedly sets **SVMDIS + LOCK**, making it the "genuinely
-locked" case.  The images now decode, so the answer is no longer "the core is
-unsupported".  Version 5 added `VTX_CORE_PHOENIX_TRUSTEDCORE`; the full report
+locked" case.  **This section is a correction, not a retraction:** that claim was
+published here as external research marked **[unverified]**, and the decoded
+bytes now show it is false for these images.  The images now decode, so the
+answer is no longer "the core is unsupported".  Version 5 added
+`VTX_CORE_PHOENIX_TRUSTEDCORE`; the full report
 is [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md).  What the
 decoded bytes show on all three images (`30B7F43.WPH`, `SWinFlash/BIOS.WPH`,
 the carved 1 MiB prefix):

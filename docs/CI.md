@@ -59,6 +59,12 @@ This batch fixes the cause, and makes the assertion specific rather than weaker
   or made non-gating: `boot-linux-2cpu` remains a required job and `release`
   still refuses anything but three green gates on the same commit.
 
+**Measured outcome.**  `release` run **48332428067** is green and published
+`usb-2026.12.09-a555ded` with nine assets; `verify`, `build` and `rig` are green
+for `a555ded`.  The red release gate **48323377239** above is history, not the
+current state.  The three experimental arm groups stay red under
+`continue-on-error` and are not part of the required gate.
+
 The local reproduction (Windows build of the pinned baseline + all fifteen
 patches, same OVMF firmware, kernel container and `guest-normal.bin` as the
 arm) is the measured evidence in the section below; the hosted run that

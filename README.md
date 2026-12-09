@@ -102,7 +102,7 @@ emulator, and from what no board has ever done:
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | never executed on the silicon |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, no board |
 | VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
-| BIOS analyser | **yes** (inside the boot menu) | 1228/1287 Intel images, 33/34 AMD ROMs, refusal taxonomy | the derived bit has never been compared with a live menu |
+| BIOS analyser | **yes** (inside the boot menu) | four firmware families: AMI, Award (25-byte item record and record-offset route) and Phoenix/TrustedCore; 1228/1287 Intel images and 33/34 AMD ROMs answer; TrustedCore is recognised, unpacked and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | the derived bit has never been compared with a live menu; the TrustedCore token→CMOS map is not decoded |
 | SPI reader (rungs 0-3) | **yes** (inside the `[V]` flow) | ICH7, AMD SB and nVidia MCP each read a synthetic flash byte-identically | **no real flash read** |
 | Release image | **yes**, from a green `master` | built from the commit, structurally verified, booted over OHCI USB and ATA | no physical stick has been written by CI |
 
@@ -186,8 +186,10 @@ after a 10 s timeout.  Its keys are:
 
 The **enable-virtualization flow** exists for the branch where the CPU has
 hardware virtualization but the firmware has locked it off.  It reads the BIOS
-ROM through the read-only ladder, derives the setup bit from the image (AMI's
-setup token → MSR-`0x3A` writer, Award's item record, or AMD's `VM_CR` writer),
+ROM through the read-only ladder and derives the setup bit from the image (AMI's
+setup token → MSR-`0x3A` writer, Award's item record or record-offset table,
+Phoenix/TrustedCore's `TEMPLAT` token — which on the measured HP images writes
+`0xC0011000`, not `VM_CR`, so it refuses by name — or AMD's `VM_CR` writer),
 dumps the 256-byte CMOS to `\SSE42HV\CMOS_<date>_<time>.BIN`, verifies every
 checksum it will rewrite, re-reads the target bytes, prints the dry-run plan and
 writes **one derived CMOS bit plus the checksum bytes that cover it** only after
@@ -218,8 +220,27 @@ Rung 0 is preferred; if no alias candidate validates, the PCI IDs select
 MMIO write.  The analyser turns the image into `(CMOS bank, index, bit, mask)`
 and a checksum status, or refuses by name; it never guesses.
 
-The measured corpus is **1287 in-scope legacy BIOS images (1288 cores) from 10
-vendors**: **1228 images (95.4%) answer**, **59 refuse** — 13 evidenced true
+It recognises **four firmware families**, and the outcome differs by family:
+**AMI AMIBIOS8** (the setup token followed to the MSR-`0x3A` writer), the
+**Award 6.00PG 25-byte item record** (in the F-segment), the **Award
+record-offset route** (the image's own `_ITEM.BIN`/`_EN_CODE.BIN` and the
+embedded page table, with no F-segment) and **Phoenix/TrustedCore** (the
+WinPhlash `.WPH` image, its BCP module chain, LZINT decompression and the
+`TEMPLAT`/`STRINGS` setup item).  AMI and Award
+derive a wide coverage of the corpus.  TrustedCore is implemented, but it
+**refuses with evidence rather than deriving a bit**: on the three HP `sp48125`
+images the real `Virtualization Technology` item's token `0x0120` is consumed by
+code that writes MSR `0xC0011000` bit 12, and no `VM_CR` (`0xC0010114`) access
+exists in the 34 decoded modules or in the raw 1 MiB — so the earlier "HP locks
+AMD-V with `SVMDIS|LOCK`" claim is not supported by these images, and the
+analyser returns `REFUSED_TC_GATE_NOT_VM_CR` instead of a guessed bit.  The
+TrustedCore token→CMOS map is not decoded, so a TrustedCore image that *did*
+write `VM_CR` would stop at `REFUSED_TC_TOKEN_UNRESOLVED`; that is the open gap.
+The evidence and the reason codes are in
+[`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](docs/TRUSTEDCORE_VTX_ANALYSIS.md).
+
+The measured Intel corpus is **1287 in-scope legacy BIOS images (1288 cores) from
+10 vendors**: **1228 images (95.4%) answer**, **59 refuse** — 13 evidenced true
 negatives, 2 defective ORIG images and 44 named gaps, 28 of them one
 conservative AMI width gate.  The K8/K10 AMD batch answers **33 of 34** ROMs.  No
 ROM, decoded module or F-segment dump is committed, and the hardware comparison
@@ -819,10 +840,10 @@ hardware**, and the right-hand column is empty for every row:
 |---|---|---|
 | Intel VT-x boot: driver entry, KAT, deferred VMLAUNCH, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **no** |
 | Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 174 passed / 0 failed, floor 170; guest self-test 15/0 in VMX non-root | **no** |
-| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs; the CI 2-CPU arm first reached `/init` in run 48081617616 and is now gating but red at the framebuffer assertion (see below) | **no** |
+| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs; the CI 2-CPU arm is gating and green at `a555ded`, after the ACPI DSDT was fixed to put the PCI window where a 1 GB guest can use it | **no** |
 | GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
-| BIOS analyser: derived bit on real ROM images | **yes** - 1228/1287 Intel images, 33/34 AMD ROMs | **no** - the bit has never been compared with a live menu |
+| BIOS analyser: derived bit on real ROM images | **yes** - four families: 1228/1287 Intel images and 33/34 AMD ROMs answer; TrustedCore is recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | **no** - the bit has never been compared with a live menu |
 | SPI reader: rungs 0-3 on a modelled controller | **yes** - ICH7, AMD SB, nVidia MCP dumps byte-identical to the synthetic flash | **no** - no real flash read |
 | S3 resume, a full Windows installation, 65 nm silicon, NetBurst | local rigs cover S3 and the Merom model; **no full Windows install** | **no** |
 
@@ -833,9 +854,11 @@ CI (`docs/CI.md`) runs three required gates on every push: repository invariants
 the five-profile build, and an emulated OVMF/Bochs boot of the driver on both CPU
 models (`boot`/`bootmenu-*` on Penryn, `boot-merom` on Merom).  Those are
 *emulated* results of the same kind as the table above, not board validation.
-The current run IDs, and which of the three is red at any moment, are in
-[`docs/CI.md`](docs/CI.md); a release is published only when all three are green
-for the same commit.
+At `a555ded` (2026-12-09) all three are green and the `release` gate
+(run `48332428067`) published `usb-2026.12.09-a555ded` with nine assets; the
+three experimental arm groups stay red under `continue-on-error`.  The current
+run IDs are in [`docs/CI.md`](docs/CI.md); a release is published only when all
+three are green for the same commit.
 
 A fourth, **manual/nightly** arm (`winpe.yml`, `docs/CI.md`) is not on the
 push path: it installs the Windows ADK on a `windows-2025` runner, builds a
@@ -882,8 +905,9 @@ RAM, and the arm now asserts the console text is *in* the captured frame
 (`docs/CI.md`, "The actual cause was the emulated ACPI window" and "The frame
 the arm publishes").  The red run that blocked the release was **48311132498**
 (job `148332809471`; release gate **48316322826** refused because `rig` was
-red); the hosted run that carries the fix is the `rig` run for the commit with
-patch `0015`.  The 2026-12-08 captures are
+red).  The fix is green at `a555ded`: `verify`, `build`, `rig` and `release` all
+passed, and `release` run **48332428067** published `usb-2026.12.09-a555ded`
+with nine assets.  The 2026-12-08 captures are
 [`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com1.txt)
 and
 [`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com2.txt).
@@ -936,9 +960,9 @@ check as a hardware result.
 | Clover/SeaBIOS 1-vCPU S3 rig (`fin_s3c1`, `v57d_s3c1c`) | `S3 ARMED`; `S3INIT: WAKE-OK (0x3)`; KAT `171/0` |
 | Clover/SeaBIOS 2-vCPU S3 rig, test-arm build (`fin_s3c2`, `v57d_s3c2c`) | `S3INIT: WAKE-OK`; `CPU1 is up`; KAT `171/0` |
 | OVMF 2-vCPU x2APIC-profile rig, Linux (`fin_x2`, `v57d_x2b`) | reaches `/init`; the x2APIC-only platform profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) is active, with the MSR-path APIC and the type-9 MADT rewrite |
-| OVMF 2-vCPU **CI** rig, Linux 6.10 guest (CI run `48081617616`, commit `fd871d9`) | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The arm is **EXPERIMENTAL** again since the framebuffer-capture assertion was added (run 48290850820) |
+| OVMF 2-vCPU **CI** rig, Linux 6.10 guest (CI run `48081617616`, commit `fd871d9`) | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The arm is **gating** and green at `a555ded`; the earlier framebuffer assertion (run `48290850820`) was the emulated ACPI DSDT putting the PCI window at 3 GiB on a 1 GiB guest, not the capture path |
 | **VT-enable flow**, Bochs (CI run `48290850820`, job `148278215299`, commit `240d005`) | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
-| **BIOS analyser corpus**, local acceptance (`240d005`) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §13, `docs/AMD_SVM_K8K10_BATCH_2026.md` §0.1) |
+| **BIOS analyser corpus**, local acceptance (`15c523a`, analysis version 5) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  Every common field is byte-identical to the version-4 baseline and the 19 new `tc_*` fields are zero on all 1288 Intel cores.  Version 5 adds Phoenix/TrustedCore: the three HP `sp48125` images decode to 34 modules (21 LZINT) each and are refused `REFUSED_TC_GATE_NOT_VM_CR` — the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §15.1, `docs/TRUSTEDCORE_VTX_ANALYSIS.md` §9) |
 | **SPI reader**, Bochs `boot-spi` (`patch 0009`/`0010`) | the unmodified `VtxReadRom()` reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP); each 1 MiB dump is byte-identical to the synthetic flash (`sha256 41fc069c...fdddf`); a deliberate program opcode is refused (`docs/SPI_ROM_BACKENDS.md` §5) |
 | **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion; the backend is **not shipping** (`SSE42HV_SVM_BACKEND=0`) and no OS booted |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |

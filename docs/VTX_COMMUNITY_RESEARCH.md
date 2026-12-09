@@ -597,6 +597,17 @@ absence; the image is the evidence.
 
 * **No bit is confirmed.** Not one source gives a CMOS bank/index/bit for any of
   these boards. Everything in section 3 is item-level corroboration only.
+* **The HP dv6000/dv9000 AMD-V lock (external research, now falsified).**  The
+  brief carried "HP locks AMD-V with `SVMDIS|LOCK`", sourced from external
+  research and never corroborated by an HP document.  The decoded `sp48125`
+  TrustedCore images falsify it: no `VM_CR` (`0xC0010114`) access exists, and
+  their `Virtualization Technology` item (token `0x0120`) writes MSR
+  `0xC0011000` bit 12 instead.  It is kept here as a correction, not deleted;
+  what was believed, what the bytes show and the analyser's
+  `REFUSED_TC_GATE_NOT_VM_CR` are in
+  [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md) §6 and
+  [`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md) §8.  The residual is the
+  undecoded TrustedCore token→CMOS map.
 * **ECS NF650iSLIT-A remains externally uncorroborated.** No manual page or
   forum report was obtainable (manualzz renders only the TOC; the ECS site's
   file was not found). The image-level true negative stands on its own evidence.

@@ -59,11 +59,11 @@ decide it; none of them is a hardware result.
 |---|---|---|
 | The driver compiles as five profiles, warning-free, on Windows | green in CI (`build.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | The driver boots under OVMF/Bochs, KAT `174/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 170 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| Repository invariants: 14-patch Bochs series, 7-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is red at the framebuffer assertion (run 48311132498) | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
+| Repository invariants: 15-patch Bochs series, 7-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green at `a555ded` | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | AMD-V (SVM) | **not shipping** (`SSE42HV_SVM_BACKEND=0`); the merged scaffold runs M2/M3a/M3b in Bochs, no OS boot | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs (CI run 48290850820); **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
-| BIOS analyser: 1228/1287 Intel images, 33/34 AMD ROMs answer | verified locally (corpus not committed); the bit has not been compared with a live menu | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §13 |
+| BIOS analyser: four firmware families; 1228/1287 Intel images and 33/34 AMD ROMs answer; Phoenix/TrustedCore recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | verified locally (corpus not committed); the bit has not been compared with a live menu; the TrustedCore token→CMOS map is not decoded | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §15.1, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md) |
 | SPI reader rungs 0-3 | verified in Bochs byte-for-byte; no real flash read | [`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5 |
 | S3 resume (`S3 ARMED`, `WAKE-OK`) | verified on Bochs S3 rigs only | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | A GPT disk with a FAT32 ESP boots the chain with no USB stick | verified in Bochs/SeaBIOS, as ATA and as OHCI USB | [`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md) |
@@ -71,6 +71,7 @@ decide it; none of them is a hardware result.
 | A full Windows 11 installation | **not verified anywhere**; the furthest point is the 25H2 WinPE console | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | 65 nm Core 2 SSE4.1 `#UD` path, and NetBurst execution | the Merom model now runs the trap path end to end in Bochs; NetBurst has never run as a guest | [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) |
 | The experimental Linux x2APIC/S3 and boot-matrix cells | EXPERIMENTAL: red or unproven; none is part of the required gate | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| The release image | `usb-2026.12.09-a555ded` published with nine assets (release run 48332428067) from a green `master` | [`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md) |
 
 ## Pages
 
@@ -81,7 +82,7 @@ decide it; none of them is a hardware result.
 | [Emulated instructions](Emulated-instructions) | the instruction set as a table by encoding, what the KAT pins, and the KAT parity status per backend |
 | [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, the single INT 13h path and the SPI reader rungs |
 | [Installing](Installing) | the install flow summarised, with a link to the authoritative procedure |
-| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 14-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
+| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 15-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
 | [Verification](Verification) | what CI proves, which job covers which risk, the corpus and SPI results, and the known gaps |
 | [Limitations](Limitations) | the honest list: what has not run, what is emulated, and what the design cannot do |
 | [FAQ](FAQ) | CPUs, S3, VT-enable, virtual TPM/Secure Boot, EPT, blank disks, Windows updates, disk safety |

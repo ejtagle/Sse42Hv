@@ -44,9 +44,13 @@ It tries, in three branches, and never pretends a branch succeeded:
    is a refusal at the gate, not an anonymous `VMXON` failure.
 2. **The firmware locked it off.**  The boot menu's `[V]` flow reads the BIOS
    ROM through the read-only ladder, derives the setup bit from the image (AMI
-   setup token, Award item record, or AMD `VM_CR` writer), dumps and verifies the
-   256-byte CMOS, prints the dry-run plan, and only after `[Y]` writes **one
-   derived CMOS bit plus the checksum bytes that cover it**.  It then cold-resets
+   setup token, Award item record or record-offset table, or AMD `VM_CR`
+   writer), dumps and verifies the 256-byte CMOS, prints the dry-run plan, and
+   only after `[Y]` writes **one derived CMOS bit plus the checksum bytes that
+   cover it**.  Phoenix/TrustedCore is the fourth family and is **refused by
+   name** rather than derived: its item is decoded, but the measured HP images
+   write MSR `0xC0011000`, not `VM_CR`, so `REFUSED_TC_GATE_NOT_VM_CR` is the
+   result.  It then cold-resets
    and reports the outcome on the next boot: took effect, reverted, or defaults
    reloaded.  This is **best-effort** - firmware that rejects the change reverts
    it, and the offer says so.  `ALREADY_ATTEMPTED` suppresses a loop.

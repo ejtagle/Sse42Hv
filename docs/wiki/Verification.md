@@ -17,7 +17,7 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 
 | Workflow | Trigger | The risk it covers | What it does **not** prove |
 |---|---|---|---|
-| `verify.yml` | every push + PR | the repository is internally consistent: the Bochs 14-patch and DUET 7-patch series still apply to their pinned upstream commits, `MANIFEST.sha256` parses with no duplicates, every KAT definition has a call site, every hand-written `.S` declares its x86-64 ABI, the loader does not offset a physical ELF entry again, SPDX headers and licence files are present, the pushed range has no whitespace defects | nothing is compiled or executed |
+| `verify.yml` | every push + PR | the repository is internally consistent: the Bochs 15-patch and DUET 7-patch series still apply to their pinned upstream commits, `MANIFEST.sha256` parses with no duplicates, every KAT definition has a call site, every hand-written `.S` declares its x86-64 ABI, the loader does not offset a physical ELF entry again, SPDX headers and licence files are present, the pushed range has no whitespace defects | nothing is compiled or executed |
 | `verify.yml` `tools` | every push + PR | the GfxPack round trip (six faces, blob-exact and pixel-exact), the freestanding decoder, the logo aspect and the proportional layout | the colour/alpha containers, the antialiased container and the FreeType importers, which are not exercised |
 | `build.yml` | pushes to `master` + PRs | the driver compiles **warning-free** as five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`), the identity banner is present in every `.efi`, the ISA guard passes, and the DUET firmware volume rebuilds to the committed blob | the images are never booted; no PCD combination is exercised |
 | `rig.yml` | pushes to `master` + PRs | Bochs and OVMF build from pinned sources, the driver loads as a DXE driver, the KAT reports **0 failed**, the verbose guest self-test passes **in VMX non-root**, the deferred `VMLAUNCH` fires inside `ExitBootServices`, and a post-launch guest CPUID returns this hypervisor's own `Sse42HvDxe` signature, with no triple fault, VM-entry failure or reset; the GPT/ESP chain boots over ATA and OHCI USB, installs, reboots, uninstalls and refuses a FAT16 ESP, and the release image boots on the target board's PCI-VGA topology | real silicon, S3, a real OS, the DUET/CSM image, or a 2-vCPU launch |
@@ -27,9 +27,9 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `rig.yml` `bootmenu-pcivga` | per push, **required** since 2026-12-08 | the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
 | `rig.yml` `boot-spi` | per push, **required** | the unmodified `VtxReadRom()` reads a synthetic 1 MiB flash through ICH7, AMD SB and nVidia MCP; each dump is byte-identical and a program opcode is refused | real SPI silicon, ROM Armor, GPIO routing or part size |
 | `rig.yml` `bootmenu-vtx` | per push, **required** | the `[V]` flow in Bochs: offer, one-bit + checksum write, read-back, cold reset, both report branches and every refusal/restore arm | **no CMOS write and no `rdmsr` on a board** |
-| `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (885 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
+| `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (928 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
 | `verify.yml` `vtx-enable-flow` | every push + PR | the pure decision/plan/text host test over a synthetic AMI image and a CMOS array | the adapter path on a real firmware |
-| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | currently **red** at step 11 (flat frame, run 48311132498); it is the only blocker of the `rig` gate and therefore of `release` |
+| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | a board, S3 or a real stick.  **Green at `a555ded`**: the earlier red step 11 (run 48311132498) was the emulated ACPI DSDT putting the PCI window at 3 GiB on a 1 GiB guest, not the capture path; Bochs patch `0015` fixed the model and `release` run 48332428067 published `usb-2026.12.09-a555ded` |
 | `rig.yml` x2APIC/S3 arms | per push, **EXPERIMENTAL** | the x2APIC and 2-vCPU S3 Linux boot arms | `continue-on-error`; they are not part of the required gate |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
@@ -143,13 +143,13 @@ way - that has never been observed.  See [Limitations](Limitations).
   [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
   stays exactly as it is; CI adds emulated evidence only.
 * **A booted OS in the required gate.**  `verify` and `build` have no guest OS.
-  `rig` does include the gating `boot-linux-2cpu` arm, but that arm is currently
-  red at the framebuffer assertion; a real OS also appears in the experimental
-  arms and in the manual/nightly `winpe` arm.
-* **The Linux arms.**  `boot-linux-2cpu` is **gating** and currently red on the
-  flat-frame assertion; the x2APIC and S3 arms and the boot-matrix cells are
-  `continue-on-error` and also red or unproven.  A green `bootmenu-linux` cell
-  would prove the *chain and ordering*, not a kernel boot.
+  `rig` does include the gating `boot-linux-2cpu` arm, which is green at
+  `a555ded`; a real OS also appears in the experimental arms and in the
+  manual/nightly `winpe` arm.
+* **The Linux arms.**  `boot-linux-2cpu` is **gating** and green at `a555ded`;
+  the x2APIC and S3 arms and the boot-matrix cells are `continue-on-error` and
+  still red or unproven.  A green `bootmenu-linux` cell would prove the *chain
+  and ordering*, not a kernel boot.
 * **S3 on silicon**, and S3 in the boot-menu cells: the boot-menu image is a
   one-vCPU configuration, and the project's rule is that an S3 arm must be the
   2-vCPU configuration, so S3 stays the (experimental) OVMF arm's business.
@@ -176,7 +176,9 @@ the README is right and the CI claim is wrong.
 The corpus is a **local acceptance run**, not a CI job, because the ROM images
 are vendor firmware and are not redistributable.  The analyser itself is
 compiled and tested on every push on committed synthetic fixtures; the corpus
-measures what it does on the real images.
+measures what it does on the real images.  Version 5 recognises **four firmware
+families**: AMI AMIBIOS8, the Award 6.00PG item record, the Award record-offset
+route and Phoenix/TrustedCore.
 
 | Measurement | Result | Source |
 |---|---|---|
@@ -185,7 +187,8 @@ measures what it does on the real images.
 | Checksum status | AMI 740/740 covered; Award 399 covered, 90 checksum-free | same §13.2 |
 | Hidden item | 11 MSI images reclassified `Presence=hidden` (verdict unchanged) | same §14.4 |
 | AMD K8/K10 | **33 of 34 ROMs answer**; 1 true absence; 17 Gigabyte images refuse `REFUSED_AMD_GATE_SHAPE` (no bit claimed) | [`docs/AMD_SVM_K8K10_BATCH_2026.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_K8K10_BATCH_2026.md) §0.1/§9.5 |
-| AMD ASUS set | 4 answer, Crosshair 1103 refuses `AMD_NO_SVM_CPUID`, 3 HP WPH refuse `UNKNOWN_CORE` | [`docs/AMD_SVM_ROM_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_ROM_ANALYSIS.md) §4 |
+| AMD ASUS set | 4 answer, Crosshair 1103 refuses `AMD_NO_SVM_CPUID`; the 3 HP WPH images refuse `REFUSED_TC_GATE_NOT_VM_CR` (they are TrustedCore, not unknown) | [`docs/AMD_SVM_ROM_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_ROM_ANALYSIS.md) §4/§8 |
+| Phoenix/TrustedCore | 3 HP `sp48125` images decode to **34 modules (21 LZINT)** each and answer **`REFUSED_TC_GATE_NOT_VM_CR`**: the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`; **no bit is derived**.  The token→CMOS map is not decoded, so a `VM_CR`-writing TrustedCore image would stop at `REFUSED_TC_TOKEN_UNRESOLVED` | [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md) §6/§10 |
 | No write | every image hashed before and after; all unchanged and re-hashed after the run (0 mismatches) | corpus report §13.1 |
 
 What this does **not** show: that the derived bit matches a live setup menu.  The

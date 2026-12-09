@@ -61,7 +61,7 @@ what lets Windows boot at all - there is no bare-metal fallback on that CPU).
 
 | | |
 |---|---|
-| **Rig** | Bochs 3.1, the project's fourteen-patch build; `cpu: count=2, model=core2_penryn_t9600, ips=400000000`, 3072 MB, `vga: extension=vbe`, `fw_cfg: enabled=1`, `display_library: nogui` |
+| **Rig** | Bochs 3.1, the project's fifteen-patch build; `cpu: count=2, model=core2_penryn_t9600, ips=400000000`, 3072 MB, `vga: extension=vbe`, `fw_cfg: enabled=1`, `display_library: nogui` |
 | **Firmware** | OVMF, project build (`OVMF_v56g_shell.fd` at `0xffc00000`).  No test launcher is part of this boot chain: the component that calls `ExitBootServices` under the driver, and the component that starts CPU1, are both Microsoft's own |
 | **Media** | a 538,804,224 B FAT32 MBR disk image (`winpe_m2_pristine.img`) on the emulated ATA disk, opened `volatile`; the master's SHA256 was identical before and after the run |
 | **Capture** | framebuffer dump `BX_VGA_RGB` / `BX_VGA_GEOM` (Bochs patch 0003, [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) §2), 1280x800x32; the raw dump converted with `tools/raw2png.py`.  1,305 framebuffer writes, 192 distinct frames |
@@ -272,7 +272,7 @@ Nothing below is a Linux boot image, and nothing here should be read as one.
 ### Why there is no image yet
 
 The Linux arms of the CI rig boot a raw ELF64 `vmlinux` built from
-`linux-6.10.14.tar.xz`.  That path has never entered the real kernel:
+`linux-6.10.14.tar.xz`.  That path failed before entering the real kernel:
 
 * `harness/SelfTest.c` subtracted the kernel-map base from an already
   **physical** `e_entry`.  A Linux x86-64 vmlinux is linked with
@@ -295,11 +295,14 @@ The Linux arms of the CI rig boot a raw ELF64 `vmlinux` built from
   kernel-map virtual alias, CR4, EFER, CR0 and a CPUID).  COM2 in both runs has
   no `GUEST TRIPLE FAULT`, no `FATAL-HALT` and no `VM-entry failed`.  A marker
   is not a kernel.
-* **No CI run has booted the real 6.10.14 kernel.**  The three Linux arms are
+* **The gating 2-CPU arm now boots the real 6.10.14 kernel.**  Run 48081617616
+  was the first green kernel-to-`/init` run, and the arm is green at `a555ded`
+  after the emulated ACPI PCI-window fix; its assertion checks the console text
+  in the run's captured frame (a CI artifact, not committed here).  The
+  x2APIC/S3 and boot-matrix Linux arms remain
   `continue-on-error` / EXPERIMENTAL and are not part of the required gate
   ([`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md),
-  "Still not verified").  A green required gate is green on the launcher arm
-  while they are still red.
+  "Still not verified").
 
 ### The verified Linux rows are serial, not visual
 

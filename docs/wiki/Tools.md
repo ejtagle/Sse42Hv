@@ -85,12 +85,12 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a **fourteen-patch series** against
+3.1.devel**.  The source edits are carried as a **fifteen-patch series** against
 a pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
-**32 existing files change and 3 are added (35 files, 3949 insertions, 11
+**35 existing files change and 3 are added (38 files, 3550 insertions, 14
 deletions)**; the series is platform-neutral (the Win32/POSIX choice is made by
 the preprocessor inside the patched source).
 
@@ -110,6 +110,7 @@ the preprocessor inside the patched source).
 | `0012` FEATURE_CONTROL POST model | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces firmware writes; `=unlocked` leaves `0x0` | the "firmware locked virtualization off" state - the only state in which the `[V]` offer exists - could not be modelled |
 | `0013` CMOS/NVRAM persistence | `BX_CMOS_SEED=<path>` overlays a 256-byte CMOS image and registers the extended bank (`0x72/0x73`); `BX_CMOS_SAVE=<path>` rewrites it after every guest write | the VT-enable flow's write must survive a cold reset and be readable by the next process; Bochs's own `cmosimage:` changes DUET's memory map and broke the boot |
 | `0014` `usbswap` idle queue | when a bulk transfer is in flight, `usbswap` queues the request and leaves the medium unchanged instead of failing; the arm resumes, waits for the menu's scan to finish and retries, bounded | the deep-rescan arm failed with `a bulk transfer is in flight` when the debugger stopped the guest mid-USB-read; the deferred packet's DMA buffer lives in the SCSI device a swap would destroy, and the debugger owns the CPU so the seek timer cannot complete it |
+| `0015` ACPI PCI window follows the aperture | the DSDT's PCI0 32-bit `_CRS` window is rewritten to the aperture OVMF uses for the machine's RAM size (1 GiB guest: `0x80000000`; 3 GiB guest: unchanged `0xC0000000`), with the checksum repaired | the DSDT hard-coded the 3 GiB window, so on the 1 GiB Linux arm OVMF put the VGA BAR at `0x80000000`, Linux re-assigned it, and `vesafb` kept painting the old base.  Patch `0008` was reading the adapter correctly; the model was wrong, not the reader |
 
 The VGA capture is what makes a screenshot from a headless run possible at all:
 `BX_VGA_RGB` reads the linear framebuffer, `BX_VGA_DUMP` the 80x25 text screen,
@@ -226,8 +227,9 @@ those are named failures, not silent output.
 The analyser is tested at two levels, and the split matters:
 
 * **CI, committed fixtures.**  `tools/bios/mk_vtx_fixture.py` generates every
-  AMI/Award/AMD fixture from constants in the file, so **no vendor ROM is
-  committed**.  `tools/bios/test_vtx_analyser.py` runs the fixture matrix (885 checks, 0 failures), the C-vs-Python LH5 differential (123 parts
+  AMI/Award/AMD/TrustedCore fixture from constants in the file, so **no vendor
+  ROM is committed**.  `tools/bios/test_vtx_analyser.py` runs the fixture matrix
+  (928 checks, 0 failures), the C-vs-Python LH5 differential (123 parts
   byte-identical), every refusal, the container scan, the F-segment parser and
   the read-ladder mock.  `verify.yml` jobs `bios-vtx-analyser`, `bios_extract`
   and `vtx-enable-flow` are the CI form.
@@ -241,6 +243,26 @@ The analyser is tested at two levels, and the split matters:
   [`docs/AMD_SVM_K8K10_BATCH_2026.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_K8K10_BATCH_2026.md)
   (34 AMD ROMs).  The ROMs themselves are not redistributable and are not
   committed; the CI fixtures are what a clean checkout can rebuild.
+
+**The fourth family: Phoenix/TrustedCore.**  Version 5 adds
+`VTX_CORE_PHOENIX_TRUSTEDCORE`, the family the AMI and Award routes did not
+cover.  On the three HP `sp48125` images it decodes the `.WPH` (a 1 MiB
+PhoenixBIOS 4.0 Release 6.1 image plus the WinPhlash flasher's own PE payload),
+the BCP module chain (34 modules, 21 of them LZINT) and the `TEMPLAT`/`STRINGS`
+setup item, and then **refuses with evidence rather than deriving a bit**: the
+item's token `0x0120` is consumed by code that writes MSR **`0xC0011000`** bit
+12, and `VM_CR` (`0xC0010114`) appears neither in the 34 decoded modules nor in
+the raw 1 MiB, so the result is `REFUSED_TC_GATE_NOT_VM_CR`.  That is a
+correction of a published claim, not a quiet edit: the "HP locks AMD-V with
+`SVMDIS|LOCK`" statement was carried here from external research (no HP document
+ever named the item or the lock), and these bytes falsify it.  What was believed,
+what the bytes show and the full decoded evidence are in
+[`docs/VTX_COMMUNITY_RESEARCH.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_COMMUNITY_RESEARCH.md)
+§6, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md)
+§6 and [`docs/AMD_SVM_ROM_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_ROM_ANALYSIS.md)
+§8.  **Residual:** the TrustedCore token→CMOS map is not decoded, so a
+TrustedCore image that *did* write `VM_CR` would stop at
+`REFUSED_TC_TOKEN_UNRESOLVED`, not answer; that is the named open gap.
 
 That is why the corpus number is always stated with its source: it is a
 **local acceptance run**, reproducible from the same images and hashes, not a CI
