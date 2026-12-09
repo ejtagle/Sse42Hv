@@ -2203,7 +2203,7 @@ jobs:
             --require 'diag-screen line=.*VOLDIAG: BlockIo=' \
             --require 'int13 .*d80' \
             --require 'int13 readable before=' \
-            --require 'int13 readable after=' \
+            --require 'int13 readable before=.*after=' \
             --forbid 'probe did not run' \
             --forbid 'diag line too long' \
             --forbid 'Halted' \

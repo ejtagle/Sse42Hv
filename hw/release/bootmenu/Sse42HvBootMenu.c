@@ -8629,6 +8629,8 @@ DiagBuildLines (
     (UINT32) mDiagMedia.SfsRejected
     );
   for (Index = 0; Index < MENU_DIAG_SFS_MAX; Index++) {
+    CHAR8  PathLine[128];
+
     if (!mDiagMedia.Sfs[Index].Present) {
       continue;
     }
@@ -8640,7 +8642,12 @@ DiagBuildLines (
       mDiagMedia.Sfs[Index].Opened ? 1 : 0,
       mDiagMedia.Sfs[Index].OpenStatus
       );
-    DiagAddLine (INSTALL_STYLE_DIM, "    path: %a", mDiagMedia.Sfs[Index].Path);
+    //
+    // A device path can exceed the 79-column page on any real firmware; wrap
+    // it instead of feeding DiagAddLine a line it must report as too long.
+    //
+    AsciiSPrint (PathLine, sizeof (PathLine), "path: %a", mDiagMedia.Sfs[Index].Path);
+    DiagAddWrapped (INSTALL_STYLE_DIM, "    ", PathLine);
   }
   DiagAddLine (INSTALL_STYLE_DIM, "");
 
