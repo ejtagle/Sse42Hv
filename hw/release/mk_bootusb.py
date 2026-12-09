@@ -31,6 +31,13 @@ Usage:
         --bootmenu out/Sse42HvBootMenu.efi \\
         --out out/Sse42Hv_BootUSB.img
 
+    # the USB diagnostic image: one file to flash, boots straight into the
+    # frozen UsbDiagDxe screen.  No hypervisor and no boot manager on it.
+    python3 hw/release/mk_bootusb.py --diag \\
+        --efildr out/usbdiag/Efildr20 \\
+        --label USB-DIAG \\
+        --out out/Sse42Hv_UsbDiag.img --json out/usbdiag_layout.json
+
 SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
 SPDX-License-Identifier: BSD-2-Clause-Patent
 """
@@ -399,12 +406,18 @@ class Fat32Image:
 
 
 def build(args) -> dict:
+    diag = bool(getattr(args, "diag", False))
     efildr_path = args.efildr
     if not os.path.isabs(efildr_path):
         efildr_path = os.path.abspath(efildr_path)
-    for label, path in (("driver", args.driver), ("bootmenu", args.bootmenu)):
-        if not os.path.isfile(path):
-            raise BuildError("%s not found: %s" % (label, path))
+    if not os.path.isfile(efildr_path):
+        raise BuildError("Efildr20 not found: %s" % efildr_path)
+    if not diag:
+        if not args.driver or not args.bootmenu:
+            raise BuildError("--driver and --bootmenu are required unless --diag is given")
+        for label, path in (("driver", args.driver), ("bootmenu", args.bootmenu)):
+            if not os.path.isfile(path):
+                raise BuildError("%s not found: %s" % (label, path))
 
     efildr = read_file(efildr_path)
     if not args.no_blob_check:
@@ -454,10 +467,15 @@ def build(args) -> dict:
     # the volume (the driver's runtime flush writes those LBAs directly).
     nv_record = image.add_file("EFIVAR.BIN", empty_nv_store(), "DUET NV variable store")
     efildr_record = image.add_file("EFILDR20", efildr, "patched DUET firmware volume")
-    driver_record = image.add_file("Sse42HvDxe.efi", read_file(args.driver), "hypervisor")
-    menu_record = image.add_file("EFI/BOOT/BOOTX64.EFI", read_file(args.bootmenu), "boot manager")
+    driver_record = None
+    menu_record = None
+    if not diag:
+        driver_record = image.add_file("Sse42HvDxe.efi", read_file(args.driver), "hypervisor")
+        menu_record = image.add_file("EFI/BOOT/BOOTX64.EFI", read_file(args.bootmenu), "boot manager")
 
     extras = []
+    if diag and args.extra:
+        raise BuildError("--diag images carry only EFILDR20 and EFIVAR.BIN; --extra is not allowed")
     for spec in args.extra:
         if "=" not in spec:
             raise BuildError("--extra needs DEST=SRC, got %r" % spec)
@@ -472,44 +490,45 @@ def build(args) -> dict:
                     % record["clusters"]
                 )
 
-    efi_dir = image.add_directory("EFI")
-    boot_dir = image.add_directory("EFI/BOOT")
-
     used = set()
     root_entries = [dirent(image.label.encode("ascii"), 0x08, 0, 0)]
     root_entries.append(entry("EFILDR20", 0x20, efildr_record["first_cluster"], efildr_record["size"], used))
     root_entries.append(entry("EFIVAR.BIN", 0x20, nv_record["first_cluster"], nv_record["size"], used))
-    root_entries.append(entry("Sse42HvDxe.efi", 0x20, driver_record["first_cluster"], driver_record["size"], used))
-    root_entries.append(entry("EFI", 0x10, efi_dir["first_cluster"], 0, used))
-    for record in extras:
-        if "/" in record["name"]:
-            continue
-        root_entries.append(entry(record["name"], 0x20, record["first_cluster"], record["size"], used))
+    if not diag:
+        efi_dir = image.add_directory("EFI")
+        boot_dir = image.add_directory("EFI/BOOT")
+        root_entries.append(entry("Sse42HvDxe.efi", 0x20, driver_record["first_cluster"], driver_record["size"], used))
+        root_entries.append(entry("EFI", 0x10, efi_dir["first_cluster"], 0, used))
+        for record in extras:
+            if "/" in record["name"]:
+                continue
+            root_entries.append(entry(record["name"], 0x20, record["first_cluster"], record["size"], used))
     image.write_clusters(b"".join(root_entries), root)
 
-    used = set()
-    image.write_clusters(
-        b"".join(
-            [
-                dirent(b".          ", 0x10, efi_dir["first_cluster"], 0),
-                dirent(b"..         ", 0x10, 0, 0),
-                entry("BOOT", 0x10, boot_dir["first_cluster"], 0, used),
-            ]
-        ),
-        efi_dir["first_cluster"],
-    )
+    if not diag:
+        used = set()
+        image.write_clusters(
+            b"".join(
+                [
+                    dirent(b".          ", 0x10, efi_dir["first_cluster"], 0),
+                    dirent(b"..         ", 0x10, 0, 0),
+                    entry("BOOT", 0x10, boot_dir["first_cluster"], 0, used),
+                ]
+            ),
+            efi_dir["first_cluster"],
+        )
 
-    used = set()
-    image.write_clusters(
-        b"".join(
-            [
-                dirent(b".          ", 0x10, boot_dir["first_cluster"], 0),
-                dirent(b"..         ", 0x10, efi_dir["first_cluster"], 0),
-                entry("BOOTX64.EFI", 0x20, menu_record["first_cluster"], menu_record["size"], used),
-            ]
-        ),
-        boot_dir["first_cluster"],
-    )
+        used = set()
+        image.write_clusters(
+            b"".join(
+                [
+                    dirent(b".          ", 0x10, boot_dir["first_cluster"], 0),
+                    dirent(b"..         ", 0x10, efi_dir["first_cluster"], 0),
+                    entry("BOOTX64.EFI", 0x20, menu_record["first_cluster"], menu_record["size"], used),
+                ]
+            ),
+            boot_dir["first_cluster"],
+        )
 
     boot_sector = image.boot_sector()
     free_clusters = image.clusters - image.used_clusters
@@ -568,15 +587,22 @@ def build(args) -> dict:
         "label": image.label,
         "files": image.files,
         "extras": [record["name"] for record in extras],
+        "mode": "diag" if diag else "bootusb",
         "inputs": {
             "efildr": os.path.abspath(efildr_path),
             "efildr_sha256": hashlib.sha256(efildr).hexdigest(),
-            "driver": os.path.abspath(args.driver),
-            "driver_sha256": hashlib.sha256(read_file(args.driver)).hexdigest(),
-            "bootmenu": os.path.abspath(args.bootmenu),
-            "bootmenu_sha256": hashlib.sha256(read_file(args.bootmenu)).hexdigest(),
         },
     }
+
+    if not diag:
+        layout["inputs"].update(
+            {
+                "driver": os.path.abspath(args.driver),
+                "driver_sha256": hashlib.sha256(read_file(args.driver)).hexdigest(),
+                "bootmenu": os.path.abspath(args.bootmenu),
+                "bootmenu_sha256": hashlib.sha256(read_file(args.bootmenu)).hexdigest(),
+            }
+        )
 
     layout["image_sha256"] = sha256_of(args.out)
     return layout
@@ -585,8 +611,11 @@ def build(args) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", required=True, help="raw .img to write")
-    parser.add_argument("--driver", required=True, help="Sse42HvDxe.efi (prod profile)")
-    parser.add_argument("--bootmenu", required=True, help="Sse42HvBootMenu.efi")
+    parser.add_argument("--diag", action="store_true",
+                        help="build the USB diagnostic image: EFILDR20 (the diagnostic DUET "
+                             "volume) + EFIVAR.BIN only, no hypervisor and no boot manager")
+    parser.add_argument("--driver", default=None, help="Sse42HvDxe.efi (prod profile)")
+    parser.add_argument("--bootmenu", default=None, help="Sse42HvBootMenu.efi")
     parser.add_argument("--efildr", default=EFILDR_DEFAULT, help="patched DUET Efildr20")
     parser.add_argument("--mbr", default=MBR_DEFAULT, help="DuetPkg Mbr.com")
     parser.add_argument("--vbr", default=VBR_DEFAULT, help="patched bs32 VBR")

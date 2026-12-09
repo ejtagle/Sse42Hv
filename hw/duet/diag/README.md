@@ -19,13 +19,17 @@ For every PCI USB controller (class `0C:03`), and for each one:
 | `bar0=` and whether it is MMIO or I/O | `GetBarAttributes()` — `?:` means the PCI bus driver never programmed it |
 | `bound` / `NO DRIVER` | is `EFI_USB2_HC_PROTOCOL` installed on the handle |
 | `ports=`, `max=` speed, `64bit=` | `Usb2Hc->GetCapability()` |
+| `leg=…:OS` / `leg=…:BIOS` / `leg=0000` | PCI config `0x68` (EHCI USBLEGSUP) or `0xC0` (UHCI emulation register): whether the firmware performed the legacy-USB handoff |
 | `P1 C1 E1 s:high chg:03 …` | `Usb2Hc->GetRootHubPortStatus()`, i.e. the firmware's own view: `C`onnected, `E`nabled, speed, change bits |
 
 and globally: `USBIO`, `BLOCKIO` (with `part=`), `SFS`, `DISKIO` counts, the
 `FIRST-SEEN` sample at which each count became non-zero, every BlockIo with
 `part/ro/mnt/last/sz` and its **device path** (a USB one reads
 `Pci(1d,7)/USB(5,0)/HD(1)`; the BIOS's INT 13h one reads `Int13(80)`), every
-SimpleFileSystem volume, and a `WORLD n:` verdict line.
+SimpleFileSystem volume, and a `WORLD n:` verdict line.  The `UsbIo` list prints
+class/subclass/protocol in **hex** (`u0 cls=08/06/50`), because the earlier
+decimal form printed the BOT protocol `0x50` as `80` and was misread as
+"0x80 (UAS)".
 
 ## The five worlds it distinguishes
 
@@ -35,7 +39,7 @@ SimpleFileSystem volume, and a `WORLD n:` verdict line.
 | `WORLD 2` | controller present, `NO DRIVER` | is the driver in the FV, did its `Supported()` accept, did `Start()` fail (reset / legacy handshake / MMIO) |
 | `WORLD 3` | driver bound, no connected port | controller init, port routing (EHCI port owner / companion handoff), device on another bus |
 | `WORLD 4` | port connected, `USBIO=0` | `UsbBus` enumeration: port reset, descriptors, SetAddress, SetConfig |
-| `WORLD 5` | `USBIO>0`, `SFS=0` | mass storage / BOT / media not ready / partition table / FAT |
+| `WORLD 5` | `USBIO>0`, `SFS=0` | mass storage / BOT / media not ready / partition table / FAT.  The verdict line distinguishes the two cases that matter: **non-BOT** (`8/6/62` UAS or any protocol other than `0x50`: the driver can never bind it) and **BOT present but no volume** (protocol right; `Start()`, media, partition or FAT failed) |
 | `OK` | native USB produced a volume | — |
 
 `FIRST-SEEN` is the answer to "was it just too early?": if `usbio` first
@@ -63,9 +67,12 @@ patched tree (it does not touch the shipped `DuetPkg.fdf` /
 
 * adds `UhciDxe`, `EhciDxe`, `UsbBusDxe`, `UsbMassStorageDxe`, `UsbKbDxe`
   and `UsbDiagDxe`;
-* sets `PcdTurnOffUsbLegacySupport = TRUE`, because the firmware now owns the
-  controllers (that is also what this build measures: the UEFI-owned
-  controller handshake against a BIOS that still has legacy USB support);
+* **requires** `PcdTurnOffUsbLegacySupport = TRUE` from the platform DSC
+  (patch 0009) and fails if it is missing: the firmware now owns the
+  controllers, and the UEFI-owned-controller handshake against a BIOS that
+  still has legacy USB support is part of what this build measures.  The
+  script never adds the PCD itself; `-LegacyPcdOff` deletes it from the
+  generated variant for the A/B measurement only;
 * keeps `Int13BlockIoDxe` exactly where it is — the fallback and the path the
   board already proved.
 
@@ -75,10 +82,11 @@ powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
     -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -OutDir E:\scratch\out
 ```
 
-`-SeedBootOrder` writes a one-entry `BootOrder` variable before BDS runs and
-`-PreFixedBds` reverts patch 0006's unconditional `BdsLibConnectAll()`; the
-two switches exist for the A/B reproduction in `docs/CI.md`, never for an
-image handed to an operator.
+`-SeedBootOrder` writes a one-entry `BootOrder` variable before BDS runs,
+`-PreFixedBds` reverts patch 0006's unconditional `BdsLibConnectAll()`, and
+`-LegacyPcdOff` deletes the legacy-handoff PCD from the generated variant DSC;
+the three switches exist for A/B reproduction, never for an image handed to an
+operator.
 
 ## Reading the two device paths
 

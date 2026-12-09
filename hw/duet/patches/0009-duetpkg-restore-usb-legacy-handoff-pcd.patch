@@ -1,0 +1,23 @@
+diff --git a/DuetPkg/DuetPkgX64.dsc b/DuetPkg/DuetPkgX64.dsc
+index 9f76b2b..07c02b4 100644
+--- a/DuetPkg/DuetPkgX64.dsc
++++ b/DuetPkg/DuetPkgX64.dsc
+@@ -147,6 +147,18 @@
+   #
+   gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x1000
+ 
++[PcdsFeatureFlag]
++  #
++  # DO NOT DELETE: the legacy-USB handoff.  EhciDxe (EhcClearLegacySupport)
++  # and UhciDxe (UhciTurnOffUsbEmulation) perform it only when this FeaturePcd
++  # is TRUE; MdeModulePkg.dec defaults it to FALSE.  With FALSE the BIOS/SMM
++  # keeps the controllers, the UEFI driver resets one it does not own and no
++  # USB volume enumerates.  Patch 0008 deleted this section once; a re-add of
++  # the USB drivers without it reproduced the failure silently.  It is one
++  # global flag: per-controller control needs code (see hw/duet/README.md).
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
++
+ ###################################################################################################
+ #
+ # Components Section - list of the modules and components that will be processed by compilation

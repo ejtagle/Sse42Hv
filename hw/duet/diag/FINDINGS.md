@@ -42,7 +42,7 @@ Consequences for the four mechanisms on the checklist:
 | 1 | companion driver missing from the FV | **not this image**: UHCI and EHCI are both present.  Note: `edk2-stable201808` has **no `OhciDxe` at all** (only `UhciDxe`, `EhciDxe`, `XhciDxe`), so an OHCI board would genuinely have no native driver — irrelevant to an ICH7 board. |
 | 2 | BDS asked too early | **not a race**: `UsbBusDxe` (201808) enumerates *synchronously* inside `UsbBusStart()`, with `gBS->Stall()` delays and no timer event, so by the time `ConnectController` returns the device is there or it is not. |
 | 2b | BDS never connects the controller (`BootOrder` gate) | **measured and rejected**: patch 0006 made `BdsLibConnectAll()` unconditional in `BdsEntry.c:202`, and a rebuilt volume with that hunk reverted (`-PreFixedBds`) produced the *same* screen — a `UsbIo` appeared at 17.0 s in both.  DUET's console device path list also contains `gUsbClassKeyboardDevicePath` (`DuetPkg/Library/DuetBdsLib/PlatformData.c:48`), so `BdsLibConnectAllDefaultConsoles()` connects the host controllers on its own. |
-| 3 | SMM / legacy-support handoff | **live defect in the current tree**, see §3. |
+| 3 | SMM / legacy-support handoff | **was a live defect in the tree this round found**; fixed in patch 0009, see §3. |
 | 4 | controller not visible / device elsewhere | the instrument answers this per port, see §2. |
 
 ## 2. The instrument: `DuetPkg/UsbDiagDxe` (diagnostic build only)
@@ -95,15 +95,28 @@ WORLD 3: driver bound, NO root-hub port reports a connection
 ```
 
 Both screens are the instrument working: it names the controller, the bound
-driver, the port state and the missing producer.  The Bochs USB *disk* model in
-this build does not give a bindable interface (`cls=8/6/80`; EDK2's
-`UsbMassStorageDxe` accepts only `8/6/50`, `SubClass==6 && Protocol==0x50`), and
-on the EHCI model it drops the connection after the driver's port reset
-(`[EHCI] High speed device connected to port #1` at 13.3 s, then `conn=0` at
-25 s).  The 2026-12-05 probe with the same Bochs build and `speed:high,
-proto:bbb` did bind (four `BlockIo`, two volumes, booted from the stick), so
-this is a harness limitation of *this* configuration, not a firmware finding —
-it is recorded as such, not as evidence about the board.
+driver, the port state and the missing producer.
+
+**CORRECTION (2026-12-09, release round): `cls=8/6/80` was decimal 80 = 0x50,
+not UAS.**  The row printed the protocol with `%d`, and the Bochs disk model
+reports the Bulk-Only interface, protocol **0x50**; decimal 80 is that same
+value.  The earlier reading of this screen ("the model gave 8/6/80, UAS, and
+the driver skipped it") was wrong, and so was the inference that a UAS stick
+would explain the board's `No media found`.  The instrument now prints class,
+subclass and protocol in **hex** (`cls=08/06/50`) and prints the two
+mass-storage verdicts in words (non-BOT protocol vs BOT-present-but-no-volume),
+so this misreading cannot recur.  The `WORLD 5` in the run above is a BOT
+interface on a **UHCI full-speed** model that produced no BlockIo: the
+protocol is the one the driver wants, so the failure is in `Start()`, the BOT
+reset/media state, the partition table or FAT - not a protocol mismatch.  On
+the EHCI model the same device enumerated and then the model dropped the port
+(`WORLD 3`); the 2026-12-05 probe with `speed:high, proto:bbb` bound it (four
+`BlockIo`, two volumes), so neither screen is evidence about the board.
+
+The 2026-12-05 probe with the same Bochs build and `speed:high, proto:bbb` did
+bind (four `BlockIo`, two volumes, booted from the stick), so the UHCI
+full-speed result is a harness limitation of *this* configuration, not a
+firmware finding - it is recorded as such, not as evidence about the board.
 
 ## 3. The legacy-support handoff is PCD-gated, and the current tree disables it
 
@@ -122,8 +135,21 @@ and the same gate on UHCI (`MdeModulePkg/Bus/Pci/UhciDxe/Uhci.c:1692` →
 Patch `0005` set it TRUE in `DuetPkgX64.dsc`; patch `0008` **deleted the
 `[PcdsFeatureFlag]` section**.  So any re-add of the USB drivers into the
 current tree without restoring that PCD keeps the BIOS's SMM owner in place and
-never performs the handoff.  `build_usb_diag.ps1` restores it (`TRUE`) for the
-diagnostic variant, which is also what makes the diagnostic meaningful.
+never performs the handoff.
+
+**Fixed in patch `0009-duetpkg-restore-usb-legacy-handoff-pcd.patch`.**  It
+restores the section with a "DO NOT DELETE" comment; `build_usb_diag.ps1` no
+longer adds the PCD itself and instead *fails* if the platform DSC does not set
+it, and it can remove it only with `-LegacyPcdOff` (a labelled A/B fixture).
+Measured in Bochs with the diagnostic volume built twice from the same source
+and the `-ClearLegacy` A/B fixture (it erases an unbound controller's legacy
+register, because Bochs's SeaBIOS claims EHCI itself and would otherwise mask
+the driver's handoff): with the PCD the EHCI controller reads back
+`leg=01000000:OS` (the OS-owned semaphore, bit 24, written by
+`EhcClearLegacySupport`); with `-LegacyPcdOff` it reads `leg=00000000`.  The
+UHCI controller writes its emulation register to zero in both builds (the
+register starts zero on this emulated chipset), so the EHCI line is the
+observable half in Bochs.
 
 **The handoff is one global FeaturePcd, consumed by both drivers.**  The hybrid
 the checklist asks for — clear EHCI's semaphore but leave UHCI's `USB_LEGKEY`

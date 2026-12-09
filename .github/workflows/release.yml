@@ -421,6 +421,14 @@ jobs:
           $lines += "booted in Bochs through SeaBIOS - as a **USB mass-storage device** (OHCI) and as"
           $lines += "an ATA disk - before publication; the probe logs are in the workflow run."
           $lines += ""
+          $lines += "**USB diagnostic image (separate).**  For a machine where the native USB"
+          $lines += "stack enumerated no volume, the same tree builds a diagnostic-only DUET image"
+          $lines += "(``hw/duet/build_usb_diag.ps1`` then ``hw/release/mk_bootusb.py --diag``) that"
+          $lines += "freezes on one photographable screen naming the USB world.  It is not part of"
+          $lines += "the boot image above; ``docs/USB_DIAG_BOARD.md`` says what to flash and what to"
+          $lines += "photograph, and releases that carry it publish ``Sse42Hv_UsbDiag.img`` beside"
+          $lines += "this asset."
+          $lines += ""
           $lines += "See ``README.md`` (Download) and ``docs/CI.md`` (the release gate) in the repository."
           $lines | Set-Content out/RELEASE_NOTES.md -Encoding UTF8
           Get-Content out/RELEASE_NOTES.md

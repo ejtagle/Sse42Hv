@@ -18,7 +18,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 | commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
-| local state captured | 15 modified files + 20 new files, as the eight patches below |
+| local state captured | 15 modified files + 20 new files, as the nine patches below |
 
 Apply the patches to a clean checkout, in `series` order:
 
@@ -48,7 +48,7 @@ are CRLF as well. Two things follow:
   LF before comparing, but it rewrites the whole applied tree, so every apply
   must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
-The patch series was checked against a clean `cb5f4f45` worktree: all eight
+The patch series was checked against a clean `cb5f4f45` worktree: all nine
 apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (35 paths:
 15 modified, 20 added), and the resulting paths were compared with the patched
 build tree.  The only differences are pre-existing line endings in four added
@@ -100,11 +100,12 @@ same stick had just booted the machine.  A driver that had published a block
 device but recorded zero reads was not the path the firmware volume was being
 read through; the native USB stack was.  Two independent storage stacks on a
 board whose legacy USB emulation owns the controller before DXE can disagree
-about the same disk (and DUET's EHCI driver, while bound, sets the EHCI
-"turn off legacy support" bit - the PCD that did it,
-`PcdTurnOffUsbLegacySupport`, is gone with its only consumers).  The native
-stacks are therefore pruned, not merely disabled: whatever the firmware's
-INT 13h reports is the only thing DUET can see.
+about the same disk.  The native stacks are therefore pruned, not merely
+disabled: whatever the firmware's INT 13h reports is the only thing DUET can
+see.  Pruning is a shipped-path decision, not a verdict on the drivers:
+patch 0009 restores the `PcdTurnOffUsbLegacySupport` handoff so a later
+re-add can take the controllers, and `hw/duet/diag` is the instrument that
+names which world a board is in.
 
 ### `0008-duetpkg-int13-blockio-single-path.patch`
 
@@ -218,6 +219,31 @@ consumers this change is about), `BiosVideoThunkDxe`, the ISA input/console
 drivers (`IsaAcpiDxe`, `IsaBusDxe`, `IsaSerialDxe`, `Ps2KeyboardDxe`),
 `TerminalDxe` and the rest of the platform.  PS/2 keyboard and serial remain
 the menu's input/console; no USB keyboard is claimed.
+
+### `0009-duetpkg-restore-usb-legacy-handoff-pcd.patch`
+
+Restores the `[PcdsFeatureFlag]` section patch 0008 deleted:
+
+```
+[PcdsFeatureFlag]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
+```
+
+`EhciDxe`'s `EhcClearLegacySupport()` (`Ehci.c:1917`) and `UhciDxe`'s
+`UhciTurnOffUsbEmulation()` (`Uhci.c:1692`) are both gated on this FeaturePcd,
+and `MdeModulePkg.dec` defaults it to **FALSE**.  Without it a re-added native
+stack never performs the legacy-USB handoff: the BIOS/SMM keeps the
+controller, the UEFI driver resets a controller it does not own, and no USB
+volume appears - and because every non-DxeMain module links
+`BaseDebugLibNull`, it fails silently.
+
+The DSC carries a **DO NOT DELETE** comment explaining exactly that, and
+`build_usb_diag.ps1` now *requires* the PCD (it fails if the platform DSC has
+lost it) instead of adding it itself; `-LegacyPcdOff` exists only for the A/B
+measurement.  The shipped FV still contains no USB drivers, so this patch does
+not change the shipped bytes.  The handoff is one global flag: "clear EHCI,
+leave UHCI's emulation alone" needs a per-controller code change, documented
+as a known limitation.
 
 ### The Bochs proof of the single path
 
@@ -419,7 +445,7 @@ frozen BaseTools would have provided, and runs
 
 The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
 run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
-`edk2-stable201808` at `cb5f4f45`, applies the eight patches, runs the script
+`edk2-stable201808` at `cb5f4f45`, applies the nine patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
 `585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019

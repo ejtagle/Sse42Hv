@@ -88,6 +88,18 @@
 #define USB_DIAG_SEED_BOOTORDER  0
 #endif
 
+//
+// Set to 1 by the A/B experiment build only.  On every sample it clears the
+// EHCI USBLEGSUP / UHCI emulation register of a controller that no UEFI
+// driver has bound yet, erasing whatever the BIOS/SeaBIOS left there, so the
+// screen shows only what the UEFI driver's legacy handoff does.
+// It must stay 0 in the image handed to an operator: clearing the state would
+// hide the very BIOS ownership the operator is photographing.
+//
+#ifndef USB_DIAG_CLEAR_LEGACY
+#define USB_DIAG_CLEAR_LEGACY  0
+#endif
+
 #define DIAG_COLS            80
 #define DIAG_ROWS            25
 #define DIAG_MAX_CTRL        6
@@ -116,6 +128,8 @@ typedef struct {
   UINT8                  ProgIf;
   UINT64                 Bar0;
   UINT8                  BarIsIo;
+  UINT32                 Legacy;
+  BOOLEAN                LegacyValid;
   BOOLEAN                Bound;
   UINT8                  MaxSpeed;
   UINT8                  PortCount;
@@ -170,6 +184,9 @@ STATIC UINTN       mBlockHandles;
 STATIC UINTN       mPartHandles;
 STATIC UINTN       mBoundCount;
 STATIC UINTN       mConnectedPorts;
+STATIC UINTN       mMsIfaces;
+STATIC UINTN       mMsBotIfaces;
+STATIC UINT8       mMsOtherProto;
 STATIC UINTN       mTicks;
 STATIC UINTN       mFirstUsbIo;
 STATIC UINTN       mFirstBlk;
@@ -453,6 +470,14 @@ DiagHandlePath (
 //
 // -------------------------------------------------------------- sampling ---
 //
+#if USB_DIAG_CLEAR_LEGACY
+STATIC
+VOID
+DiagClearCtrlLegacy (
+  IN EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN UINT8                ProgIf
+  );
+#endif
 STATIC
 UINTN
 DiagCountHandles (
@@ -484,6 +509,7 @@ DiagSampleController (
   EFI_STATUS                      Status;
   UINT8                           Index;
   UINT64                          Supports;
+  UINT32                          LegacyOffset;
   EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Bar;
 
   Ctrl->Present = TRUE;
@@ -503,6 +529,36 @@ DiagSampleController (
   Ctrl->VendorId = (UINT16) (Header[0] & 0xFFFF);
   Ctrl->DeviceId = (UINT16) (Header[0] >> 16);
   Ctrl->ProgIf   = (UINT8) ((Header[2] >> 8) & 0xFF);
+
+#if USB_DIAG_CLEAR_LEGACY
+  //
+  // A/B fixture: while no host-controller driver owns this controller, erase
+  // the BIOS's legacy state so the sample below shows only the UEFI handoff.
+  //
+  Usb2Hc = NULL;
+  if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiUsb2HcProtocolGuid, (VOID **) &Usb2Hc))) {
+    DiagClearCtrlLegacy (PciIo, Ctrl->ProgIf);
+  }
+#endif
+
+  //
+  // The legacy-USB handoff state.  EhciDxe's EhcClearLegacySupport() writes
+  // the OS-owned semaphore (bit 24) in the EHCI USBLEGSUP register at the
+  // extended-capability offset (0x68 on this platform); UhciDxe's
+  // UhciTurnOffUsbEmulation() writes zero to the UHCI USB emulation register
+  // at 0xC0.  Both are compiled in only when PcdTurnOffUsbLegacySupport is
+  // TRUE, which is exactly the point of this line: on a board it shows
+  // whether the firmware took the controller from the BIOS/SMM, and in a
+  // before/after build it shows the flag's effect.
+  //
+  Ctrl->Legacy      = 0;
+  Ctrl->LegacyValid = FALSE;
+  if ((Ctrl->ProgIf == 0x20) || (Ctrl->ProgIf == 0x00)) {
+    LegacyOffset = (Ctrl->ProgIf == 0x20) ? 0x68 : 0xC0;
+    if (!EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, LegacyOffset, 1, &Ctrl->Legacy))) {
+      Ctrl->LegacyValid = TRUE;
+    }
+  }
 
   //
   // BAR0: remember the base and whether it is I/O or memory.  An unassigned
@@ -692,6 +748,9 @@ DiagSample (
   // "the driver's Start() failed".
   //
   mUsbDevCount = 0;
+  mMsIfaces    = 0;
+  mMsBotIfaces = 0;
+  mMsOtherProto = 0;
   ZeroMem (mUsb, sizeof (mUsb));
   Handles = NULL;
   Count   = 0;
@@ -721,6 +780,21 @@ DiagSample (
         mUsb[mUsbDevCount].ProductId = DevDesc.IdProduct;
       }
       DiagHandlePath (Handles[Index], mUsb[mUsbDevCount].Path, sizeof (mUsb[mUsbDevCount].Path));
+      //
+      // Mass-storage interfaces decide whether UsbMassStorageDxe can bind at
+      // all: it accepts only interface class 8 / subclass 6 / protocol 0x50
+      // (Bulk-Only Transport).  0x62 is UAS and is never bound (the 201808
+      // driver has no UAS transport), so no volume can appear - a protocol
+      // mismatch, not a timing race.
+      //
+      if ((mUsb[mUsbDevCount].Class == 8) && (mUsb[mUsbDevCount].SubClass == 6)) {
+        mMsIfaces++;
+        if (mUsb[mUsbDevCount].Protocol == 0x50) {
+          mMsBotIfaces++;
+        } else if (mMsOtherProto == 0) {
+          mMsOtherProto = mUsb[mUsbDevCount].Protocol;
+        }
+      }
       mUsbDevCount++;
     }
     FreePool (Handles);
@@ -845,6 +919,8 @@ DiagPaint (
   Row = 2;
   for (Index = 0; (Index < mCtrlCount) && (Row < DIAG_ROWS - 8); Index++) {
     DIAG_CTRL  *Ctrl;
+    CHAR8      Leg[24];
+    CONST CHAR8 *Owner;
 
     Ctrl = &mCtrl[Index];
     //
@@ -852,9 +928,22 @@ DiagPaint (
     // one line with the connected ports.  A board with four UHCI controllers
     // and one EHCI controller must still fit on 25 rows with the handle list.
     //
+    Leg[0] = '\0';
+    if (Ctrl->LegacyValid) {
+      if (Ctrl->ProgIf == 0x20) {
+        //
+        // EHCI USBLEGSUP: bit 16 = BIOS owned semaphore, bit 24 = OS owned.
+        //
+        Owner = ((Ctrl->Legacy & 0x01010000) == 0x01000000) ? ":OS" :
+                (((Ctrl->Legacy & 0x00010000) != 0) ? ":BIOS" : "");
+        AsciiSPrint (Leg, sizeof (Leg), " leg=%08x%a", Ctrl->Legacy, Owner);
+      } else {
+        AsciiSPrint (Leg, sizeof (Leg), " leg=%04x", Ctrl->Legacy);
+      }
+    }
     ROW (
       Row,
-      "C%d %02x:%02x.%x %a %04x:%04x %a ports=%d conn=%d%a",
+      "C%d %02x:%02x.%x %a %04x:%04x %a ports=%d conn=%d%a%a",
       (UINT32) Index,
       (UINT32) Ctrl->Bus,
       (UINT32) Ctrl->Device,
@@ -865,7 +954,8 @@ DiagPaint (
       Ctrl->Bound ? "bound" : "NO-DRIVER",
       (UINT32) Ctrl->PortCount,
       (UINT32) Ctrl->ConnectedPorts,
-      (Ctrl->Bound && (Ctrl->PortCount == 0)) ? " cap=0" : ""
+      (Ctrl->Bound && (Ctrl->PortCount == 0)) ? " cap=0" : "",
+      Leg
       );
     Row++;
 
@@ -934,14 +1024,16 @@ DiagPaint (
   for (Index = 0; (Index < mUsbDevCount) && (Row < DIAG_ROWS - 4); Index++) {
     ROW (
       Row,
-      "u%d cls=%d/%d/%d vid=%04x pid=%04x %a",
+      "u%d cls=%02x/%02x/%02x vid=%04x pid=%04x %a%a",
       (UINT32) Index,
       (UINT32) mUsb[Index].Class,
       (UINT32) mUsb[Index].SubClass,
       (UINT32) mUsb[Index].Protocol,
       mUsb[Index].VendorId,
       mUsb[Index].ProductId,
-      mUsb[Index].Path
+      mUsb[Index].Path,
+      ((mUsb[Index].Class == 8) && (mUsb[Index].SubClass == 6) &&
+       (mUsb[Index].Protocol != 0x50)) ? " [NOT-BOT]" : ""
       );
     Row++;
   }
@@ -983,6 +1075,42 @@ DiagPaint (
     mAttr[Row] = DIAG_HEAD_ATTR;
     ROW (Row, "%a", Verdict);
     Row++;
+
+    //
+    // The mass-storage verdict the world alone does not give.  It is printed
+    // in HEX on purpose: a decimal protocol 80 is 0x50, the BOT interface the
+    // driver wants, and reading it as "0x80 (UAS)" sends the investigation
+    // down the wrong path.  Two distinct cases:
+    //
+    //   * every mass-storage interface is non-BOT (UAS is 0x62): the driver
+    //     can never bind it, so there is no volume to wait for;
+    //   * a BOT 8/6/50 interface is present: the protocol is right, and the
+    //     failure is in the driver's Start(), the BOT reset/media state, the
+    //     partition table or FAT - not a protocol mismatch.
+    //
+    if ((mSfsCount == 0) && (Row < DIAG_ROWS - 1)) {
+      if ((mMsIfaces != 0) && (mMsBotIfaces == 0)) {
+        mAttr[Row] = DIAG_HEAD_ATTR;
+        ROW (
+          Row,
+          "MASS-STORAGE 8/6/%02x (not 0x50/BBB): driver accepts only 0x50",
+          (UINT32) mMsOtherProto
+          );
+        Row++;
+        if (Row < DIAG_ROWS - 1) {
+          ROW (Row, "=> protocol mismatch: no volume can appear (UAS is 0x62)");
+          Row++;
+        }
+      } else if (mMsBotIfaces != 0) {
+        mAttr[Row] = DIAG_HEAD_ATTR;
+        ROW (Row, "BOT 8/6/50 PRESENT but NO volume: driver Start/media/FAT failed");
+        Row++;
+        if (Row < DIAG_ROWS - 1) {
+          ROW (Row, "=> not a protocol mismatch; read the BlockIo/UsbMass trace");
+          Row++;
+        }
+      }
+    }
   }
 
   if (Row < DIAG_ROWS) {
@@ -1013,6 +1141,37 @@ DiagSerialDump (
   }
   DiagSerialStr ("===== END SSE42HV-USB-DIAG =====\n");
 }
+
+//
+// ------------------------------------------------------- A/B fixture -------
+//
+#if USB_DIAG_CLEAR_LEGACY
+//
+// A/B fixture: erase the BIOS's legacy-USB ownership state on a controller
+// that no UEFI driver has bound yet.  It is called on every sample while the
+// controller is unbound, so the state the BIOS/SeaBIOS left behind is gone by
+// the time Ehci/UHCI start; from then on the register shows only what the
+// driver's handoff does.  A bound controller is never touched.
+//
+STATIC
+VOID
+DiagClearCtrlLegacy (
+  IN EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN UINT8                ProgIf
+  )
+{
+  UINT32  Zero32;
+  UINT16  Zero16;
+
+  Zero32 = 0;
+  Zero16 = 0;
+  if (ProgIf == 0x20) {
+    PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, 0x68, 1, &Zero32);
+  } else if (ProgIf == 0x00) {
+    PciIo->Pci.Write (PciIo, EfiPciIoWidthUint16, 0xC0, 1, &Zero16);
+  }
+}
+#endif
 
 //
 // ---------------------------------------------------------------- timer ----

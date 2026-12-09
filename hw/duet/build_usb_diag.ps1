@@ -16,8 +16,10 @@
 
       * the native USB host controllers (UhciDxe, EhciDxe), UsbBusDxe,
         UsbMassStorageDxe and UsbKbDxe, and UsbDiagDxe;
-      * PcdTurnOffUsbLegacySupport = TRUE (the controller is ours now, and the
-        UEFI-owned-controller handshake is part of what is being measured);
+      * PcdTurnOffUsbLegacySupport = TRUE, inherited from the platform DSC
+        (patch 0009), never added by this script: the UEFI-owned-controller
+        handshake is part of what is being measured, and a volume built
+        without the PCD would silently measure the wrong thing;
       * the INT13 BlockIo driver stays exactly where it is: it is the fallback
         and the boot path the board already proved.
 
@@ -53,6 +55,24 @@
     Revert patch 0006's unconditional BdsLibConnectAll() in BdsDxe (the
     pre-2026-12-06 behaviour).  Only for the A/B reproduction.
 
+.PARAMETER LegacyPcdOff
+    Delete the PcdTurnOffUsbLegacySupport section from the generated variant
+    DSC.  This reproduces the pre-patch-0009 tree where the handoff was
+    compiled out; it exists so the before/after behaviour can be measured in
+    Bochs.  Never use it for an image handed to an operator.  Without this
+    switch the script REQUIRES the platform DSC to set the PCD and fails if it
+    does not.
+
+.PARAMETER ClearLegacy
+    Compile USB_DIAG_CLEAR_LEGACY=1: on every sample the diagnostic clears the
+    EHCI USBLEGSUP / UHCI emulation register of a controller no UEFI driver has
+    bound yet, erasing the state the BIOS/SeaBIOS left behind.  With
+    -LegacyPcdOff vs the default build this is the A/B that shows the handoff
+    in Bochs (Bochs's SeaBIOS claims the controller itself, so without the
+    clear both builds read the same register).  It must never be used for an
+    image handed to an operator: clearing the state would hide the BIOS
+    ownership the operator is photographing.
+
 .PARAMETER NoBuild
     Skip "build" and only re-run GenFds + PostBuild (after a module edit that
     does not need recompilation, or to re-assemble an existing build tree).
@@ -76,6 +96,8 @@ param(
     [switch]$SeedBootOrder,
     [switch]$PreFixedBds,
     [switch]$NoInt13,
+    [switch]$LegacyPcdOff,
+    [switch]$ClearLegacy,
     [switch]$NoBuild
 )
 
@@ -138,7 +160,7 @@ $fdfDst = Join-Path $edk "DuetPkg\DuetPkgUsbDiag.fdf"
 $fdf = Get-Content $fdfSrc -Raw
 $anchor = "INF  FatPkg/EnhancedFatDxe/Fat.inf"
 if ($fdf -notmatch [regex]::Escape($anchor)) { throw "FDF anchor not found: $anchor" }
-$insert = $usbBlock + "INF  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf`r`n`r`n"
+$insert = "INF  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf`r`n`r`n" + $usbBlock
 if ($NoInt13) {
     #
     # A/B needs exactly one block producer: with Int13BlockIoDxe gone, the
@@ -152,7 +174,7 @@ if ($NoInt13) {
 $fdf = $fdf.Replace($anchor, $insert + $anchor)
 Set-Content -Path $fdfDst -Value $fdf -Encoding ascii -NoNewline
 
-# --- DSC variant: components + the legacy-support PCD ----------------------
+# --- DSC variant: components; the legacy-support PCD comes from the base ----
 $dscSrc = Join-Path $edk "DuetPkg\DuetPkgX64.dsc"
 $dscDst = Join-Path $edk "DuetPkg\DuetPkgX64UsbDiag.dsc"
 $dsc = Get-Content $dscSrc -Raw
@@ -160,20 +182,31 @@ $dsc = $dsc.Replace("FLASH_DEFINITION               = DuetPkg/DuetPkg.fdf",
                     "FLASH_DEFINITION               = DuetPkg/DuetPkgUsbDiag.fdf")
 if ($dsc -notmatch "DuetPkgUsbDiag.fdf") { throw "DSC FLASH_DEFINITION replace failed" }
 
-$pcdAnchor = "  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x1000"
-$pcdBlock = @"
-
-[PcdsFeatureFlag]
-  #
-  # DIAGNOSTIC VARIANT ONLY.  The firmware owns the USB controllers, so the
-  # EHCI/UHCI drivers clear the BIOS's legacy-support bit - which is also what
-  # stops the BIOS's own USB keyboard/disk emulation.  That handshake is part
-  # of what this build measures.
-  #
-  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
-"@
-if ($dsc -notmatch [regex]::Escape($pcdAnchor)) { throw "DSC PCD anchor not found" }
-$dsc = $dsc.Replace($pcdAnchor, $pcdAnchor + $pcdBlock)
+#
+# The legacy-USB handoff PCD is platform configuration, not a switch of this
+# script.  Patch 0009 restores it in DuetPkgX64.dsc with a DO-NOT-DELETE
+# comment: deleting it compiles EhcClearLegacySupport() out of EhciDxe and
+# UhciTurnOffUsbEmulation() out of UhciDxe (MdeModulePkg.dec defaults the
+# FeaturePcd to FALSE), and a diagnostic volume built that way would silently
+# measure a firmware that never takes the controller.  Refuse to build.
+#
+$pcdLine = "gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE"
+if ($dsc -notmatch [regex]::Escape($pcdLine)) {
+    throw ("the platform DSC has no '$pcdLine'.  Patch 0009 restores the " +
+           "legacy-USB handoff; restore the [PcdsFeatureFlag] section in " +
+           "DuetPkg/DuetPkgX64.dsc instead of deleting it as dead configuration.")
+}
+if ($LegacyPcdOff) {
+    #
+    # A/B fixture only: rebuild the exact pre-0009 behaviour by deleting the
+    # section from the generated variant.  Never use it for an operator image.
+    #
+    $start = $dsc.IndexOf("[PcdsFeatureFlag]")
+    $next  = $dsc.IndexOf("`n[", $start + 1)
+    if (($start -lt 0) -or ($next -lt 0)) { throw "cannot locate the [PcdsFeatureFlag] section" }
+    $dsc = $dsc.Remove($start, $next + 1 - $start)
+    Write-Log "PCD: removed [PcdsFeatureFlag] from the variant (-LegacyPcdOff, A/B only)"
+}
 
 $compAnchor = "  DuetPkg/NvTest/NvTest.inf"
 if ($dsc -notmatch [regex]::Escape($compAnchor)) { throw "DSC component anchor not found" }
@@ -187,11 +220,14 @@ $compLines = @(
     "  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf",
     "  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf"
 )
-if ($SeedBootOrder) {
+$diagFlags = @()
+if ($SeedBootOrder) { $diagFlags += "/DUSB_DIAG_SEED_BOOTORDER=1" }
+if ($ClearLegacy) { $diagFlags += "/DUSB_DIAG_CLEAR_LEGACY=1" }
+if ($diagFlags.Count -gt 0) {
     $compLines += @(
         "  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf {",
         "    <BuildOptions>",
-        "      MSFT:*_*_*_CC_FLAGS = /DUSB_DIAG_SEED_BOOTORDER=1",
+        ("      MSFT:*_*_*_CC_FLAGS = " + ($diagFlags -join " ")),
         "  }"
     )
 } else {
