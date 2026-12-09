@@ -3645,7 +3645,14 @@ DiagBuildVerdict (
     AsciiSPrint (
       mDiagAction2,
       sizeof (mDiagAction2),
-      "a wrmsr cannot help - CMOS bit 7 of 0xAA is the same toggle"
+      // No bit and no provenance in this static line: the menu cannot know
+      // either, and a hard-coded "CMOS bit 7 of 0xAA" was a per-board claim
+      // printed on every board.  The bit, and whether it was DERIVED from this
+      // ROM or INFERRED from a later BIOS, come from the driver's refusal
+      // record, whose sentence [D] prints verbatim (docs/CMOS_TOGGLE_DESIGN.md
+      // section 8; the two words are SSE42HV_BOOT_VTX_DERIVED_WORD and
+      // SSE42HV_BOOT_VTX_INFERRED_WORD in Sse42HvBootText.h).
+      "a wrmsr cannot help - the BIOS setup VT-x bit is the same toggle ([D])"
       );
   } else if (mDiagCpu.FeatureControlRead && (Locked == 0)) {
     AsciiSPrint (mDiagCause, sizeof (mDiagCause), "msr-unlocked");

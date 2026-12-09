@@ -1622,6 +1622,120 @@ VtxDetail (
   Dst[Out] = 0;
 }
 
+/**
+  Append Text to the NUL-terminated Dst, truncating at DstSize - 1.
+**/
+STATIC
+VOID
+VtxAppendText (
+  OUT CHAR8        *Dst,
+  IN  UINTN        DstSize,
+  IN  CONST CHAR8  *Text
+  )
+{
+  UINTN  Out;
+
+  if (DstSize == 0) {
+    return;
+  }
+  Out = 0;
+  while ((Out + 1) < DstSize) {
+    if (Dst[Out] == 0) {
+      break;
+    }
+    Out++;
+  }
+  while ((*Text != 0) && ((Out + 1) < DstSize)) {
+    Dst[Out] = *Text;
+    Out++;
+    Text++;
+  }
+  Dst[Out] = 0;
+}
+
+/**
+  Append "0x<hex>" to the NUL-terminated Dst, truncating at DstSize - 1.
+
+  Only used to build refusal details and the provenance sentence ("which two
+  items claim this bit"), which is why this module carries a two-dozen-line hex
+  writer instead of a printf.
+**/
+STATIC
+VOID
+VtxAppendHex (
+  OUT CHAR8   *Dst,
+  IN  UINTN   DstSize,
+  IN  UINT32  Value,
+  IN  UINT8   Digits
+  );
+
+STATIC
+VOID
+VtxAppendHexRaw (
+  OUT CHAR8   *Dst,
+  IN  UINTN   DstSize,
+  IN  UINT32  Value,
+  IN  UINT8   Digits
+  )
+{
+  static CONST CHAR8  Hex[17] = "0123456789ABCDEF";
+  CHAR8               Text[10];
+  UINT8               Index;
+
+  if (Digits > 8) {
+    Digits = 8;
+  }
+  for (Index = 0; Index < Digits; Index++) {
+    Text[Index] = Hex[(Value >> ((Digits - 1 - Index) * 4)) & 0xFu];
+  }
+  Text[Digits] = 0;
+  VtxAppendText (Dst, DstSize, Text);
+}
+
+STATIC
+VOID
+VtxAppendHex (
+  OUT CHAR8   *Dst,
+  IN  UINTN   DstSize,
+  IN  UINT32  Value,
+  IN  UINT8   Digits
+  )
+{
+  VtxAppendText (Dst, DstSize, "0x");
+  VtxAppendHexRaw (Dst, DstSize, Value, Digits);
+}
+
+/**
+  Append an unsigned decimal number.
+**/
+STATIC
+VOID
+VtxAppendDec (
+  OUT CHAR8   *Dst,
+  IN  UINTN   DstSize,
+  IN  UINT32  Value
+  )
+{
+  CHAR8   Text[12];
+  UINT8   Count;
+  UINT8   Index;
+
+  Count = 0;
+  do {
+    Text[Count++] = (CHAR8)('0' + (Value % 10u));
+    Value /= 10u;
+  } while ((Value != 0) && (Count < (sizeof (Text) - 1)));
+  for (Index = 0; (Index * 2) < Count; Index++) {
+    CHAR8  Swap;
+
+    Swap = Text[Index];
+    Text[Index] = Text[Count - 1 - Index];
+    Text[Count - 1 - Index] = Swap;
+  }
+  Text[Count] = 0;
+  VtxAppendText (Dst, DstSize, Text);
+}
+
 //
 // ---------------------------------------------------------------------------
 // 5. AMI: the MSR-0x3A writer and its setup token
@@ -1773,11 +1887,347 @@ typedef struct {
   UINT32   Site;          ///< decoded-SLAB offset of `mov ecx,0x3A`
   UINT32   Wrmsr;         ///< decoded-SLAB offset of the last wrmsr
   UINT32   TokenSite;     ///< decoded-SLAB offset of `mov ax,<token>`
+  UINT32   CallSite;      ///< decoded-SLAB offset of the `lcall <reader>`
   UINT16   Token;
   UINT32   ReaderAddress; ///< lcall target as (segment << 16) | offset
   UINT8    AndMask;       ///< the `and al,imm8` byte that clears VMX, 0 if absent
   BOOLEAN  LockImmediate;
 } VTX_AMI_WRITER;
+
+//
+// ---------------------------------------------------------------------------
+// The setup-item bit map
+// ---------------------------------------------------------------------------
+//
+// Why a map, and why this one
+// ---------------------------
+// The derivation answers "which CMOS bit gates VT-x?".  Its failure mode is
+// arithmetic: if the token->CMOS decode were wrong for an image, a plausible
+// bit would still come out.  The four existing checks corroborate the
+// arithmetic from the image's own code.  This map corroborates it from a
+// different direction, inside the same image: if the image decodes *every*
+// setup question it reads with that arithmetic, the derived bit must be one of
+// the bits those questions claim - and no *other* question may claim it.  A
+// collision means the same CMOS bit is two items, which no AMI image does, so
+// it is a strong signal the arithmetic (or the token) is wrong for that image.
+//
+// What is enumerated, per core
+// ----------------------------
+// AMI: every `mov ax,<token>`; `lcall <segment>:<offset>` whose target is the
+// writer's own setup-reader entry, anywhere in the decoded SLAB.  The reader
+// entry is not assumed: it is the callee the MSR-0x3A writer itself calls, and
+// the writer consumes the byte that comes back.  Every other call to that same
+// function is therefore an item read with the same calling convention, and the
+// image's own token->CMOS arithmetic (proved by AmiCheckDecoder before this
+// map is built) turns the token into (byte, bit, width).
+//
+// Award: every 25-byte ItemAward record in the module that carries the table -
+// `_ITEM.BIN` as a whole, the F-segment page ranges of the embedded layout, or
+// the caller's F-segment dump.  The record's cmosIndex (+8) and cmosMask (+9)
+// are the claim; the mask's lowest bit and contiguous width are the field.
+//
+// The map is bounded and says so: MapComplete is FALSE when the enumeration may
+// have missed items, and a collision test that cannot see every item never
+// reports FREE.  The stored claim array is a separate bound: a table with more
+// records than it holds loses map detail, not the verdict, because every claim
+// is examined whether or not it fits.
+//
+
+/**
+  The bank-absolute bit address of a derived (index, bit) pair.
+
+  CmosIndex is relative to the bank, so the extended bank adds 0x80 to the byte
+  before it becomes a bit address.  A field that would run past the end of the
+  packed space is clamped to a width that fits, so a corrupt mask cannot make
+  the overlap test wrap.
+**/
+STATIC
+UINT32
+MapTargetStartBit (
+  IN CONST VTX_ROM_ANALYSIS  *Result
+  )
+{
+  UINT32  Byte;
+
+  Byte = (UINT32)Result->CmosIndex;
+  if (Result->Bank == VTX_BANK_EXTENDED) {
+    Byte += 0x80u;
+  }
+  return (Byte * 8u) + Result->CmosBit;
+}
+
+/**
+  Begin a fresh map: no claims, nothing truncated, no collision.
+**/
+STATIC
+VOID
+MapReset (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN BOOLEAN               Truncated
+  )
+{
+  Result->MapClaimCount     = 0;
+  Result->MapClaimsSeen     = 0;
+  Result->MapCallSites      = 0;
+  Result->MapTruncated      = Truncated;
+  Result->MapComplete       = FALSE;
+  Result->MapVerdict        = VTX_MAP_UNKNOWN;
+  Result->MapCollisionCount = 0;
+  Result->MapCollisionToken = 0;
+  Result->MapCollisionBank  = VTX_BANK_NONE;
+  Result->MapCollisionIndex = 0;
+  Result->MapCollisionMask  = 0;
+  Result->MapCollisionSite  = VTX_OFFSET_NONE;
+}
+
+/**
+  Examine one setup item: test it against the derived bit, and keep it in the
+  map when there is room.
+
+  Two counts, on purpose.  MapClaimsSeen is how many items were *examined* - it
+  is unbounded and it is what makes the collision verdict sound: a free bit
+  means no examined item overlaps it, whether or not the reporting array had
+  room for all of them.  MapClaimCount is how many were *stored* (bounded by
+  VTX_MAX_MAP_CLAIMS, which keeps the result a fixed-size struct); a table with
+  more records than that loses map detail, never the check.
+
+  IsSelf marks the item being derived (the writer's own token, or the Award
+  record the selector found).  It is the one claim expected to overlap, so it is
+  stored and not tested.
+**/
+STATIC
+VOID
+MapAddClaim (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN UINT16                Token,
+  IN UINT8                 Source,
+  IN UINT32                Site,
+  IN UINT16                StartBit,
+  IN UINT8                 Width,
+  IN BOOLEAN               IsSelf
+  )
+{
+  UINT32  Index;
+  UINT32  A;
+  UINT32  B;
+
+  if ((Width == 0) || (StartBit >= 0x800u)) {
+    return;
+  }
+
+  //
+  // Store it (deduplicated) when the reporting array has room, and count it as
+  // examined once.  A repeated read of the same item is one item: the map is a
+  // map of items, not of call sites (MapCallSites counts those for AMI).
+  //
+  for (Index = 0; Index < Result->MapClaimCount; Index++) {
+    if ((Result->MapClaims[Index].Source == Source) &&
+        (Result->MapClaims[Index].Token == Token) &&
+        (Result->MapClaims[Index].StartBit == StartBit) &&
+        (Result->MapClaims[Index].Width == Width) &&
+        ((Source != (UINT8)VTX_CLAIM_AWARD_RECORD) ||
+         (Result->MapClaims[Index].Site == Site)))
+    {
+      return;
+    }
+  }
+  Result->MapClaimsSeen++;
+  if (Result->MapClaimCount < VTX_MAX_MAP_CLAIMS) {
+    Result->MapClaims[Result->MapClaimCount].Token    = Token;
+    Result->MapClaims[Result->MapClaimCount].StartBit = StartBit;
+    Result->MapClaims[Result->MapClaimCount].Width    = Width;
+    Result->MapClaims[Result->MapClaimCount].Source   = Source;
+    Result->MapClaims[Result->MapClaimCount].Site     = Site;
+    Result->MapClaimCount++;
+  } else {
+    //
+    // The reporting array is full: the map cannot deduplicate any further, so
+    // every further read is examined and counted.  The verdict stays sound (the
+    // overlap test runs on each), only the stored detail is bounded.
+    //
+  }
+
+  if (IsSelf) {
+    return;
+  }
+
+  //
+  // The fifth check: does this item claim the derived bit?  The comparison is
+  // on bank-absolute bit intervals, so a field that spans two bytes is tested
+  // over both and a standard-bank byte never collides with the same relative
+  // extended-bank byte.
+  //
+  A = MapTargetStartBit (Result);
+  B = (UINT32)((Result->FieldWidth == 0) ? 16u : Result->FieldWidth);
+  if ((A + B) > 0x800u) {
+    B = 0x800u - A;
+  }
+  if ((StartBit < (A + B)) && (A < ((UINT32)StartBit + Width))) {
+    Result->MapCollisionCount++;
+    if (Result->MapCollisionSite == VTX_OFFSET_NONE) {
+      UINT32  BitInByte;
+      UINT32  Bits;
+
+      Result->MapCollisionToken = Token;
+      Result->MapCollisionIndex = (UINT8)((StartBit / 8u) & 0x7Fu);
+      Result->MapCollisionBank  = (VTX_CMOS_BANK)(
+        ((StartBit / 8u) >= 0x80u) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD);
+      Result->MapCollisionSite  = Site;
+      BitInByte = StartBit % 8u;
+      Bits      = Width;
+      if (Bits > (8u - BitInByte)) {
+        Bits = 8u - BitInByte;
+      }
+      Result->MapCollisionMask = (UINT16)(((1u << Bits) - 1u) << BitInByte);
+    }
+  }
+}
+
+/**
+  Record one AMI setup token the image reads, as the CMOS bits it claims.
+
+  The arithmetic is TokenToCmos's - the image's own - and a field wide enough to
+  cross a byte boundary (a width-16 question at bit 7, for instance) is kept as
+  one interval so the overlap test sees both bytes.
+
+  The bit address is BANK-ABSOLUTE: token 0x8300 claims byte 0x60 of the
+  standard bank, and token 0x8B00 claims byte 0xE0 (extended index 0x60).  The
+  two are different CMOS bytes and must never collide; collapsing them to the
+  bank-relative index would report a false collision on every board whose VT
+  bit sits at the same relative index in the other bank (measured: the P5K-VM,
+  RAMPAGE FORMULA, P5B-DE and MSI MG43M builds, 47 images, before this fix).
+**/
+STATIC
+VOID
+MapAddToken (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN UINT16                Token,
+  IN UINT32                Site
+  )
+{
+  UINT32  Byte;
+  UINT8   Bit;
+  UINT8   Width;
+
+  Byte  = (UINT32)(Token & 0x0FFFu) >> 3;
+  Bit   = (UINT8)(Token & 7u);
+  Width = (UINT8)(((Token >> 12) == 0) ? 16u : (Token >> 12));
+  if (Byte > 0xFFu) {
+    //
+    // A byte index past the packed 256-byte logical CMOS space is not a setup
+    // question.  It is not a truncation either: it is one call site this map
+    // declines to attribute.
+    //
+    return;
+  }
+  MapAddClaim (Result, Token, (UINT8)VTX_CLAIM_AMI_TOKEN, Site,
+               (UINT16)(Byte * 8u + Bit), Width,
+               (BOOLEAN)(Token == Result->SetupToken));
+}
+
+/**
+  Turn the examined claims into the map verdict.
+
+  COLLIDES and FREE are decided from the claim set that was *examined* - every
+  item MapAddClaim saw, not only the stored ones - so the reporting bound never
+  weakens the check.  UNKNOWN means the enumeration itself is suspect (a bound
+  hit, a table that could not be read, or fewer than two items, which makes a
+  "free" bit vacuous).
+
+  The map is useful even on a refused image, which is why it is resolved before
+  the remaining gates: that is what lets the corpus measure whether a collision
+  test answers where the width gate did not.
+**/
+STATIC
+VOID
+MapResolve (
+  IN OUT VTX_ROM_ANALYSIS  *Result
+  )
+{
+  if (Result->MapCollisionCount != 0) {
+    Result->MapVerdict = VTX_MAP_COLLIDES;
+  } else if (Result->MapTruncated || (Result->MapClaimsSeen < 2)) {
+    Result->MapVerdict = VTX_MAP_UNKNOWN;
+  } else {
+    Result->MapVerdict = VTX_MAP_FREE;
+  }
+  Result->MapComplete = (BOOLEAN)((!Result->MapTruncated) &&
+                                  (Result->MapClaimsSeen >= 2));
+
+  if (Result->MapVerdict == VTX_MAP_COLLIDES) {
+    AddEvidence (Result, "ami.bitmap.collision", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, Result->MapCollisionSite,
+                 Result->MapCollisionToken,
+                 ((UINT32)Result->MapCollisionIndex << 16) | Result->MapCollisionMask);
+  } else if (Result->MapVerdict == VTX_MAP_FREE) {
+    AddEvidence (Result, "ami.bitmap.free", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, Result->MapClaimsSeen,
+                 Result->SetupToken, Result->MapCallSites);
+  } else {
+    AddEvidence (Result, "ami.bitmap.unknown", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, Result->MapClaimsSeen,
+                 (UINT32)(Result->MapTruncated ? 1u : 0u), Result->MapCallSites);
+  }
+}
+
+/**
+  Build the AMI map: every setup token the image reads through the writer's own
+  setup reader, and the fifth check that follows from it.
+
+  Runs before the cross-check and the checksum gates, so a refused image still
+  carries its map verdict (that is what lets the corpus measure whether a
+  collision test answers where the width gate did not).  The refusal itself is
+  applied at the end of AmiAnalyse, only when every other gate passed.
+**/
+STATIC
+VOID
+AmiBuildMap (
+  IN  CONST VTX_SLAB       *Slab,
+  IN  OUT VTX_ROM_ANALYSIS *Result
+  )
+{
+  UINT32  Scan;
+  UINT32  End;
+  UINT32  TokenSite;
+  UINT16  Token;
+  UINT32  ReaderAddress;
+
+  MapReset (Result, FALSE);
+
+  if (Result->SetupReaderAddress == 0) {
+    return;
+  }
+  ReaderAddress = Result->SetupReaderAddress;
+  End           = Slab->Size;
+
+  for (Scan = 0; (Scan + 5) < End; Scan++) {
+    if (Slab->Data[Scan] != 0x9A) {
+      continue;
+    }
+    if ((Scan < 3) || (Slab->Data[Scan - 3] != 0xB8)) {
+      continue;
+    }
+    if ((((UINT32)VtxLe16 (Slab->Data + Scan + 3) << 16) |
+         VtxLe16 (Slab->Data + Scan + 1)) != ReaderAddress)
+    {
+      continue;
+    }
+    TokenSite = Scan - 3;
+    Token     = VtxLe16 (Slab->Data + Scan - 2);
+    Result->MapCallSites++;
+    MapAddToken (Result, Token, TokenSite);
+  }
+
+  //
+  // The writer's own token is a claim too - it is the item being derived.  It
+  // is added explicitly even when the scan did not see the writer's own site
+  // (it always does, but the map must not depend on scan order).
+  //
+  MapAddToken (Result, Result->SetupToken, Result->TokenSites[0]);
+
+  MapResolve (Result);
+}
+
 
 /**
   Locate every `mov ecx,0x3A` site and classify it.
@@ -1912,6 +2362,7 @@ AmiFindWriters (
     Writers[*WriterCount].Site          = Site;
     Writers[*WriterCount].Wrmsr         = LastWrmsr;
     Writers[*WriterCount].TokenSite     = TokenSite;
+    Writers[*WriterCount].CallSite      = TokenSite + 3u;
     Writers[*WriterCount].Token         = Token;
     Writers[*WriterCount].ReaderAddress = Reader;
     Writers[*WriterCount].AndMask       = AndMask;
@@ -1921,6 +2372,9 @@ AmiFindWriters (
                  Result->AmiSlabPartRomOffset, Site, Token, Reader);
     AddEvidence (Result, "ami.msr3a.writer.token", VTX_OFFSET_NONE,
                  Result->AmiSlabPartRomOffset, TokenSite, Token, Reader);
+    AddEvidence (Result, "ami.msr3a.writer.call", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, Writers[*WriterCount].CallSite,
+                 Reader, Token);
     (*WriterCount)++;
     Site++;
   }
@@ -3212,9 +3666,16 @@ AmiAnalyse (
   AmiFindWriters (&Slab, Result, Writers, VTX_MAX_WRITERS, &WriterCount, &ShapeFailure);
   if (WriterCount == 0) {
     if (ShapeFailure) {
+      Result->Presence = VTX_ITEM_UNKNOWN;
       Refuse (Result, VTX_REFUSED_AMI_WRITER_SHAPE,
               "an MSR 0x3A writer is present but its shape is not the analysed one");
     } else {
+      //
+      // No writer reads a setup token for the gate at all: there is no item to
+      // be hidden.  This is the ABSENT classification, and it is distinct from
+      // "no title string", which the map may relabel HIDDEN.
+      //
+      Result->Presence = VTX_ITEM_ABSENT;
       Refuse (Result, VTX_REFUSED_AMI_NO_WRITER,
               "no MSR 0x3A writer was found in the decoded SLAB");
     }
@@ -3263,6 +3724,14 @@ AmiAnalyse (
       return FALSE;
     }
   }
+
+  //
+  // The setup-item bit map and its collision check.  Built here, so a refusal
+  // further down still reports whether the derived bit was free; applied as a
+  // veto at the end of this routine, so the four existing gates keep their
+  // precedence.
+  //
+  AmiBuildMap (&Slab, Result);
 
   //
   // The second token of a different width, read through the same setup reader
@@ -3317,10 +3786,28 @@ AmiAnalyse (
     }
   }
   if (!StringFound) {
+    //
+    // No title anywhere in the image's own string table.  That is the moment
+    // the map changes the meaning of the refusal: the code *does* read a setup
+    // token for this gate (it got this far), and if no other item claims its
+    // bit the item is present in the firmware and merely not shown - hidden,
+    // not absent.  A refused result stays refused either way; the label is the
+    // finding.
+    //
+    if (Result->MapVerdict == VTX_MAP_FREE) {
+      Result->Presence = VTX_ITEM_HIDDEN;
+      AddEvidence (Result, "ami.item.hidden", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, Result->TokenSites[0],
+                   Result->SetupToken,
+                   ((UINT32)Result->CmosIndex << 16) | Result->CmosMask);
+    } else {
+      Result->Presence = VTX_ITEM_UNKNOWN;
+    }
     Refuse (Result, VTX_REFUSED_AMI_NO_ITEM_STRING,
             "no decoded Multilanguage part carries the VT-x item title");
     return FALSE;
   }
+  Result->Presence = VTX_ITEM_VISIBLE;
 
   //
   // Informational identity: the $ASUSAMI$ record in the Font Database part.
@@ -3367,6 +3854,29 @@ AmiAnalyse (
         }
       }
     }
+  }
+
+  //
+  // The fifth check, applied last: every one of the four existing gates has
+  // passed, and the map says another setup item claims the derived bit.  The
+  // four gates are not weakened by this - the image refuses either way - but
+  // the refusal names both claimants, because a collision is the signature of a
+  // wrong token->CMOS arithmetic, not of a board without VT-x.
+  //
+  if (Result->MapVerdict == VTX_MAP_COLLIDES) {
+    CHAR8  Detail[96];
+
+    Detail[0] = 0;
+    VtxAppendText (Detail, sizeof (Detail), "token ");
+    VtxAppendHex (Detail, sizeof (Detail), Result->SetupToken, 4);
+    VtxAppendText (Detail, sizeof (Detail), " at CMOS ");
+    VtxAppendHex (Detail, sizeof (Detail), Result->CmosIndex, 2);
+    VtxAppendText (Detail, sizeof (Detail), "/");
+    VtxAppendHex (Detail, sizeof (Detail), Result->CmosBit, 1);
+    VtxAppendText (Detail, sizeof (Detail), " is also claimed by token ");
+    VtxAppendHex (Detail, sizeof (Detail), Result->MapCollisionToken, 4);
+    Refuse (Result, VTX_REFUSED_AMI_MAP_COLLIDES, Detail);
+    return FALSE;
   }
 
   //
@@ -3640,7 +4150,7 @@ AwardWalkMembers (
 
   The window is whatever the image's own loop states, but the immediates carry
   the NMI-disable bit: `mov cl,0x90` means "read CMOS 0x10 with NMI disabled"
-  (docs/CMOS_TOGGLE_DESIGN.md §3.1), and `mov al,0xAE` stores to CMOS 0x2E.
+  (docs/CMOS_TOGGLE_DESIGN.md Ãƒâ€šÃ‚Â§3.1), and `mov al,0xAE` stores to CMOS 0x2E.
   The raw immediates are evidence; the coverage fields are logical CMOS bytes.
   Thus one nForce loop is logical 0x10..0x2C with storage 0x2E/0x2F and a
   second is 0x40..0x78 with storage 0x7B/0x7C - two standard-bank windows, not
@@ -3939,7 +4449,7 @@ AwardFindChecksum (
     // Ports 0x70/0x71 take the NMI-disable bit (bit 7) as part of the index
     // byte, not as a bank selector: `mov cl,0x90` reads CMOS 0x10 with NMI
     // disabled, and `mov al,0xAE` stores to CMOS 0x2E.  docs/CMOS_TOGGLE_DESIGN.md
-    // §3.1 decodes the reference routine exactly this way.  The raw immediates
+    // Ãƒâ€šÃ‚Â§3.1 decodes the reference routine exactly this way.  The raw immediates
     // are kept as evidence; the coverage and storage fields are logical CMOS
     // bytes.  This is also why the 0x90/0xAE spelling is not an extended-bank
     // claim: that bank is reached through 0x72/0x73, which these loops do not
@@ -4570,6 +5080,11 @@ AwardFindItemInEmbeddedTable (
   OUT UINT8                  *SetupDefault,
   OUT UINT16                 *ItemMin,
   OUT UINT16                 *ItemMax,
+  OUT UINT32                 *CarrierUsed,
+  OUT UINT32                 *RangeCount,
+  OUT UINT32                 *RangeStart,
+  OUT UINT32                 *RangeEnd,
+  OUT BOOLEAN                *RangesTruncated,
   OUT BOOLEAN                *Ambiguous,
   IN  OUT VTX_ROM_ANALYSIS   *Result
   )
@@ -4604,6 +5119,9 @@ AwardFindItemInEmbeddedTable (
 
   *Ambiguous      = FALSE;
   DefaultsOutside = FALSE;
+  *CarrierUsed    = VTX_OFFSET_NONE;
+  *RangeCount     = 0;
+  *RangesTruncated = FALSE;
 
   if (Carrier >= MemberCount) {
     return FALSE;
@@ -4694,6 +5212,18 @@ AwardFindItemInEmbeddedTable (
       return FALSE;
     }
     if (End != Start) {
+      //
+      // Remember the page itself: this range *is* the module that carries the
+      // record table, and the bit map must enumerate every record in it, not
+      // only the one whose label selector matched.
+      //
+      if (*RangeCount < VTX_MAX_AWARD_RANGES) {
+        RangeStart[*RangeCount] = VTX_AWARD_FSEG_BASE + Start;
+        RangeEnd[*RangeCount]   = VTX_AWARD_FSEG_BASE + End;
+        (*RangeCount)++;
+      } else {
+        *RangesTruncated = TRUE;
+      }
       for (Hit = (VTX_AWARD_FSEG_BASE + Start);
            (Hit + 25) <= (VTX_AWARD_FSEG_BASE + End);
            Hit += 25) {
@@ -4753,6 +5283,7 @@ AwardFindItemInEmbeddedTable (
   *SetupDefault = (UINT8)VtxLe16 (Sys + HitOffset + 0x15);
   *ItemMin      = VtxLe16 (Sys + HitOffset + 0x0D);
   *ItemMax      = VtxLe16 (Sys + HitOffset + 0x0F);
+  *CarrierUsed  = Carrier;
   Result->AwardItemModuleOffset  = HitOffset;
   Result->AwardLabelModuleOffset = StringOffset;
   AddEvidence (Result, "award.item.embedded_record", Members[Carrier].HeaderOffset,
@@ -4789,6 +5320,11 @@ AwardFindItemInAnyEmbeddedTable (
   OUT UINT8                  *SetupDefault,
   OUT UINT16                 *ItemMin,
   OUT UINT16                 *ItemMax,
+  OUT UINT32                 *CarrierUsed,
+  OUT UINT32                 *RangeCount,
+  OUT UINT32                 *RangeStart,
+  OUT UINT32                 *RangeEnd,
+  OUT BOOLEAN                *RangesTruncated,
   OUT BOOLEAN                *Ambiguous,
   IN  OUT VTX_ROM_ANALYSIS   *Result
   )
@@ -4797,6 +5333,9 @@ AwardFindItemInAnyEmbeddedTable (
   UINT32  Count;
   UINT32  Index;
 
+  *CarrierUsed     = VTX_OFFSET_NONE;
+  *RangeCount      = 0;
+  *RangesTruncated = FALSE;
   Count = 0;
   if ((SystemBios < MemberCount) &&
       (Members[SystemBios].OriginalSize >= (VTX_AWARD_FSEG_PAGE_PTR + 2)) &&
@@ -4820,7 +5359,8 @@ AwardFindItemInAnyEmbeddedTable (
     if (AwardFindItemInEmbeddedTable (Rom, Members, MemberCount, Order[Index], Work,
                                       RecordOffset, LabelOffset, Status, CmosIndex,
                                       CmosMask, BiosDefault, SetupDefault, ItemMin,
-                                      ItemMax, Ambiguous, Result))
+                                      ItemMax, CarrierUsed, RangeCount, RangeStart,
+                                      RangeEnd, RangesTruncated, Ambiguous, Result))
     {
       return TRUE;
     }
@@ -4874,6 +5414,169 @@ AwardFindBanner (
   return NULL;
 }
 
+/**
+  Is At a 25-byte ItemAward record this module can attribute a CMOS bit to?
+
+  The test is deliberately narrow, because the caller only asks it about
+  windows inside a table the image itself names (a page of the F-segment page
+  table, or the whole decoded `_ITEM.BIN`): there, every 25-byte window at the
+  table's phase is a record, so the only questions are whether it carries a
+  CMOS field and whether that field fits the packed logical CMOS space.
+
+  The screen-position and default-index gates that a *whole-blob* scan needs
+  (award_item.is_item) are not applied here.  The measured corpus has VT records
+  whose x/y are not 80x25 coordinates and whose defaults are not option indices
+  (Zotac G31MAT/G43 writes 16/16), and the item finder accepts them; the map must
+  not reject the very record the derivation answered with.
+**/
+STATIC
+BOOLEAN
+AwardMapRecordOk (
+  IN CONST UINT8  *Table,
+  IN UINT32       TableSize,
+  IN UINT32       At,
+  OUT UINT8       *CmosIndex,
+  OUT UINT16      *CmosMask
+  )
+{
+  UINT16  Mask;
+  UINT16  Min;
+  UINT16  Max;
+  UINT8   Bit;
+  UINT8   Width;
+
+  if ((At + 25u) > TableSize) {
+    return FALSE;
+  }
+  Mask = VtxLe16 (Table + At + 9);
+  if (Mask == 0) {
+    return FALSE;
+  }
+  Min = VtxLe16 (Table + At + 0x0D);
+  Max = VtxLe16 (Table + At + 0x0F);
+  if ((Max != 0xFFFF) && (Min > Max)) {
+    return FALSE;
+  }
+  //
+  // The field must fit the packed 256-byte logical CMOS space; a mask that
+  // starts past the last byte is not a field this core can describe, which is
+  // how a non-record 25-byte window is rejected rather than mapped.
+  //
+  Bit   = VtxLowestBit (Mask);
+  Width = VtxFieldWidth (Mask, Bit);
+  if ((Width == 0) ||
+      (((UINT32)Table[At + 8] * 8u + Bit + Width) > 0x800u))
+  {
+    return FALSE;
+  }
+  *CmosIndex = Table[At + 8];
+  *CmosMask  = Mask;
+  return TRUE;
+}
+
+/**
+  Build the Award map: every 25-byte record in the module that carries the
+  table, reduced to the CMOS bits it claims.
+
+  The record table's phase inside the module is not assumed: the VT record the
+  selector found fixes it (Anchor % 25), and every record at that phase inside
+  the table's own page range(s) is enumerated.  A record outside the ranges the
+  image names is not part of the table and is not enumerated; ranges the caller
+  could not capture mark the map truncated, so FREE is never claimed from a
+  partly-read table.
+**/
+STATIC
+VOID
+AwardBuildMap (
+  IN  CONST UINT8          *Table,
+  IN  UINT32               TableSize,
+  IN  UINT32               Anchor,
+  IN  CONST UINT32         *RangeStart,
+  IN  CONST UINT32         *RangeEnd,
+  IN  UINT32               RangeCount,
+  IN  BOOLEAN              RangesAligned,
+  IN  BOOLEAN              Truncated,
+  IN  OUT VTX_ROM_ANALYSIS *Result
+  )
+{
+  UINT32  Range;
+  UINT32  At;
+  UINT32  Phase;
+  UINT32  Hits;
+  UINT8   CmosIndex;
+  UINT16  CmosMask;
+
+  MapReset (Result, Truncated);
+
+  if ((Table == NULL) || (TableSize == 0) || (RangeCount == 0)) {
+    AddEvidence (Result, "award.bitmap.no_table", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                 RangeCount, TableSize, 0);
+    return;
+  }
+  Phase = Anchor % 25u;
+  Hits  = 0;
+  for (Range = 0; Range < RangeCount; Range++) {
+    UINT32  Start;
+    UINT32  End;
+    UINT32  First;
+
+    Start = RangeStart[Range];
+    End   = RangeEnd[Range];
+    AddEvidence (Result, "award.bitmap.range", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                 Start, End, Anchor);
+    if ((End > TableSize) || (Start > End)) {
+      Result->MapTruncated = TRUE;
+      AddEvidence (Result, "award.bitmap.range_invalid", VTX_OFFSET_NONE,
+                   VTX_OFFSET_NONE, Start, End, TableSize);
+      continue;
+    }
+    //
+    // Two kinds of range.  A page range the image's own page table names starts
+    // on a record boundary and is walked from its start (that is exactly what
+    // the item finder did to reach the record).  A whole-module range (the
+    // decoded `_ITEM.BIN`, or an F-segment run) may carry a header, so its
+    // records start on the anchor's phase.
+    //
+    if (RangesAligned) {
+      First = Start;
+    } else {
+      First = Start + ((Phase + 25u - (Start % 25u)) % 25u);
+    }
+    for (At = First; (At + 25u) <= End; At += 25u) {
+      if (!AwardMapRecordOk (Table, TableSize, At, &CmosIndex, &CmosMask)) {
+        continue;
+      }
+      MapAddClaim (Result, 0, (UINT8)VTX_CLAIM_AWARD_RECORD, At,
+                   (UINT16)((UINT16)CmosIndex * 8u + VtxLowestBit (CmosMask)),
+                   VtxFieldWidth (CmosMask, VtxLowestBit (CmosMask)),
+                   (BOOLEAN)(At == Anchor));
+      Hits++;
+    }
+  }
+
+  //
+  // The anchor record is one of the claims (the item being derived).  If it is
+  // not a record the map does not describe this table, so it must not answer
+  // FREE.
+  //
+  if (!AwardMapRecordOk (Table, TableSize, Anchor, &CmosIndex, &CmosMask)) {
+    Result->MapTruncated = TRUE;
+    AddEvidence (Result, "award.bitmap.anchor_not_a_record", VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Anchor, TableSize, 0);
+  } else {
+    MapAddClaim (Result, 0, (UINT8)VTX_CLAIM_AWARD_RECORD, Anchor,
+                 (UINT16)((UINT16)CmosIndex * 8u + VtxLowestBit (CmosMask)),
+                 VtxFieldWidth (CmosMask, VtxLowestBit (CmosMask)), TRUE);
+  }
+  if (Hits == 0) {
+    Result->MapTruncated = TRUE;
+    AddEvidence (Result, "award.bitmap.no_records", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                 Phase, RangeCount, TableSize);
+  }
+
+  MapResolve (Result);
+}
+
 STATIC
 BOOLEAN
 AwardAnalyse (
@@ -4911,12 +5614,24 @@ AwardAnalyse (
   UINT8             Bit;
   UINT8             Width;
   BOOLEAN           Ambiguous;
+  UINT32            MapCarrier;
+  UINT32            MapRangeCount;
+  UINT32            MapRangeStart[VTX_MAX_AWARD_RANGES];
+  UINT32            MapRangeEnd[VTX_MAX_AWARD_RANGES];
+  BOOLEAN           MapRangesTruncated;
+  CONST UINT8       *MapTable;
+  BOOLEAN           MapBuilt;
   VTX_AWARD_CHECKSUM_STATUS ChecksumStatus;
 
   Result->Core = VTX_CORE_PHOENIX_AWARD_600PG;
   VtxSetText (Result->Vendor, sizeof (Result->Vendor), (CONST UINT8 *)"Phoenix-Award", 14);
   ItemMin = 0;
   ItemMax = 0;
+  MapCarrier         = VTX_OFFSET_NONE;
+  MapRangeCount      = 0;
+  MapRangesTruncated = FALSE;
+  MapTable           = NULL;
+  MapBuilt           = FALSE;
 
   //
   // The end markers were already checked by the caller's classification, but
@@ -5071,6 +5786,11 @@ AwardAnalyse (
         Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
                 "more than one ItemAward record points at the VT-x label");
       } else {
+        //
+        // The string pool names the item and no record uses it: absent, and
+        // this is the one Award classification that is a true negative.
+        //
+        Result->Presence = VTX_ITEM_ABSENT;
         Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
                 "no ItemAward record points at the VT-x label in this F-segment");
       }
@@ -5102,7 +5822,9 @@ AwardAnalyse (
           AwardFindItemInAnyEmbeddedTable (Rom, Members, MemberCount, SystemBios, Work,
                                            &RecOffset, &LabelOffset, &Status, &CmosIndex,
                                            &CmosMask, &BiosDefault, &SetupDefault,
-                                           &ItemMin, &ItemMax, &Ambiguous, Result))
+                                           &ItemMin, &ItemMax, &MapCarrier, &MapRangeCount,
+                                           MapRangeStart, MapRangeEnd, &MapRangesTruncated,
+                                           &Ambiguous, Result))
       {
         Result->AwardItemSource = VTX_AWARD_ITEM_ROM_EMBEDDED;
       } else {
@@ -5114,6 +5836,7 @@ AwardAnalyse (
                   "the image has no _EN_CODE.BIN string member; supply a live "
                   "F-segment dump (0xF0000..0xFFFFF)");
         } else if (HaveItem) {
+          Result->Presence = VTX_ITEM_ABSENT;
           Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
                   "no 25-byte record carries the VT-x label selector in _ITEM.BIN "
                   "or in any eligible embedded page table");
@@ -5149,6 +5872,90 @@ AwardAnalyse (
   Result->Bank                  = (CmosIndex >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD;
   AddEvidence (Result, "award.item.cmos", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
                RecOffset, CmosIndex, CmosMask);
+
+  //
+  // The Award map: every 25-byte record in the module that carries the table.
+  // The module is whichever one answered: the caller's F-segment, the decoded
+  // `_ITEM.BIN`, or the member whose page table named the record's range.  The
+  // decode buffer is free to reuse here - the banner and the record have
+  // already been read out of it.
+  //
+  MapTable = NULL;
+  if (Result->AwardItemSource == VTX_AWARD_ITEM_FSEG) {
+    //
+    // The F-segment is a whole code segment, not a table header.  The table is
+    // the contiguous run of well-formed records around the item: walk back and
+    // forward while each 25-byte window is a record, and map that run.  The run
+    // is record-aligned by construction.
+    //
+    UINT32  RunStart;
+    UINT32  RunEnd;
+    UINT8   ProbeIndex;
+    UINT16  ProbeMask;
+
+    RunStart = RecOffset;
+    RunEnd   = RecOffset + 25u;
+    while ((RunStart >= 25u) &&
+           AwardMapRecordOk (FSegment, (UINT32)FSegmentSize, RunStart - 25u,
+                             &ProbeIndex, &ProbeMask))
+    {
+      RunStart -= 25u;
+    }
+    while ((RunEnd + 25u) <= (UINT32)FSegmentSize) {
+      if (!AwardMapRecordOk (FSegment, (UINT32)FSegmentSize, RunEnd,
+                             &ProbeIndex, &ProbeMask))
+      {
+        break;
+      }
+      RunEnd += 25u;
+    }
+    MapTable = FSegment;
+    MapBuilt = TRUE;
+    AwardBuildMap (FSegment, (UINT32)FSegmentSize, RecOffset, &RunStart, &RunEnd,
+                   1, TRUE, FALSE, Result);
+  } else if (Result->AwardItemSource == VTX_AWARD_ITEM_ROM) {
+    UINT32  ItemMember;
+    UINT32  OneStart;
+    UINT32  OneEnd;
+
+    if (AwardMemberByType (Members, MemberCount, 0x40B5, &ItemMember) &&
+        Members[ItemMember].Lh5 &&
+        (Members[ItemMember].OriginalSize <= Work->DecodeSize))
+    {
+      Lh5Status = Lh5Decode (Rom + Members[ItemMember].DataOffset,
+                             Members[ItemMember].PackedSize, Work->DecodeBuffer,
+                             Members[ItemMember].OriginalSize, &Work->Lh5, &Consumed);
+      if (Lh5Status == VTX_LH5_OK) {
+        OneStart = 0;
+        OneEnd   = Members[ItemMember].OriginalSize;
+        MapTable = Work->DecodeBuffer;
+        MapBuilt = TRUE;
+        AwardBuildMap (Work->DecodeBuffer, OneEnd, RecOffset, &OneStart, &OneEnd,
+                       1, FALSE, FALSE, Result);
+      }
+    }
+  } else if (Result->AwardItemSource == VTX_AWARD_ITEM_ROM_EMBEDDED) {
+    if ((MapCarrier < MemberCount) && Members[MapCarrier].Lh5 &&
+        (Members[MapCarrier].OriginalSize <= Work->DecodeSize))
+    {
+      Lh5Status = Lh5Decode (Rom + Members[MapCarrier].DataOffset,
+                             Members[MapCarrier].PackedSize, Work->DecodeBuffer,
+                             Members[MapCarrier].OriginalSize, &Work->Lh5, &Consumed);
+      if (Lh5Status == VTX_LH5_OK) {
+        MapTable = Work->DecodeBuffer;
+        MapBuilt = TRUE;
+        AwardBuildMap (Work->DecodeBuffer, Members[MapCarrier].OriginalSize, RecOffset,
+                       MapRangeStart, MapRangeEnd, MapRangeCount, TRUE,
+                       MapRangesTruncated, Result);
+      }
+    }
+  }
+  if (!MapBuilt || (MapTable == NULL)) {
+    Result->MapVerdict  = VTX_MAP_UNKNOWN;
+    Result->MapComplete = FALSE;
+    AddEvidence (Result, "award.bitmap.unavailable", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                 RecOffset, 0, 0);
+  }
 
   //
   // Does a derived Award sum cover the item's byte?  The window is the one
@@ -5193,7 +6000,29 @@ AwardAnalyse (
                  Result->Checksums[0].End);
   }
 
-  Result->Target = VTX_TARGET_AWARD_CMOS;
+  //
+  // The fifth check, applied last, exactly as on the AMI core: the item record
+  // is real and the checksum story is known, and the map now says another
+  // setup record claims the same CMOS bits.  Refuse naming both records.
+  //
+  if (Result->MapVerdict == VTX_MAP_COLLIDES) {
+    CHAR8  Detail[96];
+
+    Detail[0] = 0;
+    VtxAppendText (Detail, sizeof (Detail), "record ");
+    VtxAppendHex (Detail, sizeof (Detail), RecOffset, 4);
+    VtxAppendText (Detail, sizeof (Detail), " at CMOS ");
+    VtxAppendHex (Detail, sizeof (Detail), CmosIndex, 2);
+    VtxAppendText (Detail, sizeof (Detail), "/");
+    VtxAppendHex (Detail, sizeof (Detail), Bit, 1);
+    VtxAppendText (Detail, sizeof (Detail), " is also claimed by record ");
+    VtxAppendHex (Detail, sizeof (Detail), Result->MapCollisionSite, 4);
+    Refuse (Result, VTX_REFUSED_AMI_MAP_COLLIDES, Detail);
+    return FALSE;
+  }
+
+  Result->Presence = VTX_ITEM_VISIBLE;
+  Result->Target   = VTX_TARGET_AWARD_CMOS;
   return TRUE;
 }
 
@@ -5261,6 +6090,8 @@ VtxRefusalName (
       return "REFUSED_AWARD_AMBIGUOUS_ITEM";
     case VTX_REFUSED_AWARD_ITEM_OUTSIDE:
       return "REFUSED_AWARD_ITEM_OUTSIDE";
+    case VTX_REFUSED_AMI_MAP_COLLIDES:
+      return "REFUSED_AMI_MAP_COLLIDES";
     default:
       return "REFUSED_UNKNOWN";
   }
@@ -5311,6 +6142,173 @@ VtxBankName (
     default:
       return "none";
   }
+}
+
+CONST CHAR8 *
+VtxMapVerdictName (
+  IN VTX_MAP_VERDICT Verdict
+  )
+{
+  switch (Verdict) {
+    case VTX_MAP_FREE:
+      return "free";
+    case VTX_MAP_COLLIDES:
+      return "collides";
+    default:
+      return "unknown";
+  }
+}
+
+CONST CHAR8 *
+VtxPresenceName (
+  IN VTX_ITEM_PRESENCE Presence
+  )
+{
+  switch (Presence) {
+    case VTX_ITEM_VISIBLE:
+      return "visible";
+    case VTX_ITEM_HIDDEN:
+      return "hidden";
+    case VTX_ITEM_ABSENT:
+      return "absent";
+    default:
+      return "unknown";
+  }
+}
+
+CONST CHAR8 *
+VtxProvenanceName (
+  IN VTX_PROVENANCE Provenance
+  )
+{
+  switch (Provenance) {
+    case VTX_PROVENANCE_INFERRED_FROM_REVISION:
+      return "inferred_from_revision";
+    default:
+      return "derived";
+  }
+}
+
+/**
+  The one owner of the offer/menu wording for an answer's provenance.
+
+  An inferred bit must never read like a derived one, so the sentences are
+  structurally different and the inferred one repeats "NOT derived" and names
+  the image it came from.  When the bit is not known at all (no target, no
+  inference) the sentence says that instead of inventing one.
+**/
+VOID
+VtxProvenanceWording (
+  IN  CONST VTX_ROM_ANALYSIS  *Result,
+  OUT CHAR8                   *Buffer,
+  IN  UINTN                   Size
+  )
+{
+  if ((Result == NULL) || (Buffer == NULL) || (Size == 0)) {
+    return;
+  }
+  Buffer[0] = 0;
+  if ((Result->Provenance == VTX_PROVENANCE_INFERRED_FROM_REVISION) && Result->Inferred) {
+    UINT32  Index;
+
+    //
+    // The warning comes first, so a line truncated to fit a menu still says
+    // the one thing that matters: this is not a derivation.
+    //
+    VtxAppendText (Buffer, Size, "INFERRED, NOT DERIVED FROM THIS IMAGE: CMOS ");
+    VtxAppendHex (Buffer, Size, Result->InferredIndex, 2);
+    VtxAppendText (Buffer, Size, " bit ");
+    VtxAppendDec (Buffer, Size, Result->InferredBit);
+    VtxAppendText (Buffer, Size, " (mask ");
+    VtxAppendHex (Buffer, Size, Result->InferredMask, 4);
+    VtxAppendText (Buffer, Size, ") transferred from BIOS ");
+    if (Result->InferredSourceVersion[0] != 0) {
+      VtxAppendText (Buffer, Size, Result->InferredSourceVersion);
+    } else {
+      VtxAppendText (Buffer, Size, "(version unknown)");
+    }
+    VtxAppendText (Buffer, Size, " sha256 ");
+    for (Index = 0; Index < 32; Index++) {
+      VtxAppendHexRaw (Buffer, Size, Result->InferredSourceSha256[Index], 2);
+    }
+    VtxAppendText (Buffer, Size, " - confirm the bit on the machine before relying on it");
+    return;
+  }
+  if ((Result->Target != VTX_TARGET_NONE) && (!Result->Refused)) {
+    VtxAppendText (Buffer, Size, "DERIVED FROM THIS IMAGE: CMOS ");
+    VtxAppendHex (Buffer, Size, Result->CmosIndex, 2);
+    VtxAppendText (Buffer, Size, " bit ");
+    VtxAppendDec (Buffer, Size, Result->CmosBit);
+    VtxAppendText (Buffer, Size, " (mask ");
+    VtxAppendHex (Buffer, Size, Result->CmosMask, 4);
+    VtxAppendText (Buffer, Size, ")");
+    return;
+  }
+  VtxAppendText (Buffer, Size, "no bit to offer: this image was refused and no revision transfer was applied");
+}
+
+/**
+  Label a refused result as a revision-transfer inference.
+
+  See the header: this is the only door an inferred bit can come through, and it
+  is deliberately narrow enough that an inferred bit cannot displace a derived
+  one - it needs a refused result with no target, and it writes only the
+  Inferred* fields.
+**/
+BOOLEAN
+VtxResultMarkInferred (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN CONST CHAR8           *SourceVersion,
+  IN CONST UINT8           *SourceSha256,
+  IN VTX_CMOS_BANK         Bank,
+  IN UINT8                 Index,
+  IN UINT16                Mask
+  )
+{
+  UINT32  Byte;
+  UINT8   Bit;
+
+  if ((Result == NULL) || (SourceSha256 == NULL) || (Mask == 0)) {
+    return FALSE;
+  }
+  //
+  // The safety property, in one condition: an answer is never overwritten and a
+  // second inference is never stacked.
+  //
+  if ((!Result->Refused) || (Result->Target != VTX_TARGET_NONE) || Result->Inferred) {
+    return FALSE;
+  }
+  if ((Bank != VTX_BANK_STANDARD) && (Bank != VTX_BANK_EXTENDED)) {
+    return FALSE;
+  }
+  if ((Index >= 0x80) || (((UINT32)Index * 8u + 16u) > 0x800u)) {
+    return FALSE;
+  }
+
+  Bit  = VtxLowestBit (Mask);
+  Byte = 0;
+
+  Result->Inferred                  = TRUE;
+  Result->Provenance                = VTX_PROVENANCE_INFERRED_FROM_REVISION;
+  Result->InferredBank              = Bank;
+  Result->InferredIndex             = Index;
+  Result->InferredMask              = Mask;
+  Result->InferredBit               = Bit;
+  Result->InferredFieldWidth        = VtxFieldWidth (Mask, Bit);
+  Result->InferredAgreesWithOwnToken = (BOOLEAN)(
+    (Result->CmosIndex == Index) && (Result->CmosMask == Mask) &&
+    (Result->Bank == Bank));
+  VtxSetText (Result->InferredSourceVersion, sizeof (Result->InferredSourceVersion),
+              (CONST UINT8 *)((SourceVersion == NULL) ? "" : SourceVersion),
+              (SourceVersion == NULL) ? 0 : VtxTextLen (SourceVersion));
+  for (Byte = 0; Byte < 32; Byte++) {
+    Result->InferredSourceSha256[Byte] = SourceSha256[Byte];
+  }
+  AddEvidence (Result, "ami.bitmap.inferred_from_revision", VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               ((UINT32)Result->InferredIndex << 16) | Result->InferredMask,
+               (UINT32)(Result->InferredAgreesWithOwnToken ? 1u : 0u));
+  return TRUE;
 }
 
 BOOLEAN

@@ -135,6 +135,17 @@ def analyse(exe, rom, fseg=None):
     return parse_kv(result.stdout)
 
 
+def transfer(exe, rom, source_sha, bank, index, mask, source_version="Later-BIOS"):
+    """Run the labelled-transfer command; returns (exit code, values)."""
+    result = subprocess.run(
+        [exe, "transfer", rom, "--source-sha", source_sha, "--source-version",
+         source_version, "--bank", bank, "--index", str(index), "--mask", hex(mask)],
+        capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("transfer failed on %s: %s" % (rom, result.stderr))
+    return result.returncode, parse_kv(result.stdout)
+
+
 def dump_parts(exe, rom, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     result = subprocess.run([exe, "dump-parts", rom, out_dir], capture_output=True, text=True)
@@ -514,6 +525,14 @@ def test_fixtures(exe, fixture_dir):
     check(values["coverage_covers_target"] == "0",
           "rom route: the item's byte is outside the 0x2E/0x2F coverage")
     check(values["checksum_kind"] == "none", "rom route: checksum kind %r" % values["checksum_kind"])
+    # The bit map of the same image: the whole decoded _ITEM.BIN at the record's
+    # phase, and the derived bit unclaimed by the decoys.
+    check(values["map_verdict"] == "free", "rom route: map %s" % values["map_verdict"])
+    check(values["map_complete"] == "1", "rom route: map must be complete")
+    check(num(values, "map_claims") >= 3,
+          "rom route: the map must enumerate the whole table, got %s claims"
+          % values.get("map_claims"))
+    check(values["presence"] == "visible", "rom route: presence %s" % values["presence"])
 
     for name in ("award_item_no_en.rom", "award_item_no_item.rom"):
         values = analyse(exe, fixture(name))
@@ -732,6 +751,136 @@ def test_fixtures(exe, fixture_dir):
                                             candidates[0]["cmos_mask"]))
     check(candidates[0]["item_min"] == 0 and candidates[0]["item_max"] == 1,
           "record table: option range")
+
+    # 5f. The setup-item bit map (fifth check) and the hidden/absent label.
+    #
+    #     The baseline image reads three setup tokens: the writer's 0x1557
+    #     (extended 0x2A bit 7), the cross-check's 0x8300 (standard byte 0x60)
+    #     and nothing else.  Every one is a claim and none overlaps, so the
+    #     derived bit is FREE and the map is complete.
+    values = analyse(exe, fixture("ami_0902.rom"))
+    check(values["map_verdict"] == "free", "ami_0902: map %s" % values["map_verdict"])
+    check(values["map_complete"] == "1", "ami_0902: map must be complete")
+    check(num(values, "map_claims") >= 2,
+          "ami_0902: claims %s" % values.get("map_claims"))
+    check(num(values, "map_call_sites") >= 2,
+          "ami_0902: call sites %s" % values.get("map_call_sites"))
+    check(values["presence"] == "visible", "ami_0902: presence %s" % values["presence"])
+    check(values["provenance"] == "derived", "ami_0902: provenance %s" % values["provenance"])
+    check(values["inferred"] == "0", "ami_0902: inferred must be 0")
+    check(values["wording"].startswith("DERIVED FROM THIS IMAGE"),
+          "ami_0902: wording %r" % values.get("wording"))
+
+    #     Positive control: a second setup read of 0x8550 claims the whole of
+    #     byte 0xAA as an 8-bit field, so it overlaps the derived bit 7.  The
+    #     image must refuse and name BOTH items.
+    values = analyse(exe, fixture("ami_bitmap_collides.rom"))
+    check(values["refused"] == "1", "bitmap collides: must refuse")
+    check(values["reason"] == "REFUSED_AMI_MAP_COLLIDES",
+          "bitmap collides: reason %s" % values["reason"])
+    check(values["map_verdict"] == "collides",
+          "bitmap collides: map %s" % values["map_verdict"])
+    check(num(values, "map_collision_count") >= 1,
+          "bitmap collides: collision count %s" % values.get("map_collision_count"))
+    check(num(values, "map_collision_token") == 0x8550,
+          "bitmap collides: claimant %s" % values.get("map_collision_token"))
+    check(num(values, "map_collision_index") == 0x2A and
+          num(values, "map_collision_mask") == 0x00FF,
+          "bitmap collides: claimant field %s/%s" % (values.get("map_collision_index"),
+                                                    values.get("map_collision_mask")))
+    check("0x1557" in values["reason_detail"] and "0x8550" in values["reason_detail"],
+          "bitmap collides: both claimants must be named, detail %r"
+          % values.get("reason_detail"))
+    check("ami.bitmap.collision" in [values[key] for key in values
+                                     if key.endswith("_fact")],
+          "bitmap collides: collision evidence missing")
+
+    #     Negative control: the same 8-bit read one byte over (0x8560 claims
+    #     byte 0xAC) must not collide.  A wide token is not a collision by
+    #     itself, only an overlapping one is.
+    values = analyse(exe, fixture("ami_bitmap_free_wide.rom"))
+    check(values["refused"] == "0", "bitmap free wide: must answer (reason %s)"
+          % values["reason"])
+    check(values["map_verdict"] == "free", "bitmap free wide: map %s" % values["map_verdict"])
+    check(num(values, "cmos_index") == 0x2A and num(values, "cmos_bit") == 7,
+          "bitmap free wide: the answer must not move")
+
+    #     Hidden versus absent.  A token-less title is the MSI shape: the code
+    #     reads the bit, no item title exists, and the map proves no other item
+    #     claims it - so the item is hidden, not absent.  ami_no_string is the
+    #     negative control for the title grammar and the positive control for
+    #     the label; ami_other_language is the same shape with another language.
+    for name in ("ami_no_string.rom", "ami_other_language.rom"):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1" and values["reason"] == "REFUSED_AMI_NO_ITEM_STRING",
+              "%s: expected the title refusal, got %s" % (name, values["reason"]))
+        check(values["presence"] == "hidden",
+              "%s: presence %s (a free bit with no title is hidden)" %
+              (name, values.get("presence")))
+        check(values["map_verdict"] == "free",
+              "%s: map %s" % (name, values["map_verdict"]))
+        check("ami.item.hidden" in [values[key] for key in values
+                                    if key.endswith("_fact")],
+              "%s: hidden evidence missing" % name)
+
+    #     And the Award equivalent of both controls.
+    values = analyse(exe, fixture("award_item_bitmap_collides.rom"))
+    check(values["refused"] == "1" and values["reason"] == "REFUSED_AMI_MAP_COLLIDES",
+          "award bitmap collides: %s/%s" % (values["refused"], values["reason"]))
+    check(values["map_verdict"] == "collides", "award bitmap collides: map %s"
+          % values["map_verdict"])
+    check(num(values, "map_collision_count") >= 1,
+          "award bitmap collides: count %s" % values.get("map_collision_count"))
+    check("record" in values["reason_detail"],
+          "award bitmap collides: detail %r" % values.get("reason_detail"))
+    values = analyse(exe, fixture("award_item_bitmap_free.rom"))
+    check(values["refused"] == "0", "award bitmap free: must answer (reason %s)"
+          % values["reason"])
+    check(values["map_verdict"] == "free", "award bitmap free: map %s"
+          % values["map_verdict"])
+
+    # 5g. Revision transfer, as labelled speculation only.
+    #
+    #     Applied: a refused image with no VT item (hidden) can be labelled with
+    #     a later image's derived bit.  The result must keep Refused = 1 and
+    #     Target = NONE, carry the source SHA-256, and say INFERRED.
+    source_sha = "AB" * 32
+    code, values = transfer(exe, fixture("ami_no_string.rom"), source_sha,
+                            "extended", 0x2A, 0x0080, "A7512IMS.17E")
+    check(code == 0, "transfer: exit code %d" % code)
+    check(values["transfer_applied"] == "1", "transfer: not applied")
+    check(values["refused"] == "1" and values["target"] == "0",
+          "transfer: a refused result must stay refused with no target (%s/%s)" %
+          (values.get("refused"), values.get("target")))
+    check(values["provenance"] == "inferred_from_revision",
+          "transfer: provenance %s" % values.get("provenance"))
+    check(values["inferred"] == "1", "transfer: inferred flag")
+    check(num(values, "inferred_index") == 0x2A and num(values, "inferred_bit") == 7 and
+          num(values, "inferred_mask") == 0x0080,
+          "transfer: bit %s/%s/%s" % (values.get("inferred_index"),
+                                      values.get("inferred_bit"),
+                                      values.get("inferred_mask")))
+    check(values["inferred_agrees_with_own_token"] == "1",
+          "transfer: the fixture's own token decodes to the same bit")
+    check(values["inferred_source_sha256"] == source_sha.upper(),
+          "transfer: source sha %s" % values.get("inferred_source_sha256"))
+    check(values["inferred_source_version"] == "A7512IMS.17E",
+          "transfer: source version %s" % values.get("inferred_source_version"))
+    check("INFERRED" in values["wording"] and "NOT DERIVED" in values["wording"],
+          "transfer: wording must say inferred and not derived: %r" % values.get("wording"))
+    check(values["second_transfer_applied"] == "0",
+          "transfer: a second inference must be refused")
+
+    #     Not applied: an answering image is never overwritten by an inference.
+    code, values = transfer(exe, fixture("ami_0902.rom"), source_sha,
+                            "extended", 0x2A, 0x0080)
+    check(code == 1, "transfer on an answer: exit code %d" % code)
+    check(values["transfer_applied"] == "0", "transfer on an answer: applied?!")
+    check(values["provenance"] == "derived", "transfer on an answer: provenance %s"
+          % values.get("provenance"))
+    check(values["inferred"] == "0", "transfer on an answer: inferred flag")
+    check(values["wording"].startswith("DERIVED FROM THIS IMAGE"),
+          "transfer on an answer: wording %r" % values.get("wording"))
 
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
@@ -1004,6 +1153,104 @@ def test_real_roms(exe, roms, award_roms, work_dir):
 
 
 # ---------------------------------------------------------------------------
+# The revision-transfer tool: its three conditions, on synthetic corpus rows
+# ---------------------------------------------------------------------------
+def test_transfer_tool(fixture_dir, work_dir):
+    """Prove the tool's three conditions, and that it labels through the analyser.
+
+    The rows are synthesised (the real corpus is not committed) but the images
+    they point at are the fixtures, so the record this tool writes really does
+    come back through the analyser's transfer command - the tool cannot invent a
+    provenance of its own.
+    """
+    print("\n== revision transfer tool (three conditions) ==")
+    older = os.path.join(fixture_dir, "ami_no_string.rom")
+    newer = os.path.join(fixture_dir, "ami_0902.rom")
+
+    def row(path, vendor, board, sha, values, name):
+        return {
+            "path": path, "file": name, "sha256": sha,
+            "entry": {"file": path, "vendor": vendor, "board": board,
+                      "member": name},
+            "cores": [{"index": 0, "values": values,
+                       "summary": {"verdict": values["verdict"],
+                                   "core": values.get("core", "AMI95")}}],
+        }
+
+    newer_sha = sha256_file(newer)
+    older_sha = sha256_file(older)
+    newer_values = {"verdict": "ANSWER", "core": "AMI95", "target": "1",
+                    "bank": "extended", "cmos_index": "42", "cmos_bit": "7",
+                    "cmos_mask": "0x0080", "map_verdict": "free", "presence": "visible",
+                    "bios_version": "2011"}
+    results = {
+        "entries": 4,
+        "rows": [
+            # A: hidden, free map -> transfer applies.
+            row(older, "asus", "Fixture Hidden", older_sha,
+                {"verdict": "REFUSED", "core": "AMI95", "reason":
+                 "REFUSED_AMI_NO_ITEM_STRING", "presence": "hidden",
+                 "map_verdict": "free", "map_complete": "1", "target": "0",
+                 "bank": "extended", "cmos_index": "42", "cmos_mask": "0x0080",
+                 "bios_version": "1001"}, "Fixture-1001.ROM"),
+            row(newer, "asus", "Fixture Hidden", newer_sha, newer_values,
+                "Fixture-2011.ROM"),
+            # B: hidden but the map is not complete -> condition 2 refuses.
+            row(os.path.join(fixture_dir, "ami_no_string.rom"), "asus", "Fixture MapUnknown",
+                older_sha,
+                {"verdict": "REFUSED", "core": "AMI95", "reason":
+                 "REFUSED_AMI_NO_ITEM_STRING", "presence": "hidden",
+                 "map_verdict": "unknown", "map_complete": "0", "target": "0",
+                 "bios_version": "1001"}, "MapUnknown-1001.ROM"),
+            row(os.path.join(fixture_dir, "ami_0902.rom"), "asus", "Fixture MapUnknown",
+                newer_sha, newer_values, "MapUnknown-2011.ROM"),
+            # C: the older image has a VT item -> condition 3 refuses.
+            row(os.path.join(fixture_dir, "ami_no_string.rom"), "asus", "Fixture Visible",
+                older_sha,
+                {"verdict": "REFUSED", "core": "AMI95", "reason":
+                 "REFUSED_AMI_MAP_COLLIDES", "presence": "visible",
+                 "map_verdict": "collides", "map_complete": "0", "target": "0",
+                 "bios_version": "1001"}, "Visible-1001.ROM"),
+            row(os.path.join(fixture_dir, "ami_0902.rom"), "asus", "Fixture Visible",
+                newer_sha, newer_values, "Visible-2011.ROM"),
+        ],
+    }
+    results_path = os.path.join(work_dir, "transfer_results.json")
+    out_path = os.path.join(work_dir, "transfers.json")
+    with open(results_path, "w", encoding="utf-8") as handle:
+        json.dump(results, handle)
+    tool = os.path.join(HERE, "vtx_revision_transfer.py")
+    result = subprocess.run([sys.executable, tool, "--results", results_path,
+                             "--out", out_path], capture_output=True, text=True)
+    check(result.returncode == 0, "transfer tool failed:\n%s" % (result.stdout + result.stderr))
+    if result.returncode != 0:
+        return
+    payload = json.load(open(out_path, "r", encoding="utf-8"))
+    records = payload["records"]
+    skipped = payload["skipped"]
+    check(len(records) == 1, "transfer tool: expected 1 record, got %d" % len(records))
+    if records:
+        record = records[0]
+        check(record["provenance"] == "inferred_from_revision",
+              "transfer tool: provenance %r" % record.get("provenance"))
+        check(record["refused"] == "1" and record["target"] == "0",
+              "transfer tool: the inferred result must stay refused with no target")
+        check(record["source_sha256"] == newer_sha,
+              "transfer tool: source sha %r" % record.get("source_sha256"))
+        check(record["inferred_index"] == "42" and record["inferred_mask"] == "0x0080",
+              "transfer tool: bit %r/%r" % (record.get("inferred_index"),
+                                            record.get("inferred_mask")))
+        check("INFERRED" in record["wording"] and "NOT DERIVED" in record["wording"],
+              "transfer tool: wording %r" % record.get("wording"))
+    reasons = [item["why"] for item in skipped]
+    check(any("condition 2" in why for why in reasons),
+          "transfer tool: condition 2 must be enforced, skipped %r" % reasons)
+    check(any("condition 3" in why for why in reasons),
+          "transfer tool: condition 3 must be enforced, skipped %r" % reasons)
+    print("  1 transfer applied, %d skipped (conditions 2 and 3 both fired)" % len(skipped))
+
+
+# ---------------------------------------------------------------------------
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1022,6 +1269,7 @@ def main(argv=None):
         exe = build(work_dir)
         fixture_dir = os.path.join(work_dir, "fixtures")
         test_fixtures(exe, fixture_dir)
+        test_transfer_tool(fixture_dir, work_dir)
         test_read_path(work_dir)
 
         rows = []

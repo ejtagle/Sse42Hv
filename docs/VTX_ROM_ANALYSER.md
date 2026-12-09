@@ -55,9 +55,10 @@ VtxRomScan (
 ```
 
 `VtxRomAnalyse` is the one-image call; `VtxRomScan` bounds the firmware cores
-inside a file and the caller analyses each slice.  Version 2 of the result
-(bumped when the checksum kind changed meaning) adds the route, the
-defaults-outside-options flag and the per-core scan.
+inside a file and the caller analyses each slice.  Version 3 of the result adds
+the setup-item bit map, the hidden/absent label and the labelled revision
+transfer (round 9, §12); version 2 added the route, the defaults-outside-options
+flag and the per-core scan.
 
 The result carries the requested fields and the provenance that makes each one
 checkable:
@@ -70,8 +71,10 @@ checkable:
 | writers | `WriterCount`, `WriterSites[]`, `TokenSites[]`, `SetupReaderAddress`, `CrossCheckToken`, `CrossCheckSite` |
 | checksums | up to two `VTX_CHECKSUM` records (kind, logical storage bytes, start/end, `LastSummed`, `BytesSummed`, `CoversTarget`, 0–128 exclusions, site), plus the selected `ChecksumKind`, `CoverageStart/End`, `ChecksumSites[2]`; the Award loop's raw immediates are in evidence |
 | Award item | `AwardStatus`, `AwardBiosDefault`, `AwardSetupDefault`, `AwardRecordFsegOffset`, `AwardLabelFsegOffset`, `AwardItemSource` (1 F-segment, 2 `_ITEM.BIN`, 3 embedded), `AwardDefaultsOutsideOptions` |
+| bit map | `MapClaims[]` (token, bank-absolute `StartBit`, `Width`, source, site), `MapClaimCount` (stored) / `MapClaimsSeen` (examined), `MapCallSites`, `MapComplete`, `MapTruncated`, `MapVerdict` (unknown/free/collides), `MapCollision*` (token, bank, index, mask, site), `Presence` (unknown/visible/hidden/absent) |
+| provenance | `Provenance` (`derived`/`inferred_from_revision`) and, for an inference only, `Inferred*` (bank, index, mask, bit, width, source version, source SHA-256, agrees-with-own-token) — an inferred result keeps `Refused=TRUE` and `Target=NONE` |
 | verdict | `Refused`, `Refusal` (named enum), `Reason` (static string), `ReasonDetail` (dynamic detail) |
-| provenance | `Evidence[64]`, each a fact name plus three separate offsets: `RomOffset`, `PartRomOffset`, `DecodedOffset` |
+| evidence | `Evidence[64]`, each a fact name plus three separate offsets: `RomOffset`, `PartRomOffset`, `DecodedOffset` |
 
 Refusal codes are named per failure, so a test asserts on a code and a log shows
 a sentence: `REFUSED_AMI_NO_ABC`, `REFUSED_AMI_BAD_CHAIN`,
@@ -85,6 +88,7 @@ a sentence: `REFUSED_AMI_NO_ABC`, `REFUSED_AMI_BAD_CHAIN`,
 `REFUSED_AWARD_CHECKSUM_SHAPE` (loop start, shape not recognised),
 `REFUSED_AWARD_NEEDS_FSEG`, `REFUSED_AWARD_NO_ITEM`,
 `REFUSED_AWARD_AMBIGUOUS_ITEM`, `REFUSED_AWARD_ITEM_OUTSIDE`,
+`REFUSED_AMI_MAP_COLLIDES` (another setup item claims the derived bit — §12),
 `REFUSED_UNKNOWN_CORE`, `REFUSED_ROM_TOO_SMALL`, `REFUSED_WORKSPACE_SMALL`.
 
 **No per-version token or offset constant exists in the code.** What is matched
@@ -628,3 +632,101 @@ a successful outcome; a guessed answer is not.
 **The ceiling, in one sentence:** *all* is achievable only for legacy BIOS with
 a CMOS setup item; UEFI firmware and 32-bit-only CPUs are outside the mechanism,
 not behind a harder parsing problem.
+
+---
+
+## 12. Round 9: the setup-item bit map, hidden vs absent, labelled transfer
+
+Result version 3 adds three things to the module and two commands to the
+harness.  The corpus measurement is `docs/VTX_ROM_CORPUS_VALIDATION.md` §14; this
+section is what the code does.
+
+### 12.1 `MapClaims[]`: every item the image declares
+
+**AMI.**  The writer's own setup-reader entry (`SetupReaderAddress`) is the one
+function whose argument is proved to be a setup question: the writer calls it
+with `mov ax,<token>` and consumes the byte that comes back.  Every other
+`mov ax,<imm16>; lcall <that same entry>` in the decoded SLAB is therefore an
+item read with the same convention, and the image's own token→CMOS arithmetic
+(the one `AmiCheckDecoder` locates) turns the token into a field.  The map keeps
+the item's token, its **bank-absolute** start bit (`CmosIndex + 0x80` for the
+extended bank, times 8, plus the bit), the field width, and the call site.
+
+**Award.**  The 25-byte records of whichever module carries the table: the
+decoded `_ITEM.BIN` at the anchor record's phase, the page ranges the image's own
+F-segment page table names, or the contiguous run around the anchor for a
+caller-supplied F-segment.  `cmosIndex` (+8) and `cmosMask` (+9) are the claim.
+
+Two bounds are reported separately because they mean different things:
+`MapTruncated` means the *enumeration* may be incomplete (and forbids FREE), while
+`MapClaimCount` (stored, ≤ 256) versus `MapClaimsSeen` (examined, unbounded)
+reports that a big Award table lost print detail but was fully tested.
+
+### 12.2 The fifth check
+
+`MapVerdict` is `free` when no examined item other than the derived one overlaps
+the derived bit, `collides` when one does, `unknown` when the map could not be
+built or may be incomplete.  It is resolved *before* the cross-check and checksum
+gates (so a refused image still reports it) and **applied as a veto last**: an
+image that would otherwise answer refuses `REFUSED_AMI_MAP_COLLIDES` naming both
+claimants.  The four existing gates are untouched — an image that refuses earlier
+keeps its own reason, which is how the 28 width-gate images keep refusing while
+their records show `map_verdict=free`.
+
+### 12.3 `Presence`: hidden versus absent
+
+`hidden` = the code reads a token for the MSR-0x3A gate and no other item claims
+its bit, but the image carries no VT title.  `visible` = the title is there.
+`absent` = the code never reads such a token (or, on Award, the string pool has a
+title no record uses).  This is what reclassifies the 11 MSI `NO_ITEM_STRING`
+images: the verdict stays the same, the finding does not.
+
+### 12.4 `inferred_from_revision`, and why it cannot be mistaken for an answer
+
+```c
+BOOLEAN
+VtxResultMarkInferred (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN CONST CHAR8           *SourceVersion,
+  IN CONST UINT8           *SourceSha256,   /* 32 raw bytes */
+  IN VTX_CMOS_BANK         Bank,
+  IN UINT8                 Index,
+  IN UINT16                Mask
+  );
+```
+
+It returns FALSE — writing nothing — unless the result **already refused** and
+has **no target**, and it refuses to stack a second inference.  So an inferred
+bit cannot displace a derived one, and an inferred result is structurally not an
+answer: `Refused=TRUE`, `Target=NONE`, bit in `Inferred*`.  The one sentence
+that may describe it is `VtxProvenanceWording()`, which starts with
+`INFERRED, NOT DERIVED FROM THIS IMAGE:`.
+
+`tools/bios/vtx_revision_transfer.py` is the caller: it applies the three corpus
+conditions (newer derived and gated, same bit unclaimed in the older map, older
+has no VT item) and invokes the harness's `transfer` command, so the record's
+label is produced by the module, never hand-written.
+
+### 12.5 The harness commands
+
+```
+vtx_analyse analyse  <rom> [--fseg <fseg.bin>]   # the whole result, key=value
+vtx_analyse scan     <rom> [--fseg <fseg.bin>]   # one block per firmware core
+vtx_analyse bitmap   <rom>                       # every claim, item by item
+vtx_analyse transfer <rom> --source-sha <64 hex> --bank standard|extended \
+                     --index <n> --mask <hex> [--source-version <text>]
+vtx_analyse dump-parts <rom> <dir>               # the LH5 differential's input
+```
+
+`bitmap` prints `claim_<n>_{token,source,index,bit,width,site}` so a map can be
+inspected without a debugger; `transfer` exits 0 when the inference was applied,
+1 when the result answered (nothing written) and 2 on bad arguments.
+
+### 12.6 What round 9 did not change
+
+The derivation.  Every field the four gates produce is byte-identical to round 8
+on all 1288 cores; round 9 only adds a veto, a label and a map.  The 28
+width-gate refusals are still refusals, for the same reason and with the same
+argument (`docs/VTX_ROM_CORPUS_VALIDATION.md` §14.3), and the 11 MSI images are
+still refused for want of a title — they are now *called* hidden rather than
+absent, which is what MSI's own statement says.

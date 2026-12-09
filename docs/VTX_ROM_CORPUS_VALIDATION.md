@@ -2205,4 +2205,373 @@ not moved, copied or written, and no ROM is committed.
   and 155 32-bit-era images (the `INVENTORY.md` scope rule), as stated in
   `docs/VTX_ROM_ANALYSER.md` §11.
 
+---
 
+## 14. Round 9 — the setup-item bit map, hidden vs absent, and labelled transfer
+
+**Status:** the analyser now enumerates **every setup item the image itself
+declares** and turns that map into a **fifth check**: the derived VT-x bit must
+not be claimed by any other item.  The map builds for **1278 of 1288 cores**;
+it is **free on all 1229 answering cores and all 49 refused-but-derived cores,
+collides on none, and is unknown on 10**.  The 28 `NO_CROSS_CHECK` images all
+derive a **free** bit, and this round says plainly why that still does not
+justify answering them (§14.3).  The 11 MSI `NO_ITEM_STRING` images are
+reclassified from *true negatives* to **hidden** items (§14.4).  Revision
+transfer is implemented as **labelled speculation only** (`inferred_from_revision`,
+source SHA-256, own result field, never an answer) and fires on exactly one board
+pair; the P45 Neo2 experiment the research proposed could not be run because
+`.351` is not obtainable here, so it is run on the P45 Platinum pair instead,
+where it **confirms** the hypothesis (§14.5).  Nothing in round 8's 1229 answers
+changed: the same 1229 answers, the same 59 refusals, the same reasons.
+
+### 14.1 The map: every item the image declares, reduced to CMOS bits
+
+The map answers one question per core: *which setup items does this image itself
+declare, and which CMOS bits does each claim?*  It is built from the image, not
+from a table:
+
+| core | what is enumerated | how it is recognised | claims per image |
+|---|---|---|---|
+| AMI | every setup question the code reads | each `mov ax,<imm16>` immediately followed by `lcall <segment>:<offset>` whose target is **the writer's own setup-reader entry** (the callee the MSR-0x3A writer itself calls and whose return value it uses), anywhere in the decoded SLAB | **76–168**, median **107** |
+| Award | every 25-byte ItemAward record in the module that carries the table | the whole decoded `_ITEM.BIN` at the anchor record's phase; or the page ranges the image's own F-segment page table names (Gigabyte layout, 12 ranges in one measured case); or the contiguous record run around the anchor when the caller supplies an F-segment | 52–256 stored, up to **1035 examined** |
+
+The token→CMOS conversion is **the image's own arithmetic**, not a constant:
+`byte = (T & 0x0FFF) >> 3`, `bit = T & 7`, `width = T >> 12` (0 means 16), and
+the same routine the four existing checks locate (`and bx,0x0FFF`, `shr bx,3`,
+`shr dx,0x0C`, `div bx,8`) is what decodes it.  An Award record contributes its
+`cmosIndex` (+8) and `cmosMask` (+9) directly.
+
+Two properties of the map matter:
+
+* **It is bank-absolute.**  A claim is an interval over the packed 2048-bit
+  space of the 256 logical CMOS bytes, so standard index `0x5A` and extended
+  index `0x5A` are different bytes (bit 720 versus 1480) and never collide.  The
+  first implementation used the bank-relative index and reported 47 false
+  collisions, all of them this mistake (P5K-VM, RAMPAGE FORMULA, P5B-DE, MSI
+  MG43M and others); the measured corpus is what caught it.
+* **It is bounded in two different ways, and they mean different things.**
+  `MapTruncated` says the *enumeration* may have missed items (a table that did
+  not decode, more page ranges than the bound, an anchor that is not a record);
+  it forbids a FREE verdict.  The claim *array* is a separate bound (256
+  entries): a table with 1035 records stores 256 and **examines all 1035**, so
+  the collision test is complete even when the printed map is not.  Round 9
+  reports `map_claims` (stored) and `map_claims_seen` (examined) apart for that
+  reason.
+
+**Measured coverage.**  Claimed bits are 9.1 %–23.5 % of the 2048-bit space
+across the 787 AMI images with a token inventory, **median 12.5 %**.  That number
+is the reason §14.3 does not overstate what "free" means.
+
+### 14.2 The fifth check: free, collides, unknown
+
+The collision test asks whether any item **other than the derived one** claims
+the derived bit.  It is applied *after* the four existing gates (decoder, bank
+route, cross-check, checksum) have passed, so it can only ever veto an answer; an
+image that already refused keeps its own refusal and the map verdict is recorded
+alongside it.  A collision refuses with a new named reason,
+`REFUSED_AMI_MAP_COLLIDES`, naming both claimants (token or record offset, byte,
+bit).
+
+| core | free | collides | unknown |
+|---|---:|---:|---:|
+| AMI answers (740) | **740** | 0 | 0 |
+| Award answers (489) | **489** | 0 | 0 |
+| AMI refusals (51) | **49** | 0 | 2 (`BAD_CHAIN`: no decoded SLAB, so no map) |
+| Award refusals (8) | 0 | 0 | 8 (the item table was not found, so there is nothing to enumerate) |
+| **total (1288 cores)** | **1278** | **0** | **10** |
+
+**Zero collisions on the 1288-core corpus is the calibration, not a null
+result.**  On the 1229 images that already passed every gate, the new test
+agrees with the derivation 100 % of the time — it does not re-refuse a single
+known answer.  And it is not vacuous: the negative controls in CI (a synthetic
+second token and a synthetic second Award record that claim the VT bit) both
+refuse, and the fixtures show a wide field one byte over does not.
+
+### 14.3 The 28 `NO_CROSS_CHECK` images: 28/28 free, and still refused
+
+Every one of the 28 derives a complete bit and every one of them maps **free**:
+
+| board | images | derived (unconfirmed) | claims in the map | call sites examined |
+|---|---:|---|---:|---:|
+| ASUS P5W DH Deluxe | 8 | ext `0x37`/4 | 168 | 304–305 |
+| ASUS P5W_DH | 4 | ext `0x57`/5 | 117–118 | 207–208 |
+| ASUS P5W | 2 | ext `0x37`/4 | 168 | 304 |
+| ASUS P5B-VM (V-5G965) | 2 | ext `0x2F`/5 | 122 | 187 |
+| ASUS P5KC (0903) | 2 | ext `0x4E`/6 | 119 | 209 |
+| ASUS P5N32-SLI SE Deluxe | 2 | ext `0x4C`/3 | 104 | 154 |
+| ASUS P5N7A-VM | 2 | ext `0x34`/7 | 117 | 200 |
+| ASUS P5Q | 2 | ext `0x2F`/6 | 114 | 209 |
+| Biostar GF7050V-M7 SE 6.x | 2 | ext `0x27`/1 | 92 | 136 |
+| Zotac 9300-ITX-WiFi (K-E) | 2 | ext `0x28`/1 | 107 | 163 |
+
+The proposal was to answer them on **"free + both writers' tokens agree"**.  It
+is not defensible, and the measurements are the reason — this is the important
+part of the round, so the argument is stated in full:
+
+1. **"Both writers' tokens agree" adds nothing.**  Two MSR-0x3A writers whose
+   tokens or reader entries disagree already refuse with
+   `REFUSED_AMI_AMBIGUOUS_WRITER` before the cross-check runs.  It is a
+   precondition of reaching the gate, not new evidence.  And **16 of the 28 have
+   exactly one writer**, so for them the condition cannot even be stated; the
+   proposed criterion reduces, image by image, to `free`.
+2. **`free` is weak on the bit, and the gate is not about the bit.**  With a
+   median of 12.5 % of the bit space claimed, a **wrong** bit would be free
+   about **87.5 %** of the time.  The fifth check answers a different question
+   from "is this the VT item's bit" — it answers "is this bit double-booked".
+3. **The check is blind to exactly the error class it would be trusted for.**
+   Re-decoding every image's token inventory under deliberately wrong arithmetic
+   (the same 787 AMI token sets from `bitmap`, the derived target held at its
+   correct interval — the most favourable form of the test for the check):
+
+   | decode of the claim set | images whose derived bit collides | reading |
+   |---|---|---|
+   | the image's own arithmetic | **0 / 787** | the check agrees with the derivation everywhere |
+   | width taken from the token's low nibble | **787 / 787** | a wrong **width** rule is caught, hard |
+   | bit offset shifted by one | **0 / 787** | a wrong **bit** rule is invisible to it |
+   | byte index shifted by one | 6 / 787 | mostly invisible |
+   | byte and bit fields swapped | 0 / 787 | invisible |
+
+   So the map corroborates the **width** rule at corpus scale — which is the
+   rule the cross-check corroborates per image — and corroborates **nothing**
+   about the bit.  (A *systematic* bit-rule error is even less detectable: it
+   moves the target and every claim together, which is why holding the target
+   fixed here is the generous case.)  The width gate's refusal is about which of
+   two width classes the image corroborates; swapping one width witness for a
+   global non-overlap property that already holds on 100 % of the images
+   (passing and failing alike) replaces a per-image check with a property, and
+   leaves the bit exactly as unconfirmed as before.
+4. **It would answer the boards the research warns about.**  P5KC 0903 derives
+   `0x4E`/6 and is free; its answering siblings derive `0x4E`/4 and `0x4E`/5.
+   Free-ness is shared by all three, so it separates nothing, while the width
+   gate is the only check that marks 0903 as different from its siblings.
+
+**Verdict: the 28 stay refused.**  Their derived bits remain
+**[derived, unconfirmed]**, and the record now carries
+`map_verdict=free` / `presence=unknown` as *additional* evidence — the bit is
+not double-booked, and the refusal is about the width witness.  The width rule
+was not loosened, no new acceptance path was added, and the answer count is
+unchanged from round 8.
+
+The same measurement applies to the **10 `NO_CHECKSUM`** images (Biostar G41
+family): all 10 are **free** too.  They stay refused for their own named reason
+(the checksum could not be located), and their maps corroborate the width rule
+without answering the bit.
+
+### 14.4 Hidden versus absent: the MSI group reclassified
+
+Round 8 called the 11 MSI `NO_ITEM_STRING` images **true negatives**.  The map
+changes that, and the research's own evidence pointed at it: MSI told the P45
+Neo2 owner that VT "should be automatically enabled in BIOS Setup, even though
+the actual option is not visible to you".  An item that the firmware reads but
+does not show is **hidden**, not absent.
+
+The test is made inside the current ROM: does the MSR-0x3A writer read a setup
+token whose bit is unclaimed by every other item the image declares?  For all 11
+the answer is yes:
+
+| board | images | derived | presence | map |
+|---|---:|---|---|---|
+| MSI G31M3-L V2 / G31M3-LS V2 | 3 | ext `0x3C`/1 | **hidden** | free (76+ items) |
+| MSI P45 Platinum (v1.6, `A7512IMS.160`) | 2 | ext `0x5E`/6 | **hidden** | free (128 items) |
+| MSI P45 Diamond (v1.5) | 2 | ext `0x65`/7 | **hidden** | free |
+| MSI P45 Neo2 (v3.4, `A7512IMS.340`) | 2 | ext `0x5D`/6 | **hidden** | free (126 items) |
+| MSI P6N SLI (v2.7) | 2 | ext `0x45`/4 | **hidden** | free |
+
+The complement is also classified now: `Presence` is **visible** when the
+image's own string table carries the title (1229 cores), **absent** when the
+code never reads a token for the gate or the Award pool has a title no record
+uses (2 cores, the ECS NF650iSLIT-A pair), and **unknown** when the map is
+unknown or the title search never ran (46 cores).
+
+**What this does and does not change.**  The *verdict* stays
+`REFUSED_AMI_NO_ITEM_STRING`: there is still no title string, so there is still
+no menu entry to point a user at.  What changes is the claim: these builds are
+no longer "the board has no VT item"; they are "the item is present, its bit is
+derived from this image, and the menu does not list it".  That is a materially
+better answer, and it is the one the MSI statement supports.
+
+### 14.5 Revision transfer: three conditions, one pair, and the P45 experiment
+
+The corpus outright forbids naive transfer (P5KC 0903 → `0x4E`/6 while 1001 →
+bit 4 and 1105+ → bit 5; P5B-VM A0109-00 → `0x2F`/5 while 1004 → bit 4).  So a
+transfer is allowed only when **all three** conditions hold:
+
+1. the **newer** image's bit is derived **and** passes the full gate — it
+   answered, its own map is free and complete, and it has a target;
+2. that exact bit is **unclaimed** in the older image's map — `map_verdict=free`
+   with a complete map, so no other item already uses it;
+3. the older image has **no VT item** — `presence` is `hidden` or `absent`,
+   never `visible`.
+
+Condition 3 is what keeps the width-gate group out: all 28 carry the title, so
+they can never be transfer targets, and their own derived bits stay
+unconfirmed whatever any sibling revision says.  Condition 2 is what keeps a
+transfer from landing on another item's bit.
+
+**The record is labelled three ways so it cannot be mistaken for a derivation:**
+
+* it is written by `VtxResultMarkInferred()`, which **refuses to touch anything
+  but a refused result with no target** (and refuses a second inference), so an
+  inferred bit can never displace, or be reported as, an answer: the result
+  keeps `Refused=TRUE`, `Target=NONE`, and carries the bit in separate
+  `Inferred*` fields;
+* the provenance is the enum `inferred_from_revision`, and the source image's
+  **SHA-256 (raw 32 bytes)**, its BIOS version label and the exact bit travel
+  with it;
+* the wording has one owner, `VtxProvenanceWording()`, and the two sentences
+  cannot be confused:
+
+  ```
+  DERIVED FROM THIS IMAGE: CMOS 0x5E bit 6 (mask 0x0040)
+  INFERRED, NOT DERIVED FROM THIS IMAGE: CMOS 0x5E bit 6 (mask 0x0040)
+    transferred from BIOS A7512IMS.17E sha256 7274…4BA1
+    - confirm the bit on the machine before relying on it
+  ```
+
+**What it fires on.**  `tools/bios/vtx_revision_transfer.py` reads the round-9
+results, groups by vendor + board + BIOS model prefix, orders revisions by their
+own version token, and applies the three conditions.  On the 1288-core corpus it
+produces exactly **2 records**, both the same board pair:
+
+| board | older image | result | transferred bit | source | agrees with own token |
+|---|---|---|---|---|---|
+| MSI P45 Platinum | `A7512IMS.160` (771) | `REFUSED_AMI_NO_ITEM_STRING`, hidden | ext `0x5E`/6 (`0x0040`) | `A7512IMS.17E`, sha256 `727482DEBA68008B…` | **yes** |
+| MSI P45 Platinum | `A7512IMS.160` (ORIG, sha `4000AF90…`) | same | ext `0x5E`/6 | same | **yes** |
+
+It **skips 39 pairs, and the skip reasons are the safety property working**:
+28 by condition 3 — 26 where the older image's own result says its VT item is
+**visible**, and 2 (the P5KC 0903 pair) where the status is **unknown** because
+that image refuses before the title search runs.  The tool does not assume what
+it cannot establish: `unknown` is not `hidden`, so those two are skipped too
+(and the 0903 image's own 0x21 part does carry `Vanderpool` at decoded offset
+`28972`, so skipping was also the right outcome) — and 11 boards with no
+answering revision at all.  Every width-gate sibling pair is therefore excluded,
+P5KC 0903 included.
+
+**The P45 Neo2 experiment — what happened.**  The research proposed analysing
+`A7512IMS.351` (P45 Neo2 v3.5b1) to see whether the newly visible
+`Intel Virtualization Technology` item lands on `0x5D`/6, the bit our refused
+v3.4 (`A7512IMS.340`) already derives.  **`.351` could not be obtained here**:
+it is not in the downloaded archive (the corpus has only `.340`), the MSI
+download CDN returns 404 for every `7512v*` name including the known-good
+`7512v34.zip`, and the two mirrors the search turned up
+(`msi-forum.de`/`user0870.ohost.de`) no longer resolve.  The experiment is
+therefore **not** reported for the Neo2.
+
+The same hypothesis **is** testable inside the corpus, on the sibling product
+line that shares the `A7512IMS` model number — and it **confirms** it:
+
+| image | version | verdict | token | derived | presence |
+|---|---|---|---|---|---|
+| `A7512IMS.160` (771 and ORIG) | v1.6 | `REFUSED_AMI_NO_ITEM_STRING` | `0x16F6` | ext `0x5E`/6 (`0x0040`), free map, 128 items | **hidden** |
+| `A7512IMS.17E` (771 and ORIG) | v1.7E beta | **ANSWER** | **`0x16F6`** | **ext `0x5E`/6 (`0x0040`)**, free map | **visible** |
+
+So in the one pair the corpus can test, **the later BIOS adds the title and
+nothing about the bit moves**: same token, same byte, same bit, same mask — and
+that bit was unclaimed in the older image's own map.  The older build's item is
+hidden, exactly as MSI's "not visible to you" says, and the transfer records it
+as inferred rather than derived.  By the same shape, the Neo2 `.340`'s
+`0x16EE` → ext `0x5D`/6 is the candidate a `.351` analysis would test; that
+remains an experiment, not a result.
+
+### 14.6 In-image confirmation, cited: what the bit rests on, and where
+
+Where the image's own code can corroborate the bit, it does, and the offsets are
+in the result's evidence list.  Three worked examples (all offsets are
+decoded-SLAB offsets for AMI; `PartRomOffset` in the evidence gives the ROM
+offset of the part):
+
+| image | what is cited | offsets |
+|---|---|---|
+| ASUS P5KC 0903 (refused, free) | writer `mov ecx,0x3A` … `wrmsr`; the token load; the setup-service `lcall`; the decoder arithmetic; the extended-bank route; the map | writer `0x5CC5`; `mov ax,0x1676` at `0x5CD4`; `lcall F000:A058` at `0x5CD7`; `and bx,0x0FFF` `0x33DF`, `shr bx,3` `0x33E4`, `shr dx,0x0C` `0x3402`, `div bx,8` `0x3456`; `sub al,0x80` `0xBB3C`, `out 0x72` `0x748B`, `out 0x73` `0x749E`; 119 items, 209 calls |
+| MSI P45 Platinum .160 (hidden) | **two** writers, both reading the same token; the extended-bank route; the map; and the *absence* of the title in the decoded 0x21 part | writers `0x2164`/`0x2529`; `mov ax,0x16F6` at `0x2182`/`0x2548`; `lcall F000:7492` at `0x2185`/`0x254B`; `sub al,0x80` `0x163D6`; `out 0x72` `0x8E16`, `out 0x73` `0x8E1E`; **128 items, 210 call sites**; no `ami.item_string` evidence |
+| Gigabyte EP45T-UD3R (Award) | the 25-byte record; the page table entry that names its page; the label selector from `_EN_CODE.BIN` | record `0x10784` (cmos `0x1B`, mask `0x0004`); the containing page is member `[0x105C2,0x10833)`, one of **12** ranges the table at member `0x1F85D` names; selector decode `0x2674`; **297 records examined**, bit free |
+
+A menu page table that *lists* the item therefore confirms the Award bit (the
+record is inside a page the image's own table names), a setup-service call site
+plus the writer confirms the AMI bit's provenance, and the title string confirms
+identity.  What none of them confirms is the **value semantics on hardware** —
+see §14.10.
+
+### 14.7 Fixtures and CI
+
+Six new fixtures, each with a negative control, and 62 new assertions (585 →
+**647 checks, 0 failures**):
+
+| fixture | proves | control |
+|---|---|---|
+| `ami_bitmap_collides.rom` | a second setup read (`0x8550`, byte `0xAA` as a width-8 field) overlapping the VT bit refuses `REFUSED_AMI_MAP_COLLIDES` and names **both** tokens | `ami_bitmap_free_wide.rom`: the same wide read one byte over (`0x8560`) answers, map free |
+| `award_item_bitmap_collides.rom` | a second Award record at `0x44`/`0x0030` overlapping `0x44`/`0x0010` refuses, naming both record offsets | `award_item_bitmap_free.rom`: the same record at `0x45` answers |
+| `ami_no_string.rom` / `ami_other_language.rom` | a token with no title is `presence=hidden`, map free, evidence `ami.item.hidden` | the title-positive fixtures answer with `presence=visible` |
+| transfer (CLI + tool) | a refused hidden image gets an `inferred_from_revision` record with the source SHA-256 and the exact bit; a **second** inference is refused; an **answering** image can never be overwritten | `transfer` on `ami_0902.rom` exits 1, `transfer_applied=0`, wording stays `DERIVED FROM THIS IMAGE`; the tool test asserts condition 2 and condition 3 each skip a row |
+
+### 14.8 Reproduction
+
+```
+# round-9 corpus run: 1287 images, absolute paths, no --fseg, 120 s per image
+python tools/bios/corpus_vtx_analyse.py \
+    --manifest tmp/fc/manifest_all.json \
+    --out tmp/fc9/results_r9.json \
+    --csv docs/VTX_ROM_CORPUS_ROUND9.csv \
+    --markdown tmp/fc9/results_r9.md
+
+# the labelled revision transfers (2 records + 39 skips)
+python tools/bios/vtx_revision_transfer.py \
+    --results tmp/fc9/results_r9.json \
+    --out tmp/fc9/transfers_r9.json \
+    --csv docs/VTX_REVISION_TRANSFERS_ROUND9.csv \
+    --markdown tmp/fc9/transfers_r9.md
+
+# the map of one image, item by item
+python tmp/fc/vtx_analyse bitmap <rom>
+
+# the fixture matrix (what CI runs)
+python tools/bios/test_vtx_analyser.py
+```
+
+Runtime 32.8 s of analyser time for the 1288 cores, slowest image 118 ms, no
+timeouts, no non-zero exits other than the documented refusals.  Every image is
+hashed before and after its analysis and the driver fails if one changes — all
+1287 `rom_unchanged` flags are true.  No ROM, decoded module or F-segment dump is
+committed; the committed artefacts are the two CSVs, which carry the SHA-256 of
+every image they describe.
+
+### 14.9 The taxonomy after round 9
+
+| # | reason | images | class before | class now |
+|---|---|---:|---|---|
+| 1 | `REFUSED_AMI_NO_CROSS_CHECK` | 28 | our gap (width gate) | **our gap** — unchanged; the map is free on all 28 and does not change the verdict (§14.3) |
+| 2 | `REFUSED_AMI_NO_ITEM_STRING` | 11 | true negative | **hidden item** — the code reads the bit, its map is free, the title was added in a later BIOS (§14.4, §14.5) |
+| 3 | `REFUSED_AMI_NO_CHECKSUM` | 10 | our gap | our gap — unchanged; map free on all 10 |
+| 4 | `REFUSED_AWARD_AMBIGUOUS_ITEM` | 6 | our gap | our gap — unchanged |
+| 5 | `REFUSED_AMI_BAD_CHAIN` | 2 | image defect | image defect — unchanged (no map: the SLAB never decodes) |
+| 6 | `REFUSED_AWARD_NO_ITEM` | 2 | true negative | **absent** (the strongest form: the pool has the title, no record uses it) |
+| 7 | `REFUSED_AMI_MAP_COLLIDES` | 0 in corpus | — | **new**: a fifth check that vetoes an otherwise-answering image when another item claims the bit.  Fires on fixtures; the corpus has no such image, which is itself the result |
+
+The count of "evidenced true negatives" therefore moves from 13 to **2** — not
+because any verdict changed, but because 11 of them are now known to be hidden
+items, which is the materially better answer.
+
+### 14.10 What remains refused, and what remains unproven
+
+* **The 28 + 10 + 6 = 44 named gaps** stay refused for their own reasons.  The
+  map adds evidence to the first two groups (free in all 38) and answers none of
+  them; §14.3 says why that is deliberate.
+* **The 11 hidden items** stay refused as `NO_ITEM_STRING`: there is no title to
+  point a user at.  The transfer upgrades two of them (P45 Platinum) to an
+  *inferred* bit; the other nine remain *derived, unconfirmed*, because no later
+  build exists in the corpus.
+* **The on-hardware mechanism is still unproven** for every image, exactly as in
+  §13.8.  The map corroborates the arithmetic; it does not read a CMOS byte.
+  The write path stays gated on the verify-before-write check on the live
+  machine, and an `inferred_from_revision` bit is **not** covered by that check
+  (the checksum proves the algorithm, not the bit), which is why it must carry
+  its label into the offer and be confirmed on the machine before any write.
+* **The Award map can store less than it examines** (256 of up to 1035 records).
+  The collision verdict is complete; the printed map is not, and
+  `map_claims_seen` says so.
+* **Transfer ordering is a heuristic.**  Revisions are ordered by the version
+  token in the vendor's own file name (`A7512IMS.340`, `P5KC-ASUS-0903`), which
+  is right for every family in this corpus but is not a clock.  A board whose
+  file names do not carry an orderable version is skipped, not guessed — and a
+  transfer is only ever a label on a refused image, never an answer.

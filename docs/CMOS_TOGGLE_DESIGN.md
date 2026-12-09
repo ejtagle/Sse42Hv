@@ -612,3 +612,72 @@ checksum". The decode shows:
 * no code computes a sum over `0x80–0xFF` and stores it at `0xB5/0xB6`.
 
 So an edit to `0xAA` invalidates `0x3E/0x3F` — not `0xB5/0xB6`, and not `0x2E/0x2F`.
+
+---
+
+## 8. Two provenances for the bit: `derived`, and `inferred_from_revision`
+
+The offer has one input that is not a checksum: **the bit itself**.  Since round
+9 the analyser can produce it two ways, and the difference is a safety property,
+not a note.
+
+### 8.1 The two provenances
+
+| provenance | meaning | where it lives |
+|---|---|---|
+| **`derived`** | the bit came out of *this* image: the writer's token decoded by the image's own token→CMOS arithmetic, or the item's own 25-byte record, and it passed every gate (decoder, bank route, cross-check, checksum, title, and the setup-item map's collision test) | result v3: `Provenance = DERIVED`, `Target` set, `Refused = FALSE` |
+| **`inferred_from_revision`** | the bit came from a **later BIOS of the same board** because this image has *no VT item at all*: the later image's bit is derived and passes the full gate, that exact bit is unclaimed in this image's own setup-item map, and this image's `Presence` is `hidden` or `absent` | `VtxResultMarkInferred()`, with the source image's SHA-256 and version label in `Inferred*` |
+
+An inference is **only ever applied to a refused result with no target**
+(`VtxResultMarkInferred` refuses anything else, and refuses a second inference),
+so in the result struct an inferred bit is *not* an answer: `Refused` stays
+`TRUE`, `Target` stays `NONE`, and the bit lives in separate `Inferred*` fields.
+No code path turns an inference into a derivation.
+
+### 8.2 The wording, and its one owner
+
+The sentence the user sees is composed by `VtxProvenanceWording()` and printed
+verbatim — on the boot menu's `[D]` page, which already prints the driver's
+refusal `Detail` as-is (`Sse42HvRefusal.h`), and by the analyser's harness:
+
+```
+DERIVED FROM THIS IMAGE: CMOS 0xAA bit 7 (mask 0x0080)
+
+INFERRED, NOT DERIVED FROM THIS IMAGE: CMOS 0x5E bit 6 (mask 0x0040)
+  transferred from BIOS A7512IMS.17E sha256 7274…4BA1
+  - confirm the bit on the machine before relying on it
+```
+
+The warning comes first on purpose, so a line truncated to a menu row still says
+the one thing that matters.  The boot menu's own vocabulary is
+`SSE42HV_BOOT_VTX_DERIVED_WORD` / `SSE42HV_BOOT_VTX_INFERRED_WORD`
+(`hw/release/bootmenu/Sse42HvBootText.h`), and its static VT-x advice line no
+longer names a bit at all: it used to print "CMOS bit 7 of 0xAA" on every board,
+a derived claim for one board printed everywhere.  The bit, and its provenance,
+now come from the driver (milestone 2) through the refusal record.
+
+### 8.3 What an inference may and may not do here
+
+* It **may** be shown to the user as a candidate, with the source image and its
+  SHA-256, behind the same "here is the plan, confirm it" screen.
+* It **may not** be written to CMOS on the strength of P0.  P0 proves the
+  checksum *algorithm* on this machine; it says nothing about which bit is the
+  VT toggle, and an inferred bit has no in-image evidence for that.  Writing one
+  needs an additional confirmation — the user seeing the setup item change, or a
+  cold-boot `rdmsr(0x3A)` comparison — recorded as such.
+* It **may not** be reported as the board's answer in any table, CSV or log
+  without the `inferred_from_revision` label and the source SHA-256.  Round 9's
+  artefacts do exactly that: `docs/VTX_REVISION_TRANSFERS_ROUND9.csv` is a
+  separate file from `docs/VTX_ROM_CORPUS_ROUND9.csv`, and its rows carry
+  `refused=1`, `target=0`.
+
+### 8.4 Why the transfer exists at all
+
+Because the corpus showed a real case where it is safe and informative: the MSI
+P45 Platinum v1.6 (`A7512IMS.160`) has the item hidden — the code reads the
+token, the map shows the bit unclaimed, and no title exists — and the v1.7E beta
+(`A7512IMS.17E`) adds the title with **the same token and the same bit**
+(`docs/VTX_ROM_CORPUS_VALIDATION.md` §14.5).  That is the one board pair in 1288
+cores where all three conditions hold; 39 other revision pairs are skipped, 28
+of them because the older image *has* a VT item (the width-gate group, whose bits
+are revision-specific and must never be transferred).

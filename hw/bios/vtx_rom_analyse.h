@@ -70,7 +70,10 @@
 // Version of the answer this module produces.  Bumped when a field changes
 // meaning, so a caller that logs it can tell two runs apart.
 //
-#define VTX_ROM_ANALYSIS_VERSION  2u
+//   3  the setup-item bit map (MapClaims/MapVerdict/MapCollision*/Presence) and
+//      the labelled revision-transfer fields (Provenance/Inferred*).
+//
+#define VTX_ROM_ANALYSIS_VERSION  3u
 
 //
 // The largest number of ROM parts the AMIBIOS8 chain walk will follow.  The
@@ -105,6 +108,100 @@
 #define VTX_MAX_CHECKSUMS         2u
 #define VTX_MAX_EVIDENCE          64u
 #define VTX_MAX_EXCLUSION_BYTES   256u
+
+//
+// The setup-item bit map.  A claim is one item the image's own code or record
+// table declares, reduced to the CMOS bits it occupies.  The measured corpus
+// declares 107-168 AMI questions per image (the whole token inventory read
+// through the writer's own setup reader) and fewer than 100 Award records in
+// `_ITEM.BIN`; 256 is room to grow.  A map that would exceed the bound is
+// reported as truncated and never yields a "free" verdict, because a truncated
+// map cannot prove absence.
+//
+#define VTX_MAX_MAP_CLAIMS        256u
+
+//
+// The page ranges of one Award embedded table (the F-segment page table at
+// F000:0x1F85D names them; the measured tables have up to 20 non-empty rows).
+// The map only covers the ranges the image names, so a table with more ranges
+// than this is reported as truncated rather than silently half-read.
+//
+#define VTX_MAX_AWARD_RANGES      40u
+
+//
+// Where an answer came from.  DERIVED is the only provenance this module ever
+// produces by itself: it means every field came out of the bytes it was given
+// and passed every gate.  INFERRED_FROM_REVISION is applied by the caller
+// (VtxResultMarkInferred) when a *later* image of the same board derives a bit
+// that this image's own map leaves unclaimed and this image carries no VT item
+// at all.  It is deliberately a different enum value AND a different result
+// field set, so no consumer can print an inferred bit as a derived one by
+// accident: an inferred result keeps Refused = TRUE and Target = NONE.
+//
+typedef enum {
+  VTX_PROVENANCE_DERIVED = 0,
+  VTX_PROVENANCE_INFERRED_FROM_REVISION
+} VTX_PROVENANCE;
+
+/**
+  The collision check's answer for the derived bit.
+
+  UNKNOWN   the map could not be built, or is incomplete, so nothing is proved.
+  FREE      every setup item the image declares was mapped, and none of them
+            claims the derived bit.
+  COLLIDES  another item claims the derived bit: a strong signal that the
+            token->CMOS arithmetic is wrong for this image.
+**/
+typedef enum {
+  VTX_MAP_UNKNOWN = 0,
+  VTX_MAP_FREE,
+  VTX_MAP_COLLIDES
+} VTX_MAP_VERDICT;
+
+/**
+  Hidden versus absent.
+
+  VISIBLE  the image's own string table carries the VT-x item title.
+  HIDDEN   the image's code reads a setup token for the MSR-0x3A gate and its
+           bit is unclaimed by every other item, but no item title exists.  The
+           F9/x `Intel(R) Virtualization Technology` item is present in the
+           firmware and simply not shown.
+  ABSENT   the image never reads a setup token for that gate: there is no item
+           to hide.
+  UNKNOWN  no map, or the bit is claimed by an unidentified item.
+**/
+typedef enum {
+  VTX_ITEM_UNKNOWN = 0,
+  VTX_ITEM_VISIBLE,
+  VTX_ITEM_HIDDEN,
+  VTX_ITEM_ABSENT
+} VTX_ITEM_PRESENCE;
+
+/**
+  What kind of thing declared one map claim.
+**/
+typedef enum {
+  VTX_CLAIM_AMI_TOKEN = 0,   ///< a `mov ax,<token>`; `lcall <setup reader>` site
+  VTX_CLAIM_AWARD_RECORD     ///< a 25-byte ItemAward record in the table
+} VTX_CLAIM_SOURCE;
+
+/**
+  One setup item, reduced to the CMOS bits it claims.
+
+  StartBit is the logical bit address (CmosIndex * 8 + bit) over the flat
+  0x000..0x7FF byte space the two banks cover, so two claims overlap exactly
+  when their [StartBit, StartBit + Width) intervals intersect - including a
+  wide field that spans two bytes.  Token is the AMI setup question number, or
+  0 for an Award record; Site is the decoded-SLAB offset of the `mov ax,<token>`
+  (AMI) or the record offset inside the module that carries the table (Award).
+**/
+typedef struct {
+  UINT16  Token;
+  UINT16  StartBit;
+  UINT8   Width;
+  UINT8   Source;
+  UINT32  Site;
+} VTX_SETUP_CLAIM;
 
 //
 // The largest number of independent firmware cores a single file may carry.
@@ -288,6 +385,7 @@ typedef enum {
   VTX_REFUSED_AWARD_NO_ITEM,
   VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
   VTX_REFUSED_AWARD_ITEM_OUTSIDE,
+  VTX_REFUSED_AMI_MAP_COLLIDES,        ///< another setup item claims the derived bit
   VTX_REFUSAL_MAX
 } VTX_REFUSAL;
 
@@ -391,6 +489,62 @@ typedef struct {
   UINT16       AwardItemMin;           ///< ROM route: itemMinIndex (first option index)
   UINT16       AwardItemMax;           ///< ROM route: itemMaxIndex (last option index)
   BOOLEAN      AwardDefaultsOutsideOptions; ///< the record's default indices are not option indices; selector identity stands
+
+  //
+  // --- the setup-item bit map, and the collision check it enables ---
+  //
+  // The map enumerates every setup item the image itself declares and reduces
+  // each to the CMOS bits it claims:
+  //
+  //   * AMI: every `mov ax,<token>` followed by `lcall <the writer's own setup
+  //     reader>` anywhere in the decoded SLAB.  The same reader entry the
+  //     MSR-0x3A writer calls is the one function whose argument is proved to
+  //     be a setup question (the writer decodes the returned byte), so every
+  //     call to it is a setup-item read.  The token->CMOS arithmetic is the
+  //     image's own (AmiCheckDecoder proves it before this map is built).
+  //   * Award: every 25-byte ItemAward record in the module that carries the
+  //     table, its cmosIndex at +8 and cmosMask at +9.
+  //
+  // MapVerdict answers the fifth check: does any item *other than the derived
+  // one* claim the derived bit?  FREE corroborates the derivation; COLLIDES
+  // refuses (VTX_REFUSED_AMI_MAP_COLLIDES) when the image would otherwise
+  // answer, and is recorded-not-applied when an earlier gate already refused.
+  //
+  UINT32       MapClaimCount;      ///< distinct claims stored in MapClaims
+  UINT32       MapClaimsSeen;      ///< items examined (>= MapClaimCount; the verdict's basis)
+  UINT32       MapCallSites;       ///< AMI: call sites the scan examined
+  BOOLEAN      MapComplete;        ///< the enumeration covered the whole table/module
+  BOOLEAN      MapTruncated;       ///< the enumeration may have missed items; FREE is never reported
+  VTX_MAP_VERDICT MapVerdict;
+  UINT32       MapCollisionCount;  ///< items that claim the derived bit
+  UINT16       MapCollisionToken;  ///< the first such AMI token (0 when Award)
+  VTX_CMOS_BANK MapCollisionBank;  ///< the claimant's bank
+  UINT8        MapCollisionIndex;  ///< its CMOS index inside that bank
+  UINT16       MapCollisionMask;   ///< its mask at that byte
+  UINT32       MapCollisionSite;   ///< its call site / record offset
+  VTX_ITEM_PRESENCE Presence;      ///< hidden versus absent (see the enum)
+  VTX_SETUP_CLAIM MapClaims[VTX_MAX_MAP_CLAIMS];
+
+  //
+  // --- inferred_from_revision: labelled speculation, NEVER an answer ---
+  //
+  // Filled only by VtxResultMarkInferred(), which refuses to touch anything but
+  // a refused result with no target.  An inferred result therefore still has
+  // Refused = TRUE and Target = VTX_TARGET_NONE, and the bit lives here, not in
+  // CmosIndex/CmosMask - so a consumer that keys on Target cannot mistake it for
+  // a derived answer.  InferredSourceSha256 is the raw 32-byte digest of the
+  // later image whose *derived* (gated) bit was transferred.
+  //
+  VTX_PROVENANCE Provenance;
+  BOOLEAN      Inferred;
+  VTX_CMOS_BANK InferredBank;
+  UINT8        InferredIndex;
+  UINT16       InferredMask;
+  UINT8        InferredBit;
+  UINT8        InferredFieldWidth;
+  BOOLEAN      InferredAgreesWithOwnToken; ///< this image's own writer decodes to the same bit
+  CHAR8        InferredSourceVersion[40];  ///< the source image's BIOS version/label, verbatim
+  UINT8        InferredSourceSha256[32];   ///< the source image's SHA-256 (raw)
 
   //
   // --- provenance and verdict ---
@@ -562,6 +716,88 @@ VtxChecksumName (
 CONST CHAR8 *
 VtxBankName (
   IN VTX_CMOS_BANK Bank
+  );
+
+/**
+  The static name of a map verdict (never NULL): "unknown", "free", "collides".
+**/
+CONST CHAR8 *
+VtxMapVerdictName (
+  IN VTX_MAP_VERDICT Verdict
+  );
+
+/**
+  The static name of an item-presence classification (never NULL):
+  "unknown", "visible", "hidden", "absent".
+**/
+CONST CHAR8 *
+VtxPresenceName (
+  IN VTX_ITEM_PRESENCE Presence
+  );
+
+/**
+  The static name of an answer's provenance (never NULL):
+  "derived", "inferred_from_revision".
+**/
+CONST CHAR8 *
+VtxProvenanceName (
+  IN VTX_PROVENANCE Provenance
+  );
+
+/**
+  The user-visible sentence for an answer's provenance.
+
+  The boot menu and the offer print this text verbatim, so there is exactly one
+  owner of the wording: an inferred bit announces itself as inferred, names the
+  later BIOS it came from, and says it was not derived from this image.  A
+  derived bit says it came from this image.  Nothing else may compose that
+  sentence.
+
+  @param[in]  Result   Any result; Provenance, the bit and (for an inferred
+                       answer) InferredSourceVersion are read.
+  @param[out] Buffer   Receives the NUL-terminated ASCII sentence, truncated.
+  @param[in]  Size     Its size in bytes.
+**/
+VOID
+VtxProvenanceWording (
+  IN  CONST VTX_ROM_ANALYSIS  *Result,
+  OUT CHAR8                   *Buffer,
+  IN  UINTN                   Size
+  );
+
+/**
+  Label a refused result as a revision-transfer inference.
+
+  This is the only way an inferred bit can enter a result, and it is deliberately
+  narrow: it succeeds only when the result already refused (Refused = TRUE) and
+  carries no target (Target = VTX_TARGET_NONE).  So an inferred bit can never
+  replace, or be mistaken for, a derived answer - the derivation gates still
+  decide the answer, and the inference is a separate, labelled field set.  It
+  also refuses to overwrite an existing inference (one source per result).
+
+  The caller (the revision-transfer tool) has already established all three
+  conditions: the *newer* image's bit is derived and passes the full gate; the
+  same bit is unclaimed in this image's own map; and this image carries no VT
+  item (Presence is HIDDEN or ABSENT).
+
+  @param[in,out] Result        A refused result from VtxRomAnalyse().
+  @param[in]     SourceVersion The later image's BIOS version/label (may be "").
+  @param[in]     SourceSha256  Its 32-byte SHA-256 digest.
+  @param[in]     Bank          The transferred bit's bank.
+  @param[in]     Index         Its CMOS index inside that bank.
+  @param[in]     Mask          Its mask at that index.
+
+  @retval TRUE   the result now carries a labelled inference.
+  @retval FALSE  the result answers, or already carries one - nothing written.
+**/
+BOOLEAN
+VtxResultMarkInferred (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN CONST CHAR8           *SourceVersion,
+  IN CONST UINT8           *SourceSha256,
+  IN VTX_CMOS_BANK         Bank,
+  IN UINT8                 Index,
+  IN UINT16                Mask
   );
 
 #endif // VTX_ROM_ANALYSE_H_

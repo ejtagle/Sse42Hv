@@ -712,3 +712,71 @@ Manual greps: the PDFs above were fetched with `pypdf` and searched for
 
 No ROM was opened by this research beyond the CSV rows; no file under
 `tmp/bios_all/` was written; no archive is committed.
+
+---
+
+## 9. Round 9: what the ROMs answered back
+
+This section was added after the analyser could enumerate every setup item an
+image declares (`docs/VTX_ROM_CORPUS_VALIDATION.md` §14).  It tests three claims
+this document made, inside the images, and it corrects one of them.
+
+### 9.1 The 11 MSI images are **hidden**, not absent — §4's nuance is the answer
+
+Section 4 said the right thing carefully: "the item exists/has a default, is not
+shown, and was given a menu entry in the next beta", and it warned that "true
+negative" needed a build qualifier.  The bit map makes that stronger than a
+nuance.  For all 11 images the MSR-0x3A writer reads a setup token, the token
+decodes to a bit, and **no other item the image declares claims that bit** — so
+the item is present in the firmware and simply not shown:
+
+| board | build | derived | other items claiming the bit | label |
+|---|---|---|---|---|
+| G31M3-L V2 / G31M3-LS V2 | A7529IMS.280 | ext `0x3C`/1 | none | **hidden** |
+| P45 Platinum | A7512IMS.160 (v1.6) | ext `0x5E`/6 | none (128 items mapped) | **hidden** |
+| P45 Diamond | A7516IMS.150 (v1.5) | ext `0x65`/7 | none | **hidden** |
+| P45 Neo2 | A7512IMS.340 (v3.4) | ext `0x5D`/6 | none (126 items mapped) | **hidden** |
+| P6N SLI | A7350NMS.270 (v2.7) | ext `0x45`/4 | none | **hidden** |
+
+The refusal (`REFUSED_AMI_NO_ITEM_STRING`) is unchanged — there is still no title
+to point a user at — but "no item" was the wrong reading of it, and this
+document's §4 was right to resist it.
+
+### 9.2 P3's experiment: `.351` unobtainable, the P45 Platinum pair answers it
+
+P3 proposed analysing `A7512IMS.351` (P45 Neo2 v3.5b1) to see whether the newly
+visible item lands on the bit v3.4 derives.  **`A7512IMS.351` could not be
+obtained.**  It is not in the downloaded archive (only `.340` is), MSI's
+download CDN returns 404 for every `7512v*` name tried — including
+`7512v34.zip`, so it is the path that is gone, not the file — and the two
+mirrors the search turned up (`msi-forum.de` and `user0870.ohost.de`) no longer
+resolve.  No result is claimed for the Neo2.
+
+The same MS-7512 product family has a second line whose beta **is** in the
+corpus, and it answers the question:
+
+| image | token | derived | presence |
+|---|---|---|---|
+| P45 Platinum v1.6 (`A7512IMS.160`) | `0x16F6` | ext `0x5E`/6, mask `0x0040`, free map | hidden |
+| P45 Platinum v1.7E beta (`A7512IMS.17E`) | **`0x16F6`** | **ext `0x5E`/6, mask `0x0040`**, free map | **visible** |
+
+The later BIOS adds the `Intel Virtualization Technology` title and **the bit
+does not move**: same token, same byte, same bit.  So P3's hypothesis — a newly
+visible item landing on the bit the older build already derives — is
+**confirmed on the pair that can be tested**, and the older build's item is
+hidden.  For the Neo2, `.340`'s `0x16EE` → ext `0x5D`/6 is the candidate a
+`.351` analysis would test; that remains an experiment.
+
+### 9.3 Section 3's bit-stability warning stands, and it is why transfer is labelled
+
+The P5KC table in §3 (0903 → `0x4E`/6, 1001 → bit 4, 1105+ → bit 5) is the
+reason a revision transfer may never be recorded as a derivation.  Round 9
+implements it as `inferred_from_revision` only, under three conditions
+(`docs/VTX_ROM_CORPUS_VALIDATION.md` §14.5), and the condition that keeps the
+width-gate group out is that those images **have** a VT item: 28 of the 39
+skipped revision pairs in the corpus are skipped for exactly that reason, P5KC
+0903 among them.  For 0903 the analyser's own result says `presence=unknown`
+(that image refuses before the title search runs) rather than `visible`, but the
+image's 0x21 part does carry `Vanderpool` at decoded offset `28972`, and the
+transfer tool treats `unknown` as "do not transfer" for the same reason it
+treats `visible` that way.

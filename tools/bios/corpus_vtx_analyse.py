@@ -126,6 +126,17 @@ SUMMARY_FIELDS = (
     "vendor", "award_member_count", "award_status", "award_item_source",
     "award_defaults_outside_options", "award_checksum_rom_offset",
     "evidence_count", "ami_part_count", "ami_parts_decoded", "ami_parts_rejected",
+    #
+    # The setup-item bit map (version 3) and the hidden/absent label.  A row
+    # that answered with map_verdict=free has had its derived bit checked
+    # against every other setup item the image itself declares; a row with
+    # map_verdict=unknown could not be checked and says so.
+    #
+    "map_verdict", "map_claims", "map_call_sites", "map_complete",
+    "map_truncated", "map_collision_count", "map_collision_token",
+    "map_collision_bank", "map_collision_index", "map_collision_mask",
+    "presence", "provenance", "inferred", "inferred_index", "inferred_bit",
+    "inferred_mask", "inferred_source_version",
 )
 
 
@@ -184,12 +195,107 @@ def markdown_table(rows):
     return "\n".join(lines) + "\n"
 
 
+#
+# The committed CSV's column order.  Round 8's columns come first, with round
+# 8's own encoding (manifest core, hex CMOS fields, `coverage_covers`), so the
+# two rounds join field by field; round 9 appends the bit-map and provenance
+# columns.
+#
+CSV_FIELDS = (
+    "vendor", "board", "chipset", "size", "sha256", "core", "era", "archive",
+    "member", "core_index", "core_name", "verdict", "bank", "cmos_index",
+    "cmos_bit", "cmos_mask", "checksum_kind", "coverage_start", "coverage_end",
+    "coverage_covers", "setup_token", "award_item_source", "award_status",
+    "reason", "reason_detail", "elapsed_ms",
+    #
+    # Round 9: the setup-item bit map, the hidden/absent label, and provenance.
+    #
+    "map_verdict", "map_claims", "map_claims_seen", "map_call_sites",
+    "map_complete", "map_truncated", "map_collision_count", "map_collision_token",
+    "map_collision_bank", "map_collision_index", "map_collision_mask",
+    "presence", "provenance", "inferred", "inferred_index", "inferred_bit",
+    "inferred_mask", "inferred_source_version",
+)
+
+
+def _hex(value, digits):
+    """Round 8's encoding of a numeric field: `0x` and fixed-width hex."""
+    try:
+        return "0x%0*X" % (digits, int(str(value), 0))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def write_csv(rows, path):
+    """One row per firmware core, in the committed CSV's column order."""
+    import csv
+
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            entry = row.get("entry", {})
+            cores = row.get("cores") or [{"summary": row.get("analysis", {})}]
+            for number, core in enumerate(cores):
+                summary = dict(core.get("summary") or {})
+                values = dict(core.get("values") or {})
+                merged = dict(summary)
+                merged.update(values)
+                #
+                # `checksum_kind` is the kind of the loop that *covers* the
+                # bit; round 8's CSV recorded the located loop's kind instead,
+                # so an Award byte outside the window reads "Award CMOS loop"
+                # with coverage_covers=0.  Keep round 8's encoding for the
+                # shared column and let the new map columns carry the rest.
+                #
+                checksum_kind = merged.get("checksum_kind", "")
+                if checksum_kind in ("", "none") and merged.get("checksum_count") not in ("", "0"):
+                    checksum_kind = merged.get("checksum_0_kind", checksum_kind)
+                record = {
+                    "vendor": row.get("vendor", entry.get("vendor", "?")),
+                    "board": row.get("board", entry.get("board", "?")),
+                    "chipset": entry.get("chipset", ""),
+                    "size": row.get("size", ""),
+                    "sha256": row.get("sha256", ""),
+                    # core = the manifest's classification, core_name = the
+                    # decoded banner (round 8's split).
+                    "core": entry.get("core", merged.get("core", "")),
+                    "era": entry.get("era", ""),
+                    "archive": entry.get("archive", ""),
+                    "member": entry.get("member", row.get("file", "")),
+                    "core_index": core.get("index", 0),
+                    "core_name": merged.get("core", ""),
+                    "verdict": merged.get("verdict", summary.get("verdict", "")),
+                    "bank": merged.get("bank", ""),
+                    "cmos_index": _hex(merged.get("cmos_index", "0"), 2),
+                    "cmos_bit": _hex(merged.get("cmos_bit", "0"), 2),
+                    "cmos_mask": _hex(merged.get("cmos_mask", "0"), 4),
+                    "checksum_kind": checksum_kind,
+                    "coverage_start": _hex(merged.get("coverage_start", "0"), 2),
+                    "coverage_end": _hex(merged.get("coverage_end", "0"), 2),
+                    "coverage_covers": merged.get("coverage_covers_target", "0"),
+                    "setup_token": _hex(merged.get("setup_token", "0"), 4),
+                    "award_item_source": merged.get("award_item_source", ""),
+                    "award_status": merged.get("award_status", ""),
+                    "reason": merged.get("reason", ""),
+                    "reason_detail": merged.get("reason_detail", ""),
+                    "elapsed_ms": row.get("elapsed_ms", 0),
+                }
+                for key in CSV_FIELDS:
+                    if key in record:
+                        continue
+                    record[key] = merged.get(key, "")
+                writer.writerow(record)
+    print("wrote %s (%d rows)" % (path, sum(len(r.get("cores") or [1]) for r in rows)))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", required=True, help="JSON manifest of ROMs")
     parser.add_argument("--out", help="write the full JSON result here")
     parser.add_argument("--markdown", help="write a Markdown table here")
+    parser.add_argument("--csv", help="write one CSV row per firmware core here")
     parser.add_argument("--timeout", type=float, default=120.0,
                         help="per-ROM wall-clock limit in seconds (default 120)")
     args = parser.parse_args(argv)
@@ -237,6 +343,8 @@ def main(argv=None):
                 "board": entry.get("board", os.path.basename(path)),
                 "vendor": entry.get("vendor", "?"),
                 "file": os.path.basename(path),
+                "path": path,
+                "entry": entry,
                 "sha256": before,
                 "size": os.path.getsize(path),
                 "source": entry.get("source", ""),
@@ -270,6 +378,8 @@ def main(argv=None):
             with open(args.markdown, "w", encoding="utf-8") as handle:
                 handle.write(markdown_table(rows))
             print("wrote %s" % args.markdown)
+        if args.csv:
+            write_csv(rows, args.csv)
         return 0
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
