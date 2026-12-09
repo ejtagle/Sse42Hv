@@ -1,0 +1,1121 @@
+/** @file
+  UsbDiagDxe - DUET USB enumeration diagnostic (DIAGNOSTIC BUILD ONLY).
+
+  The question this driver answers, on a machine where the firmware
+  enumerated no volume at all:
+
+    "With the native USB stack in the firmware volume, no volumes were
+     enumerated at all."
+
+  That sentence is compatible with five very different worlds, and each one
+  has a different fix:
+
+    1. NO PCI USB CONTROLLER was found by the PCI bus driver.
+       -> the firmware does not see the chipset's USB at all (PCI root
+          bridge, class code, or the controller is hidden/disabled).
+
+    2. A controller exists but NO HOST-CONTROLLER DRIVER BOUND it
+       (no EFI_USB2_HC_PROTOCOL on the handle).
+       -> the driver is not in the FV, was not dispatched, its Supported()
+          refused the device, or DriverBindingStart() failed (controller
+          reset / legacy-support handshake / MMIO).
+
+    3. The driver bound (EFI_USB2_HC_PROTOCOL present) but NO ROOT-HUB PORT
+       reports a connection.
+       -> controller initialisation or port routing (EHCI port owner /
+          companion handoff) - the device is invisible to both controllers.
+
+    4. A port is connected, but UsbBus produced NO UsbIo handle.
+       -> enumeration (port reset, descriptor read, SetAddress, SetConfig)
+          failed after the port reported the device.
+
+    5. UsbIo exists, but there is NO SimpleFileSystem volume.
+       -> UsbMassStorage/BlockIo/Partition/FAT failed on a device the USB
+          bus did see (mass-storage Start refused, BOT reset, media not
+          ready, no partition table, unreadable FAT).
+
+  The driver paints the whole answer, including the evidence for all five,
+  straight into the 80x25 VGA text buffer at 0xB8000 (no console protocol:
+  it runs at TPL_CALLBACK where ConOut is not safe, and on this platform the
+  text buffer is the surface an operator can photograph).  It also mirrors
+  the same report to COM1 (polled, bounded) so a serial capture can assert
+  on it where one exists.
+
+  It samples every 500 ms for 25 s (so a slow enumeration is visible as a
+  "first seen at" time rather than as an empty report), paints each second,
+  then paints the final screen, cancels its timer and stops the CPU.  The
+  firmware stops on the diagnostic screen, which is the point: nothing else
+  may repaint over the evidence.
+
+  NOT part of the shipped firmware volume.  hw/duet/build_usb_diag.ps1 adds
+  it to a diagnostic-only FV variant.
+
+  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+
+**/
+
+#include <Uefi.h>
+
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/IoLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
+
+#include <Guid/GlobalVariable.h>
+#include <IndustryStandard/Acpi10.h>
+#include <IndustryStandard/Usb.h>
+#include <Protocol/BlockIo.h>
+#include <Protocol/DevicePath.h>
+#include <Protocol/DiskIo.h>
+#include <Protocol/PciIo.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Protocol/SimpleTextInEx.h>
+#include <Protocol/SimplePointer.h>
+#include <Protocol/Usb2HostController.h>
+#include <Protocol/UsbIo.h>
+
+//
+// Set to 1 by the A/B experiment build only.  It writes a one-entry
+// BootOrder variable before BDS runs, so the pre-0006 BDS ("connect all
+// only when BootOrder is absent") takes its skip path.  It must stay 0 in
+// the image handed to an operator: it is a *test fixture*, not a fix.
+//
+#ifndef USB_DIAG_SEED_BOOTORDER
+#define USB_DIAG_SEED_BOOTORDER  0
+#endif
+
+#define DIAG_COLS            80
+#define DIAG_ROWS            25
+#define DIAG_MAX_CTRL        6
+#define DIAG_MAX_PORTS       10
+#define DIAG_MAX_BLK         8
+#define DIAG_MAX_SFS         6
+#define DIAG_MAX_USB         4
+#define DIAG_PATH_CHARS      64
+
+#define DIAG_SAMPLE_US       500000        // 500 ms, in 100 ns units
+#define DIAG_FREEZE_TICKS    50            // 50 * 500 ms = 25 s
+#define DIAG_TEXT_ATTR       0x07
+#define DIAG_HEAD_ATTR       0x0F
+
+#define DIAG_INT13_DP_GUID \
+  { 0x6f2a9c14, 0x3b7d, 0x4e58, { 0x9a, 0x61, 0x2c, 0x84, 0x7f, 0x05, 0xd3, 0x11 } }
+
+typedef struct {
+  BOOLEAN                Present;
+  UINTN                  Segment;
+  UINTN                  Bus;
+  UINTN                  Device;
+  UINTN                  Function;
+  UINT16                 VendorId;
+  UINT16                 DeviceId;
+  UINT8                  ProgIf;
+  UINT64                 Bar0;
+  UINT8                  BarIsIo;
+  BOOLEAN                Bound;
+  UINT8                  MaxSpeed;
+  UINT8                  PortCount;
+  UINT8                  Is64Bit;
+  UINT8                  ConnectedPorts;
+  UINT8                  EnabledPorts;
+  EFI_STATUS             CapStatus;
+  EFI_USB_PORT_STATUS    Port[DIAG_MAX_PORTS];
+  EFI_STATUS             PortStatus[DIAG_MAX_PORTS];
+} DIAG_CTRL;
+
+typedef struct {
+  BOOLEAN                Present;
+  BOOLEAN                Partition;
+  BOOLEAN                ReadOnly;
+  BOOLEAN                Mounted;
+  UINT64                 LastBlock;
+  UINT32                 BlockSize;
+  CHAR8                  Path[DIAG_PATH_CHARS];
+} DIAG_BLK;
+
+typedef struct {
+  BOOLEAN                Present;
+  CHAR8                  Path[DIAG_PATH_CHARS];
+} DIAG_SFS;
+
+typedef struct {
+  BOOLEAN                Present;
+  UINT16                 VendorId;
+  UINT16                 ProductId;
+  UINT8                  Class;
+  UINT8                  SubClass;
+  UINT8                  Protocol;
+  CHAR8                  Path[DIAG_PATH_CHARS];
+} DIAG_USB;
+
+STATIC CHAR8       mScreen[DIAG_ROWS][DIAG_COLS + 1];
+STATIC UINT8       mAttr[DIAG_ROWS];
+STATIC DIAG_CTRL   mCtrl[DIAG_MAX_CTRL];
+STATIC UINTN       mCtrlCount;
+STATIC DIAG_BLK    mBlk[DIAG_MAX_BLK];
+STATIC UINTN       mBlkCount;
+STATIC DIAG_SFS    mSfs[DIAG_MAX_SFS];
+STATIC UINTN       mSfsCount;
+STATIC UINTN       mUsbIoCount;
+STATIC UINTN       mDiskIoCount;
+STATIC UINTN       mTextInCount;
+STATIC UINTN       mPointerCount;
+STATIC UINTN       mUsbDevCount;
+STATIC DIAG_USB    mUsb[DIAG_MAX_USB];
+STATIC UINTN       mBlockHandles;
+STATIC UINTN       mPartHandles;
+STATIC UINTN       mBoundCount;
+STATIC UINTN       mConnectedPorts;
+STATIC UINTN       mTicks;
+STATIC UINTN       mFirstUsbIo;
+STATIC UINTN       mFirstBlk;
+STATIC UINTN       mFirstSfs;
+STATIC EFI_EVENT   mTimer;
+STATIC BOOLEAN     mFrozen;
+STATIC EFI_STATUS  mSeedStatus;
+
+STATIC CONST EFI_GUID  mInt13Guid = DIAG_INT13_DP_GUID;
+
+//
+// ---------------------------------------------------------------- serial ---
+//
+// A polled COM1 that can never hang: every wait for the transmitter is
+// bounded, and a machine with no UART simply drops the bytes.
+//
+#define DIAG_COM1  0x3F8
+
+STATIC
+VOID
+DiagSerialInit (
+  VOID
+  )
+{
+  IoWrite8 (DIAG_COM1 + 1, 0x00);   // no UART interrupts
+  IoWrite8 (DIAG_COM1 + 3, 0x80);   // DLAB on
+  IoWrite8 (DIAG_COM1 + 0, 0x01);   // divisor 1 = 115200
+  IoWrite8 (DIAG_COM1 + 1, 0x00);
+  IoWrite8 (DIAG_COM1 + 3, 0x03);   // 8N1, DLAB off
+  IoWrite8 (DIAG_COM1 + 2, 0x07);   // FIFO on, cleared
+  IoWrite8 (DIAG_COM1 + 4, 0x03);   // DTR + RTS
+}
+
+STATIC
+VOID
+DiagSerialChar (
+  IN CHAR8  C
+  )
+{
+  UINTN  Spin;
+
+  for (Spin = 0; Spin < 100000; Spin++) {
+    if ((IoRead8 (DIAG_COM1 + 5) & 0x20) != 0) {
+      break;
+    }
+  }
+  IoWrite8 (DIAG_COM1, (UINT8) C);
+}
+
+STATIC
+VOID
+DiagSerialStr (
+  IN CONST CHAR8  *Text
+  )
+{
+  while (*Text != '\0') {
+    if (*Text == '\n') {
+      DiagSerialChar ('\r');
+    }
+    DiagSerialChar (*Text++);
+  }
+}
+
+//
+// ------------------------------------------------------------- VGA text ----
+//
+STATIC
+VOID
+DiagFlush (
+  VOID
+  )
+{
+  volatile UINT16  *Vga;
+  UINTN            Row;
+  UINTN            Col;
+  UINT8            Attr;
+  CHAR8            Ch;
+
+  Vga = (volatile UINT16 *) (UINTN) 0xB8000;
+  for (Row = 0; Row < DIAG_ROWS; Row++) {
+    Attr = mAttr[Row];
+    for (Col = 0; Col < DIAG_COLS; Col++) {
+      Ch = mScreen[Row][Col];
+      if (Ch == '\0') {
+        Ch = ' ';
+      }
+      Vga[Row * DIAG_COLS + Col] = (UINT16) (((UINT16) Attr << 8) | (UINT8) Ch);
+    }
+  }
+}
+
+STATIC
+VOID
+DiagClear (
+  VOID
+  )
+{
+  UINTN  Row;
+
+  for (Row = 0; Row < DIAG_ROWS; Row++) {
+    SetMem (mScreen[Row], DIAG_COLS, ' ');
+    mScreen[Row][DIAG_COLS] = '\0';
+    mAttr[Row]              = DIAG_TEXT_ATTR;
+  }
+}
+
+#define ROW(_r, ...) \
+  AsciiSPrint ((CHAR8 *) mScreen[(_r)], DIAG_COLS + 1, __VA_ARGS__)
+
+//
+// ------------------------------------------------------- device path ------
+//
+#define DP_TYPE(_n)     (((EFI_DEVICE_PATH_PROTOCOL *) (_n))->Type)
+#define DP_SUBTYPE(_n)  (((EFI_DEVICE_PATH_PROTOCOL *) (_n))->SubType)
+#define DP_LEN(_n)      (ReadUnaligned16 ((CONST UINT16 *) &((EFI_DEVICE_PATH_PROTOCOL *) (_n))->Length) & 0x3FFF)
+
+STATIC
+BOOLEAN
+DiagDpIsEnd (
+  IN EFI_DEVICE_PATH_PROTOCOL  *Node
+  )
+{
+  return (BOOLEAN) ((DP_TYPE (Node) == END_DEVICE_PATH_TYPE) &&
+                    (DP_SUBTYPE (Node) == END_ENTIRE_DEVICE_PATH_SUBTYPE));
+}
+
+STATIC
+EFI_DEVICE_PATH_PROTOCOL *
+DiagDpNext (
+  IN EFI_DEVICE_PATH_PROTOCOL  *Node
+  )
+{
+  return (EFI_DEVICE_PATH_PROTOCOL *) ((UINT8 *) Node + DP_LEN (Node));
+}
+
+// A deliberately small device-path printer: the nodes that name a block or
+// filesystem device on this platform (PCI, USB, HD, the INT13 vendor node)
+// plus a raw type/subtype for anything else.  It does not use the
+// DevicePathToText protocol, so it works before that driver is dispatched.
+//
+STATIC
+VOID
+DiagAppend (
+  IN OUT CHAR8  *Out,
+  IN UINTN      Size,
+  IN CONST CHAR8 *Text
+  )
+{
+  UINTN  Len;
+  UINTN  Index;
+
+  Len = AsciiStrLen (Out);
+  if (Len + 1 >= Size) {
+    return;
+  }
+  for (Index = 0; (Text[Index] != '\0') && (Len + 1 < Size); Index++) {
+    Out[Len++] = Text[Index];
+  }
+  Out[Len] = '\0';
+}
+
+STATIC
+VOID
+DiagPathText (
+  IN  EFI_DEVICE_PATH_PROTOCOL  *Path,
+  OUT CHAR8                     *Out,
+  IN  UINTN                     Size
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  CHAR8                     Piece[24];
+  UINTN                     Guard;
+
+  Out[0] = '\0';
+  if (Path == NULL) {
+    DiagAppend (Out, Size, "(none)");
+    return;
+  }
+
+  Node  = Path;
+  Guard = 0;
+  while (!DiagDpIsEnd (Node) && (Guard++ < 16)) {
+    switch (DP_TYPE (Node)) {
+    case HARDWARE_DEVICE_PATH:
+      if (DP_SUBTYPE (Node) == HW_PCI_DP) {
+        PCI_DEVICE_PATH  *Pci;
+
+        Pci = (PCI_DEVICE_PATH *) Node;
+        AsciiSPrint (Piece, sizeof (Piece), "Pci(%x,%x)", Pci->Device, Pci->Function);
+        DiagAppend (Out, Size, Piece);
+      } else if (DP_SUBTYPE (Node) == HW_VENDOR_DP) {
+        VENDOR_DEVICE_PATH  *Ven;
+
+        Ven = (VENDOR_DEVICE_PATH *) Node;
+        if (CompareGuid (&Ven->Guid, &mInt13Guid) &&
+            (DP_LEN (Node) >= sizeof (VENDOR_DEVICE_PATH) + 1))
+        {
+          UINT8  *Drive;
+
+          Drive = (UINT8 *) ((UINT8 *) Ven + sizeof (VENDOR_DEVICE_PATH));
+          AsciiSPrint (Piece, sizeof (Piece), "Int13(%02x)", *Drive);
+          DiagAppend (Out, Size, Piece);
+        } else {
+          DiagAppend (Out, Size, "HwVen");
+        }
+      } else {
+        AsciiSPrint (Piece, sizeof (Piece), "Hw%x", DP_SUBTYPE (Node));
+        DiagAppend (Out, Size, Piece);
+      }
+      break;
+
+    case MESSAGING_DEVICE_PATH:
+      if (DP_SUBTYPE (Node) == MSG_USB_DP) {
+        USB_DEVICE_PATH  *Usb;
+
+        Usb = (USB_DEVICE_PATH *) Node;
+        AsciiSPrint (Piece, sizeof (Piece), "USB(%x,%x)", Usb->ParentPortNumber, Usb->InterfaceNumber);
+        DiagAppend (Out, Size, Piece);
+      } else if (DP_SUBTYPE (Node) == MSG_USB_CLASS_DP) {
+        DiagAppend (Out, Size, "UsbCls");
+      } else if (DP_SUBTYPE (Node) == MSG_SCSI_DP) {
+        SCSI_DEVICE_PATH  *Scsi;
+
+        Scsi = (SCSI_DEVICE_PATH *) Node;
+        AsciiSPrint (Piece, sizeof (Piece), "Scsi(%x,%x)", Scsi->Pun, Scsi->Lun);
+        DiagAppend (Out, Size, Piece);
+      } else if (DP_SUBTYPE (Node) == MSG_SATA_DP) {
+        DiagAppend (Out, Size, "Sata");
+      } else {
+        AsciiSPrint (Piece, sizeof (Piece), "Msg%x", DP_SUBTYPE (Node));
+        DiagAppend (Out, Size, Piece);
+      }
+      break;
+
+    case MEDIA_DEVICE_PATH:
+      if (DP_SUBTYPE (Node) == MEDIA_HARDDRIVE_DP) {
+        HARDDRIVE_DEVICE_PATH  *Hd;
+
+        Hd = (HARDDRIVE_DEVICE_PATH *) Node;
+        AsciiSPrint (Piece, sizeof (Piece), "HD(%x)", (UINT32) Hd->PartitionNumber);
+        DiagAppend (Out, Size, Piece);
+      } else {
+        AsciiSPrint (Piece, sizeof (Piece), "Med%x", DP_SUBTYPE (Node));
+        DiagAppend (Out, Size, Piece);
+      }
+      break;
+
+    default:
+      AsciiSPrint (Piece, sizeof (Piece), "%x.%x", DP_TYPE (Node), DP_SUBTYPE (Node));
+      DiagAppend (Out, Size, Piece);
+      break;
+    }
+
+    DiagAppend (Out, Size, "/");
+    Node = DiagDpNext (Node);
+  }
+
+  if (Out[0] == '\0') {
+    DiagAppend (Out, Size, "(empty)");
+  }
+}
+
+STATIC
+CHAR8 *
+DiagHandlePath (
+  IN EFI_HANDLE  Handle,
+  OUT CHAR8      *Out,
+  IN UINTN       Size
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Path;
+
+  Path = NULL;
+  if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiDevicePathProtocolGuid, (VOID **) &Path))) {
+    Path = NULL;
+  }
+  DiagPathText (Path, Out, Size);
+  return Out;
+}
+
+//
+// -------------------------------------------------------------- sampling ---
+//
+STATIC
+UINTN
+DiagCountHandles (
+  IN EFI_GUID  *Protocol
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+
+  Handles = NULL;
+  Count   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, Protocol, NULL, &Count, &Handles))) {
+    return 0;
+  }
+  FreePool (Handles);
+  return Count;
+}
+
+STATIC
+VOID
+DiagSampleController (
+  IN OUT DIAG_CTRL            *Ctrl,
+  IN     EFI_PCI_IO_PROTOCOL  *PciIo,
+  IN     EFI_HANDLE            Handle
+  )
+{
+  UINT32                          Header[3];
+  EFI_USB2_HC_PROTOCOL            *Usb2Hc;
+  EFI_STATUS                      Status;
+  UINT8                           Index;
+  UINT64                          Supports;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Bar;
+
+  Ctrl->Present = TRUE;
+
+  PciIo->GetLocation (
+           PciIo,
+           &Ctrl->Segment,
+           &Ctrl->Bus,
+           &Ctrl->Device,
+           &Ctrl->Function
+           );
+
+  ZeroMem (Header, sizeof (Header));
+  if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 3, Header))) {
+    return;
+  }
+  Ctrl->VendorId = (UINT16) (Header[0] & 0xFFFF);
+  Ctrl->DeviceId = (UINT16) (Header[0] >> 16);
+  Ctrl->ProgIf   = (UINT8) ((Header[2] >> 8) & 0xFF);
+
+  //
+  // BAR0: remember the base and whether it is I/O or memory.  An unassigned
+  // BAR prints as 0 and is itself a finding (PCI bus driver did not program
+  // it, so a MMIO-mapped controller cannot be touched).
+  //
+  Supports = 0;
+  Bar      = NULL;
+  Ctrl->Bar0     = 0;
+  Ctrl->BarIsIo  = 0xFF;
+  if (!EFI_ERROR (PciIo->GetBarAttributes (PciIo, 0, &Supports, (VOID **) &Bar)) && (Bar != NULL)) {
+    Ctrl->Bar0    = Bar->AddrRangeMin;
+    Ctrl->BarIsIo = (UINT8) Bar->ResType;
+    FreePool (Bar);
+  }
+
+  //
+  // The host-controller driver publishes EFI_USB2_HC_PROTOCOL on the
+  // controller handle inside DriverBindingStart().  Its presence is
+  // therefore the exact answer to "did a driver bind this controller", and
+  // its root-hub accessors are the firmware's own view of the ports.
+  //
+  Usb2Hc = NULL;
+  Status = gBS->HandleProtocol (Handle, &gEfiUsb2HcProtocolGuid, (VOID **) &Usb2Hc);
+  if (EFI_ERROR (Status) || (Usb2Hc == NULL)) {
+    Ctrl->Bound = FALSE;
+    return;
+  }
+
+  Ctrl->Bound = TRUE;
+
+  Ctrl->CapStatus = Usb2Hc->GetCapability (
+                              Usb2Hc,
+                              &Ctrl->MaxSpeed,
+                              &Ctrl->PortCount,
+                              &Ctrl->Is64Bit
+                              );
+  if (EFI_ERROR (Ctrl->CapStatus)) {
+    return;
+  }
+  if (Ctrl->PortCount > DIAG_MAX_PORTS) {
+    Ctrl->PortCount = DIAG_MAX_PORTS;
+  }
+
+  for (Index = 0; Index < Ctrl->PortCount; Index++) {
+    ZeroMem (&Ctrl->Port[Index], sizeof (Ctrl->Port[Index]));
+    Ctrl->PortStatus[Index] = Usb2Hc->GetRootHubPortStatus (
+                                        Usb2Hc,
+                                        Index + 1,
+                                        &Ctrl->Port[Index]
+                                        );
+    if (EFI_ERROR (Ctrl->PortStatus[Index])) {
+      continue;
+    }
+    if ((Ctrl->Port[Index].PortStatus & USB_PORT_STAT_CONNECTION) != 0) {
+      Ctrl->ConnectedPorts++;
+      mConnectedPorts++;
+    }
+    if ((Ctrl->Port[Index].PortStatus & USB_PORT_STAT_ENABLE) != 0) {
+      Ctrl->EnabledPorts++;
+    }
+  }
+}
+
+STATIC
+VOID
+DiagSample (
+  VOID
+  )
+{
+  EFI_HANDLE           *Handles;
+  UINTN                Count;
+  UINTN                Index;
+  EFI_PCI_IO_PROTOCOL  *PciIo;
+  UINT32               Header[3];
+
+  mCtrlCount = 0;
+  ZeroMem (mCtrl, sizeof (mCtrl));
+  mBoundCount     = 0;
+  mConnectedPorts = 0;
+
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPciIoProtocolGuid, NULL, &Count, &Handles))) {
+    for (Index = 0; (Index < Count) && (mCtrlCount < DIAG_MAX_CTRL); Index++) {
+      PciIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPciIoProtocolGuid, (VOID **) &PciIo)) ||
+          (PciIo == NULL))
+      {
+        continue;
+      }
+      ZeroMem (Header, sizeof (Header));
+      if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 3, Header))) {
+        continue;
+      }
+      //
+      // PCI class 0x0C (serial bus), subclass 0x03 (USB): every UHCI, OHCI,
+      // EHCI and xHCI controller, regardless of programming interface.
+      //
+      if (((Header[2] >> 24) & 0xFF) != 0x0C) {
+        continue;
+      }
+      if (((Header[2] >> 16) & 0xFF) != 0x03) {
+        continue;
+      }
+      DiagSampleController (&mCtrl[mCtrlCount], PciIo, Handles[Index]);
+      mCtrlCount++;
+    }
+    FreePool (Handles);
+  }
+
+  for (Index = 0; Index < mCtrlCount; Index++) {
+    if (mCtrl[Index].Bound) {
+      mBoundCount++;
+    }
+  }
+
+  //
+  // Block devices: the media facts and the device path.  A BlockIo whose
+  // path continues out of a USB node is a USB-backed disk; one rooted at the
+  // INT13 vendor node is the BIOS path.
+  //
+  mBlkCount      = 0;
+  mBlockHandles  = 0;
+  mPartHandles   = 0;
+  ZeroMem (mBlk, sizeof (mBlk));
+
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
+    mBlockHandles = Count;
+    for (Index = 0; (Index < Count) && (mBlkCount < DIAG_MAX_BLK); Index++) {
+      EFI_BLOCK_IO_PROTOCOL  *Bio;
+
+      Bio = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **) &Bio)) ||
+          (Bio == NULL) || (Bio->Media == NULL))
+      {
+        continue;
+      }
+      mBlk[mBlkCount].Present   = TRUE;
+      mBlk[mBlkCount].Partition = Bio->Media->LogicalPartition ? TRUE : FALSE;
+      mBlk[mBlkCount].ReadOnly  = Bio->Media->ReadOnly ? TRUE : FALSE;
+      mBlk[mBlkCount].LastBlock = Bio->Media->LastBlock;
+      mBlk[mBlkCount].BlockSize = Bio->Media->BlockSize;
+      if (Bio->Media->LogicalPartition) {
+        mPartHandles++;
+      }
+      DiagHandlePath (Handles[Index], mBlk[mBlkCount].Path, sizeof (mBlk[mBlkCount].Path));
+      mBlkCount++;
+    }
+    FreePool (Handles);
+  }
+
+  //
+  // File systems: a volume means PartitionDxe and FatPkg both accepted the
+  // block device.  Remember which BlockIo path is mounted, so "BlockIo
+  // published but no volume" (world 5) is visible per device.
+  //
+  mSfsCount = 0;
+  ZeroMem (mSfs, sizeof (mSfs));
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
+    for (Index = 0; (Index < Count) && (mSfsCount < DIAG_MAX_SFS); Index++) {
+      mSfs[mSfsCount].Present = TRUE;
+      DiagHandlePath (Handles[Index], mSfs[mSfsCount].Path, sizeof (mSfs[mSfsCount].Path));
+      mSfsCount++;
+    }
+    FreePool (Handles);
+  }
+
+  for (Index = 0; Index < mBlkCount; Index++) {
+    UINTN  Sfs;
+
+    for (Sfs = 0; Sfs < mSfsCount; Sfs++) {
+      if (AsciiStrCmp (mBlk[Index].Path, mSfs[Sfs].Path) == 0) {
+        mBlk[Index].Mounted = TRUE;
+      }
+    }
+  }
+
+  //
+  // USB devices the bus produced, with the interface class that decides which
+  // device driver can bind them (3/1/1 = HID boot keyboard, 8/6/50 = mass
+  // storage BOT).  This is what separates "no driver for this interface" from
+  // "the driver's Start() failed".
+  //
+  mUsbDevCount = 0;
+  ZeroMem (mUsb, sizeof (mUsb));
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiUsbIoProtocolGuid, NULL, &Count, &Handles))) {
+    mUsbIoCount = Count;
+    for (Index = 0; (Index < Count) && (mUsbDevCount < DIAG_MAX_USB); Index++) {
+      EFI_USB_IO_PROTOCOL       *UsbIo;
+      EFI_USB_INTERFACE_DESCRIPTOR  IfDesc;
+      EFI_USB_DEVICE_DESCRIPTOR     DevDesc;
+
+      UsbIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiUsbIoProtocolGuid, (VOID **) &UsbIo)) ||
+          (UsbIo == NULL))
+      {
+        continue;
+      }
+      ZeroMem (&IfDesc, sizeof (IfDesc));
+      ZeroMem (&DevDesc, sizeof (DevDesc));
+      mUsb[mUsbDevCount].Present = TRUE;
+      if (!EFI_ERROR (UsbIo->UsbGetInterfaceDescriptor (UsbIo, &IfDesc))) {
+        mUsb[mUsbDevCount].Class    = IfDesc.InterfaceClass;
+        mUsb[mUsbDevCount].SubClass = IfDesc.InterfaceSubClass;
+        mUsb[mUsbDevCount].Protocol = IfDesc.InterfaceProtocol;
+      }
+      if (!EFI_ERROR (UsbIo->UsbGetDeviceDescriptor (UsbIo, &DevDesc))) {
+        mUsb[mUsbDevCount].VendorId  = DevDesc.IdVendor;
+        mUsb[mUsbDevCount].ProductId = DevDesc.IdProduct;
+      }
+      DiagHandlePath (Handles[Index], mUsb[mUsbDevCount].Path, sizeof (mUsb[mUsbDevCount].Path));
+      mUsbDevCount++;
+    }
+    FreePool (Handles);
+  } else {
+    mUsbIoCount = 0;
+  }
+
+  mDiskIoCount  = DiagCountHandles (&gEfiDiskIoProtocolGuid);
+  mTextInCount  = DiagCountHandles (&gEfiSimpleTextInputExProtocolGuid);
+  mPointerCount = DiagCountHandles (&gEfiSimplePointerProtocolGuid);
+
+  if ((mUsbIoCount != 0) && (mFirstUsbIo == 0)) {
+    mFirstUsbIo = mTicks;
+  }
+  if ((mBlkCount != 0) && (mFirstBlk == 0)) {
+    mFirstBlk = mTicks;
+  }
+  if ((mSfsCount != 0) && (mFirstSfs == 0)) {
+    mFirstSfs = mTicks;
+  }
+}
+
+//
+// -------------------------------------------------------------- painting ---
+//
+STATIC
+CONST CHAR8 *
+DiagSpeedName (
+  IN UINT8  MaxSpeed
+  )
+{
+  switch (MaxSpeed) {
+  case EFI_USB_SPEED_LOW:
+    return "low";
+  case EFI_USB_SPEED_FULL:
+    return "full";
+  case EFI_USB_SPEED_HIGH:
+    return "high";
+  case EFI_USB_SPEED_SUPER:
+    return "super";
+  default:
+    return "?";
+  }
+}
+
+STATIC
+CONST CHAR8 *
+DiagProgIfName (
+  IN UINT8  ProgIf
+  )
+{
+  switch (ProgIf) {
+  case 0x00:
+    return "UHCI";
+  case 0x10:
+    return "OHCI";
+  case 0x20:
+    return "EHCI";
+  case 0x30:
+    return "xHCI";
+  case 0x80:
+    return "other";
+  default:
+    return "?";
+  }
+}
+
+STATIC
+CONST CHAR8 *
+DiagTickSeconds (
+  IN  UINTN  Tick,
+  OUT CHAR8  *Buffer,
+  IN  UINTN  Size
+  )
+{
+  if (Tick == 0) {
+    return "never";
+  }
+  AsciiSPrint (Buffer, Size, "%d.%01ds", (UINT32) (Tick / 2), (UINT32) ((Tick % 2) * 5));
+  return Buffer;
+}
+
+STATIC
+VOID
+DiagPaint (
+  IN BOOLEAN  Final
+  )
+{
+  UINTN  Row;
+  UINTN  Index;
+  UINTN  Port;
+  CHAR8  Buf[DIAG_COLS + 1];
+  CHAR8  Buf2[32];
+  CHAR8  Buf3[32];
+  UINTN  Used;
+
+  DiagClear ();
+
+  mAttr[0] = DIAG_HEAD_ATTR;
+  ROW (
+    0,
+    "SSE42HV USB DIAG v1  DUET FV  t=%d.%01ds samples=%d%a",
+    (UINT32) (mTicks / 2),
+    (UINT32) ((mTicks % 2) * 5),
+    (UINT32) mTicks,
+    Final ? "  FINAL" : ""
+    );
+
+  ROW (
+    1,
+    "CTRL=%d bound=%d connected-ports=%d | USBIO=%d BLOCKIO=%d(part=%d) SFS=%d DISKIO=%d",
+    (UINT32) mCtrlCount,
+    (UINT32) mBoundCount,
+    (UINT32) mConnectedPorts,
+    (UINT32) mUsbIoCount,
+    (UINT32) mBlockHandles,
+    (UINT32) mPartHandles,
+    (UINT32) mSfsCount,
+    (UINT32) mDiskIoCount
+    );
+
+  Row = 2;
+  for (Index = 0; (Index < mCtrlCount) && (Row < DIAG_ROWS - 8); Index++) {
+    DIAG_CTRL  *Ctrl;
+
+    Ctrl = &mCtrl[Index];
+    //
+    // One line per controller, then - only if a port reports a connection -
+    // one line with the connected ports.  A board with four UHCI controllers
+    // and one EHCI controller must still fit on 25 rows with the handle list.
+    //
+    ROW (
+      Row,
+      "C%d %02x:%02x.%x %a %04x:%04x %a ports=%d conn=%d%a",
+      (UINT32) Index,
+      (UINT32) Ctrl->Bus,
+      (UINT32) Ctrl->Device,
+      (UINT32) Ctrl->Function,
+      DiagProgIfName (Ctrl->ProgIf),
+      Ctrl->VendorId,
+      Ctrl->DeviceId,
+      Ctrl->Bound ? "bound" : "NO-DRIVER",
+      (UINT32) Ctrl->PortCount,
+      (UINT32) Ctrl->ConnectedPorts,
+      (Ctrl->Bound && (Ctrl->PortCount == 0)) ? " cap=0" : ""
+      );
+    Row++;
+
+    if (!Ctrl->Bound || (Ctrl->ConnectedPorts == 0)) {
+      continue;
+    }
+
+    Used   = 0;
+    Buf[0] = '\0';
+    for (Port = 0; Port < Ctrl->PortCount; Port++) {
+      EFI_USB_PORT_STATUS  *Ps;
+      CONST CHAR8          *Spd;
+
+      Ps = &Ctrl->Port[Port];
+      if (EFI_ERROR (Ctrl->PortStatus[Port]) ||
+          ((Ps->PortStatus & USB_PORT_STAT_CONNECTION) == 0))
+      {
+        continue;
+      }
+      Spd = ((Ps->PortStatus & USB_PORT_STAT_HIGH_SPEED) != 0) ? "high" :
+            (((Ps->PortStatus & USB_PORT_STAT_LOW_SPEED) != 0) ? "low" : "full");
+      AsciiSPrint (
+        Buf2,
+        sizeof (Buf2),
+        "P%d C1 E%d s:%a %s chg:%02x ",
+        (UINT32) (Port + 1),
+        ((Ps->PortStatus & USB_PORT_STAT_ENABLE) != 0) ? 1 : 0,
+        Spd,
+        ((Ps->PortStatus & USB_PORT_STAT_OWNER) != 0) ? "OWNER" : "",
+        (UINT32) Ps->PortChangeStatus
+        );
+      AsciiStrCatS (Buf, sizeof (Buf), Buf2);
+    }
+    if (Buf[0] != '\0') {
+      ROW (Row, "    %a", Buf);
+      Row++;
+    }
+  }
+
+  if (Row < DIAG_ROWS) {
+    ROW (
+      Row,
+      "FIRST-SEEN usbio=%a blkio=%a sfs=%a",
+      DiagTickSeconds (mFirstUsbIo, Buf, sizeof (Buf)),
+      DiagTickSeconds (mFirstBlk, Buf2, sizeof (Buf2)),
+      DiagTickSeconds (mFirstSfs, Buf3, sizeof (Buf3))
+      );
+    Row++;
+  }
+
+  for (Index = 0; (Index < mBlkCount) && (Row < DIAG_ROWS - 3); Index++) {
+    ROW (
+      Row,
+      "b%d part=%d ro=%d mnt=%d last=%d sz=%d %a",
+      (UINT32) Index,
+      mBlk[Index].Partition ? 1 : 0,
+      mBlk[Index].ReadOnly ? 1 : 0,
+      mBlk[Index].Mounted ? 1 : 0,
+      (UINT32) mBlk[Index].LastBlock,
+      (UINT32) mBlk[Index].BlockSize,
+      mBlk[Index].Path
+      );
+    Row++;
+  }
+
+  for (Index = 0; (Index < mUsbDevCount) && (Row < DIAG_ROWS - 4); Index++) {
+    ROW (
+      Row,
+      "u%d cls=%d/%d/%d vid=%04x pid=%04x %a",
+      (UINT32) Index,
+      (UINT32) mUsb[Index].Class,
+      (UINT32) mUsb[Index].SubClass,
+      (UINT32) mUsb[Index].Protocol,
+      mUsb[Index].VendorId,
+      mUsb[Index].ProductId,
+      mUsb[Index].Path
+      );
+    Row++;
+  }
+
+  for (Index = 0; (Index < mSfsCount) && (Row < DIAG_ROWS - 3); Index++) {
+    ROW (Row, "s%d %a", (UINT32) Index, mSfs[Index].Path);
+    Row++;
+  }
+
+  if (Row < DIAG_ROWS - 2) {
+    ROW (
+      Row,
+      "INPUT ConIn-devices=%d pointer=%d (ConSplitter is 1 of them)",
+      (UINT32) mTextInCount,
+      (UINT32) mPointerCount
+      );
+    Row++;
+  }
+
+  //
+  // The verdict: which of the five worlds this screen is in.
+  //
+  if (Row < DIAG_ROWS - 1) {
+    CONST CHAR8  *Verdict;
+
+    if (mCtrlCount == 0) {
+      Verdict = "WORLD 1: NO PCI USB CONTROLLER (PCI root bridge / class code / disabled)";
+    } else if (mBoundCount == 0) {
+      Verdict = "WORLD 2: controller(s) found, NO host-controller driver bound";
+    } else if (mConnectedPorts == 0) {
+      Verdict = "WORLD 3: driver bound, NO root-hub port reports a connection";
+    } else if (mUsbIoCount == 0) {
+      Verdict = "WORLD 4: port connected, UsbBus produced NO UsbIo handle";
+    } else if (mSfsCount == 0) {
+      Verdict = "WORLD 5: UsbIo present, NO SimpleFileSystem volume";
+    } else {
+      Verdict = "OK: native USB produced a volume";
+    }
+    mAttr[Row] = DIAG_HEAD_ATTR;
+    ROW (Row, "%a", Verdict);
+    Row++;
+  }
+
+  if (Row < DIAG_ROWS) {
+    ROW (
+      Row,
+      "%a  C=conn E=enab s=speed chg=change | %a",
+      Final ? "FROZEN - photograph this screen" : "sampling...",
+      "b=BlockIo part/ro/mnt s=volume"
+      );
+    Row++;
+  }
+
+  DiagFlush ();
+}
+
+STATIC
+VOID
+DiagSerialDump (
+  VOID
+  )
+{
+  UINTN  Row;
+
+  DiagSerialStr ("\n===== SSE42HV-USB-DIAG =====\n");
+  for (Row = 0; Row < DIAG_ROWS; Row++) {
+    DiagSerialStr (mScreen[Row]);
+    DiagSerialStr ("\n");
+  }
+  DiagSerialStr ("===== END SSE42HV-USB-DIAG =====\n");
+}
+
+//
+// ---------------------------------------------------------------- timer ----
+//
+STATIC
+VOID
+EFIAPI
+DiagTick (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  if (mFrozen) {
+    return;
+  }
+
+  mTicks++;
+  DiagSample ();
+
+  if ((mTicks % 2) == 0) {
+    DiagPaint (FALSE);
+  }
+
+  if (mTicks >= DIAG_FREEZE_TICKS) {
+    mFrozen = TRUE;
+    gBS->SetTimer (mTimer, TimerCancel, 0);
+    DiagPaint (TRUE);
+    DiagSerialDump ();
+    CpuDeadLoop ();
+  }
+}
+
+/**
+  Entry point: seed the A/B fixture (experiment builds only), arm the
+  sampling timer and return, so dispatch and BDS continue normally while the
+  report is collected.  The screen is frozen at t=25 s from the timer.
+**/
+EFI_STATUS
+EFIAPI
+UsbDiagEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS  Status;
+
+  mTicks      = 0;
+  mFirstUsbIo = 0;
+  mFirstBlk   = 0;
+  mFirstSfs   = 0;
+  mFrozen     = FALSE;
+  mSeedStatus = EFI_NOT_STARTED;
+
+  DiagSerialInit ();
+  DiagClear ();
+  ROW (0, "SSE42HV USB DIAG v1  DUET FV  (started, sampling)");
+  mAttr[0] = DIAG_HEAD_ATTR;
+  DiagFlush ();
+  DiagSerialStr ("\nSSE42HV-USB-DIAG: entry, sampling every 500 ms for 25 s\n");
+
+  //
+  // A/B fixture: make a BootOrder variable exist before BDS runs, so the
+  // pre-0006 BDS ("connect all only when BootOrder is absent") is measured
+  // in its skip path.  Compiled out of the operator image.
+  //
+#if USB_DIAG_SEED_BOOTORDER
+  {
+    UINT16  Zero;
+
+    Zero = 0;
+    mSeedStatus = gRT->SetVariable (
+                         L"BootOrder",
+                         &gEfiGlobalVariableGuid,
+                         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                         sizeof (Zero),
+                         &Zero
+                         );
+    DiagSerialStr ("SSE42HV-USB-DIAG: seed BootOrder status=");
+    DiagSerialChar ((CHAR8) ('0' + ((mSeedStatus == EFI_SUCCESS) ? 1 : 0)));
+    DiagSerialStr ("\n");
+  }
+#endif
+
+  DiagSample ();
+  DiagPaint (FALSE);
+
+  Status = gBS->CreateEvent (
+                  EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  DiagTick,
+                  NULL,
+                  &mTimer
+                  );
+  if (EFI_ERROR (Status)) {
+    DiagSerialStr ("SSE42HV-USB-DIAG: CreateEvent failed\n");
+    return EFI_SUCCESS;
+  }
+
+  Status = gBS->SetTimer (mTimer, TimerPeriodic, DIAG_SAMPLE_US);
+  if (EFI_ERROR (Status)) {
+    DiagSerialStr ("SSE42HV-USB-DIAG: SetTimer failed\n");
+    return EFI_SUCCESS;
+  }
+
+  return EFI_SUCCESS;
+}

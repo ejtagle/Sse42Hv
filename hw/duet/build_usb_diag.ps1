@@ -1,0 +1,370 @@
+<#
+.SYNOPSIS
+    Build a DIAGNOSTIC-ONLY DUET firmware volume that contains the native USB
+    stack (UHCI + EHCI + UsbBus + UsbMassStorage + UsbKb) plus UsbDiagDxe, so
+    the enumeration question can be answered on a machine that enumerated no
+    volume.
+
+.DESCRIPTION
+    This script does NOT change the shipped firmware volume.  It derives a
+    platform variant from the patched DuetPkg tree:
+
+      * DuetPkg.fdf      -> DuetPkg/DuetPkgUsbDiag.fdf
+      * DuetPkgX64.dsc   -> DuetPkg/DuetPkgX64UsbDiag.dsc
+
+    and adds only what the diagnosis needs:
+
+      * the native USB host controllers (UhciDxe, EhciDxe), UsbBusDxe,
+        UsbMassStorageDxe and UsbKbDxe, and UsbDiagDxe;
+      * PcdTurnOffUsbLegacySupport = TRUE (the controller is ours now, and the
+        UEFI-owned-controller handshake is part of what is being measured);
+      * the INT13 BlockIo driver stays exactly where it is: it is the fallback
+        and the boot path the board already proved.
+
+    Everything else is the shipped configuration, so the difference between the
+    two volumes is the USB stack and the diagnostic.
+
+    Same toolchain as hw/duet/build_fv_ci.ps1: MSVC 14.29 through the
+    VS2015x86 toolchain, the 201808 BaseTools, and Python 2.7 for build.py
+    (which runs GenFds in process).
+
+.PARAMETER EdkRoot
+    The edk2-stable201808 checkout with hw/duet/patches applied (a scratch
+    copy: this script writes DuetPkg/DuetPkgUsbDiag.fdf, the .dsc and
+    DuetPkg/UsbDiagDxe into it).
+
+.PARAMETER Py27
+    python.exe, version 2.7.
+
+.PARAMETER BtDir
+    The 201808 BaseTools binaries (GenFfs, GenFw, EfiLdrImage, GenPage,
+    LzmaCompress...).  EDK_TOOLS_BIN is pointed here.
+
+.PARAMETER OutDir
+    Where the built FV, Efildr20 and a JSON/SHA256SUMS summary are copied.
+
+.PARAMETER SeedBootOrder
+    Compile UsbDiagDxe with USB_DIAG_SEED_BOOTORDER=1: it writes a one-entry
+    BootOrder variable before BDS runs.  This is the A/B fixture that makes
+    the pre-0006 BDS ("connect all only when BootOrder is absent") take its
+    skip path.  Never use it for an image handed to an operator.
+
+.PARAMETER PreFixedBds
+    Revert patch 0006's unconditional BdsLibConnectAll() in BdsDxe (the
+    pre-2026-12-06 behaviour).  Only for the A/B reproduction.
+
+.PARAMETER NoBuild
+    Skip "build" and only re-run GenFds + PostBuild (after a module edit that
+    does not need recompilation, or to re-assemble an existing build tree).
+
+.EXAMPLE
+    .\build_usb_diag.ps1 -EdkRoot E:\dsh-usbnative\edk2 `
+        -Py27 E:\dsh-usbnative\py27\python.exe `
+        -BtDir E:\dsh-usbnative\bt32 -OutDir E:\dsh-usbnative\out\usbdiag
+
+SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+SPDX-License-Identifier: BSD-2-Clause-Patent
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$EdkRoot,
+    [Parameter(Mandatory = $true)][string]$Py27,
+    [Parameter(Mandatory = $true)][string]$BtDir,
+    [Parameter(Mandatory = $true)][string]$OutDir,
+    [string]$VsInstall = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools",
+    [string]$NasmDir = "",
+    [switch]$SeedBootOrder,
+    [switch]$PreFixedBds,
+    [switch]$NoInt13,
+    [switch]$NoBuild
+)
+
+$ErrorActionPreference = "Stop"
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # hw/duet -> repo root
+$edk = (Resolve-Path $EdkRoot).Path
+$out = [System.IO.Path]::GetFullPath($OutDir)
+$py = (Resolve-Path $Py27).Path
+$bt = (Resolve-Path $BtDir).Path
+$tmp = Join-Path $out "tmp"
+New-Item -ItemType Directory -Force -Path $out, $tmp | Out-Null
+$log = Join-Path $out "build-usbdiag.log"
+Set-Content -Path $log -Value "build_usb_diag: $(Get-Date -Format o)" -Encoding ascii
+
+function Write-Log([string]$text) {
+    Write-Host $text
+    Add-Content -Path $log -Value $text -Encoding ascii
+}
+
+function Invoke-Cmd([string]$name, [string]$body) {
+    $path = Join-Path $out "$name.cmd"
+    Set-Content -Path $path -Value ("@echo off`r`n" + $body + "`r`nexit /b %ERRORLEVEL%") -Encoding ascii
+    Write-Log "--- $name"
+    $outLines = & cmd.exe /c "`"$path`" 2>&1"
+    $outLines | ForEach-Object { Write-Log $_ }
+    return $LASTEXITCODE
+}
+
+# --- the diagnostic module and the two variant platform files ---------------
+$diagSrc = Join-Path $repo "hw\duet\diag\UsbDiagDxe"
+if (-not (Test-Path (Join-Path $diagSrc "UsbDiagDxe.inf"))) { throw "missing $diagSrc" }
+$diagDst = Join-Path $edk "DuetPkg\UsbDiagDxe"
+New-Item -ItemType Directory -Force -Path $diagDst | Out-Null
+Copy-Item (Join-Path $diagSrc "*.c"), (Join-Path $diagSrc "*.inf") $diagDst -Force
+
+$usbInfs = @(
+    "MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf",
+    "MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf",
+    "MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf",
+    "MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf",
+    "MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf"
+)
+$usbBlock = @"
+  #
+  # DIAGNOSTIC VARIANT ONLY - native USB, added by hw/duet/build_usb_diag.ps1.
+  # The shipped DuetPkg.fdf/DuetPkgX64.dsc do not contain these lines.
+  #
+  # UHCI + EHCI are the host controllers edk2-stable201808 provides (there is
+  # no OhciDxe and no XhciDxe binding in this tree's DuetPkg configuration);
+  # UsbBus enumerates, UsbMassStorage publishes the BlockIo, UsbKb keeps the
+  # keyboard alive once the EHCI legacy-support bit is cleared.
+  #
+"@
+foreach ($inf in $usbInfs) { $usbBlock += "`r`nINF  $inf" }
+$usbBlock += "`r`n"
+
+# --- FDF variant: USB + the diagnostic, INT13 untouched ---------------------
+$fdfSrc = Join-Path $edk "DuetPkg\DuetPkg.fdf"
+$fdfDst = Join-Path $edk "DuetPkg\DuetPkgUsbDiag.fdf"
+$fdf = Get-Content $fdfSrc -Raw
+$anchor = "INF  FatPkg/EnhancedFatDxe/Fat.inf"
+if ($fdf -notmatch [regex]::Escape($anchor)) { throw "FDF anchor not found: $anchor" }
+$insert = $usbBlock + "INF  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf`r`n`r`n"
+if ($NoInt13) {
+    #
+    # A/B needs exactly one block producer: with Int13BlockIoDxe gone, the
+    # only way any volume can appear is the native USB stack - whatever the
+    # BIOS itself can see through INT 13h.
+    #
+    $fdf = $fdf.Replace(
+        "INF  DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf",
+        "#INF  DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf   (removed by -NoInt13)")
+}
+$fdf = $fdf.Replace($anchor, $insert + $anchor)
+Set-Content -Path $fdfDst -Value $fdf -Encoding ascii -NoNewline
+
+# --- DSC variant: components + the legacy-support PCD ----------------------
+$dscSrc = Join-Path $edk "DuetPkg\DuetPkgX64.dsc"
+$dscDst = Join-Path $edk "DuetPkg\DuetPkgX64UsbDiag.dsc"
+$dsc = Get-Content $dscSrc -Raw
+$dsc = $dsc.Replace("FLASH_DEFINITION               = DuetPkg/DuetPkg.fdf",
+                    "FLASH_DEFINITION               = DuetPkg/DuetPkgUsbDiag.fdf")
+if ($dsc -notmatch "DuetPkgUsbDiag.fdf") { throw "DSC FLASH_DEFINITION replace failed" }
+
+$pcdAnchor = "  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x1000"
+$pcdBlock = @"
+
+[PcdsFeatureFlag]
+  #
+  # DIAGNOSTIC VARIANT ONLY.  The firmware owns the USB controllers, so the
+  # EHCI/UHCI drivers clear the BIOS's legacy-support bit - which is also what
+  # stops the BIOS's own USB keyboard/disk emulation.  That handshake is part
+  # of what this build measures.
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
+"@
+if ($dsc -notmatch [regex]::Escape($pcdAnchor)) { throw "DSC PCD anchor not found" }
+$dsc = $dsc.Replace($pcdAnchor, $pcdAnchor + $pcdBlock)
+
+$compAnchor = "  DuetPkg/NvTest/NvTest.inf"
+if ($dsc -notmatch [regex]::Escape($compAnchor)) { throw "DSC component anchor not found" }
+$compLines = @(
+    "  #",
+    "  # DIAGNOSTIC VARIANT ONLY - native USB + the enumeration diagnostic.",
+    "  #",
+    "  MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf",
+    "  MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf",
+    "  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf",
+    "  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf",
+    "  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf"
+)
+if ($SeedBootOrder) {
+    $compLines += @(
+        "  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf {",
+        "    <BuildOptions>",
+        "      MSFT:*_*_*_CC_FLAGS = /DUSB_DIAG_SEED_BOOTORDER=1",
+        "  }"
+    )
+} else {
+    $compLines += "  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf"
+}
+$compBlock = ($compLines -join "`r`n") + "`r`n"
+$dsc = $dsc.Replace($compAnchor, $compBlock + $compAnchor)
+Set-Content -Path $dscDst -Value $dsc -Encoding ascii -NoNewline
+
+# --- the pre-0006 BDS, for the A/B reproduction only -----------------------
+$bds = Join-Path $edk "IntelFrameworkModulePkg\Universal\BdsDxe\BdsEntry.c"
+$bdsBackup = Join-Path $out "BdsEntry.c.fixed"
+if ($PreFixedBds) {
+    if (-not (Test-Path $bdsBackup)) { Copy-Item $bds $bdsBackup -Force }
+    $text = Get-Content $bds -Raw
+    $from = "  BdsLibConnectAll ();`r`n  BdsLibEnumerateAllBootOption (&BootLists);"
+    $to = "  BdsLibEnumerateAllBootOption (&BootLists);"
+    if ($text.Contains($from)) {
+        Set-Content -Path $bds -Value $text.Replace($from, $to) -Encoding ascii -NoNewline
+        Write-Log "BDS: reverted the unconditional BdsLibConnectAll() (pre-0006 behaviour)"
+    } else {
+        Write-Log "BDS: WARNING - the ConnectAll anchor was not found; the tree may already be reverted"
+    }
+} elseif (Test-Path $bdsBackup) {
+    Copy-Item $bdsBackup $bds -Force
+    Write-Log "BDS: restored the patched (0006) BdsEntry.c"
+}
+
+# --- environment -----------------------------------------------------------
+$nasm = if ($NasmDir) { (Resolve-Path $NasmDir).Path } else { "" }
+if ($nasm -eq "") { throw "-NasmDir is required: the 201808 build_rule assembles with nasm.exe" }
+$env:WORKSPACE = $edk
+$env:EDK_TOOLS_PATH = Join-Path $edk "BaseTools"
+$env:EDK_TOOLS_BIN = $bt
+$env:BASE_TOOLS_PATH = $env:EDK_TOOLS_PATH
+$env:PYTHONPATH = Join-Path $edk "BaseTools\Source\Python"
+$env:PATH = "$nasm;$bt;$($py | Split-Path);$env:PATH"
+$env:CL = ""
+$env:_CL_ = ""
+$env:TMP = $tmp
+$env:TEMP = $tmp
+
+$vcvars = Join-Path $VsInstall "VC\Auxiliary\Build\vcvarsall.bat"
+if (-not (Test-Path $vcvars)) { throw "vcvarsall.bat not found under $VsInstall" }
+
+$buildDir = Join-Path $edk "Build\DuetPkgX64\RELEASE_VS2015x86"
+$fv = Join-Path $buildDir "FV\DUETEFIMAINFV.Fv"
+$efildr = Join-Path $buildDir "FV\Efildr20"
+$started = Get-Date
+
+if (-not $NoBuild) {
+    #
+    # The frozen BaseTools\Bin\Win32\GenFds.exe (and the bt32 copy) cannot
+    # import its own package under a modern Python, so build.py's own GenFds
+    # step always fails here - exactly as hw/duet/build_fv_ci.ps1 documents.
+    # build.py is therefore used for what it does correctly (AutoGen, compile,
+    # link, the .efi files); the volume is assembled below by GenFds run from
+    # the era-correct Python 2.7, then PostBuild produces Efildr20.
+    #
+    # Delete the diagnostic modules' .efi files first, so a compile error in
+    # them cannot be hidden by a stale binary from an earlier run.
+    #
+    Get-ChildItem -Path (Join-Path $buildDir "X64") -Recurse -Filter "UsbDiagDxe.efi" -ErrorAction SilentlyContinue |
+        Remove-Item -Force
+    foreach ($m in @("UhciDxe", "EhciDxe", "UsbBusDxe", "UsbKbDxe", "UsbMassStorageDxe")) {
+        Get-ChildItem -Path (Join-Path $buildDir "X64") -Recurse -Filter "$m.efi" -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+    }
+    Remove-Item $fv, $efildr -Force -ErrorAction SilentlyContinue
+
+    $buildLog = Join-Path $out "build-compile.log"
+    $rc = Invoke-Cmd "build" @"
+call "$vcvars" x86_amd64
+if errorlevel 1 exit /b 91
+set WORKSPACE=$edk
+set EDK_TOOLS_PATH=$($env:EDK_TOOLS_PATH)
+set EDK_TOOLS_BIN=$bt
+set BASE_TOOLS_PATH=$($env:BASE_TOOLS_PATH)
+set PYTHONPATH=$($env:PYTHONPATH)
+set PATH=$nasm;$bt;$($py | Split-Path);%PATH%
+set TMP=$tmp
+set TEMP=$tmp
+cd /d "$edk"
+"$py" BaseTools\Source\Python\build\build.py -p DuetPkg\DuetPkgX64UsbDiag.dsc -a X64 -t VS2015x86 -b RELEASE -n 8 > "$buildLog" 2>&1
+exit /b 0
+"@
+    $compileErrors = Select-String -Path $buildLog -Pattern 'error C[0-9]{4}|fatal error|error F002' -ErrorAction SilentlyContinue
+    if ($compileErrors) {
+        $compileErrors | Select-Object -First 10 | ForEach-Object { Write-Log $_.Line.Trim() }
+        throw "compile failed (see $buildLog)"
+    }
+    $builtDiag = Get-ChildItem -Path (Join-Path $buildDir "X64") -Recurse -Filter "UsbDiagDxe.efi" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $builtDiag) { throw "UsbDiagDxe.efi was not produced (see $buildLog)" }
+    Write-Log ("compile OK: {0} {1} bytes" -f $builtDiag.FullName, $builtDiag.Length)
+}
+
+# --- assemble the volume with the era-correct Python 2.7 -------------------
+$rc = Invoke-Cmd "genfds" @"
+call "$vcvars" x86_amd64
+if errorlevel 1 exit /b 91
+set WORKSPACE=$edk
+set EDK_TOOLS_PATH=$($env:EDK_TOOLS_PATH)
+set EDK_TOOLS_BIN=$bt
+set BASE_TOOLS_PATH=$($env:BASE_TOOLS_PATH)
+set PYTHONPATH=$($env:PYTHONPATH)
+set PATH=$nasm;$bt;$($py | Split-Path);%PATH%
+set TMP=$tmp
+set TEMP=$tmp
+cd /d "$edk"
+"$py" -m GenFds.GenFds -f "$edk\DuetPkg\DuetPkgUsbDiag.fdf" --conf="$edk\Conf" -o "$buildDir" -t VS2015x86 -b RELEASE -p "$edk\DuetPkg\DuetPkgX64UsbDiag.dsc" -a X64
+if errorlevel 1 exit /b 96
+"@
+    if ($rc -ne 0) { throw "GenFds failed with exit code $rc (log: $log)" }
+
+if (-not (Test-Path $fv)) { throw "GenFds produced no $fv" }
+if ((Get-Item $fv).LastWriteTime -lt $started) { throw "$fv was not regenerated by this run" }
+
+# --- Efildr20 (the loader the boot sector starts) -------------------------
+$rc = Invoke-Cmd "postbuild" @"
+call "$vcvars" x86_amd64
+if errorlevel 1 exit /b 91
+set WORKSPACE=$edk
+set EDK_TOOLS_BIN=$bt
+set PATH=$nasm;$bt;%PATH%
+cd /d "$edk"
+call DuetPkg\PostBuild.bat -p DuetPkg\DuetPkgX64UsbDiag.dsc -a X64 -b RELEASE -t VS2015x86
+if errorlevel 1 exit /b 95
+"@
+if ($rc -ne 0) { throw "PostBuild failed with exit code $rc (log: $log)" }
+if (-not (Test-Path $efildr)) { throw "PostBuild produced no $efildr" }
+
+# --- report ----------------------------------------------------------------
+Copy-Item $fv (Join-Path $out "DUETEFIMAINFV.Fv") -Force
+Copy-Item $efildr (Join-Path $out "Efildr20") -Force
+if (Test-Path (Join-Path $buildDir "FV\Efildr20Pure")) {
+    Copy-Item (Join-Path $buildDir "FV\Efildr20Pure") (Join-Path $out "Efildr20Pure") -Force
+}
+
+$fvLen = (Get-Item $fv).Length
+$fvHash = (Get-FileHash $fv -Algorithm SHA256).Hash
+$efiLen = (Get-Item $efildr).Length
+$efiHash = (Get-FileHash $efildr -Algorithm SHA256).Hash
+$pure = Join-Path $buildDir "FV\Efildr20Pure"
+$pureLen = if (Test-Path $pure) { (Get-Item $pure).Length } else { 0 }
+$free = 0
+$txt = Join-Path $buildDir "FV\DUETEFIMAINFV.Fv.txt"
+if (Test-Path $txt) {
+    $totalMatch = [regex]::Match((Get-Content $txt -Raw), 'EFI_FV_TOTAL_SIZE\s*=\s*(0x[0-9a-fA-F]+)')
+    $takenMatch = [regex]::Match((Get-Content $txt -Raw), 'EFI_FV_TAKEN_SIZE\s*=\s*(0x[0-9a-fA-F]+)')
+    if ($totalMatch.Success -and $takenMatch.Success) {
+        $free = [Convert]::ToInt64($totalMatch.Groups[1].Value, 16) - [Convert]::ToInt64($takenMatch.Groups[1].Value, 16)
+    }
+}
+
+$summary = [ordered]@{
+    tool = "build_usb_diag.ps1"
+    when = (Get-Date).ToString("o")
+    edk_root = $edk
+    seed_boot_order = [bool]$SeedBootOrder
+    pre_fixed_bds = [bool]$PreFixedBds
+    fv_bytes = $fvLen
+    fv_sha256 = $fvHash
+    fv_free_bytes = $free
+    efildr20_bytes = $efiLen
+    efildr20_sha256 = $efiHash
+    efildr20_pure_bytes = $pureLen
+}
+$summary | ConvertTo-Json | Set-Content (Join-Path $out "RESULT.json") -Encoding ascii
+@(
+    "$fvHash  DUETEFIMAINFV.Fv",
+    "$efiHash  Efildr20"
+) | Set-Content (Join-Path $out "SHA256SUMS") -Encoding ascii
+
+Write-Log ("FV        {0} {1} bytes free={2}" -f $fvHash, $fvLen, $free)
+Write-Log ("Efildr20  {0} {1} bytes (Pure {2})" -f $efiHash, $efiLen, $pureLen)
+Write-Log "OUT $out"
