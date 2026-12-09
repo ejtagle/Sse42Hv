@@ -115,10 +115,10 @@ def record_sane(rec):
     if rec["item_max"] != 0xFFFF:
         if rec["item_min"] > rec["item_max"]:
             return False
-        if rec["bios_default"] > rec["item_max"]:
-            return False
-        if rec["setup_default"] > rec["item_max"]:
-            return False
+        # Defaults are reported, not identity: a record can be the image's
+        # VT-x item and still carry default indices outside its option range
+        # (the Zotac G31MAT/G43 _ITEM.BIN records do).  The selector match is
+        # the identity; the C analyser applies the same rule.
     return True
 
 

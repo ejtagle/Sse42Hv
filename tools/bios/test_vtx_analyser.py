@@ -149,6 +149,30 @@ def dump_parts(exe, rom, out_dir):
     return parts
 
 
+def scan(exe, rom):
+    """Run the container scanner and return one block per core."""
+    result = subprocess.run([exe, "scan", rom], capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("scan failed on %s: %s" % (rom, result.stderr))
+    blocks = []
+    block = None
+    for line in result.stdout.splitlines():
+        if line.startswith("core_index="):
+            if block is not None:
+                blocks.append(block)
+            block = {"index": int(line.split("=", 1)[1])}
+        elif "=" in line and block is not None:
+            key, value = line.split("=", 1)
+            if key in ("core_offset", "core_size", "core_signature", "core_route",
+                       "core_verdict"):
+                block[key] = value
+            else:
+                block[key] = value
+    if block is not None:
+        blocks.append(block)
+    return blocks
+
+
 def num(values, key):
     return int(values.get(key, "0"), 0)
 
@@ -365,7 +389,7 @@ def test_fixtures(exe, fixture_dir):
     check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
           "award: reason %s" % values["reason"])
     check(values["core"] == "Phoenix-Award 6.00PG", "award: core %s" % values["core"])
-    check(values["checksum_0_kind"] == "Award 0x2E/0x2F",
+    check(values["checksum_0_kind"] == "Award CMOS loop",
           "award: checksum kind %s" % values["checksum_0_kind"])
     check(num(values, "checksum_0_start") == 0x10 and num(values, "checksum_0_end") == 0x2D,
           "award: coverage 0x10-0x2D")
@@ -495,8 +519,182 @@ def test_fixtures(exe, fixture_dir):
           "embedded: record offset %s" % values["award_item_module_offset"])
     check(values["coverage_covers_target"] == "1",
           "embedded: 0x1B must be inside the 0x2E/0x2F coverage")
-    check(values["checksum_kind"] == "Award 0x2E/0x2F",
+    check(values["checksum_kind"] == "Award CMOS loop",
           "embedded: checksum kind %r" % values["checksum_kind"])
+
+    # 5d2. Round 7: the checksum is a family, not one 21-byte constant.  The
+    #      fixture carries the Zotac nForce spelling: `jbe`, two raw windows
+    #      (0x90..0xAD and 0xC0..0xF9) and storage bytes that are not the stop
+    #      byte (0xAE/0xAF and 0xFB/0xFC).  Ports 0x70/0x71 treat bit 7 as the
+    #      NMI-disable bit, so the logical windows are 0x10..0x2C and 0x40..0x78
+    #      and the storage bytes 0x2E/0x2F and 0x7B/0x7C.  The item's 0x20 is
+    #      inside the first logical window.
+    values = analyse(exe, fixture("award_ext_checksum.rom"))
+    check(values["refused"] == "0",
+          "ext checksum: must answer (reason %s)" % values["reason"])
+    check(num(values, "checksum_count") == 2,
+          "ext checksum: two loops, got %s" % values.get("checksum_count"))
+    check(values["checksum_kind"] == "Award CMOS loop",
+          "ext checksum: kind %r" % values["checksum_kind"])
+    check(num(values, "coverage_start") == 0x10 and num(values, "coverage_end") == 0x2C,
+          "ext checksum: coverage %s-%s" % (values.get("coverage_start"),
+                                            values.get("coverage_end")))
+    check(values["coverage_covers_target"] == "1",
+          "ext checksum: 0x20 must be inside the first logical window")
+    check(num(values, "checksum_0_storage_hi") == 0x2E and
+          num(values, "checksum_0_storage_lo") == 0x2F,
+          "ext checksum: first storage %s/%s" % (values.get("checksum_0_storage_hi"),
+                                                 values.get("checksum_0_storage_lo")))
+    check(num(values, "checksum_1_start") == 0x40 and
+          num(values, "checksum_1_end") == 0x78,
+          "ext checksum: second window %s-%s" % (values.get("checksum_1_start"),
+                                                 values.get("checksum_1_end")))
+    check(num(values, "checksum_1_storage_hi") == 0x7B and
+          num(values, "checksum_1_storage_lo") == 0x7C,
+          "ext checksum: second storage %s/%s" % (values.get("checksum_1_storage_hi"),
+                                                  values.get("checksum_1_storage_lo")))
+    check(num(values, "cmos_index") == 0x20 and num(values, "cmos_mask") == 0x0004,
+          "ext checksum: cmos %s/%s" % (values.get("cmos_index"),
+                                        values.get("cmos_mask")))
+    check(values["bank"] == "standard", "ext checksum: bank %r" % values["bank"])
+
+    # The same two loops, but this item's 0x44 is in the SECOND window
+    # (0x40..0x78).  The analyser must select that loop's storage bytes
+    # (0x7B/0x7C), not the first loop's.
+    values = analyse(exe, fixture("award_two_loop_select.rom"))
+    check(values["refused"] == "0",
+          "two-loop select: must answer (reason %s)" % values["reason"])
+    check(num(values, "coverage_start") == 0x40 and
+          num(values, "coverage_end") == 0x78,
+          "two-loop select: coverage %s-%s" % (values.get("coverage_start"),
+                                                values.get("coverage_end")))
+    check(values["coverage_covers_target"] == "1",
+          "two-loop select: 0x44 must be inside the second window")
+    check(num(values, "checksum_1_storage_hi") == 0x7B and
+          num(values, "checksum_1_storage_lo") == 0x7C,
+          "two-loop select: second storage %s/%s" %
+          (values.get("checksum_1_storage_hi"), values.get("checksum_1_storage_lo")))
+    check(num(values, "cmos_index") == 0x44, "two-loop select: cmos %s" %
+          values.get("cmos_index"))
+
+    # Two different honest refusals: a loop start with no complete shape is our
+    # gap; no loop at all is a true negative.  They must not share a name.
+    values = analyse(exe, fixture("award_checksum_shape.rom"))
+    check(values["refused"] == "1", "checksum shape: must refuse")
+    check(values["reason"] == "REFUSED_AWARD_CHECKSUM_SHAPE",
+          "checksum shape: reason %s" % values["reason"])
+    values = analyse(exe, fixture("award_no_checksum.rom"))
+    check(values["refused"] == "1", "no checksum: must refuse")
+    check(values["reason"] == "REFUSED_AWARD_NO_CHECKSUM",
+          "no checksum: reason %s" % values["reason"])
+    check("no CMOS-indexed" in values["reason_detail"],
+          "no checksum: detail must say none exists, got %r" % values["reason_detail"])
+
+    # The 945-era thunk spelling: `mov al,cl` is followed by `mov sp; jmp`
+    # into a helper that holds out 0x70/in 0x71 and returns.  The loop's raw
+    # immediates are 0x90/0xAE and 0xAE/0xAF; the logical window is 0x10..0x2D
+    # and the storage 0x2E/0x2F, so the item's 0x1B is covered.  A thunk
+    # pointing at zeros is the negative control: no helper, so the shape
+    # refusal stays.
+    values = analyse(exe, fixture("award_thunk_checksum.rom"))
+    check(values["refused"] == "0",
+          "thunk checksum: must answer (reason %s)" % values["reason"])
+    check(num(values, "checksum_count") == 1,
+          "thunk checksum: one loop, got %s" % values.get("checksum_count"))
+    check(values["checksum_0_kind"] == "Award CMOS loop",
+          "thunk checksum: kind %r" % values["checksum_0_kind"])
+    check(num(values, "checksum_0_start") == 0x10 and
+          num(values, "checksum_0_end") == 0x2D,
+          "thunk checksum: window %s-%s" % (values.get("checksum_0_start"),
+                                            values.get("checksum_0_end")))
+    check(num(values, "checksum_0_storage_hi") == 0x2E and
+          num(values, "checksum_0_storage_lo") == 0x2F,
+          "thunk checksum: storage %s/%s" % (values.get("checksum_0_storage_hi"),
+                                             values.get("checksum_0_storage_lo")))
+    check(values["coverage_covers_target"] == "1",
+          "thunk checksum: 0x1B must be inside the logical window")
+    values = analyse(exe, fixture("award_thunk_bad_target.rom"))
+    check(values["refused"] == "1", "thunk bad target: must refuse")
+    check(values["reason"] == "REFUSED_AWARD_CHECKSUM_SHAPE",
+          "thunk bad target: reason %s" % values["reason"])
+
+    # 5d3. A record whose default indices are outside its option range is
+    #      still the image's VT-x item: the selector and non-zero mask are the
+    #      identity, and the defaults are reported as out of range.
+    values = analyse(exe, fixture("award_item_defaults16.rom"))
+    check(values["refused"] == "0",
+          "defaults16: must answer (reason %s)" % values["reason"])
+    check(num(values, "cmos_index") == 0x44 and num(values, "cmos_mask") == 0x0010,
+          "defaults16: cmos %s/%s" % (values.get("cmos_index"), values.get("cmos_mask")))
+    check(num(values, "award_bios_default") == 16 and
+          num(values, "award_setup_default") == 16,
+          "defaults16: defaults %s/%s" % (values.get("award_bios_default"),
+                                          values.get("award_setup_default")))
+    check(values["award_defaults_outside_options"] == "1",
+          "defaults16: tolerance must be labelled")
+
+    # 5d4. Both item routes in the same file.  _ITEM.BIN exists but carries no
+    #      VT record; the embedded table does.  The old `HaveEn && !HaveItem`
+    #      guard refused this image without ever trying the second route.
+    values = analyse(exe, fixture("award_both_routes.rom"))
+    check(values["refused"] == "0",
+          "both routes: must answer (reason %s)" % values["reason"])
+    check(values["award_item_source"] == "3",
+          "both routes: embedded source %s" % values["award_item_source"])
+    check(num(values, "cmos_index") == 0x1B and num(values, "cmos_mask") == 0x0004,
+          "both routes: cmos %s/%s" % (values.get("cmos_index"), values.get("cmos_mask")))
+    values = analyse(exe, fixture("award_both_routes_empty.rom"))
+    check(values["refused"] == "1", "both routes empty: must refuse")
+    check(values["reason"] == "REFUSED_AWARD_NO_ITEM",
+          "both routes empty: reason %s" % values["reason"])
+    check("embedded" in values["reason_detail"],
+          "both routes empty: detail must name the second route, got %r" %
+          values["reason_detail"])
+
+    # 5f. A file is not a core.  Two synthetic cores under one name yield two
+    #     regions and two verdicts; the 4 MiB AMI image stays whole even though
+    #     its ABC header is at the very end.
+    blocks = scan(exe, fixture("container_two_cores.rom"))
+    check(len(blocks) == 2, "container: expected 2 cores, got %d" % len(blocks))
+    if len(blocks) == 2:
+        check(blocks[0].get("core_offset") == "0" and
+              num(blocks[0], "core_size") == 0x20000,
+              "container: Award region %s+%s" % (blocks[0].get("core_offset"),
+                                                  blocks[0].get("core_size")))
+        check(blocks[0].get("core") == "Phoenix-Award 6.00PG" and
+              blocks[0].get("core_verdict") == "ANSWER",
+              "container: Award verdict %r/%r" % (blocks[0].get("core"),
+                                                   blocks[0].get("core_verdict")))
+        check(num(blocks[0], "cmos_index") == 0x44 and
+              num(blocks[0], "cmos_mask") == 0x0010,
+              "container: Award answer %s/%s" % (blocks[0].get("cmos_index"),
+                                                  blocks[0].get("cmos_mask")))
+        check(blocks[1].get("core_offset") == "131072" and
+              num(blocks[1], "core_size") == 0x10000,
+              "container: AMI region %s+%s" % (blocks[1].get("core_offset"),
+                                                blocks[1].get("core_size")))
+        check(blocks[1].get("core") == "AMI95" and
+              blocks[1].get("core_verdict") == "ANSWER",
+              "container: AMI verdict %r/%r" % (blocks[1].get("core"),
+                                                 blocks[1].get("core_verdict")))
+        check(num(blocks[1], "cmos_index") == 0x2A and
+              num(blocks[1], "cmos_bit") == 7,
+              "container: AMI answer %s/%s" % (blocks[1].get("cmos_index"),
+                                                blocks[1].get("cmos_bit")))
+
+    blocks = scan(exe, fixture("ami_4mib_container.rom"))
+    check(len(blocks) == 1, "4 MiB: expected 1 core, got %d" % len(blocks))
+    if blocks:
+        check(num(blocks[0], "core_size") == 0x400000,
+              "4 MiB: core size %s" % blocks[0].get("core_size"))
+        check(blocks[0].get("core") == "AMI95" and
+              blocks[0].get("core_verdict") == "ANSWER",
+              "4 MiB: verdict %r/%r" % (blocks[0].get("core"),
+                                         blocks[0].get("core_verdict")))
+        check(num(blocks[0], "cmos_index") == 0x2A and
+              num(blocks[0], "cmos_bit") == 7,
+              "4 MiB: answer %s/%s" % (blocks[0].get("cmos_index"),
+                                        blocks[0].get("cmos_bit")))
 
     # 5e. The decompressed record table itself (never a ROM byte): parse the
     #     synthetic _ITEM.BIN against the synthetic _EN_CODE.BIN with the
@@ -755,7 +953,7 @@ def test_real_roms(exe, roms, award_roms, work_dir):
               "%s: the item's byte is outside the 0x2E/0x2F coverage" % name)
         check(values["checksum_kind"] == "none", "%s: checksum kind %r"
               % (name, values["checksum_kind"]))
-        check(values["checksum_0_kind"] == "Award 0x2E/0x2F",
+        check(values["checksum_0_kind"] == "Award CMOS loop",
               "%s: checksum kind %s" % (name, values["checksum_0_kind"]))
         check(num(values, "checksum_0_start") == 0x10 and num(values, "checksum_0_end") == 0x2D,
               "%s: coverage 0x10-0x2D" % name)

@@ -29,10 +29,10 @@
     * the checksum writer `pushal; mov cx,0x1E; mov si,0x10` whose bound comes
       from `mov cx,cs:[Vw]`, plus the exclusion table at the located site
       (docs/CMOS_TOGGLE_DESIGN.md sections 2.2-2.3);
-    * Award: the LZH member table (section 4), the `E000:EF40` 0x2E/0x2F loop
-      and its store sequence (docs/CMOS_TOGGLE_DESIGN.md section 3.1), and the
-      25-byte ItemAward records in an expanded F-segment
-      (docs/AWARD_PHOENIX_VTX_TRACE.md section 6.1).
+    * Award: the LZH member table (section 4), the CMOS checksum loop(s) and
+      their store sequences (docs/CMOS_TOGGLE_DESIGN.md section 3.1), and the
+      25-byte ItemAward records in `_ITEM.BIN` or an embedded F-segment page
+      table (docs/AWARD_PHOENIX_VTX_TRACE.md section 6.1);
 
   The one thing this module may NOT do is read hw/bios/known-boards.json; that
   file is a test-only cross-check, so a ROM not in it still gets a full answer
@@ -64,25 +64,6 @@ VtxZero (
   Bytes = (UINT8 *)Buffer;
   for (Index = 0; Index < Size; Index++) {
     Bytes[Index] = 0;
-  }
-}
-
-STATIC
-VOID
-VtxCopy (
-  OUT VOID        *Dst,
-  IN  CONST VOID  *Src,
-  IN  UINTN       Size
-  )
-{
-  UINT8        *D;
-  CONST UINT8  *S;
-  UINTN        Index;
-
-  D = (UINT8 *)Dst;
-  S = (CONST UINT8 *)Src;
-  for (Index = 0; Index < Size; Index++) {
-    D[Index] = S[Index];
   }
 }
 
@@ -3559,109 +3540,384 @@ AwardWalkMembers (
 }
 
 /**
-  The Award 0x2E/0x2F checksum.
+  The Award CMOS checksum, recognised by the loop's shape.
 
-  The loop is `xor bx,bx; xor ah,ah; mov cl,<start>` ... `cmp cl,<stop>; jne`
-  summing `CMOS[cl & 0x7F]`, followed by the store sequence
-  `mov al,<hi>; out 0x70,al; in al,0x71; mov ah,al; mov al,<lo>`.
+  There is no single 21-byte Award checksum routine.  The corpus carries at
+  least three spellings of the same structure:
 
-  Both measured ROMs carry it byte-for-byte at E000:EF40 (ROM 0x1EEF40); it is
-  the routine docs/CMOS_TOGGLE_DESIGN.md section 3.1 decodes.  The coverage
-  comes from the loop's own immediates: start = start & 0x7F, last =
-  (stop & 0x7F) - 1, storage = the two `mov al,<imm8>` immediates & 0x7F.
+    xor bx,bx ; xor ah,ah ; mov cl,<raw start>
+    loop: mov al,cl ; <CMOS read> ; add bx,ax ; inc cl
+          cmp cl,<raw stop> ; jcc loop
+    mov al,<raw hi> ; <CMOS write/read> ; mov ah,al ; mov al,<raw lo>
+
+  `jne` is not part of the structure: the Zotac nForce builds end the loop with
+  `jbe`, and the two branches are equivalent because `cl` only increments.  The
+  CMOS read is not always inline either: the Gigabyte 945-era builds reach the
+  `out 0x70`/`in 0x71` pair through a `mov sp,imm16; jmp helper` thunk, and the
+  helper is required to contain both port accesses and a `ret`.
+
+  The window is whatever the image's own loop states, but the immediates carry
+  the NMI-disable bit: `mov cl,0x90` means "read CMOS 0x10 with NMI disabled"
+  (docs/CMOS_TOGGLE_DESIGN.md §3.1), and `mov al,0xAE` stores to CMOS 0x2E.
+  The raw immediates are evidence; the coverage fields are logical CMOS bytes.
+  Thus one nForce loop is logical 0x10..0x2C with storage 0x2E/0x2F and a
+  second is 0x40..0x78 with storage 0x7B/0x7C - two standard-bank windows, not
+  an extended bank (that would use ports 0x72/0x73, which these loops do not).
+
+  Three outcomes are distinct, because two of them are honest refusals for
+  different reasons:
+
+    * no `mov cl,<imm8>` + `mov al,cl` anywhere -> the image has no such loop;
+    * a loop start exists but no complete, self-consistent shape follows ->
+      our shape gap, refused by name rather than reported as absent;
+    * one or more complete loops -> the windows and storage bytes are derived
+      from the image, and the one that covers the item's byte is selected.
+
+  A branch is accepted only when its target is the first instruction of the
+  loop body, so a `jne`/`jbe`/`jb` spelling is the same rule, not a list.
+**/
+typedef enum {
+  VTX_AWARD_CHECKSUM_NONE = 0,
+  VTX_AWARD_CHECKSUM_OK,
+  VTX_AWARD_CHECKSUM_SHAPE
+} VTX_AWARD_CHECKSUM_STATUS;
+
+/**
+  Is `Addr` the entry of a small CMOS-read helper?  A loop may reach the
+  `out 0x70`/`in 0x71` pair through a call/thunk instead of inline code (the
+  Gigabyte 945-era Award builds do; their `mov al,cl` is followed by a
+  `mov sp,imm16; jmp helper` thunk whose helper ends `ret`).  The helper is
+  accepted only when it contains both port accesses and a `ret` close by; a
+  bare call target is not enough.
 **/
 STATIC
 BOOLEAN
+AwardCmosHelperAt (
+  IN CONST UINT8  *Rom,
+  IN UINT32       RomSize,
+  IN UINT32       Addr
+  )
+{
+  UINT32  Base;
+  UINT32  At;
+  UINT32  Out70;
+  UINT32  In71;
+  UINT32  Ret;
+
+  for (Base = 0; Base <= 0xF0000u; Base += 0x10000u) {
+    if ((Addr < Base) || ((Addr - Base) >= RomSize)) {
+      continue;
+    }
+    At = Addr - Base;
+    if ((At + 0x20) > RomSize) {
+      continue;
+    }
+    Out70 = VtxFind (Rom, RomSize, (CONST UINT8 *)"\xE6\x70", 2, At,
+                     ((At + 0x40u) < RomSize) ? (At + 0x40u) : RomSize);
+    In71  = VtxFind (Rom, RomSize, (CONST UINT8 *)"\xE4\x71", 2, At,
+                     ((At + 0x40u) < RomSize) ? (At + 0x40u) : RomSize);
+    if ((Out70 == VTX_OFFSET_NONE) || (In71 == VTX_OFFSET_NONE)) {
+      continue;
+    }
+    Ret = VtxFind (Rom, RomSize, (CONST UINT8 *)"\xC3", 1, In71,
+                   ((In71 + 0x10u) < RomSize) ? (In71 + 0x10u) : RomSize);
+    if (Ret != VTX_OFFSET_NONE) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Match one CMOS read access: an inline `out 0x70`/`in 0x71` pair, or a
+  call/jump to AwardCmosHelperAt.  On success *Next is the byte after the
+  access, so the caller can continue with the accumulator's `add`/`inc`.
+**/
+STATIC
+BOOLEAN
+AwardCmosAccessAt (
+  IN  CONST UINT8  *Rom,
+  IN  UINT32       RomSize,
+  IN  UINT32       Pos,
+  OUT UINT32       *Next
+  )
+{
+  UINT32  Scan;
+  UINT32  Limit;
+  UINT32  Rel;
+  UINT32  Target;
+
+  if ((Pos + 4) <= RomSize) {
+    if ((Rom[Pos] == 0xE6) && (Rom[Pos + 1] == 0x70) &&
+        (Rom[Pos + 2] == 0xE4) && (Rom[Pos + 3] == 0x71))
+    {
+      *Next = Pos + 4;
+      return TRUE;
+    }
+  }
+  Limit = Pos + 0x18u;
+  if (Limit > RomSize) {
+    Limit = RomSize;
+  }
+  for (Scan = Pos; (Scan + 3) <= Limit; Scan++) {
+    if ((Rom[Scan] == 0xE8) || (Rom[Scan] == 0xE9)) {
+      Rel    = (UINT32)Rom[Scan + 1] | ((UINT32)Rom[Scan + 2] << 8);
+      Target = Scan + 3 + Rel;
+      if (AwardCmosHelperAt (Rom, RomSize, Target)) {
+        *Next = Scan + 3;
+        return TRUE;
+      }
+    }
+    if ((Rom[Scan] == 0x9A) && ((Scan + 5) <= Limit)) {
+      Target = (UINT32)Rom[Scan + 1] | ((UINT32)Rom[Scan + 2] << 8) |
+               (((UINT32)Rom[Scan + 3] | ((UINT32)Rom[Scan + 4] << 8)) << 4);
+      if (AwardCmosHelperAt (Rom, RomSize, Target)) {
+        *Next = Scan + 5;
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+AwardChecksumStore (
+  IN  CONST UINT8  *Rom,
+  IN  UINT32       RomSize,
+  IN  UINT32       From,
+  OUT UINT32       *StoreAt,
+  OUT UINT8        *Hi,
+  OUT UINT8        *Lo
+  )
+{
+  UINT32  Index;
+  UINT32  Limit;
+  UINT32  Next;
+  UINT32  Scan;
+  UINT32  Tail;
+
+  //
+  // The store must follow the loop closely: it is the same routine's tail, not
+  // another routine's.  64 bytes covers the measured gap (the store starts
+  // immediately after the branch in every image seen).
+  //
+  Limit = From + 0x40u;
+  if (Limit > RomSize) {
+    Limit = RomSize;
+  }
+  for (Index = From; (Index + 3) < Limit; Index++) {
+    if (Rom[Index] != 0xB0) {
+      continue;
+    }
+    if (!AwardCmosAccessAt (Rom, RomSize, Index + 2, &Next)) {
+      continue;
+    }
+    //
+    // The thunk may leave two relocated bytes between the helper and
+    // `mov ah,al`; the inline form has none.  Search a short tail, not the
+    // whole image.
+    //
+    Tail = Next + 8u;
+    if (Tail > RomSize) {
+      Tail = RomSize;
+    }
+    for (Scan = Next; (Scan + 3) < Tail; Scan++) {
+      if ((Rom[Scan] == 0x8A) && (Rom[Scan + 1] == 0xE0) &&
+          (Rom[Scan + 2] == 0xB0))
+      {
+        if ((Rom[Index + 1] + 1u) != Rom[Scan + 3]) {
+          return FALSE;
+        }
+        *StoreAt = Index;
+        *Hi      = Rom[Index + 1];
+        *Lo      = Rom[Scan + 3];
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+STATIC
+VTX_AWARD_CHECKSUM_STATUS
 AwardFindChecksum (
   IN  CONST UINT8       *Rom,
   IN  UINT32            RomSize,
   OUT VTX_ROM_ANALYSIS  *Result
   )
 {
-  static CONST UINT8  Loop[] = {
-    0x33, 0xDB,             // xor bx,bx
-    0x32, 0xE4,             // xor ah,ah
-    0xB1, 0x00,             // mov cl,<start>
-    0x8A, 0xC1,             // mov al,cl
-    0xE6, 0x70,             // out 0x70,al
-    0xE4, 0x71,             // in  al,0x71
-    0x03, 0xD8,             // add bx,ax
-    0xFE, 0xC1,             // inc cl
-    0x80, 0xF9, 0x00,       // cmp cl,<stop>
-    0x75, 0xF1              // jne
-  };
-  UINT32   At;
-  UINT32   Index;
-  UINT32   Start;
-  UINT32   Stop;
-  UINT32   StoreAt;
-  UINT32   Hi;
-  UINT32   Lo;
-  UINT8    Pattern[sizeof (Loop)];
+  UINT32  At;
+  UINT32  Body;
+  UINT32  Cursor;
+  UINT32  Scan;
+  UINT32  Branch;
+  UINT32  StoreAt;
+  UINT32  Start;
+  UINT32  Stop;
+  UINT32  RawStart;
+  UINT32  RawStop;
+  UINT32  LoopCount;
+  UINT8   Hi;
+  UINT8   Lo;
+  UINT8   RawHi;
+  UINT8   RawLo;
+  INT32   Relative;
+  BOOLEAN SawLoopStart;
 
-  At = 0;
-  for (;;) {
-    At = VtxFind (Rom, RomSize, (CONST UINT8 *)"\x33\xDB\x32\xE4\xB1", 5, At, RomSize);
-    if (At == VTX_OFFSET_NONE) {
-      return FALSE;
-    }
-    if ((At + sizeof (Loop)) > RomSize) {
-      return FALSE;
-    }
-    VtxCopy (Pattern, Loop, sizeof (Loop));
-    Pattern[5]  = Rom[At + 5];
-    Pattern[18] = Rom[At + 18];
-    if (VtxEqual (Rom + At, Pattern, sizeof (Pattern))) {
-      break;
-    }
-    At++;
-  }
+  LoopCount    = 0;
+  SawLoopStart = FALSE;
 
-  Start = (UINT32)(Rom[At + 5] & 0x7Fu);
-  Stop  = (UINT32)(Rom[At + 18] & 0x7Fu);
-  if ((Stop <= Start) || (Stop > 0xFF)) {
-    return FALSE;
-  }
-
-  //
-  // The store sequence immediately after the loop.  Only a checksum routine
-  // has `mov al,<hi>; out 0x70; in al,0x71; mov ah,al; mov al,<hi+1>` there.
-  //
-  StoreAt = VTX_OFFSET_NONE;
-  for (Index = (UINT32)(At + sizeof (Loop)); (Index + 9) < RomSize; Index++) {
-    if ((Rom[Index] == 0xB0) && (Rom[Index + 2] == 0xE6) && (Rom[Index + 3] == 0x70) &&
-        (Rom[Index + 4] == 0xE4) && (Rom[Index + 5] == 0x71) && (Rom[Index + 6] == 0x8A) &&
-        (Rom[Index + 7] == 0xE0) && (Rom[Index + 8] == 0xB0))
+  for (At = 4; (At + 0x16) < RomSize; At++) {
+    //
+    // The prologue is `xor bx,bx ; xor ah,ah` in either of the two encodings
+    // a compiler/assembler emits for the same instruction.  It identifies the
+    // accumulator pair and the byte being summed; the rest is shape.
+    //
+    if (Rom[At] != 0xB1) {
+      continue;
+    }
+    if (!(((Rom[At - 4] == 0x33) || (Rom[At - 4] == 0x31)) &&
+          ((Rom[At - 3] == 0xDB)) &&
+          ((Rom[At - 2] == 0x32) || (Rom[At - 2] == 0x30)) &&
+          ((Rom[At - 1] == 0xE4))))
     {
-      StoreAt = Index;
+      continue;
+    }
+
+    Body = At + 2;
+    if ((Body + 4) >= RomSize) {
       break;
     }
-  }
-  if (StoreAt == VTX_OFFSET_NONE) {
-    return FALSE;
-  }
-  Hi = (UINT32)(Rom[StoreAt + 1] & 0x7Fu);
-  Lo = (UINT32)(Rom[StoreAt + 9] & 0x7Fu);
-  if ((Hi + 1 != Lo) || (Hi > 0xFE)) {
-    return FALSE;
+    //
+    // mov al,cl, then the CMOS read: an inline out 0x70/in 0x71 pair, or a
+    // call/thunk to a helper that contains that pair and returns (the 945-era
+    // Award build).  The read slot is followed by the accumulator.
+    //
+    if ((Rom[Body + 0] != 0x8A) || (Rom[Body + 1] != 0xC1)) {
+      continue;
+    }
+    SawLoopStart = TRUE;
+    if (!AwardCmosAccessAt (Rom, RomSize, Body + 2, &Cursor)) {
+      continue;
+    }
+
+    //
+    // Accumulate into the 16-bit register (`add r16,r/m16`, either encoding),
+    // then `inc cl`.  A thunk may leave a few bytes between the access and the
+    // accumulator, so the pair is searched for in the same basic block.
+    //
+    for (Scan = Cursor; ((Scan + 4) < RomSize) && (Scan < (Body + 0x40u)); Scan++) {
+      if (((Rom[Scan] == 0x03) || (Rom[Scan] == 0x01)) &&
+          (Rom[Scan + 2] == 0xFE) && (Rom[Scan + 3] == 0xC1))
+      {
+        Cursor = Scan + 4;
+        break;
+      }
+    }
+    if (Scan >= (Body + 0x40u)) {
+      continue;
+    }
+
+    //
+    // cmp cl,<stop>.  The immediate is the exclusive end of the window.
+    //
+    if ((Cursor + 4) >= RomSize) {
+      continue;
+    }
+    if ((Rom[Cursor] != 0x80) || (Rom[Cursor + 1] != 0xF9)) {
+      continue;
+    }
+    RawStop = Rom[Cursor + 2];
+    Branch  = Cursor + 3;
+
+    //
+    // Any conditional branch whose target is the loop body closes the loop.
+    // The displacement is signed; the target must be exactly Body, which is
+    // what makes jne and jbe interchangeable here.
+    //
+    if ((Rom[Branch] & 0xF0u) != 0x70u) {
+      continue;
+    }
+    Relative = (Rom[Branch + 1] < 0x80u)
+                 ? (INT32)Rom[Branch + 1]
+                 : ((INT32)Rom[Branch + 1] - 0x100);
+    if (((INT32)(Branch + 2) + Relative) != (INT32)Body) {
+      continue;
+    }
+
+    if (!AwardChecksumStore (Rom, RomSize, Branch + 2, &StoreAt, &RawHi, &RawLo)) {
+      continue;
+    }
+    RawStart = Rom[At + 1];
+    if (RawStop <= RawStart) {
+      continue;
+    }
+    //
+    // Ports 0x70/0x71 take the NMI-disable bit (bit 7) as part of the index
+    // byte, not as a bank selector: `mov cl,0x90` reads CMOS 0x10 with NMI
+    // disabled, and `mov al,0xAE` stores to CMOS 0x2E.  docs/CMOS_TOGGLE_DESIGN.md
+    // §3.1 decodes the reference routine exactly this way.  The raw immediates
+    // are kept as evidence; the coverage and storage fields are logical CMOS
+    // bytes.  This is also why the 0x90/0xAE spelling is not an extended-bank
+    // claim: that bank is reached through 0x72/0x73, which these loops do not
+    // use.
+    //
+    Start = RawStart & 0x7Fu;
+    Stop  = RawStop & 0x7Fu;
+    Hi    = RawHi & 0x7Fu;
+    Lo    = RawLo & 0x7Fu;
+    if ((Stop <= Start) || ((Hi + 1u) != Lo)) {
+      continue;
+    }
+
+    //
+    // Keep distinct loops.  Two is the useful bound: the corpus carries a
+    // 0x10..0x2D window and a 0x40..0x7C window in the same image, and the
+    // item's byte picks between them.
+    //
+    if (LoopCount < VTX_MAX_CHECKSUMS) {
+      UINT32  Existing;
+
+      for (Existing = 0; Existing < LoopCount; Existing++) {
+        if ((Result->Checksums[Existing].Start == Start) &&
+            (Result->Checksums[Existing].End == (UINT8)(Stop - 1)) &&
+            (Result->Checksums[Existing].StorageHi == Hi) &&
+            (Result->Checksums[Existing].StorageLo == Lo))
+        {
+          break;
+        }
+      }
+      if (Existing == LoopCount) {
+        VtxZero (&Result->Checksums[LoopCount], sizeof (Result->Checksums[LoopCount]));
+        Result->Checksums[LoopCount].Kind        = VTX_CHECKSUM_AWARD_CMOS;
+        Result->Checksums[LoopCount].StorageHi   = Hi;
+        Result->Checksums[LoopCount].StorageLo   = Lo;
+        Result->Checksums[LoopCount].Start       = (UINT8)Start;
+        Result->Checksums[LoopCount].End         = (UINT8)(Stop - 1);
+        Result->Checksums[LoopCount].Site        = At;
+        Result->Checksums[LoopCount].LastSummed  = (UINT8)(Stop - 1);
+        Result->Checksums[LoopCount].BytesSummed = (UINT16)(Stop - Start);
+        AddEvidence (Result, "award.checksum.loop", At, VTX_OFFSET_NONE,
+                     VTX_OFFSET_NONE, RawStart, RawStop - 1);
+        AddEvidence (Result, "award.checksum.logical", At, VTX_OFFSET_NONE,
+                     VTX_OFFSET_NONE, Start, Stop - 1);
+        AddEvidence (Result, "award.checksum.store", StoreAt, VTX_OFFSET_NONE,
+                     VTX_OFFSET_NONE, RawHi, RawLo);
+        AddEvidence (Result, "award.checksum.storage", StoreAt, VTX_OFFSET_NONE,
+                     VTX_OFFSET_NONE, Hi, Lo);
+        LoopCount++;
+      }
+    }
+    At += 0x12;                 // skip the body just parsed
   }
 
-  VtxZero (&Result->Checksums[0], sizeof (Result->Checksums[0]));
-  Result->Checksums[0].Kind        = VTX_CHECKSUM_AWARD_2E2F;
-  Result->Checksums[0].StorageHi   = (UINT8)Hi;
-  Result->Checksums[0].StorageLo   = (UINT8)Lo;
-  Result->Checksums[0].Start       = (UINT8)Start;
-  Result->Checksums[0].End         = (UINT8)(Stop - 1);
-  Result->Checksums[0].Site        = At;
-  Result->Checksums[0].LastSummed  = (UINT8)(Stop - 1);
-  Result->Checksums[0].BytesSummed = (UINT16)(Stop - Start);
-  Result->ChecksumCount            = 1;
-  Result->AwardChecksumRomOffset   = At;
-  AddEvidence (Result, "award.checksum.loop", At, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
-               Start, Stop - 1);
-  AddEvidence (Result, "award.checksum.store", StoreAt, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
-               Hi, Lo);
-  return TRUE;
+  if (LoopCount == 0) {
+    return SawLoopStart ? VTX_AWARD_CHECKSUM_SHAPE : VTX_AWARD_CHECKSUM_NONE;
+  }
+  Result->ChecksumCount          = (UINT8)LoopCount;
+  Result->AwardChecksumRomOffset = Result->Checksums[0].Site;
+  return VTX_AWARD_CHECKSUM_OK;
 }
 
 /**
@@ -4047,10 +4303,12 @@ AwardFindItemInRom (
   UINT32         At;
   UINT32         Hits;
   UINT32         HitOffset;
+  BOOLEAN        DefaultsOutside;
   VTX_LH5_STATUS Lh5Status;
   CONST UINT8    *Item;
 
   *Ambiguous = FALSE;
+  DefaultsOutside = FALSE;
 
   if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
     return FALSE;
@@ -4118,8 +4376,20 @@ AwardFindItemInRom (
       Max      = VtxLe16 (Item + At + 0x0F);
       BiosDef  = VtxLe16 (Item + At + 0x13);
       SetupDef = VtxLe16 (Item + At + 0x15);
-      if ((Max != 0xFFFF) && ((Min > Max) || (BiosDef > Max) || (SetupDef > Max))) {
+      if ((Max != 0xFFFF) && (Min > Max)) {
         continue;
+      }
+      //
+      // The default fields are reported, not used as identity.  A record can
+      // be the image's VT-x item and still carry default indices that are not
+      // option indices (Zotac's G31MAT/G43 build writes 16/16 with a 0..1
+      // option range); the label selector, help selector and non-zero
+      // cmosMask are the identity.  Rejecting on the defaults hid a record
+      // the image itself names.  The fact is recorded so the tolerance is
+      // visible, and the negative controls still require all identity fields.
+      //
+      if ((Max != 0xFFFF) && ((BiosDef > Max) || (SetupDef > Max))) {
+        DefaultsOutside = TRUE;
       }
       //
       // The help selector is the second half of the identity when the pool
@@ -4140,6 +4410,13 @@ AwardFindItemInRom (
   if (Hits > 1) {
     *Ambiguous = TRUE;
     return FALSE;
+  }
+
+  Result->AwardDefaultsOutsideOptions = DefaultsOutside;
+  if (DefaultsOutside) {
+    AddEvidence (Result, "award.item.defaults_out_of_options", VTX_OFFSET_NONE,
+                 Members[ItemMember].DataOffset, HitOffset,
+                 VtxLe16 (Item + HitOffset + 0x13), VtxLe16 (Item + HitOffset + 0x15));
   }
 
   *RecordOffset = HitOffset;
@@ -4173,9 +4450,22 @@ AwardFindItemInRom (
 #define VTX_AWARD_FSEG_BASE       0x10000u
 #define VTX_AWARD_FSEG_PAGE_PTR   0x1F85Du
 
+STATIC
+CONST UINT8 *
+AwardFindBanner (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       DataSize,
+  OUT UINT32       *PrefixLen
+  );
+
 /**
-  The embedded-table ROM route: find the VT-x record in the 0x5000 F-segment
+  The embedded-table ROM route: find the VT-x record in a member's F-segment
   half, following the image's own page table.
+
+  The carrier is not assumed to be the 0x5000 System BIOS member: any member
+  large enough to hold the table and carrying the Award banner is accepted.
+  That is how the same rule reaches a build whose records sit in another
+  module, without a vendor or member-name test.
 
   This is not a heuristic on record shape.  The selector in `_EN_CODE.BIN`
   (the same byte pair the `_ITEM.BIN` route uses) must match at +2 and the help
@@ -4187,7 +4477,7 @@ AwardFindItemInEmbeddedTable (
   IN  CONST UINT8            *Rom,
   IN  CONST VTX_AWARD_MEMBER *Members,
   IN  UINT32                 MemberCount,
-  IN  UINT32                 SystemBios,
+  IN  UINT32                 Carrier,
   IN  VTX_WORKSPACE          *Work,
   OUT UINT32                 *RecordOffset,
   OUT UINT32                 *LabelOffset,
@@ -4214,6 +4504,7 @@ AwardFindItemInEmbeddedTable (
   UINT32         HitOffset;
   UINT32         Start;
   UINT32         End;
+  UINT32         PrefixLen;
   UINT8          Group;
   UINT8          Index;
   UINT8          HelpGroup;
@@ -4222,13 +4513,19 @@ AwardFindItemInEmbeddedTable (
   UINT32         HelpOffset;
   BOOLEAN        HelpFound;
   BOOLEAN        SelectorAmbiguous;
+  BOOLEAN        DefaultsOutside;
   UINT16         WantLabel;
   UINT16         WantHelp;
   VTX_LH5_STATUS Lh5Status;
   CONST UINT8    *Sys;
+  CONST UINT8    *Banner;
 
-  *Ambiguous = FALSE;
+  *Ambiguous      = FALSE;
+  DefaultsOutside = FALSE;
 
+  if (Carrier >= MemberCount) {
+    return FALSE;
+  }
   if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
     return FALSE;
   }
@@ -4258,18 +4555,31 @@ AwardFindItemInEmbeddedTable (
   WantLabel = (UINT16)(((UINT16)Group << 8) | Index);
   WantHelp  = (UINT16)(((UINT16)HelpGroup << 8) | HelpIndex);
 
-  SysSize = Members[SystemBios].OriginalSize;
+  SysSize = Members[Carrier].OriginalSize;
   if ((SysSize < (VTX_AWARD_FSEG_PAGE_PTR + 2)) ||
       (SysSize > Work->DecodeSize)) {
     return FALSE;
   }
-  Lh5Status = Lh5Decode (Rom + Members[SystemBios].DataOffset,
-                         Members[SystemBios].PackedSize,
+  if (!Members[Carrier].Lh5) {
+    return FALSE;
+  }
+  Lh5Status = Lh5Decode (Rom + Members[Carrier].DataOffset,
+                         Members[Carrier].PackedSize,
                          Work->DecodeBuffer, SysSize, &Work->Lh5, &Consumed);
   if (Lh5Status != VTX_LH5_OK) {
     return FALSE;
   }
   Sys = Work->DecodeBuffer;
+
+  //
+  // A page table alone is not enough: this member must also look like the
+  // Award core whose records it carries.  That keeps a large bitmap or font
+  // module from being walked as if it were firmware.
+  //
+  Banner = AwardFindBanner (Sys, SysSize, &PrefixLen);
+  if (Banner == NULL) {
+    return FALSE;
+  }
 
   Ptr = VtxLe16 (Sys + VTX_AWARD_FSEG_PAGE_PTR);
   if ((Ptr == 0) || (Ptr >= 0xFFF0u)) {
@@ -4322,9 +4632,11 @@ AwardFindItemInEmbeddedTable (
         Max      = VtxLe16 (Sys + Hit + 0x0F);
         BiosDef  = VtxLe16 (Sys + Hit + 0x13);
         SetupDef = VtxLe16 (Sys + Hit + 0x15);
-        if ((Max != 0xFFFF) &&
-            ((Min > Max) || (BiosDef > Max) || (SetupDef > Max))) {
+        if ((Max != 0xFFFF) && (Min > Max)) {
           continue;
+        }
+        if ((Max != 0xFFFF) && ((BiosDef > Max) || (SetupDef > Max))) {
+          DefaultsOutside = TRUE;
         }
         if (HelpFound && (VtxLe16 (Sys + Hit + 0x17) != WantHelp)) {
           continue;
@@ -4344,6 +4656,12 @@ AwardFindItemInEmbeddedTable (
     return FALSE;
   }
 
+  Result->AwardDefaultsOutsideOptions = DefaultsOutside;
+  if (DefaultsOutside) {
+    AddEvidence (Result, "award.item.defaults_out_of_options", VTX_OFFSET_NONE,
+                 Members[Carrier].DataOffset, HitOffset,
+                 VtxLe16 (Sys + HitOffset + 0x13), VtxLe16 (Sys + HitOffset + 0x15));
+  }
   *RecordOffset = HitOffset;
   *LabelOffset  = StringOffset;
   *Status       = VtxLe16 (Sys + HitOffset);
@@ -4355,11 +4673,80 @@ AwardFindItemInEmbeddedTable (
   *ItemMax      = VtxLe16 (Sys + HitOffset + 0x0F);
   Result->AwardItemModuleOffset  = HitOffset;
   Result->AwardLabelModuleOffset = StringOffset;
-  AddEvidence (Result, "award.item.embedded_record", Members[SystemBios].HeaderOffset,
-               Members[SystemBios].DataOffset, HitOffset, *Status, *CmosIndex);
+  AddEvidence (Result, "award.item.embedded_record", Members[Carrier].HeaderOffset,
+               Members[Carrier].DataOffset, HitOffset, *Status, *CmosIndex);
   AddEvidence (Result, "award.item.rom_selector", Members[EnMember].HeaderOffset,
                VTX_OFFSET_NONE, StringOffset, WantLabel, WantHelp);
   return TRUE;
+}
+
+/**
+  Try every eligible carrier of an embedded page table, not only `_ITEM.BIN`.
+
+  The `0x40B5` member is not mutually exclusive with an embedded table: the
+  Zotac G31MAT/G43 builds carry both.  A module is eligible when it is large
+  enough to hold the F-segment table, is LH5, and passes the banner check
+  inside AwardFindItemInEmbeddedTable.  The known System BIOS member is tried
+  first; the rest in member order.  This is the "always try both routes" rule:
+  the first route's failure is not evidence that the second has nothing.
+**/
+STATIC
+BOOLEAN
+AwardFindItemInAnyEmbeddedTable (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  UINT32                 SystemBios,
+  IN  VTX_WORKSPACE          *Work,
+  OUT UINT32                 *RecordOffset,
+  OUT UINT32                 *LabelOffset,
+  OUT UINT16                 *Status,
+  OUT UINT8                  *CmosIndex,
+  OUT UINT16                 *CmosMask,
+  OUT UINT8                  *BiosDefault,
+  OUT UINT8                  *SetupDefault,
+  OUT UINT16                 *ItemMin,
+  OUT UINT16                 *ItemMax,
+  OUT BOOLEAN                *Ambiguous,
+  IN  OUT VTX_ROM_ANALYSIS   *Result
+  )
+{
+  UINT32  Order[64];
+  UINT32  Count;
+  UINT32  Index;
+
+  Count = 0;
+  if ((SystemBios < MemberCount) &&
+      (Members[SystemBios].OriginalSize >= (VTX_AWARD_FSEG_PAGE_PTR + 2)) &&
+      Members[SystemBios].Lh5)
+  {
+    Order[Count++] = SystemBios;
+  }
+  for (Index = 0; (Index < MemberCount) && (Count < 64); Index++) {
+    if (Index == SystemBios) {
+      continue;
+    }
+    if ((Members[Index].OriginalSize < (VTX_AWARD_FSEG_PAGE_PTR + 2)) ||
+        (!Members[Index].Lh5))
+    {
+      continue;
+    }
+    Order[Count++] = Index;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    if (AwardFindItemInEmbeddedTable (Rom, Members, MemberCount, Order[Index], Work,
+                                      RecordOffset, LabelOffset, Status, CmosIndex,
+                                      CmosMask, BiosDefault, SetupDefault, ItemMin,
+                                      ItemMax, Ambiguous, Result))
+    {
+      return TRUE;
+    }
+    if (*Ambiguous) {
+      return FALSE;
+    }
+  }
+  return FALSE;
 }
 
 /**
@@ -4442,6 +4829,7 @@ AwardAnalyse (
   UINT8             Bit;
   UINT8             Width;
   BOOLEAN           Ambiguous;
+  VTX_AWARD_CHECKSUM_STATUS ChecksumStatus;
 
   Result->Core = VTX_CORE_PHOENIX_AWARD_600PG;
   VtxSetText (Result->Vendor, sizeof (Result->Vendor), (CONST UINT8 *)"Phoenix-Award", 14);
@@ -4564,9 +4952,15 @@ AwardAnalyse (
                  Members[SystemBios].DataOffset, Suffix, 0, 0);
   }
 
-  if (!AwardFindChecksum (Rom, RomSize, Result)) {
-    Refuse (Result, VTX_REFUSED_AWARD_NO_CHECKSUM,
-            "the 0x2E/0x2F checksum routine was not located");
+  ChecksumStatus = AwardFindChecksum (Rom, RomSize, Result);
+  if (ChecksumStatus != VTX_AWARD_CHECKSUM_OK) {
+    if (ChecksumStatus == VTX_AWARD_CHECKSUM_SHAPE) {
+      Refuse (Result, VTX_REFUSED_AWARD_CHECKSUM_SHAPE,
+              "a CMOS-indexed sum loop exists but its window/store shape is not recognised");
+    } else {
+      Refuse (Result, VTX_REFUSED_AWARD_NO_CHECKSUM,
+              "no CMOS-indexed checksum loop exists in this image");
+    }
     return FALSE;
   }
 
@@ -4615,28 +5009,32 @@ AwardAnalyse (
                              &ItemMin, &ItemMax, &Ambiguous, Result))
     {
       //
-      // Gigabyte's layout: no 0x40B5 member; the records live in the 0x5000
-      // F-segment half and are found through that image's page table.  Try it
-      // only when that member exists and the image carries the string pool.
+      // The 0x40B5 member and an embedded page table are not alternatives: a
+      // build can carry both, and the first route's miss says nothing about
+      // the second.  Always try the embedded table (in every eligible member)
+      // whenever the string pool is present and the _ITEM.BIN search was not
+      // ambiguous.  This is the round-7 fix: the old `HaveEn && !HaveItem`
+      // guard skipped the embedded route exactly when both modules existed.
       //
-      if (!Ambiguous && HaveEn && !HaveItem &&
-          AwardFindItemInEmbeddedTable (Rom, Members, MemberCount, SystemBios, Work,
-                                        &RecOffset, &LabelOffset, &Status, &CmosIndex,
-                                        &CmosMask, &BiosDefault, &SetupDefault,
-                                        &ItemMin, &ItemMax, &Ambiguous, Result))
+      if (!Ambiguous && HaveEn &&
+          AwardFindItemInAnyEmbeddedTable (Rom, Members, MemberCount, SystemBios, Work,
+                                           &RecOffset, &LabelOffset, &Status, &CmosIndex,
+                                           &CmosMask, &BiosDefault, &SetupDefault,
+                                           &ItemMin, &ItemMax, &Ambiguous, Result))
       {
         Result->AwardItemSource = VTX_AWARD_ITEM_ROM_EMBEDDED;
       } else {
         if (Ambiguous) {
           Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
                   "more than one 25-byte record carries the VT-x label selector");
-        } else if (HaveEn && HaveItem) {
-          Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
-                  "no 25-byte record carries the VT-x label selector in _ITEM.BIN");
         } else if (!HaveEn) {
           Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
                   "the image has no _EN_CODE.BIN string member; supply a live "
                   "F-segment dump (0xF0000..0xFFFFF)");
+        } else if (HaveItem) {
+          Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
+                  "no 25-byte record carries the VT-x label selector in _ITEM.BIN "
+                  "or in any eligible embedded page table");
         } else {
           Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
                   "no _ITEM.BIN member and no embedded page-table record carries "
@@ -4671,41 +5069,47 @@ AwardAnalyse (
                RecOffset, CmosIndex, CmosMask);
 
   //
-  // Does the 0x2E/0x2F sum cover the item's byte?  The Award loop sums logical
-  // CMOS 0x10..0x2D, so a byte outside that window has *no* checksum to
-  // rewrite - the flip is self-contained, which is the better outcome, not a
-  // reason to withhold the answer.  A byte inside the window names the sum
-  // that must be recomputed.  (The old policy refused everything outside the
-  // window; that was over-conservative: it withheld a complete answer.)
-  //
-  // The comparison is in logical byte numbers.  Note the old code added 0x80
-  // to an extended byte before comparing; that wrapped in a UINT8 and could
-  // map an extended byte onto 0x08, i.e. *inside* the sum.  Fixed here.
+  // Does a derived Award sum cover the item's byte?  The window is the one
+  // this image's own loop states, not the 0x10..0x2D convention: a Zotac
+  // nForce loop can sum 0x90..0xAC or 0xC0..0xF8.  A byte outside every
+  // located window has no checksum to rewrite, which is the better outcome,
+  // not a reason to withhold the answer; a covered byte names the loop that
+  // must be recomputed.
   //
   TargetByte = CmosIndex;
-  Result->Checksums[0].CoversTarget = FALSE;
-  if ((TargetByte < Result->Checksums[0].Start) ||
-      (TargetByte > Result->Checksums[0].End))
-  {
-    Result->CoverageStart         = Result->Checksums[0].Start;
-    Result->CoverageEnd           = Result->Checksums[0].End;
-    Result->CoverageCoversTarget  = FALSE;
-    Result->ChecksumKind          = VTX_CHECKSUM_NONE;
-    Result->ChecksumSites[0]      = VTX_OFFSET_NONE;
-    Result->ChecksumSites[1]      = VTX_OFFSET_NONE;
+  Result->ChecksumKind         = VTX_CHECKSUM_NONE;
+  Result->CoverageCoversTarget = FALSE;
+  Result->ChecksumSites[0]     = VTX_OFFSET_NONE;
+  Result->ChecksumSites[1]     = VTX_OFFSET_NONE;
+  for (Index = 0; Index < Result->ChecksumCount; Index++) {
+    Result->Checksums[Index].CoversTarget = FALSE;
+    if ((TargetByte >= Result->Checksums[Index].Start) &&
+        (TargetByte <= Result->Checksums[Index].End))
+    {
+      Result->Checksums[Index].CoversTarget = TRUE;
+      Result->ChecksumKind                 = Result->Checksums[Index].Kind;
+      Result->CoverageStart                = Result->Checksums[Index].Start;
+      Result->CoverageEnd                  = Result->Checksums[Index].End;
+      Result->CoverageCoversTarget         = TRUE;
+      Result->ChecksumSites[0]             = Result->Checksums[Index].Site;
+      if ((Index + 1) < Result->ChecksumCount) {
+        Result->ChecksumSites[1] = Result->Checksums[Index + 1].Site;
+      } else if (Index > 0) {
+        Result->ChecksumSites[1] = Result->Checksums[0].Site;
+      }
+      AddEvidence (Result, "award.item.covered_by_checksum",
+                   Result->Checksums[Index].Site, VTX_OFFSET_NONE, TargetByte,
+                   Result->Checksums[Index].Start, Result->Checksums[Index].End);
+      break;
+    }
+  }
+  if (!Result->CoverageCoversTarget) {
+    Result->CoverageStart = Result->Checksums[0].Start;
+    Result->CoverageEnd   = Result->Checksums[0].End;
     AddEvidence (Result, "award.item.outside_checksum", Result->Checksums[0].Site,
                  VTX_OFFSET_NONE, TargetByte, Result->Checksums[0].Start,
                  Result->Checksums[0].End);
-    Result->Target = VTX_TARGET_AWARD_CMOS;
-    return TRUE;
   }
-  Result->Checksums[0].CoversTarget = TRUE;
-  Result->ChecksumKind              = VTX_CHECKSUM_AWARD_2E2F;
-  Result->CoverageStart             = Result->Checksums[0].Start;
-  Result->CoverageEnd               = Result->Checksums[0].End;
-  Result->CoverageCoversTarget      = TRUE;
-  Result->ChecksumSites[0]          = Result->Checksums[0].Site;
-  Result->ChecksumSites[1]          = VTX_OFFSET_NONE;
 
   Result->Target = VTX_TARGET_AWARD_CMOS;
   return TRUE;
@@ -4765,6 +5169,8 @@ VtxRefusalName (
       return "REFUSED_AWARD_NO_SYSTEM_BIOS";
     case VTX_REFUSED_AWARD_NO_CHECKSUM:
       return "REFUSED_AWARD_NO_CHECKSUM";
+    case VTX_REFUSED_AWARD_CHECKSUM_SHAPE:
+      return "REFUSED_AWARD_CHECKSUM_SHAPE";
     case VTX_REFUSED_AWARD_NEEDS_FSEG:
       return "REFUSED_AWARD_NEEDS_FSEG";
     case VTX_REFUSED_AWARD_NO_ITEM:
@@ -4803,8 +5209,8 @@ VtxChecksumName (
       return "AMI 0x3E/0x3F";
     case VTX_CHECKSUM_AMI_2E2F:
       return "AMI 0x2E/0x2F";
-    case VTX_CHECKSUM_AWARD_2E2F:
-      return "Award 0x2E/0x2F";
+    case VTX_CHECKSUM_AWARD_CMOS:
+      return "Award CMOS loop";
     default:
       return "none";
   }
@@ -4887,4 +5293,319 @@ VtxRomAnalyse (
   Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
           "neither an AMIBIOSC part chain nor an Award end marker");
   return FALSE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 10. Container scan: a file is not a core
+// ---------------------------------------------------------------------------
+//
+
+typedef struct {
+  UINT32       Start;
+  UINT32       Size;
+  UINT32       End;
+  UINT32       Signature;
+  VTX_CORE     Core;
+  CONST CHAR8  *Route;
+} VTX_SCAN_CANDIDATE;
+
+#define VTX_SCAN_CANDIDATES  128u
+
+STATIC
+BOOLEAN
+VtxScanAdd (
+  IN OUT VTX_SCAN_CANDIDATE  *Candidates,
+  IN OUT UINT32              *Count,
+  IN UINT32                  Capacity,
+  IN UINT32                  Start,
+  IN UINT32                  Size,
+  IN UINT32                  Signature,
+  IN VTX_CORE                Core,
+  IN CONST CHAR8             *Route
+  )
+{
+  UINT32  Index;
+  UINT32  End;
+
+  if ((Size < 0x10000u) || (Start > 0xFFFFFFFFu - Size)) {
+    return FALSE;
+  }
+  End = Start + Size;
+  for (Index = 0; Index < *Count; Index++) {
+    if ((Candidates[Index].Start == Start) && (Candidates[Index].Size == Size)) {
+      return FALSE;
+    }
+  }
+  if (*Count >= Capacity) {
+    return FALSE;
+  }
+  Candidates[*Count].Start     = Start;
+  Candidates[*Count].Size      = Size;
+  Candidates[*Count].End       = End;
+  Candidates[*Count].Signature = Signature;
+  Candidates[*Count].Core      = Core;
+  Candidates[*Count].Route     = Route;
+  (*Count)++;
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+VtxScanValid (
+  IN CONST UINT8             *File,
+  IN CONST VTX_SCAN_CANDIDATE *Candidate
+  )
+{
+  UINT32  Index;
+
+  if (Candidate->Core == VTX_CORE_AMI95) {
+    VTX_AMI_PART  Parts[VTX_MAX_PARTS];
+    UINT32        PartCount;
+
+    if (!VtxAmiPartWalk (File + Candidate->Start, Candidate->Size,
+                         Parts, VTX_MAX_PARTS, &PartCount))
+    {
+      return FALSE;
+    }
+    return (BOOLEAN)(PartCount != 0);
+  }
+
+  if (Candidate->Core == VTX_CORE_PHOENIX_AWARD_600PG) {
+    VTX_AWARD_MEMBER  Members[64];
+    UINT32            MemberCount;
+    UINT32            TableOffset;
+    BOOLEAN           HaveSystemBios;
+
+    if (!AwardIsAward (File + Candidate->Start, Candidate->Size)) {
+      return FALSE;
+    }
+    if (!AwardWalkMembers (File + Candidate->Start, Candidate->Size, Members, 64,
+                           &MemberCount, &TableOffset))
+    {
+      return FALSE;
+    }
+    if (MemberCount == 0) {
+      return FALSE;
+    }
+    HaveSystemBios = FALSE;
+    for (Index = 0; Index < MemberCount; Index++) {
+      if (Members[Index].TypeId == 0x5000) {
+        HaveSystemBios = TRUE;
+        break;
+      }
+    }
+    return HaveSystemBios;
+  }
+  return FALSE;
+}
+
+STATIC
+VOID
+VtxScanSort (
+  IN OUT VTX_SCAN_CANDIDATE  *Candidates,
+  IN UINT32                  Count
+  )
+{
+  UINT32             Index;
+  UINT32             Other;
+  VTX_SCAN_CANDIDATE Swap;
+
+  for (Index = 1; Index < Count; Index++) {
+    Swap = Candidates[Index];
+    Other = Index;
+    while (Other != 0) {
+      //
+      // Earliest end first; on the same end, the larger region wins, so a
+      // real 1 MiB image is not replaced by a 512 KiB suffix that happens to
+      // carry the same end marker.
+      //
+      if ((Candidates[Other - 1].End < Swap.End) ||
+          ((Candidates[Other - 1].End == Swap.End) &&
+           (Candidates[Other - 1].Size >= Swap.Size)))
+      {
+        break;
+      }
+      Candidates[Other] = Candidates[Other - 1];
+      Other--;
+    }
+    Candidates[Other] = Swap;
+  }
+}
+
+UINT32
+VtxRomScan (
+  IN  CONST UINT8     *File,
+  IN  UINT32          FileSize,
+  OUT VTX_ROM_REGION  *Regions,
+  IN  UINT32          Capacity
+  )
+{
+  VTX_SCAN_CANDIDATE  Candidates[VTX_SCAN_CANDIDATES];
+  VTX_SCAN_CANDIDATE  Valid[VTX_SCAN_CANDIDATES];
+  UINT32              CandidateCount;
+  UINT32              ValidCount;
+  UINT32              RegionCount;
+  UINT32              At;
+  UINT32              Header;
+  UINT32              Size;
+  UINT32              Start;
+  UINT32              End;
+  UINT32              Index;
+  UINT32              Sum;
+  UINT32              LastEnd;
+
+  if ((File == NULL) || (Regions == NULL) || (Capacity == 0) ||
+      (FileSize < 0x10000u))
+  {
+    return 0;
+  }
+  CandidateCount = 0;
+  ValidCount     = 0;
+  RegionCount    = 0;
+
+  //
+  // AMIBIOSC headers.  The image occupies a flash size class and the header
+  // sits inside it, so the candidate start is the size-class boundary at or
+  // below the header.  Trying every class is what keeps a 4 MiB image whole:
+  // its ABC header at 0x3CFFEA belongs to [0, 4 MiB), and the 1 MiB window
+  // that also contains it is rejected by the part-chain walk.
+  //
+  At = 0;
+  for (;;) {
+    UINT32  VersionByte;
+
+    At = VtxFind (File, FileSize, (CONST UINT8 *)"AMIBIOSC", 8, At, FileSize);
+    if (At == VTX_OFFSET_NONE) {
+      break;
+    }
+    if ((At + 0x18) <= FileSize) {
+      for (VersionByte = 0; VersionByte < 4; VersionByte++) {
+        if (!VtxIsPrint (File[At + 8 + VersionByte])) {
+          break;
+        }
+      }
+      if ((VersionByte == 4) ||
+          ((File[At + 8] == 'A') && (File[At + 9] == 'M') && (File[At + 10] == 'I')))
+      {
+        for (Size = 0x10000u; Size <= 0x1000000u; Size <<= 1) {
+          Start = At & ~(Size - 1u);
+          if ((Start + Size) <= FileSize) {
+            VtxScanAdd (Candidates, &CandidateCount, VTX_SCAN_CANDIDATES,
+                        Start, Size, At, VTX_CORE_AMI95, "AMIBIOSC header");
+          }
+        }
+      }
+    }
+    At++;
+  }
+
+  //
+  // Award end markers.  The marker is at end-11, so it states the end of the
+  // image; the size class then gives the start.  This is how an Award image
+  // embedded in a multi-core file is bounded without a file name.
+  //
+  At = 0;
+  for (;;) {
+    At = VtxFind (File, FileSize, (CONST UINT8 *)"*MRB*", 5, At, FileSize);
+    if (At == VTX_OFFSET_NONE) {
+      break;
+    }
+    if ((At + 11) <= FileSize) {
+      End = At + 11;
+      for (Size = 0x10000u; Size <= 0x1000000u; Size <<= 1) {
+        if ((End >= Size) && ((End % Size) == 0)) {
+          Start = End - Size;
+          VtxScanAdd (Candidates, &CandidateCount, VTX_SCAN_CANDIDATES,
+                      Start, Size, At, VTX_CORE_PHOENIX_AWARD_600PG,
+                      "Award *MRB* marker");
+        }
+      }
+    }
+    At++;
+  }
+
+  //
+  // Award member tables.  A valid LHA header is a second signature for the
+  // same core; it is used to bound the region when several end markers exist.
+  // Every table candidate is still validated by AwardIsAward, so a stray
+  // `-lh5-` stream can never become a verdict.
+  //
+  At = 0;
+  for (;;) {
+    At = VtxFind (File, FileSize, (CONST UINT8 *)"-lh5-", 5, At, FileSize);
+    if (At == VTX_OFFSET_NONE) {
+      break;
+    }
+    if (At >= 2) {
+      Header = At - 2;
+      if (((Header + 24) <= FileSize) && (File[Header] >= 24)) {
+        UINT32  HSize;
+
+        HSize = File[Header];
+        if ((Header + 2 + HSize) <= FileSize) {
+          Sum = 0;
+          for (Index = 0; Index < HSize; Index++) {
+            Sum += File[Header + 2 + Index];
+          }
+          if ((Sum & 0xFFu) == File[Header + 1]) {
+            for (Size = 0x10000u; Size <= 0x1000000u; Size <<= 1) {
+              Start = Header & ~(Size - 1u);
+              if ((Start + Size) <= FileSize) {
+                VtxScanAdd (Candidates, &CandidateCount, VTX_SCAN_CANDIDATES,
+                            Start, Size, Header, VTX_CORE_PHOENIX_AWARD_600PG,
+                            "Award -lh5- member table");
+              }
+            }
+          }
+        }
+      }
+    }
+    At++;
+  }
+
+  for (Index = 0; Index < CandidateCount; Index++) {
+    if (VtxScanValid (File, &Candidates[Index])) {
+      Valid[ValidCount++] = Candidates[Index];
+    }
+  }
+  if (ValidCount == 0) {
+    return 0;
+  }
+
+  //
+  // Pick the largest number of non-overlapping cores (classic interval
+  // scheduling: earliest end first).  A 2 MiB file carrying two 1 MiB images
+  // therefore yields two regions, not one region with a stale first half.
+  //
+  VtxScanSort (Valid, ValidCount);
+  LastEnd = 0;
+  for (Index = 0; (Index < ValidCount) && (RegionCount < Capacity); Index++) {
+    if ((RegionCount != 0) && (Valid[Index].Start < LastEnd)) {
+      continue;
+    }
+    Regions[RegionCount].Offset    = Valid[Index].Start;
+    Regions[RegionCount].Size      = Valid[Index].Size;
+    Regions[RegionCount].Core      = Valid[Index].Core;
+    Regions[RegionCount].Signature = Valid[Index].Signature;
+    Regions[RegionCount].Route     = Valid[Index].Route;
+    RegionCount++;
+    LastEnd = Valid[Index].End;
+  }
+
+  //
+  // Return them in file order, which is what a caller prints.
+  //
+  for (Index = 1; Index < RegionCount; Index++) {
+    VTX_ROM_REGION  Swap;
+
+    Start = Index;
+    while ((Start != 0) && (Regions[Start - 1].Offset > Regions[Start].Offset)) {
+      Swap = Regions[Start];
+      Regions[Start] = Regions[Start - 1];
+      Regions[Start - 1] = Swap;
+      Start--;
+    }
+  }
+  return RegionCount;
 }

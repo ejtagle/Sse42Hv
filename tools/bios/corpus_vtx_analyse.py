@@ -81,19 +81,39 @@ def parse_kv(text):
 
 
 def analyse(exe, rom, timeout):
+    """Run `scan` and return (cores, elapsed_ms_or_error).
+
+    A file may carry more than one firmware core (an Award image followed by an
+    AMI image, for example).  The scanner bounds each core and the driver
+    analyses each slice; this function keeps the per-core results separate.
+    """
     start = time.time()
     try:
-        result = subprocess.run([exe, "analyse", rom], capture_output=True,
+        result = subprocess.run([exe, "scan", rom], capture_output=True,
                                 text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"timeout": True, "elapsed_ms": int((time.time() - start) * 1000)}
     elapsed_ms = int((time.time() - start) * 1000)
-    if result.returncode != 0:
+    if result.returncode not in (0, 1):
         return {"crash": True, "exit": result.returncode, "stderr": result.stderr[-400:],
                 "elapsed_ms": elapsed_ms}
-    values = parse_kv(result.stdout)
-    values["elapsed_ms"] = elapsed_ms
-    return values
+    cores = []
+    block = {}
+    for line in result.stdout.splitlines():
+        if line.startswith("core_index="):
+            if block.get("index") is not None:
+                cores.append(block)
+            block = {"index": int(line.split("=", 1)[1])}
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            if key in ("core_offset", "core_size", "core_signature", "core_route",
+                       "core_verdict"):
+                block[key] = value
+            else:
+                block.setdefault("values", {})[key] = value
+    if block.get("index") is not None:
+        cores.append(block)
+    return {"cores": cores, "elapsed_ms": elapsed_ms}
 
 
 # Fields kept in the JSON result: everything the analyser printed is preserved,
@@ -101,10 +121,11 @@ def analyse(exe, rom, timeout):
 SUMMARY_FIELDS = (
     "verdict", "core", "target", "reason", "reason_detail", "refusal",
     "bank", "cmos_index", "cmos_bit", "cmos_mask", "setup_token", "field_width",
-    "checksum_kind", "coverage_start", "coverage_end", "coverage_covers_target",
-    "writer_count", "cross_check_token", "bios_version", "vendor",
-    "award_member_count", "award_status", "evidence_count",
-    "ami_part_count", "ami_parts_decoded", "ami_parts_rejected",
+    "checksum_kind", "checksum_count", "coverage_start", "coverage_end",
+    "coverage_covers_target", "writer_count", "cross_check_token", "bios_version",
+    "vendor", "award_member_count", "award_status", "award_item_source",
+    "award_defaults_outside_options", "award_checksum_rom_offset",
+    "evidence_count", "ami_part_count", "ami_parts_decoded", "ami_parts_rejected",
 )
 
 
@@ -116,35 +137,50 @@ def summarise(values):
     return {key: values.get(key, "") for key in SUMMARY_FIELDS}
 
 
+def summarise_core(core):
+    values = core.get("values", {})
+    summary = summarise(values)
+    summary["verdict"] = core.get("core_verdict", "?")
+    summary["core_offset"] = core.get("core_offset", "0")
+    summary["core_size"] = core.get("core_size", "0")
+    summary["core_route"] = core.get("core_route", "")
+    return summary
+
+
 def markdown_table(rows):
     lines = [
         "| board | vendor | core | verdict | CMOS bank/index/bit | checksum | refusal |",
         "|---|---|---|---|---|---|---|",
     ]
     for row in rows:
-        summary = row["analysis"]
-        if summary.get("verdict") == "ANSWER":
-            cmos = "%s / 0x%02X / %s / 0x%04X" % (
-                summary.get("bank", "?"),
-                int(summary.get("cmos_index") or 0, 0),
-                summary.get("cmos_bit", "?"),
-                int(summary.get("cmos_mask") or 0, 0))
-            verdict = "ANSWER"
-        else:
-            cmos = "-"
-            verdict = "REFUSED"
-        checksum = "-"
-        if summary.get("checksum_kind"):
-            checksum = "%s 0x%02X-0x%02X%s" % (
-                summary["checksum_kind"],
-                int(summary.get("coverage_start") or 0, 0),
-                int(summary.get("coverage_end") or 0, 0),
-                "" if str(summary.get("coverage_covers_target")) in ("1", "True")
-                else " (no cover)")
-        lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
-            row.get("board", "?"), row.get("vendor", "?"),
-            summary.get("core", "?"), verdict, cmos, checksum,
-            "" if verdict == "ANSWER" else summary.get("reason", "?")))
+        cores = row.get("cores") or [{"summary": row["analysis"]}]
+        for number, core in enumerate(cores):
+            summary = core.get("summary", core)
+            if summary.get("verdict") == "ANSWER":
+                cmos = "%s / 0x%02X / %s / 0x%04X" % (
+                    summary.get("bank", "?"),
+                    int(summary.get("cmos_index") or 0, 0),
+                    summary.get("cmos_bit", "?"),
+                    int(summary.get("cmos_mask") or 0, 0))
+                verdict = "ANSWER"
+            else:
+                cmos = "-"
+                verdict = "REFUSED"
+            checksum = "-"
+            if summary.get("checksum_kind"):
+                checksum = "%s 0x%02X-0x%02X%s" % (
+                    summary["checksum_kind"],
+                    int(summary.get("coverage_start") or 0, 0),
+                    int(summary.get("coverage_end") or 0, 0),
+                    "" if str(summary.get("coverage_covers_target")) in ("1", "True")
+                    else " (no cover)")
+            board = row.get("board", "?")
+            if len(cores) > 1:
+                board = "%s [core %d]" % (board, number)
+            lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
+                board, row.get("vendor", "?"),
+                summary.get("core", "?"), verdict, cmos, checksum,
+                "" if verdict == "ANSWER" else summary.get("reason", "?")))
     return "\n".join(lines) + "\n"
 
 
@@ -179,12 +215,24 @@ def main(argv=None):
                              "vendor": entry.get("vendor", "?"),
                              "file": os.path.basename(path),
                              "missing": True,
+                             "cores": [],
                              "analysis": {"verdict": "MISSING"}})
                 continue
             before = sha256_file(path)
-            values = analyse(exe, path, args.timeout)
+            scanned = analyse(exe, path, args.timeout)
             after = sha256_file(path)
-            summary = summarise(values)
+            if scanned.get("timeout") or scanned.get("crash"):
+                core_rows = [{"index": 0, "summary": summarise(scanned),
+                              "values": scanned}]
+            else:
+                core_rows = [{"index": core["index"],
+                              "core_offset": core.get("core_offset", "0"),
+                              "core_size": core.get("core_size", "0"),
+                              "core_route": core.get("core_route", ""),
+                              "summary": summarise_core(core),
+                              "values": core.get("values", {})}
+                             for core in scanned["cores"]]
+            summary = core_rows[0]["summary"] if core_rows else {"verdict": "MISSING"}
             row = {
                 "board": entry.get("board", os.path.basename(path)),
                 "vendor": entry.get("vendor", "?"),
@@ -194,13 +242,21 @@ def main(argv=None):
                 "source": entry.get("source", ""),
                 "rom_unchanged": before == after,
                 "analysis": summary,
-                "raw": values,
+                "cores": core_rows,
+                "raw": scanned,
+                "elapsed_ms": scanned.get("elapsed_ms", 0),
             }
             rows.append(row)
-            print("%-22s %-10s %-8s %-28s %6.1fs" % (
-                row["board"][:22], row["vendor"][:10],
-                summary.get("core", "?")[:8], summary.get("reason", "?"),
-                values.get("elapsed_ms", 0) / 1000.0))
+            for core in core_rows:
+                core_summary = core["summary"]
+                label = row["board"]
+                if len(core_rows) > 1:
+                    label = "%s[%s]" % (label, core["index"])
+                print("%-22s %-10s %-8s %-28s %6.1fs" % (
+                    label[:22], row["vendor"][:10],
+                    core_summary.get("core", "?")[:8],
+                    core_summary.get("reason", "?"),
+                    scanned.get("elapsed_ms", 0) / 1000.0))
             if before != after:
                 raise SystemExit("error: %s changed during analysis" % path)
 

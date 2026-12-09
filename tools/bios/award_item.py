@@ -320,10 +320,11 @@ def find_item_in_module(item, en):
                 continue
             if r["cmos_mask"] == 0:
                 continue
-            if r["item_max"] != 0xFFFF and (r["item_min"] > r["item_max"] or
-                                            r["bios_default"] > r["item_max"] or
-                                            r["setup_default"] > r["item_max"]):
+            if r["item_max"] != 0xFFFF and r["item_min"] > r["item_max"]:
                 continue
+            # Defaults are reported, not identity.  A real record can carry
+            # default indices outside its 0..1 option range (Zotac G31MAT/G43
+            # writes 16/16); the label and help selectors are the identity.
             if want_help is not None and u16(item, off + 0x17) != want_help:
                 continue
             candidates.append(r)

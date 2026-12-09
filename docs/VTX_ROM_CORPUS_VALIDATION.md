@@ -1493,3 +1493,254 @@ The sample was fetched with a plain `curl` client at 1.2 s intervals
 (`tmp/fetch_sample.py`); the archive list is `vtx_lga775_offered.csv` rows, and
 the eight columns of §11.3 come from the analyser's own `analyse` output.
 
+---
+
+## 12. Round 7 — shape, not constants: 101/106, five evidenced true negatives
+
+**Status:** the same 106-image manifest, re-run with the round-7 analyser.
+**101 answer, 5 refuse, 0 crash, 0 timeout, every SHA-256 unchanged.**  The
+five refusals are one reason (`REFUSED_AMI_NO_ITEM_STRING`) on five MSI images,
+and §12.5 gives the evidence that each is a true negative.  No refusal in the
+corpus is an unexplained gap.  The canonical run is
+`tmp/bios2/results_round7.json`; the round-6 baseline is
+`tmp/bios2/results_round7_baseline.json` (91 answers, 15 refusals), which
+reproduces `results_all.json` exactly.
+
+### 12.1 Answers before and after
+
+| slice | before | after | delta |
+|---|---|---|---|
+| all images | 91 / 106 | **101 / 106** | **+10** |
+| AMI95 cores | 39 / 39 | 39 / 39 | 0 |
+| Phoenix-Award cores | 52 / 62 | **62 / 62** | **+10** |
+| true-negative refusals | 5 (evidenced in §12.5) | 5 | 0 |
+| our-gap refusals | 10 (§12.2.1, §12.2.2) | **0** | **-10** |
+
+Per vendor (answered / images):
+
+| vendor | before | after |
+|---|---|---|
+| ASRock | 5 / 5 | 5 / 5 |
+| Abit | 28 / 28 | 28 / 28 |
+| Asus | 6 / 6 | 6 / 6 |
+| Biostar | 5 / 5 | 5 / 5 |
+| Dell | 2 / 2 | 2 / 2 |
+| ECS | 2 / 2 | 2 / 2 |
+| Foxconn | 11 / 11 | 11 / 11 |
+| Gigabyte | 6 / 8 | **8 / 8** |
+| Jetway | 12 / 12 | 12 / 12 |
+| MSI | 10 / 15 | 10 / 15 |
+| Zotac | 4 / 12 | **12 / 12** |
+
+The ten newly answered images, with the route that answered:
+
+| board | images | core | cmos/bit/mask | item source | checksum |
+|---|---|---|---|---|---|
+| Zotac nForce 630i-ITX | 4 | Award | 0x44 / 4 / 0x0010 | `_ITEM.BIN` | second loop, logical 0x40–0x78, storage 0x7B/0x7C |
+| Zotac G31MAT/A/E | 2 | Award | 0x44 / 4 / 0x0010 | `_ITEM.BIN` | 0x10–0x2D, no cover |
+| Zotac G43-ITX | 2 | Award | 0x44 / 4 / 0x0010 | `_ITEM.BIN` | 0x10–0x2D, no cover |
+| Gigabyte GA-945P-S3, GA-8I945GMBX | 2 | Award | 0x1B / 2 / 0x0004 | embedded table | first loop, 0x10–0x2D, storage 0x2E/0x2F |
+
+### 12.2 What was changed, and the round-6 readings it disproved
+
+#### 12.2.1 The Award checksum is a shape, and the NMI bit is not a bank
+
+Round 6 matched one 21-byte constant and stopped at the first hit.  The
+round-7 matcher recognises the structure instead:
+
+* `xor bx,bx ; xor ah,ah ; mov cl,<raw start>`;
+* `mov al,cl`, then a CMOS access: either the inline `out 0x70`/`in 0x71`
+  pair, or a `mov sp,imm16; jmp helper` thunk whose helper contains both
+  port accesses and a `ret` (the Gigabyte 945-era spelling);
+* `add r16,ax ; inc cl ; cmp cl,<raw stop>` and **any** conditional branch
+  whose target is exactly the loop body (`jne`, `jbe`, …);
+* `mov al,<raw hi>`, the same inline-or-thunk CMOS access, `mov ah,al`,
+  `mov al,<raw lo>` with `hi+1 == lo`;
+* up to two distinct loops are kept, and the one whose logical window covers
+  the item's CMOS byte is selected.
+
+**Correction to §11.5.**  The raw immediates are not extended-bank indices.
+`mov cl,0x90` means *CMOS 0x10 with the NMI-disable bit set*, and
+`mov al,0xAE` stores to CMOS 0x2E; this is exactly how
+`docs/CMOS_TOGGLE_DESIGN.md` §3.1 decodes the reference Dell routine.  The old
+`& 0x7F` was hardware semantics, not a convention, and the new code keeps it:
+`Start = raw_start & 0x7F`, `End = (raw_stop & 0x7F) - 1`, storage bytes
+`& 0x7F`.  The raw immediates are recorded as evidence
+(`award.checksum.loop`), the coverage fields are logical CMOS bytes
+(`award.checksum.logical`, `award.checksum.storage`).
+
+That also means the **second loop is real and was missed before**.  A
+0xC0/0xF9 loop is logical 0x40–0x78 with storage 0x7B/0x7C, and many Award
+boards carry both a 0x10–0x2D loop and a 0x40–0x7C loop.  Twenty of the 91
+existing answers changed in the checksum they name (six only the family name,
+fourteen also the selected window):
+
+| change among old answers | images | effect |
+|---|---|---|
+| `Award 0x2E/0x2F` -> `Award CMOS loop`, same 0x10–0x2D window | 6 | name is now the family, coverage did not move |
+| `none` -> `Award CMOS loop`, logical 0x44–0x7C (12) or 0x62–0x7C (2) | 14 | the item's byte **is** covered by the second loop; a flip must rewrite it |
+
+The remaining 71 old answers have byte-identical checksum fields.  The six
+Gigabyte 0x1B answers still name the 0x10–0x2D loop.  This is a correctness
+gain, not a coverage change: the old code reported “no checksum” for a byte
+that the image's own second loop sums.
+
+**The two Gigabyte 945-era boards do have a checksum loop.**  §11.5 read
+`8A C1 BC 26 4E E9 22 B3 28 4E` as “not an out/in loop at all”.  It is: the
+`BC`/`E9` is a stack-based thunk to a helper at `0x6A144` that contains
+`E6 70 … E4 71 … C3`, and the rest of the loop (`03 D8 FE C1 80 F9 AE 75 ED`,
+store `B0 AE … 8A E0 B0 AF`) is intact.  Both boards now parse the loop and
+answer from their embedded VT record (`0x1B` bit 2).  The “no loop” reading was
+our gap, not a true negative.
+
+The three outcomes are now distinct names:
+
+| outcome | reason | corpus |
+|---|---|---|
+| no `mov cl`/`mov al,cl` loop at all | `REFUSED_AWARD_NO_CHECKSUM` | 0 images; negative fixture `award_no_checksum.rom` |
+| loop start exists, shape not recognised | `REFUSED_AWARD_CHECKSUM_SHAPE` | 0 images; negative fixture `award_thunk_bad_target.rom` |
+| complete loop(s) | answer, with derived logical window/storage | 62 Award answers |
+
+#### 12.2.2 Both item routes, always
+
+`AwardAnalyse` used to enter the embedded-table route only when there was no
+`0x40B5` member (`HaveEn && !HaveItem`).  It now:
+
+1. tries `_ITEM.BIN` (with `_EN_CODE.BIN` selector resolution);
+2. if that misses and is not ambiguous, tries **every** LH5 member large
+   enough to hold the F-segment page table, in System-BIOS-first order, each
+   gated by its own Award banner and page table;
+3. reports the route in `award_item_source` (2 = `_ITEM.BIN`, 3 = embedded).
+
+The both-routes rule alone resolved **0** of the 106 images: the four Zotac
+`AWARD_NO_ITEM` images were not missing a record.  Their `_ITEM.BIN` VT record
+was there (`0x12D8`/`0x1261`) with `biosDefault=16`, `setupDefault=16` against
+an option range of 0..1, and the old shape check rejected it before the
+selector could win.  The record is now accepted by identity (label selector,
+help selector, non-zero `cmosMask`); defaults are reported, not used as
+identity, and `award_defaults_outside_options=1` labels the tolerance.  That
+is what answered the four boards.  The both-routes rule is still proved by a
+fixture where `_ITEM.BIN` exists but has no VT record and the embedded table
+does (`award_both_routes.rom`, source 3), with
+`award_both_routes_empty.rom` refusing `AWARD_NO_ITEM` when neither has one.
+
+#### 12.2.3 A file is not a core
+
+`VtxRomScan()` bounds firmware cores inside a file and the CLI grew
+`scan <rom>` (one block per core):
+
+* `AMIBIOSC` headers -> the flash size class containing the header, validated
+  by the AMI part walk;
+* Award `*MRB*` end markers -> the size class ending at the marker;
+* Award `-lh5-` tables -> a second signature for the same Award region;
+* the selected regions are the largest non-overlapping set, so a 2 MiB file
+  with two 1 MiB images yields two cores, not one 2 MiB core.
+
+The 106-image manifest contains **no multi-core file**: 106 files -> 106
+cores.  Two findings matter anyway:
+
+* **The 4 MiB MSI P45 Platinum is one 4 MiB AMI core**, not “3 MiB unknown +
+  top 1 MiB AMI”.  The scanner returns `[0, 4 MiB)` from the `AMIBIOSC` header
+  at `0x3CFFEA`; the part walk decodes 18 parts, including the 0x21
+  Multilanguage part at `0x77D88` (38,484 B).  Slicing the top quarter is what
+  produced `AMI_BAD_CHAIN` in round 6; the whole-file core is the correct
+  reading.
+* **Jetway BI-500 ships two files, not two cores in one file**: `BI5X0KA5.BIN`
+  is one Award core (`0x44`/4) and `BI5X0KA5.ROM` is one AMI core
+  (`0x43`/5).  The scanner reports one core each, and both answer.
+
+The synthetic pair proves the multi-core path: `container_two_cores.rom`
+(128 KiB Award + 64 KiB AMI) yields two regions at offsets 0 and 131072, both
+answering; `ami_4mib_container.rom` yields one 4 MiB core.  No vendor bytes
+are involved.
+
+### 12.3 The remaining refusals, classified
+
+All five are MSI and all five are `REFUSED_AMI_NO_ITEM_STRING`.  The evidence
+is the same shape in each image, and it is a true negative under the round-6
+definition:
+
+| board | images | core (scan) | 0x21 part | decoded | VT substring in any decoded part |
+|---|---|---|---|---|---|
+| MSI P45 Platinum | 2 | AMI 4 MiB, `[0, 4 MiB)` | `0x77D88`, 16,603 B packed | 38,484 B, SHA-256 `c50eac1cef701beb…` | **none** |
+| MSI G31M3-L V2 / G31M3-LS V2 | 3 | AMI 512 KiB | `0x448C8` / `0x4AD70`, 12,821 B packed | 27,481 B, SHA-256 `a8539ee9f34e710d…` | **none** |
+
+For both shapes, the 0x21 part decodes cleanly (not an LH5 gap), contains
+`C1E Support`, `System Thermal` and the same CPU-feature page, and contains
+none of `virtualization`, `virtualisation`, `vanderpool`, `vt-x` or
+`virtual technology` in any case.  Searching **every** decoded part of the
+image, not only 0x21, also finds none.  The 4 MiB P45’s leading 3 MiB are
+parts of the same image, not an unidentified core.
+
+The two round-6-specific gaps are gone:
+
+| round-6 refusal | images | round-7 reading | now |
+|---|---|---|---|
+| `AWARD_NO_ITEM` | 4 Zotac | record exists; defaults 16/16 rejected by the old shape check | **ANSWER** (gap) |
+| `AWARD_NO_CHECKSUM` | 2 Gigabyte 945 | thunk loop exists; old matcher only accepted inline `out/in` | **ANSWER** (gap) |
+
+There is no `REFUSED_AWARD_NO_CHECKSUM`, `REFUSED_AWARD_NO_ITEM` or
+`REFUSED_AWARD_CHECKSUM_SHAPE` in the 106-image corpus.  Those names remain
+exercised by the CI fixtures as negative controls.
+
+### 12.4 The Abit-style consistency check
+
+The check is: **same VT label selector + same status ⇒ same cmosMask**, within
+a codebase.  Abit is the hardest case because one vendor carries three
+different answers:
+
+| codebase | images | label/help selectors | status | cmos | mask | loops |
+|---|---|---|---|---|---|---|
+| AW9D | 4 | `0x0A09` / `0x0A0A` | `0x0000` | `0x44` | `0x0080` (bit 7) | 0x10–0x2D + 0x44–0x7C |
+| IP35 Pro, IP35P, IX38 GT3, IX48 GT3 | 22 | `0x0A09` / `0x0A0A` | `0x0000` | `0x44` | `0x0010` (bit 4) | 0x10–0x2D only |
+| IB9 | 2 | `0x0A09` / `0x0A0A` | `0x0000` | `0x62` | `0x0080` (bit 7) | 0x10–0x2D + 0x62–0x7C |
+
+Same label, same help, same status, three different masks — and the split is
+stable per codebase across every version in the sample (AW9D 13/17, IP35 Pro
+ID14/17/18, IP35P v10/v11/v16_beta, IX38 v10–v13, IX48 v10–v12).  No codebase
+scatters.  **A table keyed on the vendor would scatter**, which is why the
+work here is a shape and a derivation, not a vendor table.
+
+The new second-loop result is visible in this table: AW9D's and IB9's item
+bytes (`0x44`, `0x62`) are covered by the 0x44–0x7C / 0x62–0x7C loop, while
+the IP35/IX family's `0x44` is not covered by any loop in that codebase.  The
+same split recurs outside Abit: MSI 975X, Foxconn 45CM/P9657AA/G9657MA and
+Zotac nForce carry the second loop; Jetway's Award builds and the IP35/IX
+family do not.
+
+### 12.5 Fixtures added for every new tolerance
+
+Each rule has a positive fixture and a negative control; all run in CI
+(`tools/bios/test_vtx_analyser.py`, no vendor bytes):
+
+| tolerance | positive fixture | negative control |
+|---|---|---|
+| `jbe` exit, two logical windows, non-adjacent storage | `award_ext_checksum.rom`, `award_two_loop_select.rom` | `award_checksum_shape.rom` (loop start, no store) |
+| CMOS read through a thunk + helper validation | `award_thunk_checksum.rom` | `award_thunk_bad_target.rom` (target is zeros) |
+| no loop at all is distinct from a bad shape | `award_no_checksum.rom` (`NO_CHECKSUM`) | `award_thunk_bad_target.rom` (`CHECKSUM_SHAPE`) |
+| both item routes | `award_both_routes.rom` (`_ITEM.BIN` decoy + embedded answer, source 3) | `award_both_routes_empty.rom` (`NO_ITEM`) |
+| default fields outside the option range | `award_item_defaults16.rom` (answer, labelled) | `award_item_no_item.rom` / `award_both_routes_empty.rom` (absent record still refuses) |
+| container scan: two cores in one file | `container_two_cores.rom` (2 regions, 2 verdicts) | `ami_4mib_container.rom` (one 4 MiB core) |
+
+The suite is **504 checks, 0 failures** (`python tools/bios/test_vtx_analyser.py`,
+fixture matrix; the real-ROM matrix is the separate local acceptance run).
+
+### 12.6 Reproduction and the no-write proof
+
+```
+python tools/bios/corpus_vtx_analyse.py --manifest tmp/bios2/manifest_all.json \
+    --out tmp/bios2/results_round7.json --markdown tmp/bios2/results_round7.md
+```
+
+The driver now calls `scan`, records one `cores` row per core with
+`core_offset`/`core_size`/`core_route`, and hashes each image before and after;
+**all 106 `rom_unchanged` flags are true**.  No ROM is committed.  The
+round-6 baseline was re-run with the round-6 binary into
+`results_round7_baseline.json` (91 answers, 15 refusals, same hashes), so the
+delta above is measured with one driver and one manifest, not compared across
+different tools.
+
+What this does **not** prove: that every answer matches a live menu.  The
+evidence is the image's own record and checksum loops; the five refusals are
+evidenced absences under the definitions above.  The ceiling of the whole
+exercise is written in `docs/VTX_ROM_ANALYSER.md` §11.
