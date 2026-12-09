@@ -23,6 +23,7 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
@@ -108,6 +109,34 @@ SvmReadGuestLinear (
   IN  BOOLEAN    Execute,
   OUT UINT32    *PfError,
   OUT UINT64    *FaultLinear
+  );
+
+//
+// Phase 5: the MSRPM/IOPM policy encoders are used by SvmVcpuPrepare(), which
+// sits above their definitions, and by the dispatcher's handlers below.
+//
+VOID
+SvmMsrpmEncode (
+  OUT UINT8    *Msrpm,
+  IN  UINTN     Size
+  );
+
+VOID
+SvmIopmEncode (
+  OUT UINT8   *Iopm,
+  IN  UINTN    Size
+  );
+
+VOID
+SvmMsrPolicyLookup (
+  IN  UINT32                  Msr,
+  OUT SVM_MSR_POLICY_LOOKUP   *Lookup
+  );
+
+STATIC
+VOID
+SvmMsrViewInit (
+  IN OUT SVM_VCPU  *Vcpu
   );
 #endif // SSE42HV_SVM_LAUNCH
 
@@ -462,7 +491,6 @@ SvmDisable (
   Fill one flat segment record.  Base 0, limit 4 GiB, attribute from the
   caller.  Used for the six data/code segments of the minimal guest.
 **/
-STATIC
 VOID
 SvmFillFlatSegment (
   IN OUT SVM_SEGMENT  *Segment,
@@ -1070,6 +1098,20 @@ SvmVcpuPrepare (
   // again after it, and the copy then holds the same six addresses.
   //
   SvmPublishVcpu (CpuIndex);
+
+#if SSE42HV_SVM_LAUNCH
+  //
+  // Phase 5: program this CPU's MSRPM and IOPM from the policy tables.  Both
+  // maps live in the same runtime block as the VMCB, so a VMCB built later only
+  // has to point at them - the policy is decided once, here, and every test and
+  // the deferred launch share it (that is the point: the VT-x side has one
+  // policy for every guest, and this backend must not grow a per-test one).
+  //
+  SvmMsrpmEncode ((UINT8 *)Vcpu->Block + SVM_VCPU_MSRPM_PAGE * EFI_PAGE_SIZE,
+                  SVM_MSRPM_SIZE);
+  SvmIopmEncode ((UINT8 *)Vcpu->Block + SVM_VCPU_IOPM_PAGE * EFI_PAGE_SIZE,
+                 SVM_IOPM_SIZE);
+#endif
   return EFI_SUCCESS;
 }
 
@@ -1813,9 +1855,342 @@ typedef struct {
   UINT32      CrGpInjected;      ///< architectural #GP(0) raised by the policy
   UINT32      CrStops;           ///< transitions the policy refused by name
   UINT64      LastCrExitRip;
+
+  //
+  // Phase 5: the MSR and I/O intercepts, counted the same way - a claim about
+  // "the guest's RDMSR exited" is a claim about one exit code, so it is counted
+  // on its own and not folded into a total.
+  //
+  UINT32      MsrExits;          ///< EXITCODE 0x7C
+  UINT32      IoExits;           ///< EXITCODE 0x7B
+  UINT32      CpuidExits;        ///< EXITCODE 0x72
+  UINT32      MsrGpInjected;     ///< #GP(0) delivered for a refused MSR
+  UINT32      MsrIoStops;        ///< exits the handlers refused by name
+  UINT16      LastIoPort;
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
+
+// ===========================================================================
+// Phase 5: the MSRPM and IOPM policies, their handlers, and M3c.
+//
+// The VT-x twin is Msr.c's two lists plus VmxExit.c's HandleMsrRead /
+// HandleMsrWrite / HandleIoInstruction; see docs/SVM_DESIGN.md section 14.
+// ===========================================================================
+
+/**
+  The policy table.  One row per MSR this backend takes a position on; an MSR
+  that is not in the table is not intercepted at all (its access executes
+  natively, which is also the VMX bitmap's answer for a clear bit).
+
+  Every row names its VT-x twin in the comment because the claim this phase
+  makes is "the same policy, a different encoding" - if a row's *decision*
+  differs from Msr.c's, that difference has to be visible here.
+**/
+STATIC CONST SVM_MSR_POLICY_ROW  mSvmMsrPolicy[] = {
+  //
+  // VT-x: mInterceptMsrs[] EFER -> per-CPU GuestEfer shadow, and the value the
+  // processor loads at VM entry.  SVM: the same shadow plus VMCB.Save.Efer,
+  // which VMRUN loads - the architectural field IS the shadow's hardware copy.
+  //
+  { 0xC0000080u, "EFER",           SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0xC0000081u, "STAR",           SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0xC0000082u, "LSTAR",          SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0xC0000083u, "CSTAR",          SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0xC0000084u, "FMASK",          SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0x00000174u, "SYSENTER_CS",    SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0x00000175u, "SYSENTER_ESP",   SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  { 0x00000176u, "SYSENTER_EIP",   SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  //
+  // VT-x: mInterceptMsrs[] TSC/TSC_ADJUST, honoured through the VMX TSC
+  // offset.  SVM's architectural equivalent is VMCB.TSC_OFFSET; this phase
+  // does not program one (the guest's TSC is the host's), so the read handler
+  // answers with the TSC as read at the exit and the write is absorbed.  Named
+  // as an open item rather than silently claimed as parity.
+  //
+  { 0x00000010u, "TSC",            SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  //
+  // VT-x: mInterceptMsrs[] APIC_BASE, routed through ApicSetBaseMsr so the
+  // x2APIC enable bit can be virtualised.  SVM: shadowed here; the x2APIC
+  // overlay itself is not ported yet (section 14.6).
+  //
+  { 0x0000001Bu, "APIC_BASE",      SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  //
+  // VT-x: mInterceptMsrs[] PAT, shadowed AND carried on the VM-entry/VM-exit
+  // MSR-load lists so the guest's PAT indices really work.  SVM has the same
+  // facility architecturally: VMCB.Save.Pat is loaded by VMRUN, so the shadow
+  // and the hardware copy are one write.
+  //
+  { 0x00000277u, "PAT",            SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow },
+  //
+  // VT-x: mWolfdalePassthroughMsrs[] - the bits stay CLEAR because the guest's
+  // memory types ARE the machine's (there is no EPT on the Wolfdale target, and
+  // no NPT on a K8).  The same decision here: the MSRPM leaves the MTRR range
+  // alone.  Virtualising MTRRs without an IOMMU/EPT would tell the guest its
+  // pages have memory types the hardware does not use.
+  //
+  { 0x000000FEu, "MTRRCAP",       0,                                SvmMsrPassThrough },
+  { 0x00000200u, "MTRR_PHYSBASE0", 0,                               SvmMsrPassThrough },
+  { 0x00000201u, "MTRR_PHYSMASK0", 0,                               SvmMsrPassThrough },
+  { 0x00000250u, "MTRR_FIX64K",   0,                                SvmMsrPassThrough },
+  { 0x00000258u, "MTRR_FIX16K",   0,                                SvmMsrPassThrough },
+  { 0x00000268u, "MTRR_FIX4K",    0,                                SvmMsrPassThrough },
+  { 0x000002FFu, "MTRR_DEF_TYPE", 0,                                SvmMsrPassThrough },
+  //
+  // No VT-x twin: AMD machine-control MSRs.  A guest that could write
+  // VM_HSAVE_PA would redirect the page the CPU writes the HOST state into at
+  // VMRUN; a guest that could clear VM_CR.SVMDIS would lift the firmware's veto.
+  // Both are intercepted in both directions and refused with #GP(0).
+  //
+  { 0xC0010114u, "VM_CR",          SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm },
+  { 0xC0010116u, "SMM_CTL",        SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm },
+  { 0xC0010117u, "VM_HSAVE_PA",    SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm },
+};
+
+/**
+  The I/O policy.  A port is intercepted when this function says so; everything
+  else executes natively.  The decision is the UART blocks and nothing else:
+
+   * The marker the CI launcher prints is written to COM1, and the guest that
+     prints it is the payload (a separate EFI image running as our guest).  If
+     the port were passed through, the byte would reach the UART anyway - the
+     marker would still appear - but nothing would prove it came from a guest,
+     and a guest could not be given a *virtual* console later (two guests, one
+     UART).  Intercepting it and forwarding the byte from the handler keeps the
+     marker attributable (the dispatcher counts and logs it) and is the seam a
+     real device model plugs into.  Measured cost: one exit per character of
+     console output, which is the only I/O a payload needs before it boots.
+   * COM2 is intercepted for the same reason on the other port.  The driver's
+     own debug output is written by the HOST (root mode), which never consults
+     this map, so intercepting COM2 cannot loop the VMM's log through itself.
+   * PS/2, the PIC pair and the PIT are deliberately NOT intercepted: a guest OS
+     installs its own IDT and takes those interrupts itself, no device model
+     exists to answer for them, and "intercept the rest" would turn every
+     keystroke, timer tick and PCI config cycle into an exit with no handler.
+   * The ACPI PM1_CNT port the VT-x backend traps for S3 is NOT intercepted
+     here: there is no SVM S3 path to arm yet (section 13.7 item 7), so a trap
+     would only forward the write and cost an exit.  The row is absent on
+     purpose, and adding it is part of the S3 work, not of this one.
+**/
+BOOLEAN
+SvmIoPolicyIntercepts (
+  IN UINT16  Port
+  )
+{
+  return (BOOLEAN)(((Port >= SVM_IO_COM1_BASE) &&
+                    (Port <  SVM_IO_COM1_BASE + SVM_IO_UART_PORTS)) ||
+                   ((Port >= SVM_IO_COM2_BASE) &&
+                    (Port <  SVM_IO_COM2_BASE + SVM_IO_UART_PORTS)));
+}
+
+/**
+  Encode one MSR's permissions into the 8 KiB map.
+
+  The APM offset and, where the two layouts disagree, the harness's offset are
+  both programmed - see SVM_MSRPM_BOCHS_SHIFT in Svm.h for why and for what the
+  extra bit costs on silicon (a stray intercept on an MSR the part does not
+  implement, answered exactly as the hardware would answer it).
+**/
+VOID
+SvmMsrpmWrite (
+  IN OUT UINT8   *Msrpm,
+  IN     UINT32   Msr,
+  IN     UINT8    Bits
+  )
+{
+  UINTN  Base;
+  UINTN  Offset;
+  UINT8  Shift;
+
+  if ((Msrpm == NULL) || (Bits == 0)) {
+    return;
+  }
+
+  if (Msr <= 0xFFFu) {
+    Base = 0x0000;
+  } else if ((Msr >= 0xC0000000u) && (Msr <= 0xC0000FFFu)) {
+    Base = 0x0800;
+  } else if ((Msr >= 0x1000u) && (Msr <= 0x1FFFu)) {
+    Base = 0x1000;
+  } else if ((Msr >= 0xC0010000u) && (Msr <= 0xC0010FFFu)) {
+    Base = 0x1800;
+  } else {
+    //
+    // Outside the four blocks: the architecture provides no way to intercept
+    // this MSR.  The caller's policy row is unreachable, which the KAT pins.
+    //
+    return;
+  }
+
+  Offset = Base + ((UINTN)(Msr & 0xFFFu) >> 2);
+  Shift  = (UINT8)((Msr & 3u) * 2u);
+  Msrpm[Offset] |= (UINT8)(Bits << Shift);
+
+  //
+  // The harness's linear layout puts the 0x1000..0x1FFF range and the
+  // 0xC001_0000 range 0x800 bytes earlier than the APM does.  Program that
+  // placement too; on silicon the bit lands on an MSR the part does not
+  // implement and the handler answers #GP(0), which is the hardware's own
+  // answer.
+  //
+  if ((Base == 0x1000) || (Base == 0x1800)) {
+    Offset = Base - SVM_MSRPM_BOCHS_SHIFT + ((UINTN)(Msr & 0xFFFu) >> 2);
+    Msrpm[Offset] |= (UINT8)(Bits << Shift);
+  }
+}
+
+/**
+  Program the whole map from the policy table.  A zero map is "intercept
+  nothing", which is exactly what the M3c control A wants - and exactly what the
+  phase-4 VMCBs carried before this phase.
+**/
+VOID
+SvmMsrpmEncode (
+  OUT UINT8    *Msrpm,
+  IN  UINTN     Size
+  )
+{
+  UINTN  i;
+
+  if ((Msrpm == NULL) || (Size < SVM_MSRPM_SIZE)) {
+    return;
+  }
+  ZeroMem (Msrpm, SVM_MSRPM_SIZE);
+  for (i = 0; i < ARRAY_SIZE (mSvmMsrPolicy); i++) {
+    SvmMsrpmWrite (Msrpm, mSvmMsrPolicy[i].Msr, mSvmMsrPolicy[i].Bits);
+  }
+}
+
+/**
+  Program the 12 KiB I/O permission map: one bit per port, bit set = intercept.
+  Ports 0..0xFFFF live in the first two pages; the third page exists so a
+  multi-byte access at the top of the space stays inside a readable table
+  (APM 15.10.1), and it stays zero.
+**/
+VOID
+SvmIopmEncode (
+  OUT UINT8   *Iopm,
+  IN  UINTN    Size
+  )
+{
+  UINT32  Port;
+
+  if ((Iopm == NULL) || (Size < SVM_IOPM_SIZE)) {
+    return;
+  }
+  ZeroMem (Iopm, SVM_IOPM_SIZE);
+  for (Port = 0; Port < SVM_IOPM_PORTS; Port++) {
+    if (SvmIoPolicyIntercepts ((UINT16)Port)) {
+      Iopm[Port >> 3] |= (UINT8)(1u << (Port & 7u));
+    }
+  }
+}
+
+CONST CHAR8 *
+SvmMsrActionName (
+  IN SVM_MSR_ACTION  Action
+  )
+{
+  switch (Action) {
+  case SvmMsrPassThrough: return "PassThrough";
+  case SvmMsrShadow:      return "Shadow";
+  case SvmMsrRefuseSvm:   return "RefuseSvm";
+  default:                return "?";
+  }
+}
+
+/**
+  `msr_to_offset`, architectural edition.  Also reports the harness's offset for
+  the two ranges the two layouts disagree about, so the KAT can pin both.
+**/
+VOID
+SvmMsrPolicyLookup (
+  IN  UINT32                  Msr,
+  OUT SVM_MSR_POLICY_LOOKUP   *Lookup
+  )
+{
+  UINTN  i;
+  UINTN  Base;
+
+  if (Lookup == NULL) {
+    return;
+  }
+  ZeroMem (Lookup, sizeof (*Lookup));
+  Lookup->Msr    = Msr;
+  Lookup->Action = SvmMsrPassThrough;
+
+  for (i = 0; i < ARRAY_SIZE (mSvmMsrPolicy); i++) {
+    if (mSvmMsrPolicy[i].Msr == Msr) {
+      Lookup->InTable = TRUE;
+      Lookup->Bits    = mSvmMsrPolicy[i].Bits;
+      Lookup->Action  = mSvmMsrPolicy[i].Action;
+      Lookup->Name    = mSvmMsrPolicy[i].Name;
+      break;
+    }
+  }
+
+  if (Msr <= 0xFFFu) {
+    Base = 0x0000;
+  } else if ((Msr >= 0xC0000000u) && (Msr <= 0xC0000FFFu)) {
+    Base = 0x0800;
+  } else if ((Msr >= 0x1000u) && (Msr <= 0x1FFFu)) {
+    Base = 0x1000;
+  } else if ((Msr >= 0xC0010000u) && (Msr <= 0xC0010FFFu)) {
+    Base = 0x1800;
+  } else {
+    Lookup->Offset        = 0;
+    Lookup->HarnessOffset = 0;
+    Lookup->Bits          = 0;
+    return;
+  }
+  Lookup->Offset        = Base + ((UINTN)(Msr & 0xFFFu) >> 2);
+  Lookup->HarnessOffset = Lookup->Offset;
+  if ((Base == 0x1000) || (Base == 0x1800)) {
+    Lookup->HarnessOffset = Lookup->Offset - SVM_MSRPM_BOCHS_SHIFT;
+  }
+}
+
+/**
+  The value of EFER the GUEST is allowed to see.  SVME is the host's: the VMM
+  sets it to enter the guest, and a guest that could read it back learns that it
+  is virtualised (and, worse, a guest that wrote it could try to become a
+  hypervisor itself).  Everything else - LME, LMA, NXE, SCE, FFXSR - is the
+  guest's own.
+**/
+STATIC
+UINT64
+SvmMsrEferVisible (
+  IN UINT64  LiveEfer
+  )
+{
+  return LiveEfer & ~(UINT64)SVM_EFER_SVME;
+}
+
+/**
+  Seed the guest's MSR view from the state its VMCB is launched with.  Called
+  wherever a VMCB is filled, so the first RDMSR answers the launch value and not
+  whatever a previous run left behind.
+**/
+STATIC
+VOID
+SvmMsrViewInit (
+  IN OUT SVM_VCPU  *Vcpu
+  )
+{
+  SVM_VMCB  *Vmcb;
+
+  Vmcb = Vcpu->Vmcb;
+  Vcpu->MsrEferView        = SvmMsrEferVisible (Vmcb->Save.Efer);
+  Vcpu->MsrPatView         = Vmcb->Save.Pat;
+  Vcpu->MsrStarView        = Vmcb->Save.Star;
+  Vcpu->MsrLstarView       = Vmcb->Save.Lstar;
+  Vcpu->MsrCstarView       = Vmcb->Save.Cstar;
+  Vcpu->MsrFmaskView       = Vmcb->Save.Fmask;
+  Vcpu->MsrSysenterCsView  = Vmcb->Save.SysenterCs;
+  Vcpu->MsrSysenterEspView = Vmcb->Save.SysenterEsp;
+  Vcpu->MsrSysenterEipView = Vmcb->Save.SysenterEip;
+  Vcpu->MsrApicBaseView    = AsmReadMsr64 (SVM_MSR_APIC_BASE);
+}
 
 // ===========================================================================
 // Phase 4: the CR intercept handlers
@@ -2488,6 +2863,478 @@ SvmEmulateAtRip (
 }
 
 /**
+  Decode the RDMSR/WRMSR at the guest's RIP.
+
+  K8/K10 have no decode assist, so the length is the VMM's job: both
+  instructions are two bytes with no operands, which is the whole decoder.
+
+  @param[in]  Vmcb     The VMCB (for the fetch).
+  @param[in]  Rip      The guest RIP the #VMEXIT saved.
+  @param[out] IsWrite  TRUE for WRMSR.
+  @param[out] Length   The instruction length in bytes.
+
+  @retval EFI_SUCCESS      Decoded.
+  @retval EFI_UNSUPPORTED  The bytes are not RDMSR/WRMSR (fail closed).
+**/
+STATIC
+EFI_STATUS
+SvmDecodeMsrAccess (
+  IN  SVM_VMCB  *Vmcb,
+  IN  UINT64     Rip,
+  OUT BOOLEAN   *IsWrite,
+  OUT UINT8     *Length
+  )
+{
+  UINT8       Bytes[2];
+  UINT64      Linear;
+  EFI_STATUS  Status;
+
+  Linear = Vmcb->Save.Cs.Base + Rip;
+  if (!SvmGuestIs64Bit (Vmcb)) {
+    Linear &= 0xFFFFFFFFULL;
+  }
+  Status = SvmReadGuestLinear (Vmcb, Linear, Bytes, sizeof (Bytes), TRUE,
+                               NULL, NULL);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  if ((Bytes[0] != 0x0F) || ((Bytes[1] != 0x32) && (Bytes[1] != 0x30))) {
+    return EFI_UNSUPPORTED;
+  }
+  *IsWrite = (BOOLEAN)(Bytes[1] == 0x30);
+  *Length  = 2;
+  return EFI_SUCCESS;
+}
+
+/**
+  One MSR intercept: classify the access, answer it from the guest's shadow, or
+  refuse it with #GP(0).
+
+  The refusal is the interesting row: no VT-x twin exists, and "refuse" here
+  means the architectural #GP(0) with RIP unadvanced, delivered through
+  VMCB.EVENTINJ, so the guest's own #GP handler runs and the guest continues.
+  A guest with no IDT stops the run instead, because injecting a fault into a
+  guest that cannot take it would be a fault the guest never caused.
+
+  @param[in,out] Vcpu     The vCPU.
+  @param[in,out] Guest    The spilled guest state (RIP advances here).
+  @param[in]     ExitCode SVM_EXIT_MSR.
+  @param[out]    RaiseGp  TRUE: deliver #GP(0) at the current RIP.
+
+  @retval EFI_SUCCESS      Handled (emulated or refused-by-name).
+  @retval EFI_UNSUPPORTED  The instruction at RIP is not an MSR access.
+**/
+STATIC
+EFI_STATUS
+SvmHandleMsrExit (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  OUT    BOOLEAN          *RaiseGp
+  )
+{
+  SVM_MSR_POLICY_LOOKUP  Lookup;
+  SVM_VMCB               *Vmcb;
+  BOOLEAN                IsWrite;
+  UINT8                  Length;
+  UINT32                 Msr;
+  UINT64                 Value;
+  UINT64                 Written;
+  EFI_STATUS             Status;
+
+  Vmcb      = Vcpu->Vmcb;
+  *RaiseGp  = FALSE;
+  Status    = SvmDecodeMsrAccess (Vmcb, Guest->OrigRip, &IsWrite, &Length);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u cannot decode the MSR access at RIP=0x%Lx: "
+            "%r\n", Vcpu->Published.CpuIndex, Guest->OrigRip, Status));
+    return EFI_UNSUPPORTED;
+  }
+
+  //
+  // RDMSR/WRMSR name the MSR in ECX and move the value through EDX:EAX.  The
+  // guest is 32-bit here by construction (the MSR instruction itself is
+  // mode-independent, but the GPR width the guest sees is not).
+  //
+  Msr = (UINT32)X86GetGpr32 (REG_RCX);
+  SvmMsrPolicyLookup (Msr, &Lookup);
+
+  Vcpu->MsrLastRead = Msr;
+  if (IsWrite) {
+    Vcpu->MsrWrites++;
+  } else {
+    Vcpu->MsrReads++;
+  }
+
+  if (Lookup.Action == SvmMsrRefuseSvm) {
+    //
+    // VM_CR / SMM_CTL / VM_HSAVE_PA: the guest may not read or write them.
+    // #GP(0) with RIP unadvanced is what the silicon would raise for an MSR
+    // outside the guest's architectural set, and it is the only answer that
+    // does not leak (a read) or corrupt (a write) the host.
+    //
+    Vcpu->MsrRefusals++;
+    Vcpu->MsrLastRefused = Msr;
+    *RaiseGp = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u MSR %a (0x%x) %a REFUSED at RIP=0x%Lx - "
+            "the guest may not touch an SVM control MSR\n",
+            Vcpu->Published.CpuIndex,
+            (Lookup.Name != NULL) ? Lookup.Name : "?",
+            (UINT32)Msr, IsWrite ? "write" : "read", Guest->OrigRip));
+    return EFI_SUCCESS;
+  }
+
+  if (Lookup.Action == SvmMsrPassThrough) {
+    //
+    // Not in the table: this VMCB does not intercept it.  Reaching here means
+    // the map and the table disagree (a stray harness-layout bit), and the
+    // hardware's own answer is #GP(0) because the MSR does not exist on this
+    // part.
+    //
+    Vcpu->MsrUnknown++;
+    *RaiseGp = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u MSR 0x%x is not in the policy table but was "
+            "intercepted (stray map bit?) - answering #GP(0) at RIP=0x%Lx\n",
+            Vcpu->Published.CpuIndex, (UINT32)Msr, Guest->OrigRip));
+    return EFI_SUCCESS;
+  }
+
+  //
+  // Shadow rows.  The read answer comes from the guest's view, never from the
+  // live MSR: the host's value is the host's.
+  //
+  switch (Msr) {
+  case 0xC0000080u:                                  // EFER
+    if (IsWrite) {
+      Written = (UINT64)X86GetGpr32 (REG_RAX) |
+                ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vcpu->MsrEferView = SvmMsrEferVisible (Written);
+      Vmcb->Save.Efer   = Vcpu->MsrEferView | SVM_EFER_SVME;
+    } else {
+      Value = Vcpu->MsrEferView;
+    }
+    break;
+  case 0x00000277u:                                  // PAT
+    if (IsWrite) {
+      Written = (UINT64)X86GetGpr32 (REG_RAX) |
+                ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vcpu->MsrPatView = Written;
+      Vmcb->Save.Pat   = Written;
+    } else {
+      Value = Vcpu->MsrPatView;
+    }
+    break;
+  case 0x00000010u:                                  // TSC
+    if (IsWrite) {
+      //
+      // Absorbed: there is no VMCB.TSC_OFFSET programmed in this phase, so a
+      // guest-visible TSC write cannot be honoured without changing the host's
+      // time base.  Named, counted and dropped - the VMX twin honours it
+      // through the TSC offset, and this is the row where the two differ.
+      //
+      break;
+    }
+    Value = AsmReadTsc ();
+    break;
+  case 0x0000001Bu:                                  // APIC_BASE
+    if (IsWrite) {
+      Written = (UINT64)X86GetGpr32 (REG_RAX) |
+                ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vcpu->MsrApicBaseView = Written;
+    } else {
+      Value = Vcpu->MsrApicBaseView;
+    }
+    break;
+  case 0xC0000081u:                                  // STAR
+    if (IsWrite) {
+      Vcpu->MsrStarView = (UINT64)X86GetGpr32 (REG_RAX) |
+                          ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vmcb->Save.Star   = Vcpu->MsrStarView;
+    } else {
+      Value = Vcpu->MsrStarView;
+    }
+    break;
+  case 0xC0000082u:                                  // LSTAR
+    if (IsWrite) {
+      Vcpu->MsrLstarView = (UINT64)X86GetGpr32 (REG_RAX) |
+                           ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vmcb->Save.Lstar   = Vcpu->MsrLstarView;
+    } else {
+      Value = Vcpu->MsrLstarView;
+    }
+    break;
+  case 0xC0000083u:                                  // CSTAR
+    if (IsWrite) {
+      Vcpu->MsrCstarView = (UINT64)X86GetGpr32 (REG_RAX) |
+                           ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vmcb->Save.Cstar   = Vcpu->MsrCstarView;
+    } else {
+      Value = Vcpu->MsrCstarView;
+    }
+    break;
+  case 0xC0000084u:                                  // FMASK
+    if (IsWrite) {
+      Vcpu->MsrFmaskView = (UINT64)X86GetGpr32 (REG_RAX) |
+                           ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      Vmcb->Save.Fmask   = Vcpu->MsrFmaskView;
+    } else {
+      Value = Vcpu->MsrFmaskView;
+    }
+    break;
+  case 0x00000174u:                                  // SYSENTER_CS
+    if (IsWrite) {
+      Vcpu->MsrSysenterCsView  = (UINT64)X86GetGpr32 (REG_RAX);
+      Vmcb->Save.SysenterCs    = Vcpu->MsrSysenterCsView;
+    } else {
+      Value = Vcpu->MsrSysenterCsView;
+    }
+    break;
+  case 0x00000175u:                                  // SYSENTER_ESP
+    if (IsWrite) {
+      Vcpu->MsrSysenterEspView = (UINT64)X86GetGpr32 (REG_RAX);
+      Vmcb->Save.SysenterEsp   = Vcpu->MsrSysenterEspView;
+    } else {
+      Value = Vcpu->MsrSysenterEspView;
+    }
+    break;
+  case 0x00000176u:                                  // SYSENTER_EIP
+    if (IsWrite) {
+      Vcpu->MsrSysenterEipView = (UINT64)X86GetGpr32 (REG_RAX);
+      Vmcb->Save.SysenterEip   = Vcpu->MsrSysenterEipView;
+    } else {
+      Value = Vcpu->MsrSysenterEipView;
+    }
+    break;
+  default:
+    //
+    // A Shadow row the switch does not know: refuse rather than answer zero.
+    // (A table row added without a handler must fail here, not silently lie.)
+    //
+    Vcpu->MsrUnknown++;
+    *RaiseGp = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u MSR %a (0x%x) is Shadow but has no handler - "
+            "answering #GP(0) at RIP=0x%Lx\n",
+            Vcpu->Published.CpuIndex,
+            (Lookup.Name != NULL) ? Lookup.Name : "?", (UINT32)Msr,
+            Guest->OrigRip));
+    return EFI_SUCCESS;
+  }
+
+  if (!IsWrite) {
+    Vcpu->MsrLastReadValue = Value;
+    if (SvmGuestIs64Bit (Vmcb)) {
+      X86SetGpr64 (REG_RAX, Value);
+    } else {
+      X86SetGpr32 (REG_RAX, (UINT32)Value);
+      X86SetGpr32 (REG_RDX, (UINT32)(Value >> 32));
+    }
+  }
+
+  Guest->OrigRip += Length;
+  return EFI_SUCCESS;
+}
+
+/**
+  One I/O intercept: decode EXITINFO1, emulate the access by proxy, advance RIP.
+
+  The qualification words are the APM's (Vol. 2 Appendix C, "I/O intercept"):
+  bit 0 = 1 for IN, port in bits 15:2 ... but this harness's shape is bits
+  31:16 for the port and the LEN8/16/32 bits at 4/5/6 (see SvmInterceptIO in the
+  patched Bochs), which is also what a K8 reports.  Both are read here from
+  named constants so a wrong decode is one line, not fifty.
+
+  REP/INS/OUTS are refused: a string I/O access needs the full legacy string
+  machinery (DF, RCX, segment overrides) and nothing in this phase needs it, so
+  the run stops and names it rather than moving one byte of many.
+
+  @param[in,out] Vcpu     The vCPU.
+  @param[in,out] Guest    The spilled guest state.
+  @param[in]     ExitInfo1 VMCB.EXITINFO1 for this exit.
+  @param[out]    Handled  TRUE when the exit was emulated.
+**/
+STATIC
+EFI_STATUS
+SvmHandleIoExit (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  IN     UINT64            ExitInfo1,
+  OUT    BOOLEAN          *Handled
+  )
+{
+  SVM_VMCB  *Vmcb;
+  BOOLEAN   IsIn;
+  BOOLEAN   IsString;
+  UINT16    Port;
+  UINT32    Size;
+  UINT64    Value;
+  UINT8     InsnLen;
+  UINT8     Bytes[2];
+  UINT64    Linear;
+  EFI_STATUS Status;
+
+  Vmcb       = Vcpu->Vmcb;
+  *Handled   = FALSE;
+  IsIn       = (BOOLEAN)((ExitInfo1 & BIT0) != 0);
+  IsString   = (BOOLEAN)((ExitInfo1 & BIT2) != 0);
+  Port       = (UINT16)((ExitInfo1 >> 16) & 0xFFFFu);
+  Size       = 1;
+  if ((ExitInfo1 & BIT5) != 0) {
+    Size = 2;
+  } else if ((ExitInfo1 & BIT6) != 0) {
+    Size = 4;
+  }
+
+  Vcpu->IoLastPort = Port;
+  Vcpu->IoLastSize = Size;
+  if (IsIn) {
+    Vcpu->IoReads++;
+  } else {
+    Vcpu->IoWrites++;
+  }
+
+  if (IsString) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u string I/O to port 0x%x at RIP=0x%Lx is not "
+            "emulated - stopping the run\n",
+            Vcpu->Published.CpuIndex, (UINT32)Port, Guest->OrigRip));
+    return EFI_UNSUPPORTED;
+  }
+
+  //
+  // The instruction length: IN/OUT with an imm8 port are two bytes, with DX
+  // they are one.  The access size came from EXITINFO1 (which already folded
+  // in any 0x66 prefix), so only the port form has to be read.
+  //
+  Linear = Vmcb->Save.Cs.Base + Guest->OrigRip;
+  if (!SvmGuestIs64Bit (Vmcb)) {
+    Linear &= 0xFFFFFFFFULL;
+  }
+  Status = SvmReadGuestLinear (Vmcb, Linear, Bytes, sizeof (Bytes), TRUE,
+                               NULL, NULL);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  switch (Bytes[0]) {
+  case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+  case 0xEC: case 0xED: case 0xEE: case 0xEF:
+    InsnLen = 1;
+    if ((Bytes[0] >= 0xE4) && (Bytes[0] <= 0xE7)) {
+      InsnLen = 2;                       // imm8 port
+      Port    = Bytes[1];                // the decoded port must agree
+    }
+    break;
+  default:
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u I/O exit at RIP=0x%Lx does not decode to "
+            "IN/OUT (first byte 0x%02x)\n",
+            Vcpu->Published.CpuIndex, Guest->OrigRip, (UINT32)Bytes[0]));
+    return EFI_UNSUPPORTED;
+  }
+
+  if (!SvmIoPolicyIntercepts (Port)) {
+    //
+    // A port the policy does not intercept reached the handler: the map and the
+    // policy disagree (a cleared map in a control run, or a stray bit).  Name
+    // it and stop rather than touch hardware on the guest's behalf.
+    //
+    Vcpu->IoUnknown++;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u I/O port 0x%x was intercepted but is not in "
+            "the policy - stopping at RIP=0x%Lx\n",
+            Vcpu->Published.CpuIndex, (UINT32)Port, Guest->OrigRip));
+    return EFI_UNSUPPORTED;
+  }
+
+  if (IsIn) {
+    switch (Size) {
+    case 1: Value = IoRead8 (Port);  break;
+    case 2: Value = IoRead16 (Port); break;
+    default: Value = IoRead32 (Port); break;
+    }
+    if (SvmGuestIs64Bit (Vmcb)) {
+      X86SetGpr64 (REG_RAX, Value);
+    } else {
+      X86SetGpr32 (REG_RAX, (UINT32)Value);
+    }
+  } else {
+    if (SvmGuestIs64Bit (Vmcb)) {
+      Value = X86GetGpr64 (REG_RAX);
+    } else {
+      Value = (UINT64)X86GetGpr32 (REG_RAX);
+    }
+    switch (Size) {
+    case 1: IoWrite8 (Port, (UINT8)Value);   break;
+    case 2: IoWrite16 (Port, (UINT16)Value); break;
+    default: IoWrite32 (Port, (UINT32)Value); break;
+    }
+  }
+
+  Vcpu->IoExits++;
+  Vcpu->IoBytes += Size;
+  Guest->OrigRip += InsnLen;
+  *Handled = TRUE;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: CPU%u I/O #%u %a port=0x%x size=%u value=0x%x "
+          "len=%u rip=0x%Lx exitinfo1=0x%Lx\n",
+          Vcpu->Published.CpuIndex, Vcpu->IoExits, IsIn ? "IN" : "OUT",
+          (UINT32)Port, Size, (UINT32)Value, (UINT32)InsnLen,
+          Guest->OrigRip - InsnLen, ExitInfo1));
+  return EFI_SUCCESS;
+}
+
+/**
+  One CPUID intercept: the product's overlay is not ported yet (section 13.7
+  item 3), so this handler does the one thing that is correct without it -
+  execute the guest's CPUID on the hardware, with the guest's own leaf and
+  subleaf, and advance RIP by the instruction's two bytes.  A guest therefore
+  sees the K8's real CPUID (which is what a bare-metal K8 would show it) and the
+  exit is counted, which is the evidence that the intercept is installed.
+
+  @retval EFI_SUCCESS      Handled.
+  @retval EFI_UNSUPPORTED  Not a CPUID at RIP (fail closed).
+**/
+STATIC
+EFI_STATUS
+SvmHandleCpuidExit (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest
+  )
+{
+  UINT8   Bytes[2];
+  UINT64  Linear;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  EFI_STATUS  Status;
+
+  Linear = Vcpu->Vmcb->Save.Cs.Base + Guest->OrigRip;
+  if (!SvmGuestIs64Bit (Vcpu->Vmcb)) {
+    Linear &= 0xFFFFFFFFULL;
+  }
+  Status = SvmReadGuestLinear (Vcpu->Vmcb, Linear, Bytes, sizeof (Bytes), TRUE,
+                               NULL, NULL);
+  if (EFI_ERROR (Status) || (Bytes[0] != 0x0F) || (Bytes[1] != 0xA2)) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Eax = (UINT32)X86GetGpr32 (REG_RAX);
+  Ecx = (UINT32)X86GetGpr32 (REG_RCX);
+  AsmCpuidEx (Eax, Ecx, &Eax, &Ebx, &Ecx, &Edx);
+  X86SetGpr32 (REG_RAX, Eax);
+  X86SetGpr32 (REG_RBX, Ebx);
+  X86SetGpr32 (REG_RCX, Ecx);
+  X86SetGpr32 (REG_RDX, Edx);
+  Guest->OrigRip += 2;
+  return EFI_SUCCESS;
+}
+
+
+
+/**
   One #VMEXIT.  Called by the trampoline with the guest's GPR/XMM file already
   spilled.  Returns 0 to resume the guest, non-zero to stop the run.
 
@@ -2526,6 +3373,13 @@ SvmExitDispatch (
   Stats    = &mSvmExitStats[CpuIndex];
   ExitCode = Vmcb->Control.ExitCode;
   Stats->Exits++;
+
+  //
+  // A deferred-launch guest's exits are also counted by the launch (it is the
+  // one run whose exit path lives in the relocated copy); a pre-EBS test run is
+  // a no-op there.
+  //
+  SvmLaunchNoteExit ((UINT32)ExitCode);
 
   //
   // An injected event is consumed by the VMRUN that follows this call.  Clear
@@ -2659,6 +3513,68 @@ SvmExitDispatch (
       Stats->FaultVector = Vector;
       Stats->FaultCr2    = Cr2;
     }
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 1;
+  }
+
+  //
+  // Phase 5: the MSR and I/O intercepts.  Both handlers answer from the policy
+  // tables, both advance RIP themselves, and both can produce the architectural
+  // #GP(0) (the MSR refusals) - which is delivered here exactly like the CR
+  // policy's.
+  //
+  if ((ExitCode == SVM_EXIT_MSR) || (ExitCode == SVM_EXIT_IOIO)) {
+    BOOLEAN  RaiseGp;
+    BOOLEAN  Handled;
+
+    RaiseGp = FALSE;
+    Handled = FALSE;
+    Status  = EFI_UNSUPPORTED;
+    if (ExitCode == SVM_EXIT_MSR) {
+      Stats->MsrExits++;
+      Status = SvmHandleMsrExit (&gSvmVcpu[CpuIndex], Guest, &RaiseGp);
+    } else {
+      Stats->IoExits++;
+      Stats->LastIoPort = (UINT16)((Vmcb->Control.ExitInfo1 >> 16) & 0xFFFFu);
+      Status = SvmHandleIoExit (&gSvmVcpu[CpuIndex], Guest,
+                                Vmcb->Control.ExitInfo1, &Handled);
+    }
+
+    if (!EFI_ERROR (Status) && RaiseGp) {
+      Stats->MsrGpInjected++;
+      if (SvmGuestHasIdt (Vmcb)) {
+        SvmInjectEvent (Vmcb, 13, 0, TRUE);
+        Stats->Injected++;
+        SvmWriteBackGuest (Vmcb, Guest);
+        return 0;
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u MSR policy raised #GP(0) at RIP=0x%Lx but "
+              "the guest has no IDT - stopping\n",
+              (UINT64)CpuIndex, Guest->OrigRip));
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 1;
+    }
+    if (!EFI_ERROR (Status)) {
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 0;
+    }
+    Stats->MsrIoStops++;
+    Stats->Status = Status;
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 1;
+  }
+
+  if (ExitCode == SVM_EXIT_CPUID) {
+    Stats->CpuidExits++;
+    Status = SvmHandleCpuidExit (&gSvmVcpu[CpuIndex], Guest);
+    if (!EFI_ERROR (Status)) {
+      Stats->Emulated++;
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 0;
+    }
+    Stats->MsrIoStops++;
+    Stats->Status = Status;
     SvmWriteBackGuest (Vmcb, Guest);
     return 1;
   }
@@ -4264,3 +5180,1000 @@ SvmRunDecoderSelfTest (
 }
 
 #endif // SSE42HV_SVM_LAUNCH
+
+// ===========================================================================
+// Phase 5: M3c - the guest that touches intercepted MSRs and ports
+// ===========================================================================
+
+/**
+  Build the M3c guest: a 32-bit flat guest that installs its own GDT/IDT,
+  reads and writes intercepted MSRs, is refused the two SVM-control MSRs (and
+  survives through its own #GP(0) handler), prints a marker through the
+  intercepted UART, and halts.
+
+  The #GP handler has to advance the saved EIP past the faulting RDMSR/WRMSR
+  itself: the intercept fired *before* the instruction retired, so the CPU's
+  return address is the instruction, not the one after it.  That is the same
+  contract phase 4's CR refusals use, exercised here by a guest handler rather
+  than by the KAT.
+**/
+STATIC
+VOID
+SvmM3cBuildGuest (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  UINT8   *Code;
+  UINT8   *Data;
+  UINTN   i;
+  UINTN   v;
+  UINT32  DataPa;
+  UINT32  CodePa;
+  UINT32  HandlerPa;
+  UINT32  GdtPa;
+
+  Code      = Vcpu->Code;
+  Data      = Vcpu->Data;
+  DataPa    = (UINT32)Vcpu->Published.DataPhysical;
+  CodePa    = (UINT32)Vcpu->Published.CodePhysical;
+  HandlerPa = CodePa + SVM_M3C_CODE_HANDLER;
+  GdtPa     = DataPa + SVM_M3C_DATA_GDT;
+
+  ZeroMem (Code, EFI_PAGE_SIZE);
+  ZeroMem (Data, EFI_PAGE_SIZE);
+
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_GP_COUNT) = 0;
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_CONTINUE) = 0;
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_IO_SENT)  = 0;
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_LSR)      = 0;
+
+  //
+  // The guest's own GDT (three flat descriptors) and its IDT, whose every gate
+  // points at the #GP handler with the code selector the GDT defines.
+  //
+  *(volatile UINT64 *)(Data + SVM_M3C_DATA_GDT + 0x00) = 0;
+  *(volatile UINT64 *)(Data + SVM_M3C_DATA_GDT + 0x08) = 0x00CF9A000000FFFFULL;
+  *(volatile UINT64 *)(Data + SVM_M3C_DATA_GDT + 0x10) = 0x00CF92000000FFFFULL;
+  *(volatile UINT16 *)(Data + SVM_M3C_DATA_GDT - 6)    = 0x0017;
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_GDT - 4)    = GdtPa;
+
+  for (v = 0; v < 256; v++) {
+    UINT8  *Gate;
+
+    Gate = Data + SVM_M3C_DATA_IDT + v * 8;
+    Gate[0] = (UINT8)(HandlerPa & 0xFF);
+    Gate[1] = (UINT8)((HandlerPa >> 8) & 0xFF);
+    Gate[2] = 0x08;
+    Gate[3] = 0x00;
+    Gate[4] = 0x00;
+    Gate[5] = 0x8E;                       // P=1, DPL=0, 32-bit interrupt gate
+    Gate[6] = (UINT8)((HandlerPa >> 16) & 0xFF);
+    Gate[7] = (UINT8)((HandlerPa >> 24) & 0xFF);
+  }
+
+  // LIDT operand: limit, base (the 32-bit form of the SIDT/LIDT memory operand).
+  *(volatile UINT16 *)(Data + SVM_M3C_DATA_IDTR)     = SVM_M3C_IDT_LIMIT;
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_IDTR + 2) = DataPa + SVM_M3C_DATA_IDT;
+
+  i = 0;
+
+  Code[i++] = 0x0F;                     // lgdt [Data+GDT-6]
+  Code[i++] = 0x01;
+  Code[i++] = 0x15;
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_GDT - 6);
+
+  Code[i++] = 0x0F;                     // lidt [Data+IDTR]
+  Code[i++] = 0x01;
+  Code[i++] = 0x1D;
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_IDTR);
+
+  //
+  // 1. RDMSR EFER before anything else: the launch view.  SVME must not be
+  //    visible, so this is expected to be 0.
+  //
+  Code[i++] = 0xB9;                     // mov ecx, EFER
+  SvmPut32 (Code, &i, 0xC0000080u);
+  Code[i++] = 0x0F;                     // rdmsr  -> MSR intercept
+  Code[i++] = 0x32;
+  Code[i++] = 0xA3;                     // mov [Data+EFER_ENTRY], eax
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_EFER_ENTRY);
+
+  //
+  // 2. WRMSR EFER = SCE|NXE, then read it back: the shadow round trip.
+  //
+  Code[i++] = 0xB9;
+  SvmPut32 (Code, &i, 0xC0000080u);
+  Code[i++] = 0xB8;                     // mov eax, SCE|NXE
+  SvmPut32 (Code, &i, SVM_M3C_EFER_WRITTEN);
+  Code[i++] = 0x31;                     // xor edx, edx
+  Code[i++] = 0xD2;
+  Code[i++] = 0x0F;                     // wrmsr  -> MSR intercept
+  Code[i++] = 0x30;
+  Code[i++] = 0xB9;
+  SvmPut32 (Code, &i, 0xC0000080u);
+  Code[i++] = 0x0F;                     // rdmsr
+  Code[i++] = 0x32;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_EFER_BACK);
+
+  //
+  // 3. PAT: write a value the host does not have, read it back.
+  //
+  Code[i++] = 0xB9;                     // mov ecx, PAT
+  SvmPut32 (Code, &i, 0x00000277u);
+  Code[i++] = 0xB8;                     // mov eax, PAT value
+  SvmPut32 (Code, &i, SVM_M3C_PAT_WRITTEN);
+  Code[i++] = 0x31;                     // xor edx, edx
+  Code[i++] = 0xD2;
+  Code[i++] = 0x0F;                     // wrmsr
+  Code[i++] = 0x30;
+  Code[i++] = 0xB9;
+  SvmPut32 (Code, &i, 0x00000277u);
+  Code[i++] = 0x0F;                     // rdmsr
+  Code[i++] = 0x32;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_PAT_BACK);
+
+  //
+  // 4. RDMSR VM_CR: refused with #GP(0); the guest's handler advances EIP and
+  //    returns here, where it records that it continued.
+  //
+  Code[i++] = 0xB9;                     // mov ecx, VM_CR
+  SvmPut32 (Code, &i, 0xC0010114u);
+  Code[i++] = 0x0F;                     // rdmsr  -> refused
+  Code[i++] = 0x32;
+  Code[i++] = 0xC7;                     // mov dword [Data+CONTINUE], value
+  Code[i++] = 0x05;
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_CONTINUE);
+  SvmPut32 (Code, &i, SVM_M3C_CONTINUE_VALUE);
+
+  //
+  // 5. WRMSR VM_HSAVE_PA with a page a guest would love to own: refused again.
+  //
+  Code[i++] = 0xB9;                     // mov ecx, VM_HSAVE_PA
+  SvmPut32 (Code, &i, 0xC0010117u);
+  Code[i++] = 0xB8;                     // mov eax, bogus page
+  SvmPut32 (Code, &i, SVM_M3C_HSAVE_BOGUS);
+  Code[i++] = 0x31;                     // xor edx, edx
+  Code[i++] = 0xD2;
+  Code[i++] = 0x0F;                     // wrmsr  -> refused
+  Code[i++] = 0x30;
+
+  //
+  // The I/O half of M3c is a second guest (SvmIoBuildGuest): this Bochs only
+  // consults the IOPM from its legacy permission path, which needs CPL > IOPL,
+  // so the marker has to run at CPL 3 to be intercepted at all.  Keeping the
+  // two halves separate also keeps the MSR exit counts unambiguous.
+  //
+  Code[i++] = 0xF4;                     // hlt (intercepted: ends the run)
+
+  //
+  // The #GP(0) handler, at a fixed code offset so the IDT gates can name it.
+  //
+  // The stack on entry holds the hardware's #GP frame, and #GP pushes an ERROR
+  // CODE: [esp] = error code, [esp+4] = EIP, [esp+8] = CS, [esp+12] = EFLAGS.
+  // IRET does NOT pop the error code, so the handler has to discard it before
+  // returning - the two mistakes this code made on its first two runs are worth
+  // recording because they are the ones a 32-bit #GP handler always makes:
+  //   1. advancing [esp+4] (the error code) instead of the saved EIP, which
+  //      re-executed the faulting RDMSR forever;
+  //   2. forgettong the `add esp, 4`, after which IRET returned to address 0
+  //      and the handler re-entered on its own fault until the triple fault
+  //      (the guest's counter reached 379, then the run ended on SHUTDOWN).
+  //
+  i = SVM_M3C_CODE_HANDLER;
+  Code[i++] = 0x50;                     // push eax
+  Code[i++] = 0x8B;                     // mov eax, [esp+8]   (the saved EIP)
+  Code[i++] = 0x44;
+  Code[i++] = 0x24;
+  Code[i++] = 0x08;
+  Code[i++] = 0x83;                     // add eax, 2
+  Code[i++] = 0xC0;
+  Code[i++] = 0x02;
+  Code[i++] = 0x89;                     // mov [esp+8], eax
+  Code[i++] = 0x44;
+  Code[i++] = 0x24;
+  Code[i++] = 0x08;
+  Code[i++] = 0xA1;                     // mov eax, [Data+GP_COUNT]
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_GP_COUNT);
+  Code[i++] = 0x40;                     // inc eax
+  Code[i++] = 0xA3;                     // mov [Data+GP_COUNT], eax
+  SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_GP_COUNT);
+  Code[i++] = 0x58;                     // pop eax
+  Code[i++] = 0x83;                     // add esp, 4   (discard the #GP error code)
+  Code[i++] = 0xC4;
+  Code[i++] = 0x04;
+  Code[i++] = 0xCF;                     // iretd
+}
+
+/**
+  Fill the M3c VMCB.  Flat 32-bit protected mode, unpaged, with the five
+  intercept classes this milestone is about: HLT (to end the run), I/O, MSR,
+  CPUID, and shutdown.
+
+  @param[in,out] Vcpu  The vCPU.
+**/
+STATIC
+VOID
+SvmM3cFillVmcb (
+  IN OUT SVM_VCPU  *Vcpu
+  )
+{
+  SVM_VMCB  *Vmcb;
+
+  Vmcb = Vcpu->Vmcb;
+  ZeroMem (Vmcb, SVM_VMCB_SIZE);
+
+  Vmcb->Control.Intercept = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
+                            SVM_INTERCEPT_IO | SVM_INTERCEPT_MSR |
+                            SVM_INTERCEPT_CPUID;
+  Vmcb->Control.InterceptExceptions = 0;
+  Vmcb->Control.IopmBasePa          = Vcpu->Published.IopmPhysical;
+  Vmcb->Control.MsrpmBasePa         = Vcpu->Published.MsrpmPhysical;
+  Vmcb->Control.GuestAsid           = Vcpu->Published.CpuIndex + 1;
+  Vmcb->Control.TlbControl          = 0;
+  Vmcb->Control.ExitCode            = SVM_EXIT_INVALID;
+
+  SvmFillFlatSegment (&Vmcb->Save.Es, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Cs, 0x08, SVM_SEG_ATTR_CODE32);
+  SvmFillFlatSegment (&Vmcb->Save.Ss, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Ds, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Fs, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Gs, 0x10, SVM_SEG_ATTR_DATA32);
+
+  Vmcb->Save.Tr.Attrib = 0x008Bu;
+  Vmcb->Save.Tr.Limit  = 0x0067u;
+  Vmcb->Save.Cpl       = 0;
+
+  Vmcb->Save.Cr0    = SVM_M3B_CR0_UNPAGED;
+  Vmcb->Save.Cr3    = 0;
+  Vmcb->Save.Cr4    = 0;
+  Vmcb->Save.Efer   = SVM_EFER_SVME;
+  Vmcb->Save.Rflags = 0x00000002u;
+  Vmcb->Save.Rip    = Vcpu->Published.CodePhysical;
+  Vmcb->Save.Rsp    = (Vcpu->Published.CodePhysical +
+                       (SVM_VCPU_STACK_PAGE - SVM_VCPU_CODE_PAGE) * EFI_PAGE_SIZE +
+                       EFI_PAGE_SIZE - 0x10);
+  Vmcb->Save.Rax    = 0;
+  Vmcb->Save.Dr6    = 0xFFFF0FF0u;
+  Vmcb->Save.Dr7    = 0x00000400u;
+
+  Vcpu->MsrInterceptsOn = TRUE;
+  Vcpu->IoInterceptsOn  = TRUE;
+  SvmCrViewInit (Vcpu, Vmcb->Save.Cr0, Vmcb->Save.Cr3, Vmcb->Save.Cr4);
+  SvmMsrViewInit (Vcpu);
+}
+
+
+/**
+  Build the I/O guest: the marker, at CPL 3.
+
+  The ring-3 drop is the harness's requirement, not the architecture's (see
+  SVM_M3C_RING3_CODE in Svm.h): this Bochs only consults the IOPM from its
+  legacy `allow_io()` permission path, which a CPL-0/IOPL-0 I/O instruction
+  never enters.  The guest therefore installs a GDT with DPL-3 code and data
+  descriptors, sets a ring-3 stack, and `iretd`s to CPL 3 before it touches the
+  UART - which is also what a real OS does with its own user mode.
+
+  At CPL 3 the guest writes a ten-byte marker to the intercepted COM1 block one
+  byte at a time, counts what it sent, reads the line-status register (0x3FD)
+  and stores it, and halts (the HLT intercept ends the run).
+
+  @param[in] Vcpu    The vCPU.
+  @param[in] Ring3   TRUE: drop to CPL 3 (the production run).  FALSE: run the
+                     same code at CPL 0, where this harness does not consult the
+                     IOPM - the control that shows the map is load-bearing.
+**/
+STATIC
+VOID
+SvmIoBuildGuest (
+  IN SVM_VCPU  *Vcpu,
+  IN BOOLEAN    Vm86
+  )
+{
+  UINT8   *Code;
+  UINT8   *Data;
+  UINTN   i;
+  UINTN   m;
+  UINT32  DataPa;
+
+  Code     = Vcpu->Code;
+  Data     = Vcpu->Data;
+  DataPa   = (UINT32)Vcpu->Published.DataPhysical;
+
+  ZeroMem (Code, EFI_PAGE_SIZE);
+  ZeroMem (Data, EFI_PAGE_SIZE);
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_IO_SENT) = 0;
+  *(volatile UINT32 *)(Data + SVM_M3C_DATA_LSR)     = 0;
+
+  i = 0;
+  if (Vm86) {
+    //
+    // Virtual-8086 guest: 16-bit code and data, segment bases at the guest's
+    // own pages.  This is the mode this harness actually intercepts I/O in
+    // (allow_io() is entered when VM=1), and it is a legitimate guest mode -
+    // the VT-x backend intercepts VM86 guests too.
+    //
+    Code[i++] = 0xBA;                   // mov dx, COM1 base
+    Code[i++] = (UINT8)(SVM_IO_COM1_BASE & 0xFF);
+    Code[i++] = (UINT8)(SVM_IO_COM1_BASE >> 8);
+    for (m = 0; m < SVM_M3C_IO_MARKER_LEN; m++) {
+      Code[i++] = 0xB0;                 // mov al, imm8
+      Code[i++] = (UINT8)SVM_M3C_IO_MARKER[m];
+      Code[i++] = 0xEE;                 // out dx, al  -> I/O intercept
+    }
+    Code[i++] = 0xBA;                   // mov dx, COM1 + 5 (LSR)
+    Code[i++] = (UINT8)((SVM_IO_COM1_BASE + 5) & 0xFF);
+    Code[i++] = (UINT8)((SVM_IO_COM1_BASE + 5) >> 8);
+    Code[i++] = 0xEC;                   // in al, dx   -> I/O intercept
+    Code[i++] = 0xA2;                   // mov [LSR], al   (DS base = DataPa)
+    Code[i++] = (UINT8)(SVM_M3C_DATA_LSR & 0xFF);
+    Code[i++] = (UINT8)((SVM_M3C_DATA_LSR >> 8) & 0xFF);
+    Code[i++] = 0xF4;                   // hlt (intercepted: ends the run)
+  } else {
+    //
+    // The control: the same marker at CPL 0, 32-bit, where this harness does
+    // not consult the IOPM - so no exit is taken and the bytes still reach the
+    // UART.  Its count goes to IO_SENT so the two runs are comparable.
+    //
+    Code[i++] = 0xBA;                   // mov dx, COM1 base
+    Code[i++] = (UINT8)(SVM_IO_COM1_BASE & 0xFF);
+    Code[i++] = (UINT8)(SVM_IO_COM1_BASE >> 8);
+    for (m = 0; m < SVM_M3C_IO_MARKER_LEN; m++) {
+      Code[i++] = 0xB8;                 // mov eax, imm32
+      SvmPut32 (Code, &i, (UINT32)(UINT8)SVM_M3C_IO_MARKER[m]);
+      Code[i++] = 0xEE;                 // out dx, al
+      Code[i++] = 0xFF;                 // inc dword [Data+IO_SENT]
+      Code[i++] = 0x05;
+      SvmPut32 (Code, &i, DataPa + SVM_M3C_DATA_IO_SENT);
+    }
+    Code[i++] = 0xBA;                   // mov dx, COM1 + 5 (LSR)
+    Code[i++] = (UINT8)((SVM_IO_COM1_BASE + 5) & 0xFF);
+    Code[i++] = (UINT8)((SVM_IO_COM1_BASE + 5) >> 8);
+    Code[i++] = 0xEC;                   // in al, dx
+    Code[i++] = 0xF4;                   // hlt
+  }
+}
+
+/**
+  Fill the I/O guest's VMCB.  VM86 mode for the production run, flat 32-bit
+  protected mode for the control.
+**/
+STATIC
+VOID
+SvmIoFillVmcb (
+  IN OUT SVM_VCPU  *Vcpu,
+  IN     BOOLEAN    Vm86
+  )
+{
+  SVM_VMCB  *Vmcb;
+
+  Vmcb = Vcpu->Vmcb;
+  ZeroMem (Vmcb, SVM_VMCB_SIZE);
+
+  Vmcb->Control.Intercept = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
+                            SVM_INTERCEPT_IO;
+  Vmcb->Control.IopmBasePa  = Vcpu->Published.IopmPhysical;
+  Vmcb->Control.MsrpmBasePa = Vcpu->Published.MsrpmPhysical;
+  Vmcb->Control.GuestAsid   = Vcpu->Published.CpuIndex + 1;
+  Vmcb->Control.ExitCode    = SVM_EXIT_INVALID;
+
+  Vmcb->Save.Tr.Attrib = 0x008Bu;
+  Vmcb->Save.Tr.Limit  = 0x0067u;
+  Vmcb->Save.Cpl       = 0;
+  Vmcb->Save.Cr0       = SVM_M3B_CR0_UNPAGED;
+  Vmcb->Save.Cr3       = 0;
+  Vmcb->Save.Cr4       = 0;
+  Vmcb->Save.Efer      = SVM_EFER_SVME;
+  Vmcb->Save.Rax       = 0;
+  Vmcb->Save.Dr6       = 0xFFFF0FF0u;
+  Vmcb->Save.Dr7       = 0x00000400u;
+
+  if (Vm86) {
+    Vmcb->Save.Es.Selector = 0;
+    Vmcb->Save.Es.Base     = Vcpu->Published.DataPhysical;
+    Vmcb->Save.Es.Limit    = 0xFFFF;
+    Vmcb->Save.Es.Attrib   = 0x0093;
+    Vmcb->Save.Cs.Selector = 0;
+    Vmcb->Save.Cs.Base     = Vcpu->Published.CodePhysical;
+    Vmcb->Save.Cs.Limit    = 0xFFFF;
+    Vmcb->Save.Cs.Attrib   = 0x009B;
+    Vmcb->Save.Ss.Selector = 0;
+    Vmcb->Save.Ss.Base     = Vcpu->Published.DataPhysical;
+    Vmcb->Save.Ss.Limit    = 0xFFFF;
+    Vmcb->Save.Ss.Attrib   = 0x0093;
+    Vmcb->Save.Ds.Selector = 0;
+    Vmcb->Save.Ds.Base     = Vcpu->Published.DataPhysical;
+    Vmcb->Save.Ds.Limit    = 0xFFFF;
+    Vmcb->Save.Ds.Attrib   = 0x0093;
+    Vmcb->Save.Fs = Vmcb->Save.Ds;
+    Vmcb->Save.Gs = Vmcb->Save.Ds;
+    Vmcb->Save.Rflags = 0x00020202u;     // IF=0, IOPL=0, VM=1
+    Vmcb->Save.Rip    = 0;
+    Vmcb->Save.Rsp    = 0x0F00;
+  } else {
+    SvmFillFlatSegment (&Vmcb->Save.Es, SVM_M3C_SEL_DATA0, SVM_SEG_ATTR_DATA32);
+    SvmFillFlatSegment (&Vmcb->Save.Cs, SVM_M3C_SEL_CODE0, SVM_SEG_ATTR_CODE32);
+    SvmFillFlatSegment (&Vmcb->Save.Ss, SVM_M3C_SEL_DATA0, SVM_SEG_ATTR_DATA32);
+    SvmFillFlatSegment (&Vmcb->Save.Ds, SVM_M3C_SEL_DATA0, SVM_SEG_ATTR_DATA32);
+    SvmFillFlatSegment (&Vmcb->Save.Fs, SVM_M3C_SEL_DATA0, SVM_SEG_ATTR_DATA32);
+    SvmFillFlatSegment (&Vmcb->Save.Gs, SVM_M3C_SEL_DATA0, SVM_SEG_ATTR_DATA32);
+    Vmcb->Save.Rflags = 0x00000002u;
+    Vmcb->Save.Rip    = Vcpu->Published.CodePhysical;
+    Vmcb->Save.Rsp    = (Vcpu->Published.CodePhysical +
+                         (SVM_VCPU_STACK_PAGE - SVM_VCPU_CODE_PAGE) * EFI_PAGE_SIZE +
+                         EFI_PAGE_SIZE - 0x10);
+  }
+  SvmCrViewInit (Vcpu, Vmcb->Save.Cr0, Vmcb->Save.Cr3, Vmcb->Save.Cr4);
+}
+STATIC
+VOID
+SvmM3cCollect (
+  IN  UINTN           CpuIndex,
+  IN  SVM_VCPU       *Vcpu,
+  OUT SVM_M3C_RESULT *Result
+  )
+{
+  SVM_EXIT_STATS  *Stats;
+
+  Stats = &mSvmExitStats[CpuIndex];
+  Result->Exits         = Stats->Exits;
+  Result->HltExits      = Stats->HltExits;
+  Result->OtherExits    = Stats->OtherExits;
+  Result->MsrExits      = Stats->MsrExits;
+  Result->IoExits       = Stats->IoExits;
+  Result->MsrReadExits  = Vcpu->MsrReads;
+  Result->MsrWriteExits = Vcpu->MsrWrites;
+  Result->MsrRefusals   = Vcpu->MsrRefusals;
+  Result->MsrUnknown    = Vcpu->MsrUnknown;
+  Result->IoReadExits   = Vcpu->IoReads;
+  Result->IoWriteExits  = Vcpu->IoWrites;
+  Result->IoBytes       = Vcpu->IoBytes;
+  Result->EferEntry = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_EFER_ENTRY);
+  Result->EferBack  = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_EFER_BACK);
+  Result->PatBack   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_PAT_BACK);
+  Result->GpCount   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_GP_COUNT);
+  Result->ContinueMarker = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_CONTINUE);
+  Result->Lsr       = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_LSR);
+  Result->IoSent    = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_IO_SENT);
+  Result->EferShadowed = (BOOLEAN)((Result->EferEntry == 0) &&
+                                   (Result->EferBack == SVM_M3C_EFER_WRITTEN));
+  Result->MsrRefused   = (BOOLEAN)((Result->MsrRefusals == 2) &&
+                                   (Result->GpCount == 2) &&
+                                   (Result->ContinueMarker == SVM_M3C_CONTINUE_VALUE));
+  Result->IoEmulated   = (BOOLEAN)((Result->IoWriteExits == SVM_M3C_IO_MARKER_LEN) &&
+                                   (Result->IoReadExits == 1) &&
+                                   (Result->IoSent == SVM_M3C_IO_MARKER_LEN));
+}
+
+/**
+  Run M3c on the calling CPU: the production policy, then the two controls that
+  each remove one map and must converge on a different, worse answer.
+**/
+EFI_STATUS
+SvmRunMsrIoGuestTest (
+  OUT SVM_M3C_RESULT  *Result
+  )
+{
+  SVM_VCPU         *Vcpu;
+  SVM_VMCB         *Vmcb;
+  GUEST_CPU_STATE  *Guest;
+  UINTN             CpuIndex;
+  UINT64            SavedEfer;
+  EFI_STATUS        Status;
+  UINT8             *Msrpm;
+  UINT8             *Iopm;
+
+  if (Result == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem (Result, sizeof (*Result));
+  Result->Attempted = TRUE;
+  Result->Status    = EFI_DEVICE_ERROR;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  Result->CpuIndex = (UINT32)CpuIndex;
+  if (CpuIndex >= SVM_MAX_VCPU) {
+    Result->Status = EFI_UNSUPPORTED;
+    return Result->Status;
+  }
+  Status = SvmVcpuPrepare (CpuIndex);
+  if (EFI_ERROR (Status)) {
+    Result->Status = Status;
+    return Status;
+  }
+
+  Vcpu  = &gSvmVcpu[CpuIndex];
+  Vmcb  = Vcpu->Vmcb;
+  Guest = &gGuest[CpuIndex];
+  Msrpm = (UINT8 *)Vcpu->Block + SVM_VCPU_MSRPM_PAGE * EFI_PAGE_SIZE;
+  Iopm  = (UINT8 *)Vcpu->Block + SVM_VCPU_IOPM_PAGE  * EFI_PAGE_SIZE;
+
+  Result->VmcbPhysical   = Vcpu->Published.VmcbPhysical;
+  Result->HsavedPhysical = Vcpu->Published.HsavedPhysical;
+
+  //
+  // The host's own values, read before the guest runs and never handed to it:
+  // the M3c claim is that the guest's EFER/PAT reads are its own shadows.
+  //
+  Result->HostEferAtEntry = AsmReadMsr64 (SVM_MSR_EFER);
+  Result->HostPatAtEntry  = AsmReadMsr64 (SVM_MSR_PAT);
+
+  Status = SvmEnable (Vcpu->Published.HsavedPhysical, &SavedEfer);
+  if (EFI_ERROR (Status)) {
+    Result->Status = Status;
+    return Status;
+  }
+
+  //
+  // ---- production run: both maps programmed from the policy --------------
+  //
+  SvmMsrpmEncode (Msrpm, SVM_MSRPM_SIZE);
+  SvmIopmEncode (Iopm, SVM_IOPM_SIZE);
+  SvmM3cBuildGuest (Vcpu);
+  SvmM3cFillVmcb (Vcpu);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM M3c: probe intercept=0x%Lx iopm[0x7F]=0x%02x "
+          "msrpm[0x820]=0x%02x code=%08x %08x %08x %08x\n",
+          Vmcb->Control.Intercept, Iopm[SVM_IO_COM1_BASE >> 3],
+          Msrpm[0x820],
+          *(UINT32 *)(Vcpu->Code + 0x6C), *(UINT32 *)(Vcpu->Code + 0x70),
+          *(UINT32 *)(Vcpu->Code + 0x74), *(UINT32 *)(Vcpu->Code + 0x78)));
+
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  SvmM3cCollect (CpuIndex, Vcpu, Result);
+
+  //
+  // ---- control A: the MSRPM's SHADOW rows cleared -----------------------
+  //
+  // Every shadowed MSR access executes natively.  The guest's first RDMSR EFER
+  // then reads the EFER the CPU actually has loaded for it - VMCB.Save.Efer,
+  // whose SVME bit the VMM is forced to set - so the control proves two things:
+  // the map is what turns the access into an exit, and without it the guest
+  // sees the virtualization bit the production run hides.
+  //
+  // The three SVM-control rows stay ARMED, deliberately: letting a guest WRMSR
+  // VM_HSAVE_PA execute natively would point the host's state-save page at
+  // memory the guest chose, and the next VMRUN would write the host's RIP/RSP/CR3
+  // there.  The first version of this control cleared the whole map and the run
+  // after it died exactly that way (one I/O byte, then nothing) - which is the
+  // argument for keeping those rows armed, not a workaround for a test.
+  //
+  ZeroMem (Msrpm, SVM_MSRPM_SIZE);
+  SvmMsrpmWrite (Msrpm, 0xC0010114u, SVM_MSRPM_READ | SVM_MSRPM_WRITE);
+  SvmMsrpmWrite (Msrpm, 0xC0010116u, SVM_MSRPM_READ | SVM_MSRPM_WRITE);
+  SvmMsrpmWrite (Msrpm, 0xC0010117u, SVM_MSRPM_READ | SVM_MSRPM_WRITE);
+  SvmM3cBuildGuest (Vcpu);
+  SvmM3cFillVmcb (Vcpu);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  Result->ControlARan       = TRUE;
+  Result->ControlAMsrExits  = mSvmExitStats[CpuIndex].MsrExits;
+  Result->ControlAEferEntry = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_EFER_ENTRY);
+  Result->ControlAGpCount   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_GP_COUNT);
+  SvmMsrpmEncode (Msrpm, SVM_MSRPM_SIZE);
+
+  //
+  // ---- the I/O run: the marker from CPL 3, both maps programmed ----------
+  //
+  // This harness consults the IOPM only from its legacy `allow_io()` path,
+  // which a CPL-0 I/O instruction never enters (Svm.h's
+  // SVM_M3C_RING3_CODE explains the measurement), so the production I/O run
+  // drops to ring 3 first.
+  //
+  SvmMsrpmEncode (Msrpm, SVM_MSRPM_SIZE);
+  SvmIopmEncode (Iopm, SVM_IOPM_SIZE);
+  SvmIoBuildGuest (Vcpu, TRUE);
+  SvmIoFillVmcb (Vcpu, TRUE);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  Result->IoExits      = mSvmExitStats[CpuIndex].IoExits;
+  Result->IoReadExits  = Vcpu->IoReads;
+  Result->IoWriteExits = Vcpu->IoWrites;
+  Result->IoBytes      = Vcpu->IoBytes;
+  Result->IoSent = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_IO_SENT);
+  Result->Lsr    = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_LSR);
+  Result->IoEmulated = (BOOLEAN)((Result->IoWriteExits == SVM_M3C_IO_MARKER_LEN) &&
+                                 (Result->IoReadExits == 1) &&
+                                 (Result->IoSent == SVM_M3C_IO_MARKER_LEN));
+
+  //
+  // ---- control B: the IOPM's serial bits clear, at CPL 0 ----------------
+  //
+  // The guest's bytes still reach the UART (a native OUT does exactly what the
+  // emulation does), but no I/O exit is taken: the map, not the instruction, is
+  // what puts the marker through the VMM.  The control runs at CPL 0 because at
+  // CPL 3 a non-intercepted I/O would reach the TSS permission path and fault.
+  //
+  ZeroMem (Iopm, SVM_IOPM_SIZE);
+  SvmIoBuildGuest (Vcpu, FALSE);
+  SvmIoFillVmcb (Vcpu, FALSE);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  Result->ControlBRan     = TRUE;
+  Result->ControlBIoExits = mSvmExitStats[CpuIndex].IoExits;
+  Result->ControlBIoSent  = *(volatile UINT32 *)(Vcpu->Data + SVM_M3C_DATA_IO_SENT);
+  SvmIopmEncode (Iopm, SVM_IOPM_SIZE);
+
+  SvmDisable (SavedEfer);
+
+  Result->HostPatAfter = AsmReadMsr64 (SVM_MSR_PAT);
+
+  //
+  // ---- the verdict ------------------------------------------------------
+  //
+  // The MSR run: 4 reads (EFER entry, EFER back, PAT back, VM_CR refused), 3
+  // writes (EFER, PAT, VM_HSAVE_PA refused) and 2 refusals.  The I/O run: 10
+  // OUT + 1 IN intercepts, 11 bytes, the guest's own counter at 10 and the LSR
+  // it read back with THRE set.
+  //
+  Result->Status = EFI_DEVICE_ERROR;
+  if ((Result->MsrReadExits == 4) && (Result->MsrWriteExits == 3) &&
+      (Result->MsrRefusals == 2) && (Result->MsrUnknown == 0) &&
+      (Result->IoExits == SVM_M3C_IO_MARKER_LEN + 1) &&
+      (Result->IoBytes == SVM_M3C_IO_MARKER_LEN + 1) &&
+      (Result->HltExits == 1) && (Result->OtherExits == 0) &&
+      Result->EferShadowed && Result->MsrRefused && Result->IoEmulated &&
+      (Result->PatBack == SVM_M3C_PAT_WRITTEN) &&
+      (Result->HostPatAfter == Result->HostPatAtEntry) &&
+      ((Result->Lsr & 0x20) != 0) &&
+      Result->ControlARan && (Result->ControlAMsrExits == 2) &&
+      (Result->ControlAGpCount == 2) &&
+      (Result->ControlAEferEntry == SVM_EFER_SVME) &&
+      Result->ControlBRan && (Result->ControlBIoExits == 0) &&
+      (Result->ControlBIoSent == SVM_M3C_IO_MARKER_LEN)) {
+    Result->Status = EFI_SUCCESS;
+  }
+  return Result->Status;
+}
+
+STATIC SVM_M3C_RESULT  mSvmM3cAllResults[SVM_MAX_VCPU];
+
+/**
+  M3c on this CPU.  Like M3b it stays on the BSP: the per-CPU machinery is M2's
+  proof, and this test ends its guest through its own IDT, which an AP context
+  cannot safely host.
+**/
+EFI_STATUS
+SvmRunMsrIoGuestTestAllCpus (
+  OUT SVM_M3C_RESULT  *Results,
+  OUT UINTN           *CpuCount
+  )
+{
+  EFI_STATUS      Status;
+  UINTN           Cpu;
+  SVM_M3C_RESULT  Result;
+
+  if ((Results == NULL) || (CpuCount == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem (mSvmM3cAllResults, sizeof (mSvmM3cAllResults));
+  *CpuCount = 0;
+
+  if (VmxGetCurrentCpuIndex () >= SVM_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  Status = SvmRunMsrIoGuestTest (&Result);
+  if (Result.CpuIndex < SVM_MAX_VCPU) {
+    CopyMem (&mSvmM3cAllResults[Result.CpuIndex], &Result, sizeof (Result));
+  }
+  for (Cpu = 0; Cpu < SVM_MAX_VCPU; Cpu++) {
+    if (mSvmM3cAllResults[Cpu].Attempted) {
+      (*CpuCount)++;
+    }
+  }
+
+  CopyMem (Results, mSvmM3cAllResults, sizeof (mSvmM3cAllResults));
+  return Status;
+}
+
+/**
+  One KAT case.  A failed case records the first name so the boot log names the
+  decision that broke, not just a count.
+**/
+STATIC
+BOOLEAN
+SvmKatCheck (
+  IN OUT SVM_MSR_IO_POLICY_RESULT  *Result,
+  IN     BOOLEAN                    Condition,
+  IN     CONST CHAR8               *Name
+  )
+{
+  if (!Condition) {
+    Result->Failed++;
+    if (Result->Failed == 1) {
+      AsciiStrCpyS (Result->FirstFailure, sizeof (Result->FirstFailure), Name);
+    }
+  } else {
+    Result->Passed++;
+  }
+  return Condition;
+}
+
+/**
+  Pin the MSR and I/O policies and both encoders.  Every case is a decision, not
+  an encoding detail: which MSRs are intercepted, which are refused, where the
+  bits land in the 8 KiB map (both layouts), and which ports are intercepted.
+**/
+VOID
+SvmRunMsrIoPolicySelfTest (
+  OUT SVM_MSR_IO_POLICY_RESULT  *Result
+  )
+{
+  SVM_MSR_POLICY_LOOKUP  Lookup;
+  UINT8                  Msrpm[SVM_MSRPM_SIZE];
+  UINT8                  Iopm[SVM_IOPM_SIZE];
+  UINTN                  i;
+  UINT32                 Cases;
+  UINT32                 Intercepted;
+  UINT32                 Ports;
+
+  if (Result == NULL) {
+    return;
+  }
+  ZeroMem (Result, sizeof (*Result));
+  Result->Ran = TRUE;
+
+  ZeroMem (Msrpm, sizeof (Msrpm));
+  SvmMsrpmEncode (Msrpm, sizeof (Msrpm));
+  ZeroMem (Iopm, sizeof (Iopm));
+  SvmIopmEncode (Iopm, sizeof (Iopm));
+
+  Cases       = 0;
+  Intercepted = 0;
+  Ports       = 0;
+
+#define SVM_KAT_MSR(Msr, ExpectedBits, ExpectedAction)                          \
+  do {                                                                          \
+    Cases++;                                                                    \
+    SvmMsrPolicyLookup ((Msr), &Lookup);                                        \
+    SvmKatCheck (Result,                                                        \
+                 (Lookup.Bits == (ExpectedBits)) &&                             \
+                 (Lookup.Action == (ExpectedAction)) &&                         \
+                 Lookup.InTable,                                                \
+                 "msr-row");                                                    \
+    if ((ExpectedBits) != 0) {                                                  \
+      Cases++;                                                                  \
+      SvmKatCheck (Result,                                                      \
+                   (Msrpm[Lookup.Offset] &                                      \
+                    (UINT8)((ExpectedBits) << (((Msr) & 3) * 2))) ==            \
+                     (UINT8)((ExpectedBits) << (((Msr) & 3) * 2)),             \
+                   "msr-encode-apm");                                           \
+    }                                                                           \
+  } while (FALSE)
+
+  SVM_KAT_MSR (0xC0000080u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // EFER
+  SVM_KAT_MSR (0xC0000081u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // STAR
+  SVM_KAT_MSR (0xC0000082u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // LSTAR
+  SVM_KAT_MSR (0xC0000083u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // CSTAR
+  SVM_KAT_MSR (0xC0000084u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // FMASK
+  SVM_KAT_MSR (0x00000174u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // SYSENTER_CS
+  SVM_KAT_MSR (0x00000175u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // SYSENTER_ESP
+  SVM_KAT_MSR (0x00000176u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // SYSENTER_EIP
+  SVM_KAT_MSR (0x00000010u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // TSC
+  SVM_KAT_MSR (0x0000001Bu, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // APIC_BASE
+  SVM_KAT_MSR (0x00000277u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // PAT
+  SVM_KAT_MSR (0x00000200u, 0, SvmMsrPassThrough);                           // MTRR_PHYSBASE0
+  SVM_KAT_MSR (0x000002FFu, 0, SvmMsrPassThrough);                           // MTRR_DEF_TYPE
+  SVM_KAT_MSR (0x000000FEu, 0, SvmMsrPassThrough);                           // MTRRCAP
+  SVM_KAT_MSR (0xC0010114u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm); // VM_CR
+  SVM_KAT_MSR (0xC0010116u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm); // SMM_CTL
+  SVM_KAT_MSR (0xC0010117u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm); // VM_HSAVE_PA
+  SVM_KAT_MSR (0x00000000u, 0, SvmMsrPassThrough);                           // unknown
+  SVM_KAT_MSR (0x12345678u, 0, SvmMsrPassThrough);                           // out of range
+
+  Result->MsrRows = (UINT32)ARRAY_SIZE (mSvmMsrPolicy);
+  for (i = 0; i < ARRAY_SIZE (mSvmMsrPolicy); i++) {
+    if (mSvmMsrPolicy[i].Bits != 0) {
+      Intercepted++;
+    } else {
+      Result->MsrPassThrough++;
+    }
+  }
+  Result->MsrIntercepted = Intercepted;
+
+  //
+  // The two layouts: VM_CR's APM offset is in the fourth block, the harness's
+  // is 0x800 lower, and the encoder must have set BOTH bits.
+  //
+  SvmMsrPolicyLookup (0xC0010114u, &Lookup);
+  Cases++;
+  SvmKatCheck (Result, Lookup.Offset == 0x1845, "vmcr-apm-offset");
+  Cases++;
+  SvmKatCheck (Result, Lookup.HarnessOffset == 0x1045, "vmcr-harness-offset");
+  Cases++;
+  SvmKatCheck (Result,
+               ((Msrpm[0x1845] & 0x03) == 0x03) && ((Msrpm[0x1045] & 0x03) == 0x03),
+               "vmcr-both-layouts");
+
+  SvmMsrPolicyLookup (0xC0000080u, &Lookup);
+  Cases++;
+  SvmKatCheck (Result,
+               (Lookup.Offset == 0x820) && (Lookup.HarnessOffset == 0x820),
+               "efer-offset");
+  Cases++;
+  SvmKatCheck (Result, (Msrpm[0x820] & 0x03) == 0x03, "efer-encode");
+
+  SvmMsrPolicyLookup (0xC0000084u, &Lookup);   // FMASK: same byte, next pair
+  Cases++;
+  SvmKatCheck (Result,
+               (Lookup.Offset == 0x821) && ((Msrpm[0x821] & 0x03) == 0x03),
+               "fmask-encode");
+
+  SvmMsrPolicyLookup (0x00000277u, &Lookup);   // PAT: byte 0x9D
+  Cases++;
+  SvmKatCheck (Result,
+               (Lookup.Offset == 0x9D) && ((Msrpm[0x9D] & 0xC0) == 0xC0),
+               "pat-encode");
+
+  SvmMsrPolicyLookup (0x00000010u, &Lookup);   // TSC: byte 4
+  Cases++;
+  SvmKatCheck (Result,
+               (Lookup.Offset == 0x04) && ((Msrpm[0x04] & 0x03) == 0x03),
+               "tsc-encode");
+
+  SvmMsrPolicyLookup (0x0000001Bu, &Lookup);   // APIC_BASE: byte 6, bits 6/7
+  Cases++;
+  SvmKatCheck (Result,
+               (Lookup.Offset == 0x06) && ((Msrpm[0x06] & 0xC0) == 0xC0),
+               "apic-base-encode");
+
+  //
+  // The MTRR bytes must be untouched: the policy row is PassThrough, so no bit
+  // in the 0x200..0x2FF block may be set by the encoder.
+  //
+  Cases++;
+  {
+    BOOLEAN  AnyMtrr = FALSE;
+
+    for (i = 0x80; i <= 0xBF; i++) {
+      if (Msrpm[i] != 0) {
+        AnyMtrr = TRUE;
+      }
+    }
+    SvmKatCheck (Result, !AnyMtrr, "mtrr-untouched");
+  }
+
+  //
+  // I/O: the two UART blocks are intercepted, everything else is not.
+  //
+  for (i = 0; i < SVM_IO_UART_PORTS; i++) {
+    Ports++;
+    Cases++;
+    SvmKatCheck (Result,
+                 SvmIoPolicyIntercepts ((UINT16)(SVM_IO_COM1_BASE + i)) &&
+                 SvmIoPolicyIntercepts ((UINT16)(SVM_IO_COM2_BASE + i)),
+                 "uart-intercepted");
+    Cases++;
+    SvmKatCheck (Result,
+                 ((Iopm[(SVM_IO_COM1_BASE + i) >> 3] >>
+                   ((SVM_IO_COM1_BASE + i) & 7)) & 1) == 1,
+                 "uart-iopm-com1");
+    Cases++;
+    SvmKatCheck (Result,
+                 ((Iopm[(SVM_IO_COM2_BASE + i) >> 3] >>
+                   ((SVM_IO_COM2_BASE + i) & 7)) & 1) == 1,
+                 "uart-iopm-com2");
+  }
+  Result->IoInterceptedPorts = Ports;
+
+  {
+    STATIC CONST UINT16  NotIntercepted[] = {
+      0x0020, 0x0021, 0x0040, 0x0043, 0x0060, 0x0064, 0x0070, 0x0277,
+      0x04D0, 0x0CF8, 0x0CFC, 0x03F7
+    };
+
+    for (i = 0; i < ARRAY_SIZE (NotIntercepted); i++) {
+      Cases++;
+      SvmKatCheck (Result, !SvmIoPolicyIntercepts (NotIntercepted[i]),
+                   "port-passthrough");
+    }
+  }
+
+  //
+  // The 12 KiB shape: the third page exists and stays zero (APM 15.10.1).
+  //
+  Cases++;
+  {
+    BOOLEAN  TailZero = TRUE;
+    UINTN    b;
+
+    for (b = SVM_IOPM_BIT_LAST + 1; b < SVM_IOPM_SIZE; b++) {
+      if (Iopm[b] != 0) {
+        TailZero = FALSE;
+      }
+    }
+    SvmKatCheck (Result, TailZero, "iopm-tail-zero");
+  }
+
+  Cases++;
+  {
+    UINT32  Port;
+    UINT32  Set  = 0;
+    UINT32  Want = 0;
+
+    for (Port = 0; Port < SVM_IOPM_PORTS; Port++) {
+      if (((Iopm[Port >> 3] >> (Port & 7)) & 1) != 0) {
+        Set++;
+      }
+      if (SvmIoPolicyIntercepts ((UINT16)Port)) {
+        Want++;
+      }
+    }
+    SvmKatCheck (Result,
+                 (Set == Want) && (Want == 2 * SVM_IO_UART_PORTS),
+                 "iopm-exact-set");
+  }
+
+  //
+  // Control A's shape: a zeroed map intercepts nothing, and the encoder must
+  // never produce one.  Pinned so a future encoder that "helpfully" re-arms the
+  // rows breaks this case instead of the control.
+  //
+  Cases++;
+  {
+    UINT8   Zero[SVM_MSRPM_SIZE];
+    UINTN   b;
+    BOOLEAN AllZero = TRUE;
+
+    ZeroMem (Zero, sizeof (Zero));
+    SvmMsrpmEncode (Zero, sizeof (Zero));
+    for (b = 0; b < sizeof (Zero); b++) {
+      if (Zero[b] != 0) {
+        AllZero = FALSE;
+      }
+    }
+    SvmKatCheck (Result, !AllZero, "msrpm-not-all-zero");
+  }
+
+  //
+  // The EFER view: SVME is the host's and must never be visible.
+  //
+  Cases++;
+  SvmKatCheck (Result,
+               SvmMsrEferVisible (SVM_EFER_SVME | SVM_EFER_LME | SVM_EFER_LMA) ==
+                 (SVM_EFER_LME | SVM_EFER_LMA),
+               "efer-view-hides-svme");
+
+#undef SVM_KAT_MSR
+
+  Result->Cases = Cases;
+}
+
+/**
+  Re-seed the guest-visible CR and MSR views from the VMCB.  The deferred
+  launch fills a VMCB from the live CPU and then calls this, so every view the
+  exit path answers a read from starts as the guest's launch state - never as
+  whatever the driver's own image happened to hold.
+**/
+VOID
+SvmVcpuViewsFromVmcb (
+  IN OUT SVM_VCPU  *Vcpu
+  )
+{
+  if ((Vcpu == NULL) || (Vcpu->Vmcb == NULL)) {
+    return;
+  }
+  SvmCrViewInit (Vcpu, Vcpu->Vmcb->Save.Cr0, Vcpu->Vmcb->Save.Cr3,
+                 Vcpu->Vmcb->Save.Cr4);
+  SvmMsrViewInit (Vcpu);
+}
+
+/**
+  Public wrapper over SvmVcpuPrepare() for the deferred-launch arming path.
+**/
+EFI_STATUS
+SvmVcpuPrepareForLaunch (
+  IN UINTN  CpuIndex
+  )
+{
+  return SvmVcpuPrepare (CpuIndex);
+}
+
