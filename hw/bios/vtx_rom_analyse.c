@@ -267,6 +267,46 @@ VtxEqualsNoCase (
 }
 
 /**
+  Is Body the vendor-neutral body of the virtualization item title?
+
+  This is the part after any optional vendor prefix, and it is the exact
+  vocabulary the corpus carries: `Virtualization Technology`,
+  `Virtualization Tech`, `Vanderpool Technology`, `Vanderpool` and `VT`.  The
+  body is matched whole, so a help sentence that contains the phrase is not a
+  title.
+**/
+STATIC
+BOOLEAN
+VtxTitleBodyIsVtx (
+  IN CONST UINT8  *Text,
+  IN UINT32       Body
+  )
+{
+  if ((Body == 25) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Virtualization Technology", 25))
+  {
+    return TRUE;
+  }
+  if ((Body == 19) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Virtualization Tech", 19))
+  {
+    return TRUE;
+  }
+  if ((Body == 21) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Vanderpool Technology", 21))
+  {
+    return TRUE;
+  }
+  if ((Body == 10) && VtxEqualsNoCase (Text, (CONST UINT8 *)"Vanderpool", 10)) {
+    return TRUE;
+  }
+  if ((Body == 2) && VtxEqualsNoCase (Text, (CONST UINT8 *)"VT", 2)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
   Does one complete string name the VT-x setup item?
 
   The grammar, read from what the corpus actually carries, is:
@@ -334,25 +374,7 @@ VtxTitleIsVtx (
     At = 6;
   }
   Body = Len - At;
-  if ((Body == 25) &&
-      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Technology", 25))
-  {
-    return TRUE;
-  }
-  if ((Body == 19) &&
-      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Tech", 19))
-  {
-    return TRUE;
-  }
-  if ((Body == 21) &&
-      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool Technology", 21))
-  {
-    return TRUE;
-  }
-  if ((Body == 10) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool", 10)) {
-    return TRUE;
-  }
-  if ((Body == 2) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"VT", 2)) {
+  if (VtxTitleBodyIsVtx (Text + At, Body)) {
     return TRUE;
   }
 
@@ -564,6 +586,93 @@ VtxFindTitleString (
     }
     At = End;
     At++;                          // continue after this string's NUL
+  }
+  return FALSE;
+}
+
+/**
+  Does one complete string name the virtualization item with no vendor prefix?
+
+  The Award 6.00PG builds on Gigabyte's AMD boards title the SVM item
+  `Virtualization Technology` - the Intel spelling, with no AMD word in it:
+  `_EN_CODE.BIN` carries the same string pool for either silicon.  It is not
+  AMD identity by itself and this test is not used as identity: it is only
+  consulted by AmdApplyAward, i.e. after a `VM_CR` writer on MSR 0xC0010114 has
+  already been proved from the image's own code.  The writer is the evidence;
+  this title is corroboration.
+
+  Only the two `Virtualization Tech*` bodies qualify, unprefixed.  The short
+  forms ("VT", "Vanderpool") and the vendor-prefixed spellings are not this
+  rule: a two-letter string is too weak to corroborate a field that decides
+  whether the item is reported visible.
+**/
+STATIC
+BOOLEAN
+VtxTitleIsGenericVtx (
+  IN CONST UINT8  *Text,
+  IN UINT32       Len
+  )
+{
+  while (Len != 0) {
+    UINT8  Last;
+
+    Last = Text[Len - 1];
+    if ((Last == ' ') || (Last == '\t') || (Last == '.') || (Last == ',') ||
+        (Last == ':') || (Last == ';'))
+    {
+      Len--;
+    } else {
+      break;
+    }
+  }
+  if ((Len == 25) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Virtualization Technology", 25))
+  {
+    return TRUE;
+  }
+  if ((Len == 19) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Virtualization Tech", 19))
+  {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Find the next complete, NUL-terminated string that is the generic (unprefixed)
+  virtualization item title.
+**/
+STATIC
+BOOLEAN
+VtxFindGenericTitleString (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  IN  UINT32       From,
+  OUT UINT32       *FoundAt
+  )
+{
+  UINT32  At;
+  UINT32  End;
+
+  At = From;
+  while (At < Size) {
+    if ((At != 0) && (Data[At - 1] != 0)) {
+      At++;
+      continue;
+    }
+    End = At;
+    while ((End < Size) && (Data[End] != 0)) {
+      End++;
+    }
+    if (End >= Size) {
+      return FALSE;
+    }
+    if ((End > At) && VtxTitleIsGenericVtx (Data + At, End - At)) {
+      *FoundAt = At;
+      return TRUE;
+    }
+    At = End;
+    At++;
   }
   return FALSE;
 }
@@ -4720,12 +4829,19 @@ AmiGuessSetupReader (
   writer (M3A32 has two: the `btr` path and the `bts` path).  A site that never
   reaches a `wrmsr` is a read-only site and is counted, not used.  A `wrmsr`
   that does not touch LOCK or SVMDIS is not this gate.
+
+  EvidencePartRomOffset says which offset space `Code` lives in: VTX_OFFSET_NONE
+  means the raw image (a hit is a RomOffset), and any other value is the ROM
+  offset of the decoded part's payload (a hit is a DecodedOffset inside that
+  part).  The caller therefore names the module a fact came from; the scan
+  itself never guesses one.
 **/
 STATIC
 BOOLEAN
 AmdScanWriters (
   IN  CONST UINT8          *Code,
   IN  UINT32               CodeSize,
+  IN  UINT32               EvidencePartRomOffset,
   IN  OUT VTX_ROM_ANALYSIS *Result,
   OUT VTX_AMD_WRITER       *Writers,
   IN  UINT32               Capacity,
@@ -4752,6 +4868,9 @@ AmdScanWriters (
   UINT32          OpCount;
   UINT32          CpuidSite;
   UINT32          CpuidOther;
+  UINT32          LocRom;
+  UINT32          LocPart;
+  UINT32          LocDecoded;
   VTX_AMD_WRITER  *Writer;
 
   *WriterCount = 0;
@@ -4874,11 +4993,20 @@ AmdScanWriters (
       Result->SvmCpuidOtherSite  = CpuidOther;
     }
 
-    AddEvidence (Result, "amd.vm_cr.writer", GroupFirst[Group], VTX_OFFSET_NONE,
-                 VTX_OFFSET_NONE, Writer->Site,
+    if (EvidencePartRomOffset == VTX_OFFSET_NONE) {
+      LocRom      = GroupFirst[Group];
+      LocPart     = VTX_OFFSET_NONE;
+      LocDecoded  = VTX_OFFSET_NONE;
+    } else {
+      LocRom      = VTX_OFFSET_NONE;
+      LocPart     = EvidencePartRomOffset;
+      LocDecoded  = GroupFirst[Group];
+    }
+    AddEvidence (Result, "amd.vm_cr.writer", LocRom, LocPart,
+                 LocDecoded, Writer->Site,
                  ((Writer->ValueMax << 8) | Writer->ValueMin));
-    AddEvidence (Result, "amd.vm_cr.bits", GroupFirst[Group], VTX_OFFSET_NONE,
-                 VTX_OFFSET_NONE, SetMask, ClearMask);
+    AddEvidence (Result, "amd.vm_cr.bits", LocRom, LocPart,
+                 LocDecoded, SetMask, ClearMask);
     (*WriterCount)++;
   }
   if (*ReadSites > Result->SvmReadSites) {
@@ -4912,6 +5040,59 @@ AmdNoGate (
 }
 
 /**
+  Does any decoded 0x21 Multilanguage part carry an AMD SVM item title?
+
+  The AMD target path already derives its presence from exactly this string
+  (`AmdApplyAmi`), so it is also the second form of AMD identity the NO_GATE
+  branch may use when the image does not carry the literal `AuthenticAMD`.
+
+  Only the 0x21 parts are decoded, and a decode overwrites Work->DecodeBuffer,
+  so the caller must not use the decoded SLAB after this returns.  Nothing is
+  inferred from a missing title: FALSE is simply "this evidence is not there".
+
+  @param[out] PartRomOffset  ROM offset of the part payload the title was in.
+  @param[out] LabelOffset    decoded offset of the title inside that part.
+  @param[out] PartSize       decoded size of that part.
+  @retval TRUE  one of the image's own decoded string tables names the item.
+**/
+STATIC
+BOOLEAN
+AmiFindAmdItemTitle (
+  IN  CONST UINT8         *Rom,
+  IN  UINT32              RomSize,
+  IN  CONST VTX_AMI_PART  *Parts,
+  IN  UINT32              PartCount,
+  IN  VTX_WORKSPACE       *Work,
+  OUT UINT32              *PartRomOffset,
+  OUT UINT32              *LabelOffset,
+  OUT UINT32              *PartSize
+  )
+{
+  UINT32         Index;
+  UINT32         PartDataSize;
+  UINT32         Consumed;
+  CONST UINT8    *PartData;
+  VTX_LH5_STATUS Lh5Status;
+
+  for (Index = 0; Index < PartCount; Index++) {
+    if (Parts[Index].PartId != 0x21) {
+      continue;
+    }
+    if (!AmiDecodePartEx (Rom, RomSize, &Parts[Index], Work, &PartData,
+                          &PartDataSize, &Consumed, &Lh5Status))
+    {
+      continue;
+    }
+    if (VtxFindAmdTitleString (PartData, PartDataSize, 0, LabelOffset)) {
+      *PartRomOffset = Parts[Index].DataOffset;
+      *PartSize      = PartDataSize;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
   Apply one AMD writer on the AMI core.
 
   The token gate runs the same four gates as the Intel path (token decoder,
@@ -4936,14 +5117,13 @@ AmdApplyAmi (
   )
 {
   UINT32         Index;
-  UINT32         PartDataSize;
-  UINT32         Consumed;
-  CONST UINT8    *PartData;
-  VTX_LH5_STATUS Lh5Status;
   BOOLEAN        StringFound;
   UINT16         CrossToken;
   UINT32         CrossSite;
   UINT32         GateStartBit;
+  UINT32         TitlePart;
+  UINT32         TitleSite;
+  UINT32         TitleSize;
   UINT8          Bit;
 
   Result->SvmWriterCount     = 1;
@@ -5036,22 +5216,11 @@ AmdApplyAmi (
   // "Secure Virtual Machine Mode" (AMI) and "AMD Virtualization" (Award); both
   // are in VtxTitleIsVtx.
   //
-  StringFound = FALSE;
-  for (Index = 0; Index < PartCount; Index++) {
-    if (Parts[Index].PartId != 0x21) {
-      continue;
-    }
-    if (!AmiDecodePartEx (Rom, RomSize, &Parts[Index], Work, &PartData,
-                          &PartDataSize, &Consumed, &Lh5Status))
-    {
-      continue;
-    }
-    if (VtxFindAmdTitleString (PartData, PartDataSize, 0, &CrossSite)) {
-      AddEvidence (Result, "amd.item_string", VTX_OFFSET_NONE,
-                   Parts[Index].DataOffset, CrossSite, 0, PartDataSize);
-      StringFound = TRUE;
-      break;
-    }
+  StringFound = AmiFindAmdItemTitle (Rom, RomSize, Parts, PartCount, Work,
+                                     &TitlePart, &TitleSite, &TitleSize);
+  if (StringFound) {
+    AddEvidence (Result, "amd.item_string", VTX_OFFSET_NONE,
+                 TitlePart, TitleSite, 0, TitleSize);
   }
   if (!StringFound) {
     if (Result->MapVerdict == VTX_MAP_FREE) {
@@ -5246,18 +5415,23 @@ AmiAnalyse (
     BOOLEAN         AmdSawVmCr;
     BOOLEAN         AmdSawVmCrSlab;
     BOOLEAN         AmdShape;
+    BOOLEAN         AmdVendorNamed;
     UINT32          NoGateSite;
     UINT32          NoGateOther;
+    UINT32          TitlePart;
+    UINT32          TitleSite;
+    UINT32          TitleSize;
 
     VtxZero (AmdWriters, sizeof (AmdWriters));
     AmdCount = 0;
-    (VOID)AmdScanWriters (Rom, RomSize, Result, AmdWriters, VTX_MAX_WRITERS,
-                          &AmdCount, &AmdReadSites, &AmdSawVmCr, &AmdShape);
+    (VOID)AmdScanWriters (Rom, RomSize, VTX_OFFSET_NONE, Result, AmdWriters,
+                          VTX_MAX_WRITERS, &AmdCount, &AmdReadSites,
+                          &AmdSawVmCr, &AmdShape);
     if (AmdCount == 0) {
       AmdSawVmCrSlab = FALSE;
-      (VOID)AmdScanWriters (Slab.Data, Slab.Size, Result, AmdWriters,
-                            VTX_MAX_WRITERS, &AmdCount, &AmdReadSites,
-                            &AmdSawVmCrSlab, &AmdShape);
+      (VOID)AmdScanWriters (Slab.Data, Slab.Size, VTX_OFFSET_NONE, Result,
+                            AmdWriters, VTX_MAX_WRITERS, &AmdCount,
+                            &AmdReadSites, &AmdSawVmCrSlab, &AmdShape);
       if (AmdSawVmCrSlab) {
         AmdSawVmCr = TRUE;
       }
@@ -5297,11 +5471,27 @@ AmiAnalyse (
 
     //
     // No VM_CR writer.  If the image also tests the architectural SVM bit
-    // (CPUID.80000001H:ECX[2]) and looks like an AMD image, the positive
-    // NO_GATE answer applies: the BIOS never locks SVMDIS, so software can set
+    // (CPUID.80000001H:ECX[2]) and carries AMD identity, the positive NO_GATE
+    // answer applies: the BIOS never locks SVMDIS, so software can set
     // EFER.SVME with no CMOS change.  A VM_CR read with no CPUID proof is a
     // named refusal, not a guess.
     //
+    // AMD identity has two forms, and both are evidence from this image:
+    //
+    //   * the CPU vendor string `AuthenticAMD` in the clear (raw or SLAB); or
+    //   * the decoded 0x21 Multilanguage part's own AMD item title - the same
+    //     evidence the AMD target path already derives presence from.  The
+    //     ALiveNF6G-DVI K8 images test CPUID.80000001H:ECX[2] and title the
+    //     item `Secure Virtual Machine`, but do not carry the vendor string in
+    //     the clear.
+    //
+    // Identity is never inferred from an absence: the title alone (no CPUID
+    // test) does not reach this block, a CPUID test alone falls through to the
+    // refusals below, and the absence of a writer is only ever the third
+    // condition, not the evidence.
+    //
+    AmdVendorNamed = (BOOLEAN)(VtxHasText (Rom, RomSize, "AuthenticAMD") ||
+                               VtxHasText (Slab.Data, Slab.Size, "AuthenticAMD"));
     NoGateSite  = VTX_OFFSET_NONE;
     NoGateOther = VTX_OFFSET_NONE;
     AmdFindCpuid (Rom, RomSize, 0, RomSize, &NoGateSite, &NoGateOther);
@@ -5311,9 +5501,19 @@ AmiAnalyse (
     if (NoGateSite != VTX_OFFSET_NONE) {
       Result->SvmCpuidCheck = TRUE;
       Result->SvmCpuidSite  = NoGateSite;
-      if (VtxHasText (Rom, RomSize, "AuthenticAMD") ||
-          VtxHasText (Slab.Data, Slab.Size, "AuthenticAMD"))
+      if (AmdVendorNamed) {
+        return AmdNoGate (Result, NoGateSite);
+      }
+      //
+      // The title decode reuses Work->DecodeBuffer, i.e. it overwrites the
+      // decoded SLAB; every fact this function still needs has been read out
+      // of the SLAB above, and AmdVendorNamed is cached for the refusal below.
+      //
+      if (AmiFindAmdItemTitle (Rom, RomSize, Parts, PartCount, Work,
+                               &TitlePart, &TitleSite, &TitleSize))
       {
+        AddEvidence (Result, "amd.item_string", VTX_OFFSET_NONE, TitlePart,
+                     TitleSite, 0, TitleSize);
         return AmdNoGate (Result, NoGateSite);
       }
     }
@@ -5322,9 +5522,7 @@ AmiAnalyse (
               "VM_CR is read but never written, and no CPUID SVM test proves the CPU capability");
       return FALSE;
     }
-    if (VtxHasText (Rom, RomSize, "AuthenticAMD") ||
-        VtxHasText (Slab.Data, Slab.Size, "AuthenticAMD"))
-    {
+    if (AmdVendorNamed) {
       Refuse (Result, VTX_REFUSED_AMD_NO_SVM_CPUID,
               "the image names an AMD CPU but carries no CPUID.80000001H:ECX[2] test");
       return FALSE;
@@ -5666,6 +5864,9 @@ AmdApplyAward (
   UINT8          Bit;
   BOOLEAN        StringFound;
   BOOLEAN        Covered;
+  UINT32         GenericPart;
+  UINT32         GenericSite;
+  UINT32         GenericSize;
 
   Result->SvmWriterCount     = 1;
   Result->SvmWriterSites[0]  = Writer->Site;
@@ -5731,7 +5932,17 @@ AmdApplyAward (
   // The AMD item title lives in _EN_CODE.BIN.  Without a title the item has no
   // menu entry to point at; the derived bit is still not handed back.
   //
+  // The AMD spelling is preferred.  A generic (unprefixed) `Virtualization
+  // Technology` is accepted as the AMD item's title only here, where a VM_CR
+  // writer on MSR 0xC0010114 has already been proved and its setup gate read
+  // out of the image: the writer is the evidence, the title only corroborates
+  // that the item exists and is visible.  The strict grammar is unchanged for
+  // every decision that does not already have a proved writer.
+  //
   StringFound = FALSE;
+  GenericPart = VTX_OFFSET_NONE;
+  GenericSite = VTX_OFFSET_NONE;
+  GenericSize = 0;
   for (Index = 0; Index < MemberCount; Index++) {
     if (Members[Index].TypeId != 0x4029) {
       continue;
@@ -5755,6 +5966,19 @@ AmdApplyAward (
       StringFound = TRUE;
       break;
     }
+    if ((GenericSite == VTX_OFFSET_NONE) &&
+        VtxFindGenericTitleString (Data, Members[Index].OriginalSize, 0,
+                                   &Consumed))
+    {
+      GenericPart = Members[Index].DataOffset;
+      GenericSite = Consumed;
+      GenericSize = Members[Index].OriginalSize;
+    }
+  }
+  if (!StringFound && (GenericSite != VTX_OFFSET_NONE)) {
+    AddEvidence (Result, "amd.item_string.generic", VTX_OFFSET_NONE,
+                 GenericPart, GenericSite, 0, GenericSize);
+    StringFound = TRUE;
   }
   Result->MapVerdict  = VTX_MAP_UNKNOWN;
   Result->MapComplete = FALSE;
@@ -7648,13 +7872,32 @@ AwardAnalyse (
     UINT32          AmdIndex;
     BOOLEAN         AmdSawVmCr;
     BOOLEAN         AmdShape;
+    BOOLEAN         MemberSawVmCr;
     UINT32          NoGateSite;
     UINT32          NoGateOther;
 
     VtxZero (AmdWriters, sizeof (AmdWriters));
     AmdCount = 0;
-    (VOID)AmdScanWriters (Rom, RomSize, Result, AmdWriters, VTX_MAX_WRITERS,
-                          &AmdCount, &AmdReadSites, &AmdSawVmCr, &AmdShape);
+    (VOID)AmdScanWriters (Rom, RomSize, VTX_OFFSET_NONE, Result, AmdWriters,
+                          VTX_MAX_WRITERS, &AmdCount, &AmdReadSites,
+                          &AmdSawVmCr, &AmdShape);
+    if (AmdCount == 0) {
+      //
+      // The ASUS AMD builds keep the writer in the clear, but the Gigabyte
+      // K8/K10 builds keep it inside the decoded 0x5000 System BIOS member
+      // (the raw image has zero VM_CR sites).  Scan exactly that member - the
+      // one the banner and the embedded item table already come from - not
+      // every member: the scan stays bounded and a hit is attributable to one
+      // part, which the evidence's PartRomOffset/DecodedOffset pair records.
+      //
+      MemberSawVmCr = FALSE;
+      (VOID)AmdScanWriters (Data, DataSize, Members[SystemBios].DataOffset,
+                            Result, AmdWriters, VTX_MAX_WRITERS, &AmdCount,
+                            &AmdReadSites, &MemberSawVmCr, &AmdShape);
+      if (MemberSawVmCr) {
+        AmdSawVmCr = TRUE;
+      }
+    }
     if (AmdCount != 0) {
       for (AmdIndex = 1; AmdIndex < AmdCount; AmdIndex++) {
         if ((AmdWriters[AmdIndex].Index != AmdWriters[0].Index) ||
@@ -7668,7 +7911,18 @@ AwardAnalyse (
           return FALSE;
         }
       }
+      Result->SvmWriterCount     = AmdCount;
+      Result->SvmCrValueExpected = AmdWriters[0].ValueMax;
+      Result->SvmCrValueOther    = AmdWriters[0].ValueMin;
+      Result->SvmCrValueHasOther = AmdWriters[0].HasOther;
+      for (AmdIndex = 0; (AmdIndex < AmdCount) && (AmdIndex < VTX_MAX_WRITERS);
+           AmdIndex++)
+      {
+        Result->SvmWriterSites[AmdIndex] = AmdWriters[AmdIndex].Site;
+        Result->SvmWrmsrSites[AmdIndex]  = AmdWriters[AmdIndex].Wrmsr;
+      }
       if (AmdWriters[0].Source == (UINT8)VTX_AMD_GATE_NONE) {
+        Result->SvmGateSource = VTX_AMD_GATE_NONE;
         Refuse (Result, VTX_REFUSED_AMD_GATE_SHAPE,
                 "a VM_CR writer sets LOCK/SVMDIS but no setup-item gate is in its shape");
         return FALSE;

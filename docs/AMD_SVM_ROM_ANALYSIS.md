@@ -33,9 +33,21 @@ writer, the value it writes, and the setup item that selects it.
 | Does the analyser find `VM_CR` writers? | **Yes.** Four real images answer: M2A-VM 5001 and 2302, M3A32-MVP Deluxe 2301, Crosshair 1207.  One more (Crosshair 1103) carries the AMD item but no writer in the clear, and is refused with a named AMD reason. |
 | What shapes are accepted? | The AMI token shape (same arithmetic and same four gates as Intel), a direct call gate (`mov ax,(mask<<8)\|index; call <CMOS helper>`), and an inline read (`mov al,index; out 0x70; in 0x71; bt ax,bit`).  The bit operations may be `bts`/`btr` or `or`/`and` immediates; the lock/SVMDIS bits are the rule, not one encoding. |
 | What is the per-board answer? | M2A-VM 5001/2302: **extended CMOS `0x18`, bit 0** (`0x0001`), expected `VM_CR=0x18`.  Crosshair 1207: **standard CMOS `0x43`, bit 0**, expected `0x18`.  M3A32-MVP Deluxe: **standard CMOS `0x4D`, bit 1** (`0x0002`), expected `0x18` on the disabled path and `0x08` on the enabled path. |
-| Is there a `NO_GATE` answer? | **Yes, and it is positive**: an image that tests `CPUID.80000001H:ECX[2]` and never writes `VM_CR`.  It is `Target = AMD_SVM`, `Refused = FALSE`, no CMOS bit, and the wording says software can enable SVM with no CMOS change.  The fixtures exercise it on both cores. |
-| Are the Intel answers unchanged? | **Yes, byte for byte.** 1229 answers in the round-9 corpus, all 1229 still answer, and every compared field (including evidence offsets and wording) is identical; only `version` moved 3 → 4.  Fixture matrix: **791 checks, 0 failures**, up from 647; LH5 differential 75 → **111 parts**. |
+| Is there a `NO_GATE` answer? | **Yes, and it is positive**: an image that tests `CPUID.80000001H:ECX[2]` and never writes `VM_CR`.  It is `Target = AMD_SVM`, `Refused = FALSE`, no CMOS bit, and the wording says software can enable SVM with no CMOS change.  The fixtures exercise it on both cores; the K8/K10 batch proves it on seven real ALiveNF6G-DVI revisions, whose identity is the decoded `0x21` title because they do not carry `AuthenticAMD`. |
+| Are the Intel answers unchanged? | **Yes, byte for byte.** 1229 answers in the round-9 corpus, all 1229 still answer, and every compared field (including evidence offsets and wording) is identical; only `version` moved 3 → 4.  Fixture matrix: **856 checks, 0 failures** (was 647 before the AMD work, 791 after it); LH5 differential **123 parts** (75 before the AMD work, 111 after it). |
 | Is the collision check less blind on AMD? | **No.** It inherits the same blindness and is blinder on Award AMD: M3A32's map is built (119 claims, 165 call sites, free), but the two Award AMD images have no item-table map, so their collision verdict is `UNKNOWN`.  A correct-looking wrong bit would still be free. |
+
+**Batch follow-up (2026-12-09).**  A 33-package K8/K10 batch (34 ROMs: ASRock
+880GM-LE, ASRock ALiveNF6G-DVI, Gigabyte GA-MA790XT-UD4P, Gigabyte
+GA-MA78GM-S2H, Biostar P965) is reported in
+[`AMD_SVM_K8K10_BATCH_2026.md`](AMD_SVM_K8K10_BATCH_2026.md).  The seven
+880GM-LE revisions answer standard `0x4D`/1 (`0x18`/`0x08`) like M3A32.  The 17
+Gigabyte images keep their `VM_CR` writer in the decoded Award `0x5000` member
+(no raw site); the analyser now scans that member, so the writer is proved and
+the refusal is `REFUSED_AMD_GATE_SHAPE` (the `mov si,<setup operand>` gate is
+not decoded), not a coverage refusal.  The eight ALive images now get the
+positive `NO_GATE` answer from the decoded `0x21` title `Secure Virtual
+Machine` plus their CPUID test; 1.40 (no title, no test) stays absent.
 
 ---
 
@@ -136,7 +148,7 @@ New result fields (version 4):
 | field | meaning |
 |---|---|
 | `Target = VTX_TARGET_AMD_SVM` | the answer is the AMD gate, not MSR 0x3A |
-| `SvmWriterCount`, `SvmWriterSites[]`, `SvmWrmsrSites[]` | every `mov ecx,0xC0010114` that reaches a `wrmsr`, and that `wrmsr` |
+| `SvmWriterCount`, `SvmWriterSites[]`, `SvmWrmsrSites[]` | every `mov ecx,0xC0010114` that reaches a `wrmsr`, and that `wrmsr`; sites are decoded-SLAB offsets on AMI and decoded-System-BIOS-member offsets on Award |
 | `SvmReadSites` | `VM_CR` accesses that never write |
 | `SvmCrValueExpected` | the value the writer produces on the path that sets SVMDIS: `0x18` locked-off, `0x08` lock-only, `0x10` SVMDIS-only, `0x00` neither |
 | `SvmCrValueOther` / `SvmCrValueHasOther` | the other branch's value (`0x08` on M3A32's enable path; `0x00` when the gate skips the writer) |
@@ -168,9 +180,14 @@ SVM with no CMOS change
 ```
 
 It is reported only when the image carries an architectural
-`CPUID.80000001H:ECX[2]` test and an AMD identity (`AuthenticAMD` in the AMI
-image, or an AMD item title in the Award `_EN_CODE` pool), so an unrelated ROM
-is never called "no gate".
+`CPUID.80000001H:ECX[2]` test and an AMD identity, so an unrelated ROM is never
+called "no gate".  AMD identity has two measured forms: the literal
+`AuthenticAMD` string, or the image's own decoded AMD item title (the `0x21`
+Multilanguage part on AMI - e.g. ALiveNF6G-DVI's `Secure Virtual Machine`;
+the `_EN_CODE`/embedded pool on Award).  The title form was added for the
+K8/K10 batch: those images do not carry the vendor string in the clear but do
+carry the same title the AMD answer path already reads, and the rule still
+requires the CPUID test and the absence of a `VM_CR` writer.
 
 ---
 
@@ -486,14 +503,26 @@ when no MSR-0x3A writer exists (AMI) or after the Award checksum and before the
 Award item route, and it found no AMD evidence in any of the 1288 Intel-era
 cores.
 
+**Re-run after the K8/K10 gap fixes.**  The same manifest was run again with
+the analyser that scans the decoded Award `0x5000` member and accepts the
+second identity form, and compared against the pre-fix version-4 result
+(`tmp/amd_batch/fc_amd.json`): **1287 rows / 1288 cores, 1229 answers, 0
+summary-field differences, 0 common-value differences, 0 new value keys, 0
+input files changed.**  Against the version-3 round-9 result the only
+difference is still the same 13 `svm_*` keys on all 1288 cores.  The new
+decoded-member scan therefore found no `VM_CR` writer in any Intel Award image
+in the corpus, and neither the identity rule nor the generic-title rule can
+run on an image without AMD evidence.
+
 ---
 
 ## 10. Fixtures and CI
 
-The fixture matrix is **791 checks, 0 failures** (from 647), and the C-vs-Python
-LH5 differential is **111 parts byte-identical** (from 75) because every new
-AMI fixture is decoded by both implementations.  New fixtures, each with its
-negative control:
+The fixture matrix is **856 checks, 0 failures** (791 before the K8/K10 gap
+fixes, 647 before the AMD work), and the C-vs-Python LH5 differential is
+**123 parts byte-identical** (111 before the gap fixes, 75 before the AMD work)
+because every new AMI fixture is decoded by both implementations.  New fixtures,
+each with its negative control:
 
 | fixture | proves | control |
 |---|---|---|
@@ -507,6 +536,9 @@ negative control:
 | `award_amd.rom` / `award_amd_std.rom` | Award's direct call gate, extended 0x98→0x18 and standard 0x43, both `0x18` | `award_amd_no_cpuid.rom` refuses `AMD_NO_SVM_CPUID` |
 | `award_amd_no_gate.rom` | NO_GATE on the Award core | `award_amd_no_cpuid.rom` |
 | `award_amd_title_secure.rom` | `Secure Virtual Machine Mode` is a title on the Award core | the help-only fixture above |
+| `ami_amd_no_gate_title.rom` | identity from the decoded `0x21` AMD title: CPUID test + title + no writer answers `NO_GATE` (the ALiveNF6G-DVI shape, no `AuthenticAMD`) | `ami_amd_no_cpuid_test.rom` (title, no CPUID test, refuses) and `ami_amd_no_gate_no_title.rom` (CPUID test, no title, refuses while recording `svm_cpuid_check=1`) |
+| `ami_amd_no_gate_help_title.rom` | the same title inside a help sentence is not identity | refuses `AMI_NO_WRITER` |
+| `award_amd_member_writer.rom` | the `VM_CR` writer inside the decoded `0x5000` member, generic `Virtualization Technology` title, answers extended `0x18`/0 | `award_amd_other_member.rom` (the same writer in `_EN_CODE.BIN` is not found) and `award_amd_generic_no_writer.rom` (generic title with no writer refuses, not `NO_GATE`) |
 
 The title grammar update also reached the Python reference
 (`tools/bios/award_item.py` `title_is_vtx`), so the real-ROM scripts and the C
@@ -536,6 +568,12 @@ analyser use the same AMD spellings.
    as the AMD APM states.  The writer's read-modify-write means the actual
    value depends on the reset state; the field is the predicted value, not a
    measured MSR value.
+8. **The Gigabyte `mov si` gate, and the ALive cold boot.**  The K8/K10 Award
+   batch's writer is now found in the decoded `0x5000` member and its two
+   `VM_CR` paths (`0x08`/`0x18`) are reconstructed, but the gate operand is a
+   `BE imm16` setup reader whose encoding is not decoded, so no bit is claimed
+   for those boards.  The seven ALive answers are `NO_GATE` (no bit at all);
+   both need the same silicon confirmation as item 1.
 
 ---
 

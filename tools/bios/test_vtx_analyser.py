@@ -188,6 +188,16 @@ def num(values, key):
     return int(values.get(key, "0"), 0)
 
 
+def evidence(values, fact):
+    """The evidence record named `fact`, keyed by its fields, or None."""
+    for key, value in values.items():
+        if key.startswith("evidence_") and key.endswith("_fact") and value == fact:
+            index = key[len("evidence_"):-len("_fact")]
+            return {name: values.get("evidence_%s_%s" % (index, name))
+                    for name in ("rom", "part", "decoded", "value", "aux")}
+    return None
+
+
 # ---------------------------------------------------------------------------
 # The fixture matrix: what CI covers
 # ---------------------------------------------------------------------------
@@ -1030,6 +1040,121 @@ def test_fixtures(exe, fixture_dir):
           values["reason"] == "REFUSED_AMD_NO_SVM_CPUID",
           "award amd no_cpuid: %s/%s" % (values["refused"], values["reason"]))
 
+    #     Gap 1: the ALiveNF6G-DVI shape.  These K8 images test
+    #     CPUID.80000001H:ECX[2], title the item `Secure Virtual Machine` in
+    #     the decoded 0x21 part, never write VM_CR - and do not carry
+    #     `AuthenticAMD` in the clear.  Identity may be that decoded title (the
+    #     same evidence the AMD target path derives presence from), but only
+    #     together with the CPUID test and the absence of a writer: every one
+    #     of the three has its own negative below.
+    values = analyse(exe, fixture("ami_amd_no_gate_title.rom"))
+    check(values["refused"] == "0",
+          "amd no_gate title: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "3", "amd no_gate title: target must be AMD_SVM")
+    check(values["svm_no_gate"] == "1", "amd no_gate title: NO_GATE flag")
+    check(values["svm_cpuid_check"] == "1",
+          "amd no_gate title: the CPUID test must be recorded")
+    check(values["bank"] == "none" and num(values, "cmos_mask") == 0,
+          "amd no_gate title: there must be no CMOS bit")
+    check(values["presence"] == "absent",
+          "amd no_gate title: presence %s" % values.get("presence"))
+    item = evidence(values, "amd.item_string")
+    check(item is not None, "amd no_gate title: amd.item_string evidence missing")
+    if item is not None:
+        check(item["part"] not in (None, "4294967295"),
+              "amd no_gate title: the title must be attributed to a decoded part")
+    check(evidence(values, "amd.no_vm_cr_writer") is not None,
+          "amd no_gate title: the no-writer fact must be recorded")
+    check(evidence(values, "amd.cpuid.svm") is not None,
+          "amd no_gate title: the CPUID fact must be recorded")
+
+    #     Title without the CPUID test: no capability proof, so no answer.
+    values = analyse(exe, fixture("ami_amd_no_cpuid_test.rom"))
+    check(values["refused"] == "1" and values["target"] == "0",
+          "amd title no_cpuid: must refuse (%s)" % values["reason"])
+    check(values["reason"] == "REFUSED_AMI_NO_WRITER",
+          "amd title no_cpuid: reason %s" % values["reason"])
+    check(values["svm_cpuid_check"] == "0",
+          "amd title no_cpuid: no CPUID test is present")
+
+    #     CPUID test without the title: identity is missing.  The test is
+    #     recorded (it is a fact about the ROM) but must not be enough.
+    values = analyse(exe, fixture("ami_amd_no_gate_no_title.rom"))
+    check(values["refused"] == "1" and values["target"] == "0",
+          "amd cpuid no_title: must refuse (%s)" % values["reason"])
+    check(values["reason"] == "REFUSED_AMI_NO_WRITER",
+          "amd cpuid no_title: reason %s" % values["reason"])
+    check(values["svm_cpuid_check"] == "1",
+          "amd cpuid no_title: the test must still be recorded, but is not identity")
+
+    #     The title looks like one only as a whole string: the same word inside
+    #     a help sentence is not a title, so it is not identity either.
+    values = analyse(exe, fixture("ami_amd_no_gate_help_title.rom"))
+    check(values["refused"] == "1" and values["target"] == "0",
+          "amd help title: must refuse (%s)" % values["reason"])
+    check(values["reason"] == "REFUSED_AMI_NO_WRITER",
+          "amd help title: reason %s" % values["reason"])
+
+    #     Gap 2: the Gigabyte K8/K10 Award shape.  The VM_CR writer is inside
+    #     the decoded 0x5000 System BIOS member; the raw image has none.  The
+    #     item title in _EN_CODE.BIN is the generic (Intel-spelled)
+    #     `Virtualization Technology`, accepted only because the writer is
+    #     already proved, and the gate is the same direct call shape.
+    values = analyse(exe, fixture("award_amd_member_writer.rom"))
+    check(values["refused"] == "0",
+          "award amd member writer: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "3", "award amd member writer: target must be AMD_SVM")
+    check(values["bank"] == "extended" and num(values, "cmos_index") == 0x18 and
+          num(values, "cmos_bit") == 0 and num(values, "cmos_mask") == 0x0001,
+          "award amd member writer: bit %s/%s/%s"
+          % (values.get("bank"), values.get("cmos_index"), values.get("cmos_mask")))
+    check(values["svm_gate_source"] == "cmos-imm",
+          "award amd member writer: gate source %r" % values.get("svm_gate_source"))
+    check(num(values, "svm_cr_value_expected") == 0x18,
+          "award amd member writer: VM_CR %s" % values.get("svm_cr_value_expected"))
+    check(num(values, "svm_writer_count") == 1,
+          "award amd member writer: writer count %s" % values.get("svm_writer_count"))
+    check(num(values, "svm_writer_0_site") == 0x199,
+          "award amd member writer: the writer site %s must be a decoded-member offset"
+          % values.get("svm_writer_0_site"))
+    check(values["presence"] == "visible",
+          "award amd member writer: presence %s" % values.get("presence"))
+    member = num(values, "award_system_bios_rom_offset")
+    item = evidence(values, "amd.vm_cr.writer")
+    check(item is not None, "award amd member writer: writer evidence missing")
+    if item is not None:
+        check(num(item, "rom") == 0xFFFFFFFF,
+              "award amd member writer: the writer must not claim a raw-image offset")
+        check(num(item, "part") == member,
+              "award amd member writer: the writer must be attributed to the 0x5000 member")
+        check(num(item, "decoded") == 0x199,
+              "award amd member writer: decoded writer offset %s" % item.get("decoded"))
+    check(evidence(values, "amd.item_string") is None and
+          evidence(values, "amd.item_string.generic") is not None,
+          "award amd member writer: the generic title must be the corroborating evidence")
+
+    #     The same writer in _EN_CODE.BIN must not be found: only the System
+    #     BIOS member is scanned, so the evidence stays attributable and the
+    #     scan bounded.
+    values = analyse(exe, fixture("award_amd_other_member.rom"))
+    check(values["refused"] == "1" and values["target"] == "0",
+          "award amd other member: must refuse (%s)" % values["reason"])
+    check(num(values, "svm_writer_count") == 0,
+          "award amd other member: a writer outside the System BIOS member must not be found")
+    check(evidence(values, "amd.vm_cr.writer") is None,
+          "award amd other member: no VM_CR writer evidence may be reported")
+
+    #     A generic title with no writer is not an AMD item: writer-as-evidence,
+    #     title-as-corroboration.  It must not become a NO_GATE answer either,
+    #     even though its CPUID test is present.
+    values = analyse(exe, fixture("award_amd_generic_no_writer.rom"))
+    check(values["refused"] == "1" and values["target"] == "0",
+          "award amd generic no_writer: must refuse (%s)" % values["reason"])
+    check(num(values, "svm_writer_count") == 0,
+          "award amd generic no_writer: there is no writer to prove the target")
+    check(values["svm_no_gate"] == "0",
+          "award amd generic no_writer: a generic title is not AMD identity")
+
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
                                              fixture("ami_std_2a.rom"),
@@ -1067,12 +1192,16 @@ def test_fixtures(exe, fixture_dir):
                                              fixture("ami_amd_checksum_not_cover.rom"),
                                              fixture("ami_amd_ambiguous.rom"),
                                              fixture("ami_amd_title_svm.rom"),
-                                             fixture("ami_amd_help_only.rom")],
+                                             fixture("ami_amd_help_only.rom"),
+                                             fixture("ami_amd_no_gate_title.rom"),
+                                             fixture("ami_amd_no_cpuid_test.rom"),
+                                             fixture("ami_amd_no_gate_no_title.rom"),
+                                             fixture("ami_amd_no_gate_help_title.rom")],
                                        fixture_dir, label="fixtures")
-    # 3 parts per clean image (111) plus the one deliberately broken chain link
+    # 3 parts per clean image (123) plus the one deliberately broken chain link
     # in ami_bad_slab_first, which both decoders must reject.
-    check(total == 111 and rejected == 1,
-          "fixtures: expected 111 parts decoded and 1 rejected, got %d (+%d rejected)" %
+    check(total == 123 and rejected == 1,
+          "fixtures: expected 123 parts decoded and 1 rejected, got %d (+%d rejected)" %
           (total, rejected))
 
 
