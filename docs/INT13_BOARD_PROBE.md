@@ -6,9 +6,9 @@ describes the `[D]` page that ends the guessing.
 
 ## 1. The driver is in the released firmware volume - proved
 
-The release `usb-2026.12.09-99f0f05` publishes its DUET firmware hash:
-`B34861E1FA325C6601E70DFD3AA8517EE9A3F77B232A9F1E4ABB560B854F31C9`.
-That is exactly the committed `hw/blobs/duet/fv/Efildr20` at `99f0f05`.
+The release built from this tree publishes its DUET loader hash:
+`B5D1A90FC0DACD745ED456398981B3C71063CB84522DEF70285D8EAF44110D08`.
+That is exactly the committed `hw/blobs/duet/fv/Efildr20` after the twelve-patch landing (495,616 B; the 0008-era file was 483,328 B and hash `B34861E1...`).
 
 `Efildr20` is not a firmware volume in the clear: `DuetPkg/PostBuild.bat`
 builds it as `St32_64.com + Efi64.com2 + EfiLdrImage(EfiLoader + DxeIpl.z +
@@ -18,11 +18,11 @@ produces a byte-exact `DUETEFIMAINFV.Fv`:
 
 | object | SHA256 |
 |---|---|
-| FV embedded in the released `Efildr20` | `585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892` |
-| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892` |
+| FV embedded in the released `Efildr20` | `B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6` |
+| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6` |
 
 That volume contains FFS file `8A4C3D92-6F1E-4B70-9C55-2D18E0A7B643` at
-`0x000B8368` (16,148 B) - the `FILE_GUID` of
+`0x000EDF68` (18,004 B) - the `FILE_GUID` of
 `DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf` - and the file's PE contains the
 driver's own trace strings (`INT13: disk 0x%02x EDD%d.%d`, `INT13: one storage
 path - the firmware's INT13, read/write`).  Its `[Depex]` is
@@ -235,14 +235,18 @@ INT13 driver both expose the *same* internal disk, the firmware has two
 corruption risk, because a write through one path followed by a read through
 the other can return stale sectors.
 
-**The shipped firmware volume does not have that pair.**  Its only block
-producer is `Int13BlockIoDxe`: the native USB host controllers, USB
-mass-storage, ATA/AHCI/SCSI and floppy drivers were removed by patch 0008.
-The volume contains `INT13: disk 0x...` and none of the strings
-`AtaAtapiPassThru`, `AtaBus`, `Ahci`, `ScsiBus`, `UsbMassStorage`,
-`Uhci`, `Ehci` or `Xhci`.  `tools/fv_block_producers.py` asserts that
-in `verify.yml`, so re-adding a native block driver is a red check rather
-than a silent duplicate.
+**The shipped volume now carries the pair, with the content rule.**  Patches
+0010-0012 re-add the native ATA/SCSI/NVMe producers and the six depex-gated
+USB drivers, and `Int13Dedup.c` suppresses the INT 13h copy of a medium the
+native stack also sees, so the duplicate this page warned about is resolved by
+identity rather than by pruning.  `tools/fv_block_producers.py` is a
+**structural** check now: it parses the FFS file GUIDs and asserts the named
+producer set, that the six gated drivers carry exactly six policy-`[Depex]`
+sections, and that the dedup trace strings are compiled in.  It fails on a
+volume that lost a producer (it was run against the INT 13h-less test volume
+used for the `[U]` measurement and failed, which is how that arm proves the
+driver was absent), so removing the dedup or the INT 13h driver is a red check
+rather than a silent duplicate.
 
 **The rule if a native path ever returns** is one `BlockIo` per physical
 medium, produced by the best available path, and the match must be by
