@@ -8,13 +8,17 @@
 #     workflow with `needs:` would mean moving verify.yml/build.yml/rig.yml
 #     into this file, which would change what those gates are and how their
 #     required checks are named.
-#   * `gate` re-checks it instead of trusting the triggering event: it asks the
-#     Actions API whether verify, build AND rig all completed successfully for
-#     the commit, and fails if any of the three is missing, red or still
-#     running (bounded wait).  So a release is published only from a commit
-#     whose three gates are green - `workflow_run.conclusion == 'success'` for
-#     one of them is not enough, and a `workflow_dispatch` run is gated the
-#     same way unless it is explicitly asked to skip the gate.
+#   * `gate` re-checks it instead of trusting the triggering event: for each
+#     of verify, build and rig it reads the run's JOBS and requires `success`
+#     from the REQUIRED jobs only.  A job is non-gating when its workflow marks
+#     it `continue-on-error: true` or when its name explicitly says
+#     EXPERIMENTAL; the run's aggregate `conclusion` is printed but never used
+#     as a verdict.  That distinction matters in both directions: a run is
+#     `success` while its experimental arms are red, and a run can be
+#     non-`success` for a reason that does not touch a required job.  The log
+#     names the required and the ignored jobs.  Missing, red or still-running
+#     required jobs refuse the release (bounded wait); a `workflow_dispatch`
+#     run is gated the same way unless it is explicitly asked to skip the gate.
 #   * The publish job `needs: [gate, image, probe]`.  If the image build or
 #     EITHER emulator probe (USB mass storage through SeaBIOS, and the ATA
 #     control arm) fails, the publish job does not run at all: nothing is
@@ -92,12 +96,12 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) Gate: which commit, and are all three gates green for it?
+  # 1) Gate: which commit, and are the REQUIRED jobs of all three gates green?
   # ---------------------------------------------------------------------------
   gate:
-    name: gate - the three CI gates must be green for the same commit
+    name: gate - the required jobs of the three gates must be green for the same commit
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     outputs:
       sha: ${{ steps.decide.outputs.sha }}
       tag: ${{ steps.decide.outputs.tag }}
@@ -105,11 +109,12 @@ jobs:
       publish: ${{ steps.decide.outputs.publish }}
 
     steps:
-      - name: Decide the commit and check the three gates
+      - name: Decide the commit and check the required jobs of the three gates
         id: decide
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT: ${{ github.event_name }}
+          RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -121,12 +126,21 @@ jobs:
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
           branch_ok=true
+          summary_file="$RUNNER_TEMP/release-gate-summary.md"
 
           if [ "$EVENT" = "workflow_run" ]; then
-            if [ "$RUN_CONCLUSION" != "success" ]; then
-              echo "::error::the triggering gate finished '$RUN_CONCLUSION' - nothing to release"
-              exit 1
-            fi
+            # ------------------------------------------------------------------
+            # The aggregate conclusion of a run is NOT the gate.
+            #
+            # A job with `continue-on-error: true` keeps a failing experimental
+            # arm from failing its workflow, so a run can be `success` with red
+            # arms; and a run can be non-`success` while every required job
+            # passed.  Either way the aggregate says nothing about which jobs
+            # the release depends on.  This gate reads the JOBS of each run and
+            # requires `success` from the REQUIRED set only; the aggregate is
+            # printed as context and never used as a verdict.
+            # ------------------------------------------------------------------
+            echo "triggering gate: ${RUN_WORKFLOW:-?} concluded '${RUN_CONCLUSION:-?}' (advisory; the required jobs decide)"
             sha="$RUN_SHA"
             if [ "$RUN_BRANCH" != "master" ]; then
               echo "release runs only for master (this run was for '$RUN_BRANCH')"
@@ -141,32 +155,269 @@ jobs:
           dry="${DRY_RUN:-false}"
 
           if [ "$branch_ok" = "true" ] && [ "$skip" != "true" ]; then
-            echo "checking the three gates for $sha ..."
-            failed=""
-            for attempt in $(seq 1 40); do
-              failed=""
-              for wf in verify build rig; do
-                conclusion=$(gh api \
-                  "repos/$repo/actions/workflows/$wf.yml/runs?head_sha=$sha&per_page=20" \
-                  --jq '[.workflow_runs[] | select(.head_sha == "'"$sha"'")] | sort_by(.created_at) | last | .conclusion // "missing"' \
-                  2>/dev/null || echo "missing")
-                echo "  $wf: $conclusion"
-                if [ "$conclusion" != "success" ]; then
-                  failed="$failed $wf($conclusion)"
-                fi
-              done
-              if [ -z "$failed" ]; then break; fi
-              echo "waiting for:$failed (attempt $attempt/40)"
-              sleep 30
-            done
-            if [ -n "$failed" ]; then
-              echo "::error::refusing to release $sha - gates not green:$failed"
-              exit 1
-            fi
-            echo "all three gates are green for $sha"
+            echo "checking the required jobs of verify, build and rig for $sha ..."
+            python3 - "$repo" "$sha" "$summary_file" <<'PY'
+          import base64
+          import json
+          import re
+          import subprocess
+          import sys
+          import time
+
+          repo, sha, summary_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          WORKFLOWS = ("verify", "build", "rig")
+          MAX_ATTEMPTS = 40
+          SLEEP_SECONDS = 30
+
+
+          def tail(text):
+              lines = [line for line in (text or "").splitlines() if line.strip()]
+              return lines[-1] if lines else "gh api failed"
+
+
+          def gh_api(path):
+              proc = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  return None, tail(proc.stderr or proc.stdout)
+              try:
+                  return json.loads(proc.stdout), None
+              except json.JSONDecodeError:
+                  return None, "gh api returned non-JSON"
+
+
+          def latest_run(workflow):
+              data, error = gh_api(
+                  "repos/%s/actions/workflows/%s.yml/runs?head_sha=%s&per_page=20"
+                  % (repo, workflow, sha)
+              )
+              if data is None:
+                  return None, error
+              runs = [r for r in data.get("workflow_runs", []) if r.get("head_sha") == sha]
+              if not runs:
+                  return None, "no run for this commit yet"
+              runs.sort(key=lambda r: (r.get("created_at") or "", int(r.get("run_attempt") or 1)))
+              return runs[-1], None
+
+
+          def run_jobs(run_id):
+              data, error = gh_api(
+                  "repos/%s/actions/runs/%s/jobs?per_page=100&filter=all" % (repo, run_id)
+              )
+              if data is None:
+                  return [], error
+              return data.get("jobs", []), None
+
+
+          def workflow_yaml(workflow):
+              data, error = gh_api(
+                  "repos/%s/contents/.github/workflows/%s.yml?ref=%s" % (repo, workflow, sha)
+              )
+              if data is None:
+                  return None, error
+              if data.get("encoding") != "base64" or not data.get("content"):
+                  return None, "no base64 content"
+              return base64.b64decode(data["content"]).decode("utf-8", "replace"), None
+
+
+          def scalar(value):
+              value = value.strip()
+              if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+                  quote, body = value[0], value[1:-1]
+                  if quote == "'":
+                      return body.replace("''", "'")
+                  return body.replace('\\"', '"').replace("\\\\", "\\")
+              return value
+
+
+          def continue_on_error_names(text):
+              """Names of the jobs whose YAML says `continue-on-error: true`.
+
+              Deliberately small: job-level keys are exactly four spaces deep in
+              this repository's workflows and every job `name:` is a plain
+              scalar.  A job this parser does not recognise stays REQUIRED,
+              which is the safe direction.
+              """
+              found = {}
+              in_jobs = False
+              current = None
+              for raw in text.splitlines():
+                  line = raw.rstrip()
+                  if not in_jobs:
+                      if re.match(r"^jobs\s*:\s*(#.*)?$", line):
+                          in_jobs = True
+                      continue
+                  if re.match(r"^[A-Za-z0-9_.-]+\s*:", line):
+                      break
+                  match = re.match(r"^  ([A-Za-z0-9_.-]+)\s*:\s*(#.*)?$", line)
+                  if match:
+                      current = match.group(1)
+                      found[current] = {"name": current, "coe": False}
+                      continue
+                  if current is None:
+                      continue
+                  match = re.match(r"^    name\s*:\s*(.+?)\s*$", line)
+                  if match:
+                      found[current]["name"] = scalar(match.group(1))
+                  match = re.match(r"^    continue-on-error\s*:\s*(.+?)\s*$", line)
+                  if match and scalar(match.group(1)).lower() == "true":
+                      found[current]["coe"] = True
+              return {job["name"] for job in found.values() if job["coe"]}
+
+
+          def evaluate(workflow):
+              run, error = latest_run(workflow)
+              if run is None:
+                  return {"wf": workflow, "state": "pending", "note": error, "run": None,
+                          "required": [], "ignored": [], "notes": []}
+              jobs, jobs_error = run_jobs(run["id"])
+              ytext, yaml_error = workflow_yaml(workflow)
+              notes = []
+              if ytext is None:
+                  coe = set()
+                  notes.append("workflow file unreadable (%s); every job stays required" % yaml_error)
+              else:
+                  coe = continue_on_error_names(ytext)
+              required, ignored = [], []
+              for job in jobs:
+                  name = job.get("name") or str(job.get("id"))
+                  status = job.get("status") or "unknown"
+                  conclusion = job.get("conclusion") or "none"
+                  reason = None
+                  if name in coe:
+                      reason = "`continue-on-error: true` in %s.yml" % workflow
+                  elif "experimental" in name.lower():
+                      reason = "explicitly marked EXPERIMENTAL in its name"
+                  entry = {"name": name, "status": status, "conclusion": conclusion, "reason": reason}
+                  (ignored if reason else required).append(entry)
+              if not jobs:
+                  notes.append(jobs_error or "no jobs reported yet")
+              failed = [j for j in required
+                        if j["status"] == "completed" and j["conclusion"] != "success"]
+              if failed:
+                  state = "fail"
+              elif not jobs:
+                  state = "fail" if run.get("status") == "completed" else "pending"
+              elif any(j["status"] != "completed" for j in required):
+                  state = "pending"
+              elif any(j["conclusion"] != "success" for j in required):
+                  state = "fail"
+              else:
+                  state = "pass"
+              return {"wf": workflow, "state": state, "run": run,
+                      "required": required, "ignored": ignored, "notes": notes}
+
+
+          def describe(result):
+              lines = []
+              run = result["run"]
+              if run is None:
+                  lines.append("  %s: %s" % (result["wf"], result.get("note") or "no run"))
+                  return lines
+              lines.append(
+                  "  %s: run %s attempt %s status=%s aggregate_conclusion=%s"
+                  % (result["wf"], run.get("id"), run.get("run_attempt"),
+                     run.get("status"), run.get("conclusion"))
+              )
+              lines.append("    required jobs (%d) - these decide the gate:" % len(result["required"]))
+              if not result["required"]:
+                  lines.append("      (none - every job is marked non-gating; check the workflow)")
+              for job in result["required"]:
+                  mark = job["conclusion"] if job["status"] == "completed" else job["status"]
+                  lines.append("      [%-9s] %s" % (mark, job["name"]))
+              lines.append("    ignored jobs (%d) - non-gating by design:" % len(result["ignored"]))
+              for job in result["ignored"]:
+                  mark = job["conclusion"] if job["status"] == "completed" else job["status"]
+                  lines.append("      [%-9s] %s  <- %s" % (mark, job["name"], job["reason"]))
+              for note in result.get("notes", []):
+                  lines.append("    note: %s" % note)
+              return lines
+
+
+          def summary(results):
+              lines = [
+                  "",
+                  "### Required vs ignored jobs",
+                  "",
+                  "The gate reads the **jobs** of each run.  Only the required jobs decide it;",
+                  "jobs marked `continue-on-error: true` or explicitly EXPERIMENTAL are reported",
+                  "and never gate.",
+                  "",
+                  "| workflow | run | required jobs | ignored (non-gating) | verdict |",
+                  "|---|---|---|---|---|",
+              ]
+              for result in results:
+                  run = result["run"]
+                  required = result["required"]
+                  ignored = result["ignored"]
+                  good = sum(1 for job in required if job["conclusion"] == "success")
+                  ignored_red = sum(1 for job in ignored if job["conclusion"] != "success")
+                  ignored_text = "%d" % len(ignored)
+                  if ignored_red:
+                      ignored_text += " (%d red, ignored)" % ignored_red
+                  if result["state"] == "pass":
+                      verdict = "PASS"
+                  else:
+                      verdict = result["state"].upper()
+                  lines.append("| `%s` | %s | %d/%d success | %s | %s |"
+                               % (result["wf"], run.get("id") if run else "-",
+                                  good, len(required), ignored_text, verdict))
+              return "\n".join(lines) + "\n"
+
+
+          results = []
+          previous = None
+          for attempt in range(1, MAX_ATTEMPTS + 1):
+              results = [evaluate(workflow) for workflow in WORKFLOWS]
+              signature = tuple(
+                  (r["wf"], r["state"], (r["run"] or {}).get("id"), (r["run"] or {}).get("status"),
+                   tuple((j["name"], j["conclusion"]) for j in r["required"]),
+                   tuple((j["name"], j["conclusion"]) for j in r["ignored"]))
+                  for r in results
+              )
+              if signature != previous:
+                  for result in results:
+                      print("\n".join(describe(result)))
+                  previous = signature
+
+              states = {result["wf"]: result["state"] for result in results}
+              if any(state == "fail" for state in states.values()):
+                  problems = []
+                  for result in results:
+                      if result["state"] != "fail":
+                          continue
+                      failed_jobs = [job for job in result["required"] if job["conclusion"] != "success"]
+                      if failed_jobs:
+                          for job in failed_jobs:
+                              problems.append("%s: %s (%s)" % (result["wf"], job["name"], job["conclusion"]))
+                      else:
+                          note = result.get("note") or "; ".join(result.get("notes") or [])
+                          problems.append("%s: %s" % (result["wf"], note or "no required job reported"))
+                  print("::error::refusing to release %s - required jobs are not green: %s"
+                        % (sha, "; ".join(problems)))
+                  with open(summary_path, "w", encoding="utf-8") as handle:
+                      handle.write(summary(results))
+                  sys.exit(1)
+              if all(state == "pass" for state in states.values()):
+                  print("")
+                  print("all required jobs are green for %s - experimental failures do not gate" % sha)
+                  with open(summary_path, "w", encoding="utf-8") as handle:
+                      handle.write(summary(results))
+                  sys.exit(0)
+
+              print("waiting for: %s (attempt %d/%d)"
+                    % (", ".join("%s=%s" % (r["wf"], "running" if r["run"] else "missing")
+                                 for r in results), attempt, MAX_ATTEMPTS))
+              if attempt < MAX_ATTEMPTS:
+                  time.sleep(SLEEP_SECONDS)
+
+          print("::error::timed out waiting for the required jobs of %s" % sha)
+          with open(summary_path, "w", encoding="utf-8") as handle:
+              handle.write(summary(results))
+          sys.exit(1)
+          PY
           fi
           if [ "$skip" = "true" ]; then
-            echo "::warning::skip_gate is set - the three-gate check is bypassed for this run"
+            echo "::warning::skip_gate is set - the required-jobs check is bypassed for this run"
           fi
 
           date=$(gh api "repos/$repo/commits/$sha" --jq .commit.committer.date | cut -d'T' -f1 | tr -d '-')
@@ -219,9 +470,10 @@ jobs:
             echo "| tag | \`$tag\` |"
             echo "| build + probe | \`$run\` |"
             echo "| publish | \`$publish\` |"
-            echo "| gates | verify + build + rig, all three required green |"
+            echo "| gates | required jobs of verify + build + rig green; experimental / continue-on-error jobs ignored |"
+            echo "| evidence | job-level table appended below when the gate check ran |"
+            if [ -s "$summary_file" ]; then cat "$summary_file"; fi
           } >> "$GITHUB_STEP_SUMMARY"
-
   # ---------------------------------------------------------------------------
   # 2) Image: the driver (prod), the boot manager, and the committed builder.
   #    Windows because that is the toolchain the green `build` gate uses.
