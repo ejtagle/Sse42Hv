@@ -732,6 +732,13 @@ ShouldRunHereAmd (
     // that legal, and this VMCB proves it).
     //
     Status = SvmRunMinimalLaunchTest (&Launch);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM real-mode: %a - CR0=0x%Lx (PE=0, PG=0, no identity "
+            "map), CS.base=0x%Lx, exit=0x%Lx rip=0x%Lx rax=0x%Lx efer.svme=%u\n",
+            Launch.RealModeOk ? "PASS" : "FAIL",
+            Launch.RealModeCr0, Launch.RealModeCsBase,
+            Launch.RealModeExitCode, Launch.RealModeExitRip,
+            Launch.RealModeRax, Launch.RealModeEferSvme ? 1 : 0));
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM launch test: FAILED (%r) exits=%u "

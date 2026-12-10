@@ -3188,9 +3188,11 @@ regression.
   state machine (INIT/SIPI decode, withhold the physical write, publish the
   vector); (d) a real-mode VMCB launch at the SIPI vector with CR/MSR intercepts
   for the trampoline; (e) the firmware EBS handshake routed through the same
-  path.  The SVM backend already runs real-mode guests natively (no VM86
-  interpreter is needed, unlike VT-x) and the VMCB/CR/MSR machinery exists, but
-  the AP park and the x2APIC platform do not.  Estimate: 3-6 focused rounds,
+  path.  The SVM backend already runs unpaged (`PG=0`) guests natively and the
+  VMCB/CR/MSR machinery exists; the AP's real-mode VMCB is a `CR0=0x10` variant
+  with no identity map or PG shadowing (section 17.1), and the one unmeasured
+  piece is a `PE=0` launch.  But the AP park and the x2APIC platform do not
+  exist.  Estimate: 3-6 focused rounds,
   with a board run before it is called done.  Until then the pin is the sound
   answer: one CPU, all of it virtualized.
 * **The CPUID overlay (SSE4.2 advertisement)** is still open (section 13.7 item
@@ -3206,6 +3208,274 @@ regression.
   the pin to restore a count.
 * **No board result**, the backend is still `SSE42HV_SVM_BACKEND=0`, and the
   fail-closed refusal is unchanged.
+
+---
+
+## 17. The two AP questions: `CR0.PG=0`, and why INIT interception does not retire the ICR trap
+
+**Status.** Analysis plus one test-only increment: a real-mode (`CR0=0x10`)
+VMCB is added to the M1 bring-up test (section 17.5) and passes in Bochs/OVMF.
+No AP path is added and the option-2 path is not started. This section answers
+the two questions the option-2 design left open in section 16.3 and corrects
+two of its assumptions.
+Architecture statements cite the AMD64 APM Volume 2 (24593, Rev. 3.46, October
+2026) by its printed page numbers; every measurement is Bochs/OVMF, not a
+K8/K10 board.
+
+### 17.1 Q1: a K8 guest may run with `CR0.PG=0`, so the identity-mapped shadow table is unnecessary
+
+The design under review says a K8 without Intel's Unrestricted Guest requires
+`VMCB.CR0.PG = 1`, so the AP's real mode must be faked with an identity-mapped
+shadow page table plus CR intercepts. That is a VT-x constraint, not an SVM
+one, and this tree already implements the opposite (section 13.1's comparison
+table says so in one line).
+
+**The APM.** VMRUN loads the guest's CR0/CR3/CR4/EFER from the VMCB state-save
+area (section 15.5.1, p. 524: "CR0, CR2, CR3, CR4, EFER - Guest paging mode").
+The consistency-check list on pp. 526-527 is the complete set of guest states
+that make VMRUN exit with `VMEXIT_INVALID`; it has no `CR0.PG=1` requirement.
+Its PG-related rows are long-mode consistency rules: `EFER.LME=1` with
+`CR0.PG=1` requires `CR4.PAE=1` and `CR0.PE=1`, and `LME+PG+PAE` cannot
+coexist with both `CS.L` and `CS.D` set. None requires `PG=1`. The same list
+permits the opposite oddity, `PE=0` with `PG=1` ("paged real mode", section
+15.19, p. 554; p. 527 states it explicitly). If `PG=1` were mandatory, the list would say so; these
+checks are architectural, not a per-model option, and the APM nowhere
+conditions them on nested paging.
+
+**KVM agrees, but only where its shadow MMU is not in the way.** KVM's
+`svm_set_cr0()` stores the guest CR0 in the VMCB literally, then forces
+`X86_CR0_PG | X86_CR0_WP` into the hardware value only when `!npt_enabled`
+(`arch/x86/kvm/svm/svm.c`, v6.10, lines 1874-1878). That is KVM's shadow pager
+requiring a paged hardware mapping, not a silicon rule: with NPT enabled KVM
+runs unpaged guests. A K8 has NPT=0, so KVM takes its shadow path; this VMM has
+no shadow pager and runs the guest with the guest's own CRs, which the APM
+allows.
+
+**What this code does, and what it proved.** The M1/M2 VMCBs are
+`Vmcb->Save.Cr0 = 0x00000011` ("PE=1, ET=1, PG=0", `hw/svm/Svm.c:990` and
+`:1417`); the CR policy pins `SVM_CR0_HOST_OWNED_MASK == 0` and
+`SVM_CR0_FIXED0_MASK == BIT4 (ET)` (`hw/svm/Svm.h:1146`, `:1155`), so no bit a
+guest can write reaches the host's translation. M3b starts a guest at
+`cr0=0x11` and the guest then executes `mov cr0, 0x80000011` itself; the
+committed log `docs/logs/svm-k8-m3b-com2.txt` records exactly
+`entry(cr0=0x11 cr3=0x0)` and `back(cr0=0x80000011 ...)`, and the same run's
+KAT says `PG is not in FIXED0`.
+
+**Consequence for the AP VMCB.** Build it as real mode: `CR0=0x00000010`
+(ET only, PE=0, PG=0), `CS.Base = VV << 12`, CS 16-bit present code (attrib
+`009Ah`, limit `FFFFh`), `EIP=0`, `EFER=SVME`, `CR3=CR4=0`, and no CR
+intercepts for PG. The AP's first instructions then run unpaged at the SIPI
+vector; when the OS trampoline sets PE/PG the same handlers M3b exercised take
+over. There is no identity map and no shadow page table anywhere in the
+receiver path.
+
+**One thing was not measured until this round.** M3b's entry is `PE=1/PG=0`,
+not `PE=0`. The APM says a `CR0=0x10` VMCB is legal - Table B-2 (p. 787) forces
+CPL to 0 in real mode and the consistency list contains no `PE=0/PG=0` row -
+and Bochs implements real and paged-real entry (`cpu/svm.cc:642-655`). Section
+17.5 closes this with a real VMCB launch; it is a receiver-side shape test, not
+an AP path, and it does not need the ICR trap.
+
+**Model vs silicon.** Bochs's `SvmEnterLoadCheckGuestState()` does not check PG
+at all (`cpu/svm.cc:511-655`). For this question that is not a
+model-permissiveness hole: the APM independently says PG=0 is legal, so the
+model is not granting something the architecture forbids. The residual risk is
+ordinary model fidelity (real-mode address formation if the test page is high
+in physical memory), not a known architectural divergence. Contrast the VMRUN
+intercept bit: Bochs used to reject a VMCB with that bit clear, a check the
+APM does not have, and the SVM harness-fidelity patch removed it (`Svm.c:946-951`;
+the patch is `0011-svm-harness-fidelity.patch` in the current 16-patch series,
+though its own comment and older sections still call it `0010`). That
+was a model-vs-APM divergence; PG=0 is not.
+
+### 17.2 Q2: INIT interception at a parked AP is real, but it cannot replace the ICR trap
+
+The proposal: park each AP inside its own VMCB; a physical INIT becomes
+`#VMEXIT(INIT)` and is swallowed; a SIPI to a CPU that is not in INIT state is
+ignored; the hypervisor then emulates the startup itself. The question is
+whether that removes the need to trap the sender's ICR write.
+
+**INIT: the intercept is architectural and does fire in guest mode.** APM
+section 15.13.4, p. 546, and Table B-1, p. 780 (intercept vector 3 at `00Ch`,
+bit 3). Table 15-12, p. 559, gives the state machine: with `GIF=1` and the
+intercept set, the result is `#VMEXIT(INIT)` and the INIT is still pending;
+with `GIF=0` it is held. A VMRUN sets GIF to 1 for its guest (section 15.5.1,
+p. 525), so a parked AP running a VMCB with the bit armed does take the exit.
+`#VMEXIT` saves the guest state, clears the intercepts, reloads the host state
+(section 15.6, p. 529) and leaves the INIT pending. If the VMM had enabled SVM
+on that core, the host EFER reloaded from the HSAVE page has `SVME=1`, and the
+guest EFER saved in the VMCB still has `SVME=1`; no reset happened. The design
+is right about this half.
+
+**The state after the exit is the problem the proposal does not name.** Table
+15-12 says the INIT remains pending. `#VMEXIT` sets `GIF=0`, so the AP can stay
+in host mode with the INIT held - but the normal SVM exit path re-enables GIF
+before returning to firmware (`SvmDisable()` executes `STGI` while `SVME=1`,
+`hw/svm/Svm.c:504-514`, and section 15.13.1 of this document explains why every
+exit must re-arm). At that `STGI` the pending INIT is taken: Table 14-1,
+p. 503, gives `EFER = 0` after INIT, i.e. `SVME` is cleared and the core resets
+to the reset vector. `VM_CR.R_INIT` can redirect it to `#SX` instead of a reset
+(section 15.21.8, pp. 558-559), but then the VMM needs an `#SX` handler (or an
+`#SX` exception intercept in a guest) and the AP still is not in INIT state. A
+park-and-swallow design therefore needs a pending-INIT disposition on every
+path that re-enables GIF; arming the bit is not by itself a stable state. A
+test that parks an AP, takes `#VMEXIT(INIT)` and then lets `SvmDisable()`
+re-arm would reset that AP.
+
+**SIPI: no intercept, and only an INIT-state core accepts it.** Table B-1 has
+three intercept vectors (`00Ch`, `010h`, `014h`) and no SIPI/STARTUP bit; the
+exit-code table (Appendix C) has no SIPI code. Table B-2 has no activity-state
+field (section 16.1.5). The APIC chapter is the rule: an INIT IPI causes the
+target to assume the INIT state, and "in the INIT state, the target APIC is
+responsive only to the STARTUP IPI" (section 16.5, p. 675). A STARTUP IPI
+"caus[es] the CPU core to start processing the platform firmware boot-strap
+routine whose address is specified by the Vector field" (same page), and
+INIT/STARTUP are sent directly to the CPU core (section 16.6.3, p. 679). The
+AMD text does not use Intel's "wait-for-SIPI" name, but the rule is the same:
+outside INIT state a STARTUP is not accepted. After a swallowed INIT the core
+is in host mode (or, if the VMM re-enters, in guest mode), not in INIT state;
+the SIPI is therefore dropped. It is not a normal-vector delivery and it is not
+`VMEXIT_INVALID`.
+
+The model says the same thing. Bochs `deliver_SIPI()` acts only when
+`activity_state == BX_ACTIVITY_STATE_WAIT_FOR_SIPI`; otherwise it logs "started
+up by APIC, but was not halted at that time" and ignores the message
+(`cpu/event.cc:521-537`); the firmware APs enter that state at
+`cpu/init.cc:1427-1428`. KVM states the rule in one line: "SIPIs are dropped if
+the CPU isn't in wait-for-SIPI (WFS)" (`arch/x86/kvm/lapic.c:3314-3318`) and
+only delivers the recorded vector when `mp_state == INIT_RECEIVED`
+(`lapic.c:3332-3339`).
+
+**Can `VV` be recovered some other way?** Not architecturally on a K8. The
+vector exists only in the sender's ICR write (APIC offset `300h`, section 16.5,
+p. 673); the receiver's SIPI carries it but is dropped, and the target never
+records it anywhere the VMM can read. There is no data-memory intercept in SVM,
+and with NPT=0 the guest's ICR store is an ordinary physical store to the local
+APIC (section 16.1.3). The only mechanisms that see it are:
+
+1. make the LAPIC page not-present in the guest's own page tables and take the
+   `#PF` (shadow paging, option 3 of section 16.3); or
+2. fake x2APIC and trap `WRMSR 0x830` through the MSRPM (option 2, section
+   16.1.4).
+
+KVM is the cross-check for what a working implementation must do: it does not
+use the SVM INIT intercept at all (`INTERCEPT_INIT` is not defined in
+`arch/x86/kvm/svm/svm.h`; `init_vmcb()` arms INTR/NMI/SMI but not INIT). It
+sees INIT and SIPI because it owns the APIC: `__apic_accept_irq()` records
+`apic->sipi_vector` for `APIC_DM_STARTUP` and sets a pending event
+(`lapic.c:1375-1383`), and `kvm_apic_accept_events()` delivers it only to a
+wait-for-SIPI vCPU. That is exactly the sender-side trap the K8 design needs,
+and it is the piece the INIT intercept does not provide.
+
+**Verdict.** The INIT intercept is useful and should stay armed as a safety
+net - it turns a stray physical INIT into an exit and preserves `SVME` instead
+of resetting the AP - but it cannot replace the ICR trap, because the SIPI
+vector is still unknowable and a physical SIPI is dropped. Q2's cheaper path
+is closed.
+
+### 17.3 The corrected cost
+
+Q1 removes the receiver-side shadow paging from option 2: the AP's real-mode
+VMCB is a `CR0=0x10` variant of the M2/M3b VMCB and needs no identity map and
+no CR intercepts to fake PG. That is a real reduction in risk, but not the
+dominant cost.
+
+Q2 does not remove the sender-side ICR trap, and with the INIT intercept armed
+it adds a pending-INIT state machine (redirect with `R_INIT` and handle `#SX`,
+or never re-enable GIF on that core). That is a small addition on the receiver
+side, not a subtraction.
+
+Therefore:
+
+* **Option 2** (fake x2APIC + MSRPM `0x830`, per-AP VMCB/park, real-mode launch
+  at `VV`, pending-INIT disposition): still **3-6 focused rounds**. The
+  receiver half is now a known quantity (`CR0=0x10`, no shadow MMU); the
+  x2APIC platform, the sender state machine, the pending-INIT handling and the
+  board run remain.
+* **Option 3** (shadow paging to trap the LAPIC page): unchanged,
+  multi-round/high risk. Q1 does not help it, because it is the guest's page
+  tables, not the guest's CR0, that must be shadowed.
+* **The one-round increment done here:** a `PE=0/PG=0` VMCB test
+  (`CR0=0x10`, 16-bit CS at a vector base, HLT intercept) is now part of M1
+  (section 17.5). It proves the last unmeasured receiver fact and cannot
+  regress the product because it is compiled only under
+  `SSE42HV_SVM_LAUNCH`.
+* Until option 2 lands, section 16.4's CPU-set pin remains the sound answer.
+
+### 17.4 Proved vs inferred, and model vs silicon
+
+| claim | state |
+|---|---|
+| `CR0.PG=0` is legal guest state on SVM, with no generation-specific `PG=1` check | **proved by the APM text** (sections 15.5.1, 15.19; Table B-2); not measured on silicon |
+| this tree runs a PG=0 guest and the guest enables PG itself | **proved** in Bochs/OVMF (M3b log: `entry(cr0=0x11 ...)`, `back(cr0=0x80000011 ...)`) |
+| a `PE=0/PG=0` (real-mode) VMCB is legal | **proved in Bochs/OVMF** (section 17.5); the APM also says legal; not measured on silicon |
+| an intercepted INIT in a guest gives `#VMEXIT(INIT)`, INIT pending, no reset | **proved by the APM** (section 15.13.4, Table 15-12); Bochs models it; not measured on silicon |
+| a SIPI outside INIT state is dropped, with no exit | **APM implication** (section 16.5: only the INIT state responds to STARTUP) plus the KVM comment/model; Bochs code; not measured on silicon |
+| a pending INIT is taken at the next `STGI`, clearing `EFER.SVME` and resetting | **proved by the APM** (Table 14-1, Table 15-12); Bochs models it; not measured on silicon |
+| `VV` is unrecoverable without an ICR/APIC trap | **proved by the absence of any SIPI intercept/state** plus the APIC delivery rule; no silicon run |
+| full AP virtualization costs 3-6 rounds | **inferred estimate**, unchanged |
+
+**The model-permissiveness line, explicitly.** For Q1 the Bochs model does not
+grant anything the APM forbids: the APM says `PG=0` is legal, so the model is
+not the authority here but it is also not diverging. For Q2 the model implements
+the APM's `#VMEXIT(INIT)`, pending-INIT and dropped-SIPI rules, but none of
+that has run on a K8. The places where this harness has historically been more
+permissive than silicon are different ones (the VMRUN intercept bit, patch
+0010; the IOPM CPL check, patch 0016); those are named in section 7 and in the
+patch series, and Q1/Q2 do not add a new one.
+
+### 17.5 The increment: the real-mode VMCB test
+
+`SvmRunMinimalLaunchTest` (M1) now runs a second VMCB after its CPUID/HLT
+guest. The shape is the AP's receiver side: `CR0=0x10` (ET, PE=0, PG=0),
+16-bit CS/DS/ES/FS/GS/SS (`attrib 009Ah`/`0092h`, limit `FFFFh`),
+`CS.Base = the code page's 64-KiB-aligned physical address`, `EIP=0`,
+`EFER=SVME`, `CR3=CR4=0`, HLT intercept, and no CR intercepts. The guest
+executes `mov ax,0x1234; hlt`; the test asserts exit `0x78`, RIP 3,
+`RAX=0x1234`, VMCB `CR0=0x10`, and host `EFER.SVME=1`.
+
+Measured (Bochs/OVMF, `turion64_tyler`, 2 CPUs, `bochs-svm.exe` built from
+the patched tree with `BX_SUPPORT_SVM=1`; log
+`docs/logs/svm-k8-real-mode-com2.txt`):
+
+```
+[Sse42Hv] SVM real-mode: PASS - CR0=0x10 (PE=0, PG=0, no identity map),
+          CS.base=0x3F008000, exit=0x78 rip=0x3 rax=0x1234 efer.svme=1
+[Sse42Hv] SVM launch test: PASS - ... 2 exits total
+```
+
+The same boot also passes M2 (2 CPUs), M3b, the 35/35 CR-policy KAT and M3c
+(83/83 MSR/IO), so the extra VMCB did not disturb the per-CPU tests.
+
+Profile evidence for this tree:
+
+* launch (`SSE42HV_SVM_LAUNCH=1`): 700,800 B, exactly **8** SVM instructions
+  (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`; the same count as
+  section 16.5; the +704 B is the test code and its strings).
+* shipped (`SSE42HV_SVM_LAUNCH=0`): 632,000 B, **0** SVM instructions. A
+  clean `dd06360` control built with the same EDK tree is byte-identical
+  (SHA256 `C7400C02...04FFFB` on both), so the shipped image is unchanged by
+  this round; the 632,096 -> 632,000 difference is the build environment, not
+  the test.
+* `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are untouched.
+
+Two findings from the test itself, both relevant to the AP work:
+
+1. The first version put `B8` + four immediate bytes in a 16-bit code segment.
+   In real mode `B8` takes a 16-bit immediate; the guest consumed `34 12` as
+   `mov ax,0x1234`, then executed the remaining bytes (`ED` = `in ax,dx`,
+   `5E` = `pop si`) and still reached the HLT at a different offset. A real AP
+   trampoline that wants a 32-bit immediate in real mode must use the
+   operand-size prefix (`66 B8`); the test records the corrected `mov ax`
+   form.
+2. `CS.Base` is the code page's physical address (`0x3F008000`), not
+   `VV << 12`; the AP path must set the latter. The test proves a 16-bit CS at
+   a high physical base works; the SIPI-vector arithmetic is the only delta.
+
+**What this does not prove.** It is a BSP VMCB, not an AP, and there is no
+INIT/SIPI and no per-AP park. It proves the receiver-side VMCB shape is legal
+and runs; the sender-side ICR trap (17.2) remains the blocker for AP
+virtualization.
 
 ---
 
