@@ -203,7 +203,7 @@ On the board the decisive line is:
 powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
     -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
     -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
-    -OutDir E:\scratch\out
+    -PageTableOffset 0x78000 -OutDir E:\scratch\out
 python hw/release/mk_bootusb.py --diag --efildr E:\scratch\out\Efildr20 `
     --label USB-DIAG --out E:\scratch\out\Sse42Hv_UsbDiag.img
 
@@ -212,6 +212,12 @@ python hw/release/mk_bootusb.py --diag --efildr E:\scratch\out\Efildr20 `
 bochs -q -f bochsrc.txt   # usb_ehci: enabled=1
 ```
 
+The v2 volume is 17 blocks and its loader is 476,821 B, so the shipped
+`0x73000` page table cannot hold it; `-PageTableOffset 0x78000` is the
+diagnostic envelope (table `0x98000..0x9E000`).  It edits the scratch tree
+only - the shipped FV/loader are unchanged.  The measured build and boot are
+in [`../hw/duet/diag/FINDINGS.md`](../hw/duet/diag/FINDINGS.md) §v3.
+
 Read page 1 in the COM1 dump (`===== SSE42HV-USB-DIAG =====`) or on screen.
 The measured Bochs output for the control is in
-[`../hw/duet/diag/FINDINGS.md`](../hw/duet/diag/FINDINGS.md) §"v2".
+[`../hw/duet/diag/FINDINGS.md`](../hw/duet/diag/FINDINGS.md) §v2.

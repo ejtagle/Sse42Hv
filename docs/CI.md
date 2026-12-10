@@ -1669,18 +1669,51 @@ The check is a framebuffer read, not a log read:
 $env:BX_VGA_RGB   = "...\frame.bin"
 $env:BX_VGA_GEOM  = "1024x768x32,0x20000000"
 $env:BX_VGA_DUMP  = "...\vga.txt"
-python tools/diag_visibility_check.py frame.bin            # PASS/FAIL
+python tools/diag_visibility_check.py frame.bin                       # PASS/FAIL
+python tools/diag_visibility_check.py frame.bin --width 800 --height 600
 python tools/diag_visibility_check.py menu-frame.bin --expect menu
 ```
 
 The tool asserts the diagnostics header band (`0x8B1A1A`), the key-hint band
-(`0x0000A0`) and a minimum number of text rows on the frame.  `--expect menu`
-is the A/B baseline: the same arm with the old code leaves the menu frame
-(the header band is absent), which is exactly "the page painted into the
-void".  The measured pair is committed at
+(`0x0000A0`) and a minimum number of text rows, and **every coordinate is
+derived** from the frame height and the page's own painter constants
+(`hw/release/bootmenu/Sse42HvBootMenu.c`, `InstallPaintGfx()`): `Top = 6`,
+`Scale16 = min(H*65536/(44*21), 0x9999)`, `Line = ceil(21*Scale16/65536)`,
+header rows `0..2*Line+Top-1`, and the key band is page row `ROW_STATUS = 22`,
+filled from `Top + 22*Line - 1`.  The `21` is the HelvB14 body cell height,
+`44` the rows-per-screen denominator and `0x9999` `SSE42HV_BOOT_SCALE_MIN`
+(`Sse42HvBootGfx.h`); `22` is `ROW_STATUS`.  The blue band is then also located
+by colour inside the derived rows (a band row is at least 50% `0x0000A0`), so
+a painter change fails as a **position mismatch** with both coordinates named
+instead of as a missing band.
+
+That distinction was a real false alarm: the first version of the check
+sampled `(width // 2, 410)`, the 1024x768 key band's centre.  At 800x600 the
+same page puts the band at rows **313..326**, so the old check read black and
+printed `the key-hint band (0x0000A0) is missing` on a frame where it was
+painted.  A future failure now names the resolution and the derived row, e.g.
+`... at the coordinate this 800x600 frame derives: body line height 14 px
+(scale 0.649), key row 22 -> rows 313..326 (centre y=320); the nearest
+0x0000A0 band is at ..., so this is a position mismatch, not a missing band`.
+
+`--expect menu` remains the A/B baseline: the same arm with the old code
+leaves the menu frame (the header band is absent), which is exactly "the page
+painted into the void".  The measured from/to pair is committed at
 `docs/screenshots/diag-page-gfx-before.png` (old code, menu still on screen)
 and `docs/screenshots/diag-page-gfx-fixed.png` (the `[D]` page on the menu's
-framebuffer); both runs log `diag-autotest PASS pages=3 lines=60`.
+framebuffer, 1024x768); both runs log `diag-autotest PASS pages=3 lines=60`.
+`docs/screenshots/diag-page-gfx-800x600.png` is the live 800x600 capture of
+the same page (`gfx menu begin mode=800x600x32`, screenshot buffer
+`0x20000000`, `h=600 stride=800 bpp=4`).  `tools/diag_visibility_selftest.py`
+runs the committed 1024x768 frame, that live 800x600 frame and a 640x480 frame
+synthesised from the committed one by re-placing each of the page's 25 row
+bands at the 640x480 layout; all three PASS.  It also moves the blue band to
+row 300 and asserts the failure message names `1024x768`, `rows 401..418` and
+`y=300`; the same negative at 800x600 (band moved to the old hard-coded row
+410) asserts the message names `800x600`, `rows 313..326` and `y=410`.  The old
+row-410 check fails the live 800x600 frame with
+`FAIL: the key-hint band (0x0000A0) is missing`; the resolution-independent
+check passes it.
 
 ### The hypervisor-required gate arm
 

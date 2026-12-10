@@ -305,3 +305,92 @@ What that proves, and what it does not:
   answers.  The failure requires function 0 to return 0xFFFF, which is the
   condition patch 0013 fixes; the board's v2 photograph is what confirms that
   condition on the board.
+
+## v3 (2026-12-10): the 17-block diagnostic image, and the panic that was not the envelope
+
+The v2 pages add enough code to push the unified thirteen-patch volume from 16
+to **17 blocks**, so the shipped loader's `0x73000` page table no longer has
+room for the compressed payload.  Measured from the clean patched tree
+(`edk2-stable201808` at `cb5f4f45` + patches 0001-0013, VS2019 14.29,
+Python 2.7.18, NASM 2.16.03, BaseTools `bt32`):
+
+| | measured |
+|---|---:|
+| `DUETEFIMAINFV.Fv` | **1,114,112 B (17 x 64 KiB)**, 50,856 B free, SHA256 `CF8B726B...2E607174` |
+| `Efildr20Pure` | **476,821 B (0x74695)** |
+| page-table file offset | **0x78000** (was 0x73000) |
+| page-table runtime base / end | **0x98000 / 0x9E000** |
+| `Efildr20` | **516,096 B (0x7E000)**, SHA256 `7A2E3AA3...738A20E2` |
+
+`hw/duet/build_usb_diag.ps1` writes the offset into the scratch tree only:
+`EFI_PAGE_BASE_OFFSET_IN_LDR` in `GenPage.c`, the two immediates in each of
+`St16_64.com`/`St32_64.com`/`Start64.com` (`0x98000` at offset 0x306, `0x78000`
+at 0x344), and the three `GenPage.exe` calls in `PostBuild.bat` (`-f 0x78000
+-b 0x98000`).  The shipped FV (`C9AC7280...`) and its `C27A16BF...` loader are
+not touched.
+
+Reproducibility on this host: a build from a deleted `Build/` tree and a
+GenFds/PostBuild rerun on the completed tree both produced the same
+`DUETEFIMAINFV.Fv` (`CF8B726B...2E607174`) and the same `Efildr20`
+(`7A2E3AA3...738A20E2`); the image assembled from that loader with
+`mk_bootusb.py --diag` is 269,980,672 B, SHA256
+`71A24A790D5AF309BC607334E3E2F83DC5D83DDFC2CF25C76CFEAE341AB58213`.
+`Efildr20` is not promised byte-reproducible in general (PostBuild
+LZMA-compresses PE files), but these two runs agree; the FV is the
+reproducibility contract, as for the shipped volume.
+
+### The earlier panic was a truncated loader, not the 17 blocks
+
+The first 17-block artifact (`tmp/0013-build/out-diag`, 2026-12-10 07:19)
+already had the 17-block FV but its `Efildr20Pure` was **36,970 B**, not
+476,821 B.  Its PostBuild log is the proof:
+
+```
+Compressing DxeMain.efi ...
+Error: Can not open input file
+...
+EfiLdrImage: ERROR 0001: Could not open input file
+  ...\FV\DxeMain.z
+```
+
+`DxeCore.efi` was never produced (the build wrapper exited 0 regardless, so the
+script proceeded), and `EfiLdrImage` built a stub loader.  Booting it panicked
+in Bochs's APIC model at t=32 s:
+
+```
+03236565739p[APIC0 ] >>PANIC<< APIC write at unaligned address 0xfee00004
+```
+
+That is the truncated loader executing, **not** the 17-block FV failing to fit.
+The script now refuses to report an image unless `DxeCore.efi` exists,
+`Efildr20Pure <= offset`, and `Efildr20 == offset + 0x6000`.
+
+### Bochs proof of the 17-block image
+
+Booted through SeaBIOS with `usb_ehci: enabled=1` (five controllers in the
+model), 1024 MiB, 200 MIPS.  COM1 (socket capture, `diag17d`) shows the final
+screen and all three page dumps, with no `PANIC` line and no APIC write:
+
+```
+SSE42HV USB DIAG v2  DUET FV  t=25.0s samples=50  FINAL
+CTRL=5 bound=5 connected-ports=0 | USBIO=0 BLOCKIO=0(part=0) SFS=0 DISKIO=0
+PCI pciio=9/9 rb=1 raw0=9 pciio-first=19.0s
+1d fn0-7=--------  with-pciio=0  first-raw=never
+WORLD 3: driver bound, NO root-hub port reports a connection
+SSE42HV PCI MAP 2/3  PciIo handles=9 listed=9  FINAL
+SSE42HV PCI MAP 3/3  raw config bus 0  devices=9  FINAL
+--- END SSE42HV-PCI ---
+```
+
+Three `===== END SSE42HV-USB-DIAG =====` screen dumps follow, so the timer
+froze at 25 s and the page loop reached page 1 (the `USB DIAG v2` block above),
+page 2 (`PCI MAP 2/3`) and page 3 (`PCI MAP 3/3`) before the harness stopped
+it; `panic_lines` is empty.  The run is 63.6 s wall and 44,330 B of COM1.
+The screen is text-mode (the diagnostic driver paints `0xB8000`), so this run
+does not exercise the VBE painter; that is the `[D]` menu's path, covered by
+`docs/screenshots/diag-page-gfx-800x600.png`.
+
+A cosmetic defect found while checking the pages: page 2's header was
+`SSE42HV PCI MAP 1/3` (copy-paste), which would mislabel the board photograph;
+it is now `2/3`.
+

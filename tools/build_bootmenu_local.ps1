@@ -48,6 +48,18 @@ if (-not (Test-Path $installSrc)) { throw "missing installer source tree: $insta
 Get-ChildItem $installSrc -File -Recurse -Include *.c, *.h |
     ForEach-Object { Copy-Item $_.FullName $menuDst -Force }
 
+#
+# The VT-x/AMD-V auto-enable reader and analyser live in hw/bios and are
+# staged flat by .github/scripts/build-bootmenu.ps1; the INF lists them, so a
+# local build without this copy fails with "File/directory not found in
+# workspace" before compiling anything.
+#
+$biosSrc = Join-Path (Join-Path $RepoRoot "hw") "bios"
+foreach ($name in @("vtx_types.h", "vtx_rom_read.c", "vtx_rom_read.h",
+                    "vtx_rom_analyse.c", "vtx_rom_analyse.h")) {
+    Copy-Item (Join-Path $biosSrc $name) $menuDst -Force
+}
+
 foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDraw.h",
                       "Sse42HvGfxVideo.c", "Sse42HvGfxVideo.h",
                       "Sse42HvGfxFont.h", "Sse42HvRefusal.h", "Sse42HvVersion.h")) {

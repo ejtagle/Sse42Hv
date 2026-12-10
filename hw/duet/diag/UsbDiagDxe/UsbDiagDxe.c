@@ -1662,7 +1662,7 @@ DiagPaintPciHandles (
 
   ROW (
     0,
-    "SSE42HV PCI MAP 1/3  PciIo handles=%d listed=%d%a",
+    "SSE42HV PCI MAP 2/3  PciIo handles=%d listed=%d%a",
     (UINT32) mPciIoTotal,
     (UINT32) mPciIoCount,
     Final ? "  FINAL" : ""

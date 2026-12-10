@@ -31,22 +31,42 @@ Three rules apply to this directory:
 | [`bootmenu-text-fallback.txt`](bootmenu-text-fallback.txt) | 6,561 | 80x25 | the no-VBE raw text dump + COM1 markers + the 0xB8000 attribute rows (table rows overwritten by the CSM, stated in the file) |
 | [`diag-page-gfx-before.png`](diag-page-gfx-before.png) | 193,347 | 1024x768 | `0909D328F513CB213AAE523115B0E1D6A50E31E51EE1A400A97763CD98B56CFD` |
 | [`diag-page-gfx-fixed.png`](diag-page-gfx-fixed.png) | 27,206 | 1024x768 | `E8428836E6DF776D229C265BDA478FFF3160D1EF461CA5F2189C48D280D5DB10` |
+| [`diag-page-gfx-800x600.png`](diag-page-gfx-800x600.png) | 19,995 | 800x600 | `843E4991405E03F2A5DAD2F65B1E4024A50F46F93F2406B8883C1FFD3A2A2A7D` |
 
-The `diag-page-gfx-*` pair is the `[D]` visibility proof (Bochs 3.1,
-`-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1 -DSSE42HV_BOOTMENU_SCREENSHOT=1`, 1024x768
-VBE, the test-only RAM camera at `0x20000000`).  **Before**: the old
+The `diag-page-gfx-*` frames are the `[D]` visibility proof (Bochs 3.1,
+`-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1 -DSSE42HV_BOOTMENU_SCREENSHOT=1`, the
+test-only RAM camera at `0x20000000`).  **Before** (1024x768): the old
 `ShowDiagnostics()` ended the graphics mode and painted the 80x25 text buffer,
 so the framebuffer still holds the menu - the page was never on the surface.
-**After**: the same page painted through `InstallPaint()` is on the menu's own
-framebuffer (red header band, every indented body row, blue key band); the
-run also shows that the graphics painter used to skip any row whose first
-character was a space.  Both runs log `diag-autotest PASS pages=3 lines=60`,
-which is why the check is
+**After** (1024x768): the same page painted through `InstallPaint()` is on the
+menu's own framebuffer (red header band, every indented body row, blue key
+band); the run also shows that the graphics painter used to skip any row whose
+first character was a space.  Both 1024x768 runs log
+`diag-autotest PASS pages=3 lines=60`, which is why the check is
 [`tools/diag_visibility_check.py`](../../tools/diag_visibility_check.py) on the
 frame, not the marker stream (`docs/CI.md`, "The [D] visibility check").
 
-Neither image contains WinPE media, a `.wim`, a disk image or any other
-Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
+`diag-page-gfx-800x600.png` is the **live 800x600** capture of the same page,
+added because the check used to sample the 1024x768 key-band row and reported
+that band missing on this frame.  Build: the same menu source with
+`-DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u` added
+(menu `1A03166D...B27B`), assembled by `hw/release/mk_bootusb.py` into
+`Sse42Hv_Diag800.img` (`0AB0304A...4132`) with the shipped `Efildr20`
+(`C27A16BF...7DEE`); rig: the project's USB-enabled Bochs 3.1,
+`pci: enabled=1, chipset=i440fx, slot1=pcivga`, `vga: extension=vbe`.  COM1
+records `SSE42HV-BOOTMENU: gfx menu begin mode=800x600x32 gop
+base=0xC0000000`, `screenshot present end bytes=1920000 pages=469
+buffer=0x20000000 h=600 stride=800 bpp=4`, `diag screen page=1..3 of=3` and
+`diag-autotest PASS pages=3 lines=60`.  The raw BX_MEMDUMP is 1,920,000 B
+SHA256 `E9EB178B...B8B3`; the PNG is the conversion of exactly those bytes.
+The 800x600 layout derives `line=14`, key rows **313..326**; the old row-410
+check fails this frame, the resolution-independent check passes it.
+[`tools/diag_visibility_selftest.py`](../../tools/diag_visibility_selftest.py)
+runs the committed 1024x768 frame, this live 800x600 frame and a 640x480
+synthesis (key rows 291..303), and asserts the moved-band failure message.
+
+None of these images contains WinPE media, a `.wim`, a disk image or any other
+Microsoft payload: all are framebuffer dumps, and nothing in them can be turned
 back into the media they were booted from (`docs/CI.md`, "The licence
 boundary").
 

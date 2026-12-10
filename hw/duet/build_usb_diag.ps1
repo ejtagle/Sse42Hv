@@ -77,10 +77,22 @@
     Skip "build" and only re-run GenFds + PostBuild (after a module edit that
     does not need recompilation, or to re-assemble an existing build tree).
 
+.PARAMETER PageTableOffset
+    The loader page-table file offset for this diagnostic variant.  The
+    shipped 13-patch loader hard-codes 0x73000 in GenPage.c and in the three
+    boot stubs (St16_64.com/St32_64.com/Start64.com); the 17-block diagnostic
+    FV makes Efildr20Pure larger than that, so PostBuild would refuse to place
+    the table.  This script rewrites those constants IN THE SCRATCH TREE ONLY
+    (the shipped patches, FV and loader blobs are untouched) and passes the
+    matching -f/-b pair to GenPage.  offset must leave the 0x6000-byte table
+    (placed at offset+0x20000) below 0xA0000.  Default 0x78000, which leaves
+    the table ending at 0x9E000 and ~14 KiB of pure-loader headroom.
+
 .EXAMPLE
     .\build_usb_diag.ps1 -EdkRoot E:\dsh-usbnative\edk2 `
         -Py27 E:\dsh-usbnative\py27\python.exe `
-        -BtDir E:\dsh-usbnative\bt32 -OutDir E:\dsh-usbnative\out\usbdiag
+        -BtDir E:\dsh-usbnative\bt32 -NasmDir E:\dsh-usbnative\ `
+        -PageTableOffset 0x78000 -OutDir E:\dsh-usbnative\out\usbdiag
 
 SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
 SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -93,6 +105,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutDir,
     [string]$VsInstall = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools",
     [string]$NasmDir = "",
+    [string]$PageTableOffset = "0x78000",
     [switch]$SeedBootOrder,
     [switch]$PreFixedBds,
     [switch]$NoInt13,
@@ -112,6 +125,28 @@ New-Item -ItemType Directory -Force -Path $out, $tmp | Out-Null
 $log = Join-Path $out "build-usbdiag.log"
 Set-Content -Path $log -Value "build_usb_diag: $(Get-Date -Format o)" -Encoding ascii
 
+#
+# Loader envelope.  The shipped 13-patch loader places the boot page table at
+# file offset 0x73000 (Patch 0011: GenPage.c + the St16_64.com/St32_64.com/
+# Start64.com immediates).  The 17-block diagnostic FV compresses to an
+# Efildr20Pure larger than that, so the diagnostic variant needs its own
+# offset.  Everything below edits the SCRATCH TREE ONLY; the shipped patch,
+# FV and blob are never touched.
+#
+if ($PageTableOffset -notmatch '^(0[xX])?[0-9A-Fa-f]{1,8}$') {
+    throw "-PageTableOffset '$PageTableOffset' is not a hex value (e.g. 0x78000)"
+}
+$pageOffset = [Convert]::ToUInt32(($PageTableOffset -replace '^0[xX]', ''), 16)
+$pageBase = $pageOffset + 0x20000          # GenPage: EFI_PAGE_BASE_ADDRESS
+$pageTableEnd = $pageBase + 0x6000         # 6 x 4 KiB identity-mapping tables
+if ($pageOffset -lt 0x40000) {
+    throw ("-PageTableOffset 0x{0:X} would overwrite the loader body" -f $pageOffset)
+}
+if ($pageTableEnd -gt 0xA0000) {
+    throw (("-PageTableOffset 0x{0:X} puts the page table end at 0x{1:X}, " +
+            "past the 0xA0000 VGA/EBDA hole") -f $pageOffset, $pageTableEnd)
+}
+
 function Write-Log([string]$text) {
     Write-Host $text
     Add-Content -Path $log -Value $text -Encoding ascii
@@ -125,6 +160,10 @@ function Invoke-Cmd([string]$name, [string]$body) {
     $outLines | ForEach-Object { Write-Log $_ }
     return $LASTEXITCODE
 }
+
+Write-Log (("loader envelope: page table file offset 0x{0:X5}, runtime base " +
+            "0x{1:X5}, table end 0x{2:X5} (below 0xA0000)") -f `
+           $pageOffset, $pageBase, $pageTableEnd)
 
 # --- the diagnostic module and the two variant platform files ---------------
 $diagSrc = Join-Path $repo "hw\duet\diag\UsbDiagDxe"
@@ -161,6 +200,79 @@ foreach ($inf in $usbInfs) {
         Write-Log "Depex: stripped the native-USB gate from $inf (diagnostic tree only)"
     }
 }
+
+# --- the diagnostic loader envelope (scratch tree only) ---------------------
+#
+# GenPage's default is compiled into the frozen BaseTools binary, so passing
+# -f/-b to the three PostBuild calls is what actually moves the table.  The
+# three boot stubs are pre-assembled 4 KiB .com files: at offset 0x306 is the
+# `mov eax, 0x93000` immediate (CR3, = page-table base) and at 0x344 the
+# `mov ebx, 0x73000` immediate (length of the copy, = table file offset).
+# Patch both, and assert the opcodes so a future series that moves the bytes
+# fails here instead of producing an unbootable loader.
+#
+function Set-LoaderStub([string]$path, [uint32]$base, [uint32]$copyLength) {
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -lt 0x348) { throw "loader stub is too short: $path" }
+    if (($bytes[0x305] -ne 0xB8) -or ($bytes[0x343] -ne 0xBB)) {
+        throw ("loader stub layout changed (expected mov eax at 0x305 / " +
+               "mov ebx at 0x343): $path")
+    }
+    $oldBase = [BitConverter]::ToUInt32($bytes, 0x306)
+    $oldCopy = [BitConverter]::ToUInt32($bytes, 0x344)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$base), 0, $bytes, 0x306, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$copyLength), 0, $bytes, 0x344, 4)
+    [System.IO.File]::WriteAllBytes($path, $bytes)
+    Write-Log (("loader: {0}: page table 0x{1:X5} (was 0x{2:X5}), copy " +
+                "0x{3:X5} (was 0x{4:X5})") -f (Split-Path $path -Leaf), $base,
+               $oldBase, $copyLength, $oldCopy)
+}
+
+foreach ($stub in @("St16_64.com", "St32_64.com", "Start64.com")) {
+    Set-LoaderStub (Join-Path $edk "DuetPkg\BootSector\bin\$stub") $pageBase $pageOffset
+}
+
+#
+# Keep the .S sources in step for provenance (they are not rebuilt here: the
+# .com files above are what BootSector/bin ships).
+#
+foreach ($src in @("st16_64.S", "st32_64.S", "start64.S")) {
+    $path = Join-Path $edk "DuetPkg\BootSector\$src"
+    $text = Get-Content $path -Raw
+    $text = $text.Replace(".long 0x93000", (".long 0x{0:X5}" -f $pageBase))
+    $text = $text.Replace(".long 0x73000", (".long 0x{0:X5}" -f $pageOffset))
+    Set-Content -Path $path -Value $text -Encoding ascii -NoNewline
+}
+
+$genPage = Join-Path $edk "BaseTools\Source\C\GenPage\GenPage.c"
+$text = Get-Content $genPage -Raw
+$text = [regex]::Replace($text,
+    '#define EFI_PAGE_BASE_OFFSET_IN_LDR\s+0x[0-9A-Fa-f]+',
+    ('#define EFI_PAGE_BASE_OFFSET_IN_LDR 0x{0:X5}' -f $pageOffset))
+Set-Content -Path $genPage -Value $text -Encoding ascii -NoNewline
+
+#
+# PostBuild.bat calls the frozen GenPage.exe three times without options; add
+# the -f/-b pair to each call.  Strip an earlier pair first so -NoBuild reruns
+# are idempotent.
+#
+$postBuild = Join-Path $edk "DuetPkg\PostBuild.bat"
+$lines = [System.IO.File]::ReadAllText($postBuild) -split "`r?`n"
+$patched = 0
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -notmatch 'GenPage\.exe') { continue }
+    $line = $lines[$i] -replace '\s-f\s+0x[0-9A-Fa-f]+\s+-b\s+0x[0-9A-Fa-f]+', ''
+    if ($line -match '^(.*GenPage\.exe)\s+(\S+)\s+-o\s+(\S+)\s*$') {
+        $lines[$i] = ("{0} {1} -f 0x{2:X5} -b 0x{3:X5} -o {4}" -f `
+            $matches[1], $matches[2], $pageOffset, $pageBase, $matches[3])
+        $patched++
+    }
+}
+if ($patched -ne 3) {
+    throw "expected three GenPage calls in $postBuild, patched $patched"
+}
+[System.IO.File]::WriteAllText($postBuild, ($lines -join "`r`n"))
+Write-Log "PostBuild: GenPage now receives -f 0x$($pageOffset.ToString('X5')) -b 0x$($pageBase.ToString('X5')) on all three calls"
 $usbBlock = @"
   #
   # DIAGNOSTIC VARIANT ONLY - native USB, added by hw/duet/build_usb_diag.ps1.
@@ -357,6 +469,18 @@ exit /b 0
     Write-Log ("compile OK: {0} {1} bytes" -f $builtDiag.FullName, $builtDiag.Length)
 }
 
+#
+# PostBuild LZMA-compresses this file, and when it is missing the old script
+# still ran GenPage over a truncated Efildr20Pure and reported a tiny "pure"
+# size (the 2026-12-10 17-block attempt produced 36,970 B this way and then
+# panicked in Bochs).  Fail here instead.
+#
+$dxeCore = Join-Path $buildDir "X64\DxeCore.efi"
+if (-not (Test-Path $dxeCore)) {
+    throw ("DxeCore.efi was not produced ($dxeCore); PostBuild cannot build " +
+           "Efildr20 - see $buildLog")
+}
+
 # --- assemble the volume with the era-correct Python 2.7 -------------------
 $rc = Invoke-Cmd "genfds" @"
 call "$vcvars" x86_amd64
@@ -392,6 +516,29 @@ if errorlevel 1 exit /b 95
 if ($rc -ne 0) { throw "PostBuild failed with exit code $rc (log: $log)" }
 if (-not (Test-Path $efildr)) { throw "PostBuild produced no $efildr" }
 
+#
+# Prove the envelope arithmetic before reporting a bootable image: the
+# compressed loader must end before the page table, and GenPage must have
+# produced exactly through the end of the table.
+#
+$pure = Join-Path $buildDir "FV\Efildr20Pure"
+if (-not (Test-Path $pure)) { throw "PostBuild produced no $pure" }
+$pureBytes = (Get-Item $pure).Length
+if ($pureBytes -gt $pageOffset) {
+    throw (("Efildr20Pure is 0x{0:X} ({1} B), past the page-table offset " +
+            "0x{2:X}; rebuild with a larger -PageTableOffset (needs at least " +
+            "0x{0:X})") -f $pureBytes, $pureBytes, $pageOffset)
+}
+$expectedEfildr = [int64]$pageOffset + 0x6000
+$efiBytes = (Get-Item $efildr).Length
+if ($efiBytes -ne $expectedEfildr) {
+    throw (("Efildr20 is {0} B, expected {1} B (page-table offset 0x{2:X} + " +
+            "0x6000 table)") -f $efiBytes, $expectedEfildr, $pageOffset)
+}
+Write-Log (("loader envelope check: Efildr20Pure 0x{0:X} ({1} B) fits under " +
+            "the 0x{2:X} page-table offset; Efildr20 0x{3:X} ({4} B)") -f `
+           $pureBytes, $pureBytes, $pageOffset, $efiBytes, $efiBytes)
+
 # --- report ----------------------------------------------------------------
 Copy-Item $fv (Join-Path $out "DUETEFIMAINFV.Fv") -Force
 Copy-Item $efildr (Join-Path $out "Efildr20") -Force
@@ -419,6 +566,9 @@ $summary = [ordered]@{
     tool = "build_usb_diag.ps1"
     when = (Get-Date).ToString("o")
     edk_root = $edk
+    page_table_offset = ("0x{0:X5}" -f $pageOffset)
+    page_table_base = ("0x{0:X5}" -f $pageBase)
+    page_table_end = ("0x{0:X5}" -f $pageTableEnd)
     seed_boot_order = [bool]$SeedBootOrder
     pre_fixed_bds = [bool]$PreFixedBds
     fv_bytes = $fvLen

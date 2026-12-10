@@ -99,8 +99,22 @@ patched tree (it does not touch the shipped `DuetPkg.fdf` /
 ```powershell
 powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
     -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
-    -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -OutDir E:\scratch\out
+    -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
+    -PageTableOffset 0x78000 -OutDir E:\scratch\out
 ```
+
+The 13-patch v2 volume is **17 blocks** (1,114,112 B) and its compressed loader
+is 476,821 B, past the shipped loader's `0x73000` page table.
+`-PageTableOffset 0x78000` is the diagnostic envelope: the script rewrites
+`GenPage.c`, the three boot-stub immediates and PostBuild's GenPage calls in
+the **scratch tree only**, so the shipped FV/loader are untouched.  The table
+ends at `0x9E000` and `Efildr20` is 516,096 B; a clean build and a rerun
+produced the same FV (`CF8B726B...2E607174`) - see
+[`FINDINGS.md`](FINDINGS.md) §v3.
+
+`-EdkRoot` must already carry a `Conf/` for the local toolchain (the same
+`Conf/tools_def.txt` setup `hw/duet/build_fv_ci.ps1` creates from
+`BaseTools/Conf/*.template`); `build_usb_diag.ps1` does not create it.
 
 `-SeedBootOrder` writes a one-entry `BootOrder` variable before BDS runs,
 `-PreFixedBds` reverts patch 0006's unconditional `BdsLibConnectAll()`, and
