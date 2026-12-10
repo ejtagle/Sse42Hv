@@ -3133,7 +3133,10 @@ jobs:
           # BlockIo stops FSVariable's discovery at
           # `if (!MediaPresent || Media->ReadOnly) return`, so raw stays 0 and
           # this arm cannot reach PROVEN - exactly the regression that reverted
-          # the first INT13 attempt.  The INT13 line is required to say RW.
+          # the first INT13 attempt.  In the unified volume the INT 13h copy of
+          # the boot disk is intentionally suppressed (native wins), so the
+          # read-write proof is the dedup decision plus the NVF native-path
+          # discovery (`ata=1 int13=0`) and the raw=1 flush below.
           python3 hw/release/probe_bootusb.py \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
@@ -3142,7 +3145,8 @@ jobs:
             --out-dir rig/gpt --tag nvf \
             --stop-marker 'NVTEST: PROVEN' \
             --require 'SSE42HV-BOOTMENU: begin' \
-            --require 'INT13: disk 0x80 EDD[0-9.]+ 512B .* RW' \
+            --require 'INT13: DEDUP disk 0x80 == ATA 1F0:master .* native BlockIo wins' \
+            --require 'NVF: dp part=[0-9]+ havepart=1 ata=1 int13=0' \
             --require 'NVTEST: boot [(]boot-services write[)] number = 1' \
             --require 'NVTEST: boot [(]boot-services write[)] number = 2' \
             --require 'NVTEST: boot [(]boot-services write[)] number = 3' \

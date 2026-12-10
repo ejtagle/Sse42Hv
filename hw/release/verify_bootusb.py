@@ -290,7 +290,7 @@ def verify(image_path: str, layout_path: str = "", extra_names=()) -> dict:
     # the SHA256 against the pinned blob, which the manifest comparison does.
     #
     efildr = details["EFILDR20"]
-    check(efildr["size"] == 483328, "EFILDR20 is %d bytes; the pinned Efildr20 is 483328" % efildr["size"])
+    check(efildr["size"] == 487424, "EFILDR20 is %d bytes; the unified Efildr20 is 487424" % efildr["size"])
     check(efildr["data"][:3] == b"\xEB\x58\x90", "EFILDR20 does not start with the DUET header")
 
     summary = {

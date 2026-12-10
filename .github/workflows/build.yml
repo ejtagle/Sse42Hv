@@ -9,7 +9,7 @@
 #     edk2 tree below, driven by Python 3.  MSVC is only used to build EDK II
 #     BaseTools (GenFw etc.) and GNU make drives the EDK II build.
 #   * edk2-stable201808 (the DUET tree) is Python 2.7/GenFds territory.  The
-#     `duet-fv` job below rebuilds that firmware volume from the nine-patch
+#     `duet-fv` job below rebuilds that firmware volume from the eleven-patch
 #     series with Python 2.7, NASM 3.02 and the runner's v142 (MSVC 14.29)
 #     toolset, and requires the rebuilt volume to equal the committed blob.
 #     Green on the hosted runner in run 47943729662 (commit cf838a2), so it
@@ -224,7 +224,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # DUET firmware volume: rebuild the blob the release image carries from the
-  # nine-patch series, instead of trusting a committed binary.  This is the
+  # eleven-patch series, instead of trusting a committed binary.  This is the
   # step docs/CI.md used to list as an explicit gap.
   #
   # The 201808 tree builds with Python 2.7 (GenFds/PostBuild) and the v142
@@ -241,12 +241,15 @@ jobs:
   #
   # Hosted green run 47943729662 (2026-12-07, commit cf838a2): every step passed
   # and the rebuilt volume equalled E64FBF2E..., so this job gates.  It was
-  # continue-on-error only until that first hosted green run.  Patch 0008 now
-  # re-pins it to 585DFC37... (the read-write INT13 re-land); the hosted job
-  # must confirm the new pin on its next run.
+  # continue-on-error only until that first hosted green run.  Patch 0008
+  # re-pinned it to 585DFC37... (the read-write INT13 re-land); the unified
+  # 0001-0011 series re-pins it to 5A731E00... (native USB on request + the
+  # ATA/SCSI/NVMe stack and the one-BlockIo-per-medium rule).  The unified FV
+  # is 1,048,576 B (16 blocks) and the loader is 487,424 B after the page-table
+  # move; the hosted job must confirm the new pin on its next run.
   # ---------------------------------------------------------------------------
   duet-fv:
-    name: DUET firmware volume from the nine-patch series
+    name: DUET firmware volume from the eleven-patch series
     runs-on: windows-2022
     timeout-minutes: 45
 
@@ -287,7 +290,7 @@ jobs:
           $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Write-Output "nasm: $($nasm.DirectoryName) $version"
 
-      # The nine patches MUST be applied with their committed bytes and
+      # The eleven patches MUST be applied with their committed bytes and
       # `-c core.autocrlf=false`; both halves of that are load bearing:
       #
       #   * edk2-stable201808 stores the DuetPkg / IntelFrameworkModulePkg files
@@ -306,7 +309,7 @@ jobs:
       # alter them (verified by hashing the extracted blob against the commit).
       # Every native command's output is echoed and a failure throws with the
       # exit code, so the next failure names its own cause instead of vanishing.
-      - name: Fetch edk2-stable201808 and apply the nine DUET patches
+      - name: Fetch edk2-stable201808 and apply the eleven DUET patches
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -336,7 +339,7 @@ jobs:
           $patches = @(Get-Content hw/duet/patches/series |
             Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' } |
             ForEach-Object { $_.Trim() })
-          if ($patches.Count -ne 9) { throw "expected 9 DUET patches, series lists $($patches.Count)" }
+          if ($patches.Count -ne 11) { throw "expected 11 DUET patches, series lists $($patches.Count)" }
 
           $work = Join-Path $env:RUNNER_TEMP "duet-patches"
           New-Item -ItemType Directory -Path $work -Force | Out-Null
