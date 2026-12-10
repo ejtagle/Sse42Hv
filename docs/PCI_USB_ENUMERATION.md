@@ -113,6 +113,24 @@ It applies after 0012 (`git -c core.autocrlf=false apply --check` passes on a
 baseline + 0001-0008 worktree and in reverse in the built tree) and is the
 only change to the PCI drivers in the series.
 
+**Integration state: the patch is applied in the diagnostic build, not yet in
+the shipped volume.**  `hw/duet/patches/series` still lists twelve patches and
+`.github/workflows/build.yml` asserts exactly twelve, so adding 0013 to the
+series must be one change with:
+
+1. rebuilding the shipped volume with `hw/duet/build_fv_ci.ps1` (the binary
+   changes, so the committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv`,
+   `Efildr20` and `hw/blobs/SHA256SUMS` change);
+2. updating the pinned FV/Efildr hashes and the FFS byte counts in
+   `hw/duet/build_fv_ci.ps1`, `hw/duet/README.md`, `hw/blobs/README.md`,
+   `.github/workflows/build.yml` and the `docs/CI.md` status section;
+3. `expected 12` -> `expected 13` in `build.yml` and in the verify workflow's
+   series count.
+
+The diagnostic volume built from the patched tree (the one this round booted
+in Bochs) already contains the fix, so the board can confirm the enumeration
+with `Sse42Hv_UsbDiag.img` before the shipped blob is regenerated.
+
 ## What the instrument now prints (and what settles the board)
 
 `hw/duet/diag/UsbDiagDxe` v2 has three pages, cycling every 6 s after the
