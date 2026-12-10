@@ -103,7 +103,7 @@ jobs:
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
           echo "Bochs patch series: 15/15 applied, 35 source files changed, 3 added (38 files, README section 2)"
 
-      - name: DUET patches (11 of 11) apply to edk2-stable201808 cb5f4f45
+      - name: DUET patches (12 of 12) apply to edk2-stable201808 cb5f4f45
         run: |
           set -euo pipefail
           EDK2_SHA=cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
@@ -115,7 +115,7 @@ jobs:
           git -C "$work/edk2" checkout -q FETCH_HEAD
 
           mapfile -t patches < <(grep -v '^\s*#' hw/duet/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 11 || { echo "expected 11 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 12 || { echo "expected 12 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C "$work/edk2" -c core.autocrlf=false apply -p1 "$repo_root/hw/duet/patches/$patch"
@@ -257,7 +257,7 @@ jobs:
           {
             echo "### verify (no build, no emulator)"
             echo ""
-            echo "- Bochs 15-patch series and DUET 11-patch series apply to their pinned upstream commits."
+            echo "- Bochs 15-patch series and DUET 12-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
             echo "- Every generated KAT table has exactly the row count its macro advertises, and README.md, SSE41.md and the EmulatorKAT.c header quote that same number."

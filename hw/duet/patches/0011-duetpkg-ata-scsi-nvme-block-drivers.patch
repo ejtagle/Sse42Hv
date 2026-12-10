@@ -1,5 +1,5 @@
 diff --git a/BaseTools/Source/C/GenPage/GenPage.c b/BaseTools/Source/C/GenPage/GenPage.c
-index c484b713..a6252c85 100644
+index c484b713..9a17b526 100644
 --- a/BaseTools/Source/C/GenPage/GenPage.c
 +++ b/BaseTools/Source/C/GenPage/GenPage.c
 @@ -33,7 +33,7 @@ WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
@@ -7,39 +7,39 @@ index c484b713..a6252c85 100644
  #include "ParseInf.h"
  
 -#define EFI_PAGE_BASE_OFFSET_IN_LDR 0x70000
-+#define EFI_PAGE_BASE_OFFSET_IN_LDR 0x71000
++#define EFI_PAGE_BASE_OFFSET_IN_LDR 0x73000
  #define EFI_PAGE_BASE_ADDRESS       (EFI_PAGE_BASE_OFFSET_IN_LDR + 0x20000)
  
  UINT32 gPageTableBaseAddress  = EFI_PAGE_BASE_ADDRESS;
 diff --git a/DuetPkg/BootSector/bin/St16_64.com b/DuetPkg/BootSector/bin/St16_64.com
-index dbb4a9af7eb295ad142cac778643858b9b106cdc..5bb911d2a550f4961244a4b446a671793acf7194 100644
+index dbb4a9af7eb295ad142cac778643858b9b106cdc..015bd185e8f5d6b7498394ed121e4af35b0a2a14 100644
 GIT binary patch
 delta 20
-bcmZorXi(U|&dew<nS<GuQDCzh^DZ6$Gam%H
+bcmZorXi(U|&dg{qnS<Gu(O|P1^DZ6$HD3h!
 
 delta 20
 bcmZorXi(U|&dkU#nS<GukzunN^DZ6$G5-Xb
 
 diff --git a/DuetPkg/BootSector/bin/St32_64.com b/DuetPkg/BootSector/bin/St32_64.com
-index 68b6c76ea2edfd433436895779b56b38eb2a70cd..f07d2fa8f6d9a58e3ef4783b3c77fede5acfc92d 100644
+index 68b6c76ea2edfd433436895779b56b38eb2a70cd..b802ced97c6dafc520699d94a86ad60da0bfd45b 100644
 GIT binary patch
 delta 20
-bcmZorXi(U|&dew<nS<GuQDCzh^DZ6$Gam%H
+bcmZorXi(U|&dg{qnS<Gu(O|P1^DZ6$HD3h!
 
 delta 20
 bcmZorXi(U|&dkU#nS<GukzunN^DZ6$G5-Xb
 
 diff --git a/DuetPkg/BootSector/bin/Start64.com b/DuetPkg/BootSector/bin/Start64.com
-index 326e3fec3c89a5d33abd00b002d904451571f10a..196d99de8a35917f09db14f8ab3f772814e76689 100644
+index 326e3fec3c89a5d33abd00b002d904451571f10a..096b499cce4d56182b62fff3d14c7c5af9a87a72 100644
 GIT binary patch
 delta 20
-bcmZorXi(U|&dew<nS<GuQDCzh^DZ6$Gam%H
+bcmZorXi(U|&dg{qnS<Gu(O|P1^DZ6$HD3h!
 
 delta 20
 bcmZorXi(U|&dkU#nS<GukzunN^DZ6$G5-Xb
 
 diff --git a/DuetPkg/BootSector/st16_64.S b/DuetPkg/BootSector/st16_64.S
-index 8eadd28d..79b9413d 100644
+index 8eadd28d..cae25039 100644
 --- a/DuetPkg/BootSector/st16_64.S
 +++ b/DuetPkg/BootSector/st16_64.S
 @@ -482,7 +482,7 @@ In32BitProtectedMode:
@@ -47,7 +47,7 @@ index 8eadd28d..79b9413d 100644
      #
      .byte 0xb8
 -    .long 0x90000
-+    .long 0x91000
++    .long 0x93000
  #    mov eax, 90000h
      movl %eax, %cr3
  
@@ -56,12 +56,12 @@ index 8eadd28d..79b9413d 100644
  #    mov ebp,000400000h                  ; Destination of EFILDR32
      .byte 0xbb
 -    .long 0x70000
-+    .long 0x71000
++    .long 0x73000
  #    mov ebx,000070000h                  ; Length of copy
  
      #
 diff --git a/DuetPkg/BootSector/st32_64.S b/DuetPkg/BootSector/st32_64.S
-index 18c53f81..5f364dfa 100644
+index 18c53f81..7bbbaf7d 100644
 --- a/DuetPkg/BootSector/st32_64.S
 +++ b/DuetPkg/BootSector/st32_64.S
 @@ -497,7 +497,7 @@ In32BitProtectedMode:
@@ -69,7 +69,7 @@ index 18c53f81..5f364dfa 100644
      #
      .byte 0xb8
 -    .long 0x90000
-+    .long 0x91000
++    .long 0x93000
  #    mov eax, 90000h
      movl %eax, %cr3
  
@@ -78,12 +78,12 @@ index 18c53f81..5f364dfa 100644
  #    mov ebp,000400000h                  ; Destination of EFILDR32
      .byte 0xbb
 -    .long 0x70000
-+    .long 0x71000
++    .long 0x73000
  #    mov ebx,000070000h                  ; Length of copy
  
      #
 diff --git a/DuetPkg/BootSector/start64.S b/DuetPkg/BootSector/start64.S
-index 75626b86..48071c0e 100644
+index 75626b86..dbc24342 100644
 --- a/DuetPkg/BootSector/start64.S
 +++ b/DuetPkg/BootSector/start64.S
 @@ -489,7 +489,7 @@ In32BitProtectedMode:
@@ -91,7 +91,7 @@ index 75626b86..48071c0e 100644
      #
      .byte 0xb8
 -    .long 0x90000
-+    .long 0x91000
++    .long 0x93000
  #    mov eax, 90000h
      movl %eax, %cr3
  
@@ -100,7 +100,7 @@ index 75626b86..48071c0e 100644
  #    mov ebp,000400000h                  ; Destination of EFILDR32
      .byte 0xbb
 -    .long 0x70000
-+    .long 0x71000
++    .long 0x73000
  #    mov ebx,000070000h                  ; Length of copy
  
      #
@@ -352,10 +352,10 @@ index 8e3de305..769bfdd9 100644
    LegacyThunk.c
 diff --git a/DuetPkg/Int13BlockIoDxe/Int13Dedup.c b/DuetPkg/Int13BlockIoDxe/Int13Dedup.c
 new file mode 100644
-index 00000000..a23cd5b5
+index 00000000..8115e468
 --- /dev/null
 +++ b/DuetPkg/Int13BlockIoDxe/Int13Dedup.c
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,451 @@
 +/** @file
 +  One BlockIo per physical medium: keep the native ATA/SCSI or NVMe disk and
 +  suppress the INT 13h copy of the same medium.
@@ -421,8 +421,17 @@ index 00000000..a23cd5b5
 +#define INT13_ATA_SECONDARY_BASE    0x170
 +#define INT13_ATA_SECONDARY_ALT     0x376
 +
-+STATIC UINTN  mDedupSuppressed;
-+STATIC UINTN  mDedupExposed;
++STATIC UINTN    mDedupSuppressed;
++STATIC UINTN    mDedupExposed;
++//
++// One legacy ATA channel can back at most one INT 13h drive.  Two
++// different media can share sector 0 and capacity (two disks made by the
++// same image builder have an identical protective MBR), so the channel
++// that already matched a drive is skipped: without this, a second drive
++// with the same first sector would be matched to the FIRST channel and
++// suppressed even when it has no native producer of its own.
++//
++STATIC BOOLEAN  mDedupChannelClaimed[4];
 +
 +/**
 +  Wait until the selected ATA device clears BSY.
@@ -721,6 +730,9 @@ index 00000000..a23cd5b5
 +  }
 +
 +  for (Index = 0; Index < 4; Index++) {
++    if (mDedupChannelClaimed[Index]) {
++      continue;
++    }
 +    if (EFI_ERROR (Int13AtaIdentify (Channels[Index].Base, Channels[Index].AltBase, Channels[Index].Drive, Identify))) {
 +      continue;
 +    }
@@ -737,6 +749,7 @@ index 00000000..a23cd5b5
 +      continue;
 +    }
 +
++    mDedupChannelClaimed[Index] = TRUE;
 +    mDedupSuppressed++;
 +    AsciiSPrint (
 +      Line,

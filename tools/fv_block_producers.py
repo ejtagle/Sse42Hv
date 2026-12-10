@@ -9,7 +9,7 @@ The unified DUET firmware volume has two block producers on purpose:
   * the native IDE/SATA/ATA/SCSI stack (``SataControllerDxe``,
     ``AtaAtapiPassThru``, ``AtaBusDxe``, ``ScsiBusDxe``, ``ScsiDiskDxe``) and
     ``NvmExpressDxe`` - what owns an internal disk;
-  * the five native USB drivers, present but ``[Depex]``-gated on
+  * the six native USB drivers, present but ``[Depex]``-gated on
     ``gSse42HvUsbNativePolicyProtocolGuid`` so they stay undispatched until
     the boot manager claims the controllers.
 
@@ -56,6 +56,7 @@ REQUIRED = {
     "240612b7-a063-11d4-9a3a-0090273fc14d": "UsbBusDxe (gated)",
     "2d2e62cf-9ecf-43b7-8219-94e7fc713dfe": "UsbKbDxe (gated)",
     "9fb4b4a7-42c0-4bcd-8540-9bcc6711f83e": "UsbMassStorageDxe (gated)",
+    "4aca697e-f883-446f-98f7-096416ffffff": "OhciDxe (gated)",
 }
 
 # Producers that were pruned by the single-path change and must stay out.
@@ -66,9 +67,9 @@ FORBIDDEN = {
 
 # gSse42HvUsbNativePolicyProtocolGuid, EFI byte order (bytes_le).  One DXE_DEPEX
 # section per gated USB driver carries it, so the volume must contain exactly
-# five copies.
+# six copies.
 POLICY_GUID = uuid.UUID("5e42a7c1-1b3d-4e8f-9a26-7cd1440b8352").bytes_le
-POLICY_COUNT = 5
+POLICY_COUNT = 6
 
 # The dedup rule's own strings (Int13Dedup.c).  The format literals are in the
 # PE image, so a build that lost the file cannot pass this check.
@@ -159,7 +160,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     print(
-        "FV BLOCK PRODUCERS: OK - INT 13h fallback + native ATA/SCSI/NVMe, "
+        "FV BLOCK PRODUCERS: OK - INT 13h fallback + native ATA/SCSI/NVMe + OHCI, "
         "USB gated, dedup rule compiled in"
     )
     return 0

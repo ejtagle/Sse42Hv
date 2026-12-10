@@ -32,8 +32,8 @@ because rebuilding requires the private EDK2 environment described in
 | file | bytes | role |
 |---|---|---|
 | `fv/DUETEFIMAINFV.Fv` | 1,048,576 | RELEASE DUET firmware volume (GenFds + PostBuild output; 16 x 64 KiB blocks) |
-| `fv/Efildr20` | 487,424 | 32-bit DUET EFI loader (`mkduet.py` copies this as `EFILDR20`; page table at `0x71000`) |
-| `fv/Efildr20Pure` | 461,805 | pure loader used by the CSM image (under the `0x71000` page-table offset) |
+| `fv/Efildr20` | 495,616 | 32-bit DUET EFI loader (`mkduet.py` copies this as `EFILDR20`; page table at `0x71000`) |
+| `fv/Efildr20Pure` | 469,136 | pure loader used by the CSM image (under the `0x71000` page-table offset) |
 | `launcher/Sse42HvLauncher.efi` | 9,152 | `\EFI\BOOT\BOOTX64.EFI` launcher that loads and starts `Sse42HvDxe.efi` before bootmgfw |
 | `launcher/NvTest_pad.efi` | 9,152 | test-only NV-variable probe app (never in the shipped FV) |
 | `bootsector/Mbr.com` | 512 | DUET MBR; `mkduet.py` grafts the partition table |
@@ -42,15 +42,15 @@ because rebuilding requires the private EDK2 environment described in
 | `bootsector/bootsect.com`, `bs16.com` | 512 each | stock DUET boot-sector stages, for comparison |
 | `bootsector/Start32.com` | 4,096 | stock 32-bit start stage |
 
-The FV and `Efildr20` were rebuilt on 2026-12-09 with the **unified eleven-patch
+The FV and `Efildr20` were rebuilt on 2026-12-09 with the **unified twelve-patch
 series** (master 0001-0009, native USB on request 0010, ATA/SCSI/NVMe and the
 one-BlockIo-per-medium dedup rule 0011).  They are now
-`5A731E00E3EBA0521EFFE4F3C2102DA6706BD043352D6E5DF63BAA054DD7EE67` (1,048,576 B,
+`B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6` (1,048,576 B,
 16 x 64 KiB blocks - the six native storage drivers and the five gated USB
 drivers do not fit the old 15-block envelope; no driver was dropped) and
-`0091AB23A8705C48CF0A57D9744474C84CB36041E4FB0D0790024D47CB1EDE25` (487,424 B);
+`0091AB23A8705C48CF0A57D9744474C84CB36041E4FB0D0790024D47CB1EDE25` (495,616 B);
 `Efildr20Pure` is
-`B402BBFFEF373F9D13CCEA5FA8647F3A3FA2E15E5FEE1A9C4FCD6C96A6C0AD77` (461,805 B).
+`B402BBFFEF373F9D13CCEA5FA8647F3A3FA2E15E5FEE1A9C4FCD6C96A6C0AD77` (469,136 B).
 The loader grew by 4 KiB because the extra compressed payload requires the boot
 page table at `0x71000` instead of `0x70000`; patch 0011 shifts `GenPage` and
 the three `St*_64.com` boot stubs by that one 4 KiB immediate each, and the
