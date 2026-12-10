@@ -6052,10 +6052,21 @@ Sse42HvDxeEntry (
   // driver entry (see Sse42HvAcpiScanAndPatch above).  Fires from BDS
   // before the OS loader runs - still ahead of every ACPI consumer.
   //
+  // TPL_NOTIFY, not TPL_CALLBACK (measured on the x2 2-CPU rig): the CI
+  // SelfTest loader starts the kernel from its own ReadyToBoot notification and
+  // calls ExitBootServices there.  EDK II runs same-TPL notifications in
+  // registration order, and the loader registers after this driver on this
+  // image, so with TPL_CALLBACK the EBS hook's S3 fail-closed gate ran BEFORE
+  // this callback's scan: the scan had not seen a FADT/DSDT yet, the state was
+  // UNTRUSTED, and the gate POST-halted the machine.  A TPL_NOTIFY notification
+  // is dispatched before every TPL_CALLBACK one, so the ACPI retry completes
+  // regardless of which loader runs first.  The callback body uses only
+  // boot-services calls that are legal at TPL_NOTIFY.
+  //
   ReadyToBootEvent = NULL;
   Status = gBS->CreateEventEx (
                   EVT_NOTIFY_SIGNAL,
-                  TPL_CALLBACK,
+                  TPL_NOTIFY,
                   Sse42HvReadyToBootCallback,
                   NULL,
                   &gEfiEventReadyToBootGuid,
