@@ -6285,6 +6285,19 @@ Sse42HvDeferredLaunch (
             "(DXE image 0x%Lx, copy base 0x%Lx)\n",
             (UINT64)(UINTN)LaunchFn, (UINT64)(UINTN)SvmDeferredLaunch,
             SvmHostImagePhysical ()));
+    //
+    // The guest's first instruction after SvmDeferredLaunch returns is the
+    // `gBS->RestoreTPL (OldTpl)` below.  Quiesce the firmware's periodic timer
+    // and drain pending notifications in root mode BEFORE raising TPL: the
+    // terminal driver's 20 ms TimerEvent otherwise dispatches as the guest, and
+    // an I/O intercept path slower than that period keeps CoreRestoreTpl()'s
+    // pending-event loop fed forever (section 15.12).  The entry-time launch
+    // profile must not do this: it runs before the firmware is done, not at the
+    // OS handoff.
+    //
+    if (!FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+      SvmLaunchQuiesceTimer (BootServicesIntact);
+    }
     OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
     Status = LaunchFn (BootServicesIntact);
     gBS->RestoreTPL (OldTpl);

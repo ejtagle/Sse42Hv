@@ -152,6 +152,14 @@
 #define SVM_IO_COM2_BASE             0x02F8
 #define SVM_IO_UART_PORTS            8
 
+//
+// How many I/O exits the dispatcher logs in full.  The handler's DEBUG line is
+// synchronous on COM2; an unbounded log is slower than the firmware timer
+// period and can keep a guest pending-event loop fed (section 15.12).  The
+// counters keep counting after the budget; only the line is suppressed.
+//
+#define SVM_IO_LOG_LIMIT             64
+
 #define SVM_EFER_SVME                BIT12
 #define SVM_EFER_LME                 BIT8    ///< long mode enable (guest-writable)
 #define SVM_EFER_LMA                 BIT10   ///< long mode active (read-only, = LME & CR0.PG)
@@ -1727,6 +1735,30 @@ SvmArmDeferredLaunch (
 BOOLEAN
 SvmDeferredLaunchArmed (
   VOID
+  );
+
+/**
+  Stop the firmware's periodic timer and drain its pending notifications before
+  the capture launch.  The launch runs inside the ExitBootServices wrapper with
+  the TPL raised, so the guest's first instruction is the caller's
+  `gBS->RestoreTPL`: without this the terminal driver's 20 ms TimerEvent is
+  dispatched as the guest, and an I/O intercept path slower than 20 ms makes
+  CoreRestoreTpl()'s pending-event loop unbounded.  Root-mode drain only; a
+  no-op when the fallback path runs after boot services may be gone.
+**/
+VOID
+SvmLaunchQuiesceTimer (
+  IN BOOLEAN  BootServicesIntact
+  );
+
+/**
+  Reset the per-CPU exit counters immediately before VMRUN so the launch's
+  evidence (and the M3 summary) describes the launch alone, not the M2/M3c
+  tests that ran before it.
+**/
+VOID
+SvmLaunchResetCounters (
+  IN UINTN  CpuIndex
   );
 
 /**

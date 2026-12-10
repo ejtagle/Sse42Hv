@@ -1747,7 +1747,7 @@ unchanged.
 
 ### 15.1 The harness patch: `0016-svm-iopm-all-cpl`
 
-The defect is one of **ordering**, and the measurement corrects ง14.3's wording.
+The defect is one of **ordering**, and the measurement corrects ยง14.3's wording.
 Bochs consults the map from inside `allow_io()`, i.e. **after** the legacy
 permission path has run: the TSS/IOPL check returns `denied` before the map is
 ever read.  Silicon checks the IOPM for every I/O instruction a guest executes,
@@ -1757,7 +1757,7 @@ never a `#GP`.  Two consequences:
 1. a VM86 or `CPL > IOPL` guest whose TSS map denies the port takes `#GP(0)` and
    never reaches the IOPM;
 2. the CPL-0 case is intercepted only because the permission path is skipped
-   there.  ง14.3's "a CPL-0 guest's `OUT` runs natively" was **not reproduced**
+   there.  ยง14.3's "a CPL-0 guest's `OUT` runs natively" was **not reproduced**
    (measured below): the `io=0` phase 5 saw was the *VM86* guest, whose VMCB has
    `TR.Base = 0`, so `allow_io()` answered `denied` and the run stopped before
    the map.
@@ -1818,7 +1818,7 @@ instruction a guest run executes is not attributed by this harness: no exit, no
 measured in two guest layouts (LSR first and OUT first: in both, the first access
 is missing from the exit count and the remaining nine are present), and it is why
 the guest's marker shows nine of its ten bytes.  The same effect is visible in
-control A (`msrExits=1 gp=0` where ง14.4 claimed `2/2`: the first intercepted MSR
+control A (`msrExits=1 gp=0` where ยง14.4 claimed `2/2`: the first intercepted MSR
 access of that run is the missing one).  It is recorded as an open item, not
 inferred away; the gate requires the attributable evidence above and the log
 names the counts it saw.  This round's run narrows the shape: the guest's
@@ -1833,7 +1833,7 @@ per-opcode or per-MSR-class rule.  It stays an open harness question.
 The patch did what it was meant to do: **M3c now PASSes** (log above; the DxeMain
 gate prints `SVM M3c: PASS on 1 CPU(s)`).  The next gate in the entry path is the
 MSR/I/O policy KAT, and it now runs for the first time - in phase 5 the M3c
-failure returned before it, so ง14.4's `SVM MSR/IO policy: PASS` was never
+failure returned before it, so ยง14.4's `SVM MSR/IO policy: PASS` was never
 measured on the harness:
 
 ```
@@ -1884,13 +1884,13 @@ than suspected - with the UART blocks intercepted at CPL 0, the launcher's own
 
 | # | divergence | state |
 |---|---|---|
-| 1 | the harness MSRPM layout is linear, not the APM's four blocks | **open**; the encoder programs both placements (ง14.3 item 1) |
+| 1 | the harness MSRPM layout is linear, not the APM's four blocks | **open**; the encoder programs both placements (ยง14.3 item 1) |
 | 2 | the IOPM is consulted inside `allow_io()`, after the legacy permission path | **retired by 0016 when `BX_SVM_IOPM_ALL_CPL=1`**; the default keeps the old order, so the divergence is off, not removed |
-| 3 | the harness has an HSAVE-corruption detector; silicon does not | open, and load-bearing (ง14.3 item 3) |
-| 4 | `TLB_CONTROL` is ignored | open (ง13.5 item 1) |
-| 5 | the first I/O instruction of a guest run is not attributed | **open, new this round** (ง15.2) |
+| 3 | the harness has an HSAVE-corruption detector; silicon does not | open, and load-bearing (ยง14.3 item 3) |
+| 4 | `TLB_CONTROL` is ignored | open (ยง13.5 item 1) |
+| 5 | the first I/O instruction of a guest run is not attributed | **open, new this round** (ยง15.2) |
 
-ง14.3's item 2 is the one this round corrects: the harness does consult the map
+ยง14.3's item 2 is the one this round corrects: the harness does consult the map
 for a CPL-0 guest (measured: nine `OUT`s exited at CPL 0); what it gets wrong is
 the *order* relative to the legacy path, and that is what 0016 fixes.
 
@@ -2261,6 +2261,11 @@ dispatched while the firmware is still tearing down, or a UART status the
 handler returns that keeps it polling); only then can M3's payload marker be
 reached.
 
+**Closed in section 15.12.**  The UART status was correct; the loop was the
+terminal driver's 20 ms `TimerEvent` being dispatched by the guest's first TPL
+restore, with an exit path slower than the period.  The launch now quiesces the
+timer and M3 is reached on one CPU.
+
 ### 15.11.5 VT-x regression and the shipped profile
 
 **VT-x regression.**  The same launcher rebuilt without `-SvmLaunch` was run
@@ -2275,12 +2280,173 @@ path is alive, but the full launcher string is still not captured locally, so
 the hosted `boot` arm remains the authority for that string.  The launch itself
 is not regressed.
 
-**The shipped profile.**  `build-profiles.ps1 -Profiles prod` built it
-warning-free at **631,104 B** with **0** `vmrun`/`vmload`/`vmsave`/`vmmcall`/
-`stgi`/`clgi`; the same build with `-SvmLaunch` is **695,712 B** and contains
-exactly **8** SVM instructions (three `vmrun`, plus `vmmcall`, `vmload`,
-`vmsave`, `stgi`, `clgi`).  The positive/negative pair is intact; the CI
-`svm-profiles` arm re-measures both.
+**The shipped profile.**  At the ยง15.11 tip, `build-profiles.ps1 -Profiles prod`
+built it warning-free at **631,104 B** with **0** `vmrun`/`vmload`/`vmsave`/
+`vmmcall`/`stgi`/`clgi`; the same build with `-SvmLaunch` is **695,712 B** and
+contains exactly **8** SVM instructions (three `vmrun`, plus `vmmcall`,
+`vmload`, `vmsave`, `stgi`, `clgi`).  The positive/negative pair is intact; the
+CI `svm-profiles` arm re-measures both, and section 15.12.4 has this round's
+re-measurement.
+
+## 15.12 The timer, not the UART: why the guest never returned, and M3
+
+Section 15.11.4 left one question open: after the first real `#VMEXIT` the guest
+re-entered `PciSioSerialDxe`'s serial-port probe thousands of times instead of
+returning to the launcher.  The first hypothesis - a stale or always-ready UART
+status returned by the I/O proxy - is **disproved by measurement**.  The proxy
+returned the 16550's real status; the loop was the firmware's own timer-event
+dispatch, made unbounded by the launch context and by the cost of the VMM's
+synchronous serial log.
+
+### 15.12.1 The measured status bytes
+
+`docs/logs/svm-k8-m3-host-stack-com2.txt` is the baseline capture.  Its launch
+exits #10..#24 (the first four iterations) are:
+
+```
+I/O #10 IN port=0x3FE size=1 value=0x30
+I/O #11 IN port=0x3FC size=1 value=0x3
+I/O #12 IN port=0x3FD size=1 value=0x60
+I/O #13 IN port=0x2FE size=1 value=0x30
+I/O #14 IN port=0x2FC size=1 value=0x3
+I/O #15 IN port=0x2FD size=1 value=0x20
+```
+
+and the cycle repeats unchanged (#16..#21, #22..#24).  The values are the
+UART's registers, not a cache:
+
+| port | register | measured | a 16550 with an empty FIFO |
+|---|---|---|---|
+| `0x3FE` / `0x2FE` | MSR | `0x30` (CTS, DSR) | Bochs asserts CTS/DSR by default (`serial.cc`: `modem_status.cts = 1`, `dsr = 1`); with no modem DCD/RI are 0 |
+| `0x3FC` / `0x2FC` | MCR | `0x03` (DTR, RTS) | the firmware's own initialisation set both; MCR read returns exactly those bits |
+| `0x3FD` | LSR | `0x60` (THRE, TEMT; DR=0) | the reset/empty value: transmitter holding and shift registers empty, **no data ready** |
+| `0x2FD` | LSR | `0x20` (THRE; TEMT=0) | one character is still shifting on COM2 because the host's DEBUG line is being written there |
+
+The `IN 0x3FD` path never sets bit 0, so the "always data ready" explanation is
+not what happened.  The decode is also exact: `EXITINFO1=0x3FD0211` is
+`port << 16 | ASIZE64 (0x200) | LEN8 (0x10) | IN (0x1)`, the handler decodes
+`Port=0x3FD` and `Size=1`, reads `IoRead8(0x3FD)`, and writes the value back to
+RAX.  The IOPM covers `0x2F8..0x2FF`, and the COM2 exits are the proof that the
+second UART block is intercepted.  The only architectural inaccuracy is that a
+one-byte `IN` writes the whole RAX instead of merging into AL; the guest's
+`SerialReadRegister` consumes AL and the marker path agreed, so it is not the
+gate.  The rewrite keeps the full-width writes for `IN AX/EAX`.
+
+The three-read sequence identifies the caller.  `TerminalDxe` arms one periodic
+`TimerEvent` per serial device (`Terminal.c`: `SetTimer(..., TimerPeriodic,
+KEYBOARD_TIMER_INTERVAL)`, and `Terminal.h` pins
+`KEYBOARD_TIMER_INTERVAL = 200000` = **20 ms**).  Its notification calls
+`SerialIo->GetControl` (`TerminalConIn.c`), which reads MSR, then MCR, then
+`SerialReceiveTransmit`, which reads LSR (`SerialIo.c`).  Two terminal devices
+therefore produce the six reads per tick, and the baseline's 3,169 I/O exits
+are 9 M3c OUTs plus 3,160 launch exits = **526 full six-read iterations plus
+four reads** - exactly the two terminal devices on one tick, repeated.
+
+### 15.12.2 The TPL restore is where the loop lives
+
+The launch is called from `Sse42HvDeferredLaunch` inside a
+`gBS->RaiseTPL(TPL_HIGH_LEVEL)` window.  On a successful VMRUN the guest
+resumes at the caller's next instruction, which is:
+
+```
+OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+Status = LaunchFn (...);        /* the guest resumes here */
+gBS->RestoreTPL (OldTpl);       /* <-- the guest runs this */
+```
+
+`CoreRestoreTpl` (`MdeModulePkg/Core/Dxe/Event/Tpl.c`) re-enables interrupts and
+runs `while (gEventPending != 0) { ... CoreDispatchEventNotifies (...) }`.  The
+terminal event is pending; its notification performs six I/O exits; the timer
+fires again 20 ms later and re-signals the same event.  On silicon the
+notification costs microseconds and the queue drains.  In this VMM each exit
+also wrote a synchronous DEBUG line to COM2 at 115200 baud, so the handler took
+much longer than 20 ms and the event was re-queued while it ran.  The
+`while (gEventPending)` loop could never empty, so the guest never returned to
+the EBS wrapper.  The same loop can reappear at the event-lock release inside
+`CoreExitBootServices` (`CoreNotifySignalList (&gEfiEventExitBootServicesGuid)`).
+
+The fix is in the launch, not in the UART model:
+`SvmLaunchQuiesceTimer()` stops the firmware's periodic timer through
+`EFI_TIMER_ARCH_PROTOCOL.SetTimerPeriod(0)` and drains already-queued
+notifications **in root mode** before `RaiseTPL`.  The guest's
+`gBS->RestoreTPL` then finds an empty queue; the timer is the same one
+`CoreExitBootServices` disables a few instructions later.  The per-exit DEBUG
+is also capped at `SVM_IO_LOG_LIMIT` (64) exits, with the counters still
+counting, so a slow serial channel cannot itself become a scheduling gate.
+
+### 15.12.3 M3: the payload marker (1 CPU)
+
+With the timer quiesced, the same launcher reaches the payload and prints on
+COM1 (`docs/logs/svm-k8-m3-marker-com1.txt`):
+
+```
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest workload done - halting
+```
+
+and the VMM reports the launch's own exit counts at the marker
+(`docs/logs/svm-k8-m3-marker-com2.txt`):
+
+```
+SVM M3: payload CPUID.40000000H reached - launch exits=864
+        (cpuid=13 io=845 msr=6 other=0), io bytes=845
+```
+
+The counts are reset immediately before VMRUN, so they are the launch's, not
+the M2/M3c tests'.  The I/O count includes the marker's own COM1 characters:
+`CiPutC` polls LSR and writes THR, so each character is two intercepted
+accesses.  The CPUID values are the emulated K8's answer for leaf `0x40000000`,
+not the product's vendor overlay (still the open item of section 13.7 item 3);
+the marker is the evidence that the payload ran after `ExitBootServices`, which
+is what M3 requires.
+
+**The 2-CPU run does not reach the marker, and the next gate is not the UART.**
+After the timer fix it gets through `ExitBootServices`, sends an INIT-SIPI to
+AP1 (`bochs.log`: `Deliver INIT IPI`, `Deliver Start Up IPI`, then no further
+I/O), and stops.  The matching firmware path is `MpInitGlobalData`'s EBS
+callback `MpInitChangeApLoopCallback` (`UefiCpuPkg/Library/MpInitLib/
+DxeMpLib.c`): it wakes every AP into `RelocateApLoop` and then spins in
+`while (mNumberToFinish > 0) CpuPause ();`.  This is **inferred** from the
+source plus the AP1 SIPI and the absence of any further exit; the 1-CPU run is
+**proved**.  The next gate is therefore the SVM backend's AP lifecycle: the
+firmware expects the APs it woke to complete the MP callback, and this backend
+has no AP launch/park path (section 14.6).  A 2-CPU M3 needs that parity, or a
+single-CPU rig contract.
+
+### 15.12.4 VT-x and the shipped profile
+
+The quiesce and the log cap are inside `#if SSE42HV_SVM_LAUNCH`; a build
+without `-SvmLaunch` does not compile them into the launch path.  The deferred
+`VMLAUNCH` regression was re-measured this round on `core2_penryn_t9600`:
+
+* **2 CPUs**: `launching BSP guest (VMLAUNCH, deferred)` fires, the guest's
+  `cpuid(1)` is emulated (`guest CPUID hypervisor leaf OK`), the
+  `ExitBootServices callback FIRED`, and the exit summary is
+  `why=ebs total=146 r0=7 r10=82 ... cpu-exits 0=119 1=27`.  COM1 captures only
+  the two bytes `IR` after the `calling ExitBootServices` line.
+* **1 CPU**: the same launcher and image produce the full COM1 string -
+  `IRCI-LAUNCHER: ExitBootServices returned`, then
+  `CI-LAUNCHER: guest CPUID.40000000H eax=0x40000001 ebx=0x34657353
+  ecx=0x44764832 edx=0x6578`, then `guest workload done - halting`.
+
+So the 2-CPU COM1 gap is not a serial-driver defect and not the deferred
+`VMLAUNCH`: it is the same firmware AP-parking wait as the SVM run.  The two
+bytes `IR` immediately precede the launcher string on the 1-CPU run (their
+origin is not identified; they do not break the marker line).  The hosted
+`boot` arm's string check is therefore satisfied by a single-CPU arm; a 2-CPU
+arm needs the AP lifecycle parity named in 15.12.3.
+
+The shipped profile still defaults `SSE42HV_SVM_LAUNCH` and
+`SSE42HV_SVM_BACKEND` to 0; `build-profiles.ps1` and the CI `svm-profiles`
+arm remain the authority for the 0-instruction shipped image and the launch
+image's SVM instructions.  Re-measured from this round's tree (both builds
+warning-free): the shipped image is **631,104 B**, SHA256
+`F88FAA0FD3FC01949E6C2F956C615F4110000B68AE2035639AF8813CEC2C7527`, with
+**0** SVM instructions; the launch image is **696,800 B**, SHA256
+`BA10BDAB64693C65BAF7CC5C474005270C0003603508FB0B26E50420D422623E`, with
+exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`,
+`clgi`).
 
 ## Appendix A: evidence collected in this round
 
@@ -2336,6 +2502,13 @@ rows; every number is from a run of the image named beside it.
 | **Shipped profile (phase 5c, re-measured)** | `out/p5c-prod2/Sse42HvDxe_prod.efi`, **631,104 bytes**, SHA256 `D114921B0CB705FC11B074AB89EA61A4D2FC04A2CFC143165D1EF1174C5F4BB5`, 0 warnings, **0** SVM instructions in 80,392 non-blank disassembly lines.  The launch profile is 694,336 bytes with 8 SVM instructions (three `vmrun`).  Phase 5's "unchanged prod" was measured on a build that excluded the code by accident (section 15.9). |
 | **Arming (phase 5c)** | `SVM: deferred launch ARMED`; `SVM: relocated call PASS - probe ran at 0x3EB52ED4 ...`; `SVM identity map: PASS ... guest marker=0xC3D1D0A5`; full COM2 in `docs/logs/svm-k8-m3c-policy-com2.txt`. |
 | **M3 (phase 5c)** | not reached: the launcher reached `ReadyToBoot - arming the deferred handoff (one timer tick)` and no later line; `ExitBootServices` was never called (section 15.8). |
+| **I/O proxy status (this round, pre-fix)** | COM1 `0x3FE=0x30` (MSR: CTS\|DSR), `0x3FC=0x03` (MCR: DTR\|RTS), `0x3FD=0x60` (LSR: THRE\|TEMT, DR=0); COM2 `0x2FE=0x30`, `0x2FC=0x03`, `0x2FD=0x20` (THRE; TEMT=0 while the host's COM2 line is shifting).  All are the real 16550's values; the "always data ready" hypothesis is disproved.  `EXITINFO1=0x3FD0211` decodes to `LEN8` + `ASIZE64` + `IN`, port `0x3FD`; the handler reads that same port at width 1. |
+| **The loop (this round, pre-fix)** | 3,169 I/O exits = 9 M3c + 3,160 launch = 526 six-read iterations + 4.  Each iteration is `TerminalDxe`'s 20 ms `TimerEvent` handler (`SerialIo->GetControl`: MSR, MCR, then `SerialReceiveTransmit`: LSR) for COM1 and COM2.  The guest's first instruction after VMRUN is `gBS->RestoreTPL(OldTpl)`; `CoreRestoreTpl`'s `while (gEventPending)` re-dispatches the event because the handler takes longer than 20 ms with the synchronous per-exit COM2 log. |
+| **The fix (this round)** | `SvmLaunchQuiesceTimer()` stops the firmware timer through `EFI_TIMER_ARCH_PROTOCOL.SetTimerPeriod(0)` and drains pending notifications in root mode before `RaiseTPL`; `SVM_IO_LOG_LIMIT` caps the per-exit DEBUG at 64 while counters keep counting.  No gate or KAT changed; `Emulator.c` untouched. |
+| **M3 (this round)** | **reached on 1 CPU**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary: `SVM M3: payload CPUID.40000000H reached - launch exits=864 (cpuid=13 io=845 msr=6 other=0), io bytes=845`. |
+| **2-CPU next gate (this round)** | **inferred**: after the timer fix the guest sends INIT-SIPI to AP1 and then stops with no further exits; `UefiCpuPkg/Library/MpInitLib/DxeMpLib.c`'s `MpInitChangeApLoopCallback` waits in `while (mNumberToFinish > 0) CpuPause ();`.  The 2-CPU run needs the SVM AP launch/park lifecycle; 1 CPU is proved. |
+| **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`. |
+| **Phase-5d log** | `docs/logs/svm-k8-m3-marker-com1.txt` and `svm-k8-m3-marker-com2.txt` (the 1-CPU M3 run above). |
 
 ## Appendix B: references
 

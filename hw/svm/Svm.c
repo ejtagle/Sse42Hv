@@ -1900,6 +1900,39 @@ typedef struct {
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
 
+//
+// One-shot: the payload's CPUID.40000000H is the M3 marker.  The first one
+// prints the launch's exit breakdown (the counters are reset at the launch,
+// see SvmLaunchResetCounters) and no later round repeats it.
+//
+STATIC BOOLEAN  mSvmM3Reported = FALSE;
+
+/**
+  Reset the per-CPU counters the deferred launch's evidence describes.
+
+  The M2/M3a/M3b/M3c tests run before the launch and leave their own exits in
+  these counters.  The launch's first exit should be #1, not #10, and the M3
+  summary should be a count of the launch's exits - so the launch calls this
+  immediately before VMRUN.
+
+  @param[in] CpuIndex  The CPU whose launch counters are reset.
+**/
+VOID
+SvmLaunchResetCounters (
+  IN UINTN  CpuIndex
+  )
+{
+  if (CpuIndex >= SVM_MAX_VCPU) {
+    return;
+  }
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (mSvmExitStats[CpuIndex]));
+  gSvmVcpu[CpuIndex].IoExits  = 0;
+  gSvmVcpu[CpuIndex].IoReads  = 0;
+  gSvmVcpu[CpuIndex].IoWrites = 0;
+  gSvmVcpu[CpuIndex].IoBytes  = 0;
+  mSvmM3Reported              = FALSE;
+}
+
 // ===========================================================================
 // Phase 5: the MSRPM and IOPM policies, their handlers, and M3c.
 //
@@ -3241,6 +3274,7 @@ SvmHandleIoExit (
   UINT8     InsnLen;
   UINT8     Bytes[2];
   UINT64    Linear;
+  UINT32    ShownValue;
   EFI_STATUS Status;
 
   Vmcb       = Vcpu->Vmcb;
@@ -3344,12 +3378,29 @@ SvmHandleIoExit (
   Vcpu->IoBytes += Size;
   Guest->OrigRip += InsnLen;
   *Handled = TRUE;
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] SVM: CPU%u I/O #%u %a port=0x%x size=%u value=0x%x "
-          "len=%u rip=0x%Lx exitinfo1=0x%Lx\n",
-          Vcpu->Published.CpuIndex, Vcpu->IoExits, IsIn ? "IN" : "OUT",
-          (UINT32)Port, Size, (UINT32)Value, (UINT32)InsnLen,
-          Guest->OrigRip - InsnLen, ExitInfo1));
+  //
+  // Every I/O exit is a VM exit, and this handler's DEBUG line goes to COM2 at
+  // 115200 baud.  Logging all of them makes the exit path slower than any
+  // firmware timer that dispatches work through this handler (the terminal
+  // driver's TimerEvent is 20 ms) and can keep a pending-event loop fed.  Cap
+  // the per-exit log at a fixed budget; the counters below keep counting.
+  // The payload's COM1 marker is captured by the COM1 file itself, not by this
+  // line, so nothing is lost by going quiet after the budget.
+  //
+  if (Vcpu->IoExits <= SVM_IO_LOG_LIMIT) {
+    ShownValue = (UINT32)(Value & ((1ull << (Size * 8)) - 1u));
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: CPU%u I/O #%u %a port=0x%x size=%u value=0x%x "
+            "len=%u rip=0x%Lx exitinfo1=0x%Lx\n",
+            Vcpu->Published.CpuIndex, Vcpu->IoExits, IsIn ? "IN" : "OUT",
+            (UINT32)Port, Size, ShownValue, (UINT32)InsnLen,
+            Guest->OrigRip - InsnLen, ExitInfo1));
+  } else if (Vcpu->IoExits == SVM_IO_LOG_LIMIT + 1) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: CPU%u per-exit I/O logging capped at %u exits; "
+            "the handler keeps counting\n",
+            Vcpu->Published.CpuIndex, SVM_IO_LOG_LIMIT));
+  }
   return EFI_SUCCESS;
 }
 
@@ -3373,6 +3424,7 @@ SvmHandleCpuidExit (
 {
   UINT8   Bytes[2];
   UINT64  Linear;
+  UINT32  Leaf;
   UINT32  Eax;
   UINT32  Ebx;
   UINT32  Ecx;
@@ -3389,9 +3441,31 @@ SvmHandleCpuidExit (
     return EFI_UNSUPPORTED;
   }
 
-  Eax = (UINT32)X86GetGpr32 (REG_RAX);
-  Ecx = (UINT32)X86GetGpr32 (REG_RCX);
+  Leaf = (UINT32)X86GetGpr32 (REG_RAX);
+  Eax  = Leaf;
+  Ecx  = (UINT32)X86GetGpr32 (REG_RCX);
   AsmCpuidEx (Eax, Ecx, &Eax, &Ebx, &Ecx, &Edx);
+  //
+  // M3: the payload's hypervisor-vendor leaf is the marker the CI launcher
+  // prints.  Report the launch's own exit breakdown at the first one; the
+  // counters were reset at VMRUN, so these are the exits it took to get here.
+  // The leaf must be compared BEFORE AsmCpuidEx overwrites EAX with the result.
+  //
+  if ((Leaf == 0x40000000u) && !mSvmM3Reported) {
+    SVM_EXIT_STATS  *M3Stats;
+    UINT32           CpuIndex;
+
+    CpuIndex = Vcpu->Published.CpuIndex;
+    M3Stats  = &mSvmExitStats[CpuIndex];
+    mSvmM3Reported = TRUE;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=%u "
+            "(cpuid=%u io=%u msr=%u other=%u), io bytes=%u, guest "
+            "eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x\n",
+            M3Stats->Exits, M3Stats->CpuidExits, M3Stats->IoExits,
+            M3Stats->MsrExits, M3Stats->OtherExits, Vcpu->IoBytes,
+            Eax, Ebx, Ecx, Edx));
+  }
   X86SetGpr32 (REG_RAX, Eax);
   X86SetGpr32 (REG_RBX, Ebx);
   X86SetGpr32 (REG_RCX, Ecx);

@@ -127,6 +127,8 @@
   gEfiS3SaveStateProtocolGuid                     ## CONSUMES (S3 dispatch)
   gEfiGraphicsOutputProtocolGuid                  ## CONSUMES (panic mode cache)
   gEfiRngProtocolGuid                             ## CONSUMES (C2: DRBG seeding)
+  gEfiTimerArchProtocolGuid                       ## CONSUMES (SVM launch: quiesce the
+                                                 ##          firmware timer before VMRUN)
 
 [Guids]
   gEfiEventExitBootServicesGuid                   ## CONSUMES (event)

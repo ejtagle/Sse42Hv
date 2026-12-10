@@ -1,0 +1,16 @@
+﻿# SVM deferred launch with the firmware timer quiesced: M3 reached (1 CPU)
+#
+# bochs-patched.exe (BX_SUPPORT_SVM 1, BX_SVM_IOPM_ALL_CPL=1), cpu: count=1,
+# model=turion64_tyler, OVMF out/final3/OVMF-ci-launcher.fd (sha256
+# E32E7FB11D4DE424D3A8ABB6B0F3F553E0404BDD72AA9CB9A06AF8EBD59C922C).
+# Branch feat/svm-phase5b + this round's working tree, 2026-12-09.
+#
+# The guest is the firmware context captured at ExitBootServices.  It returns
+# from ExitBootServices, runs the launcher's CPUID workload, prints the marker
+# and halts.  This is the M3 evidence section 15.12 describes.
+
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest workload done - halting

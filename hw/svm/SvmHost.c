@@ -54,6 +54,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/PrintLib.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/Timer.h>
 
 #include "Svm.h"
 //
@@ -769,6 +770,74 @@ SvmLaunchGuestPrepare (
 }
 
 /**
+  Quiesce the firmware's periodic timer and drain its pending notifications
+  before a capture launch.
+
+  This is not optional politeness.  The launch is performed from inside the
+  ExitBootServices wrapper while the TPL is raised to TPL_HIGH_LEVEL, so the
+  FIRST instruction the guest executes after `SvmDeferredLaunch` returns is
+  DxeMain's `gBS->RestoreTPL (OldTpl)`.  Restoring below HIGH_LEVEL re-enables
+  interrupts and runs CoreDispatchEventNotifies(), which is correct firmware
+  behaviour: the terminal driver's periodic TimerEvent is pending and its
+  notification polls the serial ports.  On silicon that poll costs microseconds
+  and the queue drains.  Under an SVM whose I/O intercept path costs more than
+  the terminal timer's 20 ms period, the handler is still running when the next
+  tick signals the event again, so CoreRestoreTpl()'s `while (gEventPending)`
+  loop never empties and the guest never returns to ExitBootServices.  The same
+  loop can then reappear at the event-lock release inside CoreExitBootServices
+  (`CoreNotifySignalList(&gEfiEventExitBootServicesGuid)`).
+
+  Stopping the periodic timer makes the queue finite; draining it HERE runs the
+  terminal notification in root mode (native serial I/O, no VM exits), so the
+  guest's own RestoreTPL finds an empty queue and continues.  The EBS
+  implementation disables the same timer a few instructions later, so this does
+  not change the machine state ExitBootServices is about to establish.
+
+  @param[in] BootServicesIntact  TRUE when the call comes from the
+                                 ExitBootServices wrapper (boot services are
+                                 still usable).  The notification fallback runs
+                                 after the memory map may be gone and must not
+                                 touch them.
+**/
+VOID
+SvmLaunchQuiesceTimer (
+  IN BOOLEAN  BootServicesIntact
+  )
+{
+  EFI_TIMER_ARCH_PROTOCOL  *Timer;
+  EFI_STATUS               Status;
+
+  if (!BootServicesIntact) {
+    return;
+  }
+
+  Timer  = NULL;
+  Status = gBS->LocateProtocol (&gEfiTimerArchProtocolGuid, NULL,
+                                (VOID **)&Timer);
+  if (EFI_ERROR (Status) || (Timer == NULL) || (Timer->SetTimerPeriod == NULL)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: launch quiesce - no TimerArch (%r); the guest's "
+            "first TPL restore may dispatch a pending timer notification\n",
+            Status));
+    return;
+  }
+
+  Status = Timer->SetTimerPeriod (Timer, 0);
+  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
+          "[Sse42Hv] SVM: launch quiesce - firmware timer period=0 (%r), "
+          "draining pending notifications in root mode\n", Status));
+
+  //
+  // Drain the notifications already queued.  The caller is at
+  // TPL_APPLICATION (the EBS wrapper); if it is not, this lowers to it and
+  // DxeMain raises back to HIGH_LEVEL immediately before VMRUN.  Every event
+  // dispatched here runs in root mode, where the serial driver's I/O is native
+  // and the notification finishes well inside the timer period.
+  //
+  gBS->RestoreTPL (TPL_APPLICATION);
+}
+
+/**
   The deferred launch.  Called from the gBS->ExitBootServices wrapper with boot
   services still usable, or from the notification fallback after they are not:
   nothing here allocates, opens a protocol or calls a boot service.
@@ -862,6 +931,13 @@ SvmDeferredLaunch (
     AsmWriteCr3 ((UINTN)HostCr3);
     return EFI_NOT_READY;
   }
+
+  //
+  // The M2/M3a/M3b/M3c runs before this one left their exits in the counters.
+  // The launch's evidence starts at VMRUN: clear them so the first guest I/O
+  // exit is #1 and the M3 summary counts only the launch.
+  //
+  SvmLaunchResetCounters (CpuIndex);
 
   Result = AsmSvmLaunchGuest (Vcpu->Published.VmcbPhysical,
                               (UINT64)(UINTN)Vmcb, Guest, CpuIndex,
@@ -1085,6 +1161,12 @@ SvmArmDeferredLaunch (IN EFI_HANDLE ImageHandle)
 
 BOOLEAN
 SvmDeferredLaunchArmed (VOID) { return FALSE; }
+
+VOID
+SvmLaunchQuiesceTimer (IN BOOLEAN BootServicesIntact)
+{
+  (VOID)BootServicesIntact;
+}
 
 EFI_STATUS
 SvmDeferredLaunch (IN BOOLEAN BootServicesIntact)
