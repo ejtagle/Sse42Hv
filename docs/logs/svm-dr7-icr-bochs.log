@@ -1,0 +1,426 @@
+00000000000i[      ] Bochs x86 Emulator 3.1.devel
+00000000000i[      ]   Bochs x86 Emulator 3.1.devel (local MSVC build)
+00000000000i[      ]   Compiled on Dec 10 2026 at 19:16:43
+00000000000i[      ] System configuration
+00000000000i[      ]   processors: 2 (cores=1, HT threads=1)
+00000000000i[      ]   A20 line support: yes
+00000000000i[      ] IPS is set to 1000000000
+00000000000i[      ] CPU configuration
+00000000000i[      ]   SMP support: yes, quantum=16
+00000000000i[      ]   using xAPIC
+00000000000i[      ]   Using pre-defined CPU configuration: turion64_tyler
+00000000000i[      ] Reporting CPUID frequency as: hardware
+00000000000i[      ] Optimization configuration
+00000000000i[      ]   RepeatSpeedups support: no
+00000000000i[      ]   Fast function calls: no
+00000000000i[      ]   Handlers Chaining speedups: no
+00000000000i[      ] Devices configuration
+00000000000i[      ]   PCI support: i440FX i430FX i440BX
+00000000000i[      ]   Networking: no
+00000000000i[      ]   Sound support: no
+00000000000i[      ]   USB support: UHCI OHCI EHCI
+00000000000i[      ]   VGA extension support: vbe cirrus
+00000000000i[IMG   ] Disk image modules
+00000000000i[IMG   ]   flat concat sparse dll growing undoable volatile vmware3
+00000000000i[IMG   ]   vmware4 vbox vpc vhdx vvfat
+00000000000i[USBCTL] Pluggable USB devices
+00000000000i[USBCTL]   floppy mouse tablet keypad keyboard hub disk cdrom
+00000000000i[USBCTL]   printer
+00000000000i[      ] Auto-adjusting memory block size to 16384
+00000000000i[MEM0  ] allocated memory at 0000000002A1F040. after alignment, vector=0000000002A20000, block_size = 16K
+00000000000i[MEM0  ] 64.00MB
+00000000000i[MEM0  ] mem block size = 0x00004000, blocks=4096
+00000000000i[MEM0  ] rom at 0xfffe0000/131072 ('E:\dr7-icr\bochs-build\bochs-src\bochs\bios\BIOS-bochs-latest')
+00000000000i[CPU0  ] initialized CPU model turion64_tyler
+00000000000i[CPU1  ] initialized CPU model turion64_tyler
+00000000000i[DEV   ] will paste characters every 100 iodev timer ticks
+00000000000i[DEV   ] Using boot sequence floppy, none, none
+00000000000i[PLUGIN] init_dev of 'vga' plugin device by virtual method
+00000000000i[MEM0  ] Register memory access handlers: 0x000a0000 - 0x000bffff
+00000000000i[VGA   ] interval=100000, mode=realtime
+00000000000i[VGA   ] Setting VGA update interval to 100000 (10.0 Hz)
+00000000000i[VGA   ] VSYNC using standard mode
+00000000000i[MEM0  ] Register memory access handlers: 0xe0000000 - 0xe0ffffff
+00000000000i[BXVGA ] VBE Bochs Display Extension Enabled (16 MB)
+00000000000i[MEM0  ] rom at 0xc0000/32768 ('E:\dr7-icr\bochs-build\bochs-src\bochs\bios\VGABIOS-lgpl\VGABIOS-lgpl-latest.bin')
+00000000000i[PLUGIN] init_dev of 'pci' plugin device by virtual method
+00000000000i[DEV   ] i440FX PMC present at device 0, function 0
+00000000000i[PLUGIN] init_dev of 'pci2isa' plugin device by virtual method
+00000000000i[DEV   ] PIIX3 PCI-to-ISA bridge present at device 1, function 0
+00000000000i[PLUGIN] init_dev of 'cmos' plugin device by virtual method
+00000000000i[CMOS  ] Using local time for initial clock
+00000000000i[CMOS  ] Setting initial clock to: Thu Dec 10 19:30:39   2026 tz=utc (time0=1796931039)
+00000000000i[PLUGIN] init_dev of 'dma' plugin device by virtual method
+00000000000i[DMA   ] channel 4 used by cascade
+00000000000i[PLUGIN] init_dev of 'pic' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'pit' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'acpi' plugin device by virtual method
+00000000000i[DEV   ] ACPI Controller present at device 1, function 3
+00000000000i[PLUGIN] init_dev of 'hpet' plugin device by virtual method
+00000000000i[HPET  ] initializing HPET
+00000000000i[MEM0  ] Register memory access handlers: 0xfed00000 - 0xfed003ff
+00000000000i[PLUGIN] init_dev of 'floppy' plugin device by virtual method
+00000000000i[DMA   ] channel 2 used by Floppy Drive
+00000000000i[FLOPPY] fd0: 'E:\dr7-icr\img\dr7test.img' ro=0, h=2,t=80,spt=18
+00000000000i[FLOPPY] Floppy boot signature check is enabled
+00000000000i[PLUGIN] init_dev of 'extfpuirq' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'ioapic' plugin device by virtual method
+00000000000i[IOAPIC] initializing I/O APIC
+00000000000i[MEM0  ] Register memory access handlers: 0xfec00000 - 0xfec00fff
+00000000000i[IOAPIC] IOAPIC enabled (base address = 0xfec00000)
+00000000000i[PLUGIN] init_dev of 'keyboard' plugin device by virtual method
+00000000000i[KBD   ] remote control inactive (BX_VGA_DUMP/BX_KEYINJECT/BX_LOG_RING not set)
+00000000000i[PLUGIN] init_dev of 'pci_ide' plugin device by virtual method
+00000000000i[DEV   ] PIIX3 PCI IDE controller present at device 1, function 1
+00000000000i[PLUGIN] init_dev of 'harddrv' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'unmapped' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'biosdev' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'speaker' plugin device by virtual method
+00000000000i[PCSPK ] Using system beep for output
+00000000000i[PLUGIN] init_dev of 'parallel' plugin device by virtual method
+00000000000i[PAR   ] parallel port 1 at 0x0378 irq 7
+00000000000i[PLUGIN] init_dev of 'serial' plugin device by virtual method
+00000000000i[SER   ] com1 at 0x03f8 irq 4 (mode: null)
+00000000000i[PLUGIN] init_dev of 'gameport' plugin device by virtual method
+00000000000i[PLUGIN] init_dev of 'usb_uhci' plugin device by virtual method
+00000000000i[DEV   ] USB UHCI present at device 1, function 2
+00000000000i[UHCI  ] USB UHCI initialized
+00000000000i[PLUGIN] register state of 'vga' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'pci' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'pci2isa' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'cmos' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'dma' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'pic' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'pit' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'unmapped' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'biosdev' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'speaker' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'parallel' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'serial' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'gameport' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'usb_uhci' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'acpi' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'hpet' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'floppy' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'extfpuirq' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'ioapic' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'keyboard' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'pci_ide' plugin device by virtual method
+00000000000i[PLUGIN] register state of 'harddrv' plugin device by virtual method
+00000000000i[SYS   ] bx_pc_system_c::Reset(HARDWARE) called
+00000000000i[CPU0  ] cpu hardware reset
+00000000000i[APIC0 ] allocate APIC id=0 (MMIO enabled) to 0xfee00000
+00000000000i[CPU0  ] CPU[0] is the bootstrap processor
+00000000000i[CPU0  ] CPUID[0x00000000]: 00000001 68747541 444d4163 69746e65
+00000000000i[CPU0  ] CPUID[0x00000001]: 00060f82 00010800 00002001 1789fbff
+00000000000i[CPU0  ] CPUID[0x80000000]: 80000018 68747541 444d4163 69746e65
+00000000000i[CPU0  ] CPUID[0x80000001]: 00060f82 0000059f 0000011f 2bd1fbff
+00000000000i[CPU0  ] CPUID[0x80000002]: 20444d41 69727554 74286e6f 3620296d
+00000000000i[CPU0  ] CPUID[0x80000003]: 32582034 626f4d20 20656c69 68636554
+00000000000i[CPU0  ] CPUID[0x80000004]: 6f6c6f6e 54207967 30362d4c 00000000
+00000000000i[CPU0  ] CPUID[0x80000005]: ff08ff08 ff20ff20 40020140 40020140
+00000000000i[CPU0  ] CPUID[0x80000006]: 00000000 42004200 02008140 00000000
+00000000000i[CPU0  ] CPUID[0x80000007]: 00000000 00000000 00000000 0000007f
+00000000000i[CPU0  ] CPUID[0x80000008]: 00003020 00000200 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000009]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x8000000a]: 00000001 00000040 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x8000000b]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x8000000c]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x8000000d]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x8000000e]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x8000000f]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000010]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000011]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000012]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000013]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000014]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000015]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000016]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000017]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPUID[0x80000018]: 00000000 00000000 00000000 00000000
+00000000000i[CPU0  ] CPU Features supported:
+00000000000i[CPU0  ] 		x87
+00000000000i[CPU0  ] 		486ni
+00000000000i[CPU0  ] 		pentium_ni
+00000000000i[CPU0  ] 		msr
+00000000000i[CPU0  ] 		p6ni
+00000000000i[CPU0  ] 		amd_implementation
+00000000000i[CPU0  ] 		mmx
+00000000000i[CPU0  ] 		debugext
+00000000000i[CPU0  ] 		vme
+00000000000i[CPU0  ] 		pse
+00000000000i[CPU0  ] 		pae
+00000000000i[CPU0  ] 		pge
+00000000000i[CPU0  ] 		mtrr
+00000000000i[CPU0  ] 		pat
+00000000000i[CPU0  ] 		legacy_syscall_sysret
+00000000000i[CPU0  ] 		sysenter_sysexit
+00000000000i[CPU0  ] 		clflush
+00000000000i[CPU0  ] 		sse
+00000000000i[CPU0  ] 		sse2
+00000000000i[CPU0  ] 		sse3
+00000000000i[CPU0  ] 		longmode
+00000000000i[CPU0  ] 		lm_lahf_sahf
+00000000000i[CPU0  ] 		nx
+00000000000i[CPU0  ] 		cmpxchg16b
+00000000000i[CPU0  ] 		rdtscp
+00000000000i[CPU0  ] 		ffxsr
+00000000000i[CPU0  ] 		altmovcr8
+00000000000i[CPU0  ] 		svm
+00000000000i[CPU0  ] 		xapic
+00000000000i[CPU0  ] 		xapicext
+00000000000i[CPU1  ] cpu hardware reset
+00000000000i[APIC1 ] allocate APIC id=1 (MMIO enabled) to 0xfee00000
+00000000000i[CPU1  ] CPU[1] is an application processor. Halting until SIPI.
+00000000000i[CPU1  ] CPUID[0x00000000]: 00000001 68747541 444d4163 69746e65
+00000000000i[CPU1  ] CPUID[0x00000001]: 00060f82 01010800 00002001 1789fbff
+00000000000i[CPU1  ] CPUID[0x80000000]: 80000018 68747541 444d4163 69746e65
+00000000000i[CPU1  ] CPUID[0x80000001]: 00060f82 0000059f 0000011f 2bd1fbff
+00000000000i[CPU1  ] CPUID[0x80000002]: 20444d41 69727554 74286e6f 3620296d
+00000000000i[CPU1  ] CPUID[0x80000003]: 32582034 626f4d20 20656c69 68636554
+00000000000i[CPU1  ] CPUID[0x80000004]: 6f6c6f6e 54207967 30362d4c 00000000
+00000000000i[CPU1  ] CPUID[0x80000005]: ff08ff08 ff20ff20 40020140 40020140
+00000000000i[CPU1  ] CPUID[0x80000006]: 00000000 42004200 02008140 00000000
+00000000000i[CPU1  ] CPUID[0x80000007]: 00000000 00000000 00000000 0000007f
+00000000000i[CPU1  ] CPUID[0x80000008]: 00003020 00000200 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000009]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x8000000a]: 00000001 00000040 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x8000000b]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x8000000c]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x8000000d]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x8000000e]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x8000000f]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000010]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000011]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000012]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000013]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000014]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000015]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000016]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000017]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPUID[0x80000018]: 00000000 00000000 00000000 00000000
+00000000000i[CPU1  ] CPU Features supported:
+00000000000i[CPU1  ] 		x87
+00000000000i[CPU1  ] 		486ni
+00000000000i[CPU1  ] 		pentium_ni
+00000000000i[CPU1  ] 		msr
+00000000000i[CPU1  ] 		p6ni
+00000000000i[CPU1  ] 		amd_implementation
+00000000000i[CPU1  ] 		mmx
+00000000000i[CPU1  ] 		debugext
+00000000000i[CPU1  ] 		vme
+00000000000i[CPU1  ] 		pse
+00000000000i[CPU1  ] 		pae
+00000000000i[CPU1  ] 		pge
+00000000000i[CPU1  ] 		mtrr
+00000000000i[CPU1  ] 		pat
+00000000000i[CPU1  ] 		legacy_syscall_sysret
+00000000000i[CPU1  ] 		sysenter_sysexit
+00000000000i[CPU1  ] 		clflush
+00000000000i[CPU1  ] 		sse
+00000000000i[CPU1  ] 		sse2
+00000000000i[CPU1  ] 		sse3
+00000000000i[CPU1  ] 		longmode
+00000000000i[CPU1  ] 		lm_lahf_sahf
+00000000000i[CPU1  ] 		nx
+00000000000i[CPU1  ] 		cmpxchg16b
+00000000000i[CPU1  ] 		rdtscp
+00000000000i[CPU1  ] 		ffxsr
+00000000000i[CPU1  ] 		altmovcr8
+00000000000i[CPU1  ] 		svm
+00000000000i[CPU1  ] 		xapic
+00000000000i[CPU1  ] 		xapicext
+00000000000i[PLUGIN] reset of 'vga' plugin device by virtual method
+00000000000i[DDC   ] Using default EDID for resolution 1920x1200
+00000000000i[PLUGIN] reset of 'pci' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'pci2isa' plugin device by virtual method
+00000000000i[IOAPIC] IOAPIC enabled (base address = 0xfec00000)
+00000000000i[PLUGIN] reset of 'cmos' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'dma' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'pic' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'pit' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'acpi' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'hpet' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'floppy' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'extfpuirq' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'ioapic' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'keyboard' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'pci_ide' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'harddrv' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'unmapped' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'biosdev' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'speaker' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'parallel' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'serial' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'gameport' plugin device by virtual method
+00000000000i[PLUGIN] reset of 'usb_uhci' plugin device by virtual method
+00000003227i[BIOS  ] BIOS BUILD DATE: 11/08/26
+00000983776i[KBD   ] reset-disable command received
+00001285381i[BIOS  ] Starting rombios32
+00001286269i[BIOS  ] Shutdown flag 0
+00001287420i[BIOS  ] ram_size=0x04000000
+00001288260i[BIOS  ] ram_end=64MB
+00001289518i[APIC1 ] Deliver INIT IPI
+00001289518i[APIC1 ] Deliver Start Up IPI
+00001289518i[CPU1  ] CPU 1 started up at 9F00:00000000 by APIC
+00011175903i[BIOS  ] Found 2 cpu(s)
+00011205142i[BIOS  ] bios_table_addr: 0x000fa1d8 end=0x000fcc00
+00011213631i[PCI   ] i440FX PMC write to PAM register 59 (TLB Flush)
+00011222399i[P2ISA ] PCI IRQ routing: PIRQA# set to 0x0b
+00011222424i[P2ISA ] PCI IRQ routing: PIRQB# set to 0x09
+00011222456i[P2ISA ] PCI IRQ routing: PIRQC# set to 0x0b
+00011222489i[P2ISA ] PCI IRQ routing: PIRQD# set to 0x09
+00011222510i[P2ISA ] write: ELCR2 = 0x0a
+00011224060i[BIOS  ] PIIX3/PIIX4 init: elcr=00 0a
+00011242928i[BIOS  ] PCI: bus=0 devfn=0x00: vendor_id=0x8086 device_id=0x1237 class=0x0600
+00011247780i[BIOS  ] PCI: bus=0 devfn=0x08: vendor_id=0x8086 device_id=0x7000 class=0x0601
+00011252216i[BIOS  ] PCI: bus=0 devfn=0x09: vendor_id=0x8086 device_id=0x7010 class=0x0101
+00011253861i[BIOS  ] region 4: 0x0000c000
+00011254092i[PIDE  ] BAR #4: i/o base address = 0xc000
+00011257987i[BIOS  ] PCI: bus=0 devfn=0x0a: vendor_id=0x8086 device_id=0x7020 class=0x0c03
+00011259587i[BIOS  ] region 4: 0x0000c020
+00011259818i[UHCI  ] BAR #4: i/o base address = 0xc020
+00011259886i[UHCI  ] new IRQ line = 9
+00011263744i[BIOS  ] PCI: bus=0 devfn=0x0b: vendor_id=0x8086 device_id=0x7113 class=0x0680
+00011264406i[ACPI  ] new PM base address: 0xb000
+00011264445i[ACPI  ] new SM base address: 0xb100
+00011264507i[PCI   ] setting SMRAM control register to 0x4a
+00011269145i[CPU0  ] Enter to System Management Mode
+00011269145i[CPU0  ] enter_system_management_mode: temporary disable VMX while in SMM mode
+00011269166i[CPU0  ] RSM: Resuming from System Management Mode
+00011273658i[PCI   ] setting SMRAM control register to 0x0a
+00011310093i[BIOS  ] MP table addr=0x000fa2c0 MPC table addr=0x000fa1e0 size=0xdc
+00011313131i[BIOS  ] SMBIOS table addr=0x000fa2d0
+00011314559i[BIOS  ] HPET present at 0xfed00000
+00011318968i[BIOS  ] ACPI tables: RSDP addr=0x000fa420 ACPI DATA addr=0x03ff0000 size=0x10a8
+00011323097i[BIOS  ] Firmware waking vector 0x3ff00cc
+00011326952i[PCI   ] i440FX PMC write to PAM register 59 (TLB Flush)
+00011328433i[BIOS  ] bios_table_cur_addr: 0x000fa444
+00011642855i[VBIOS ] VGABios ID: vgabios.c 2026-08-07
+00011642992i[BXVGA ] Using VBE known Display Interface b0c0
+00011643084i[BXVGA ] Using VBE known Display Interface b0c5
+00011645745i[VBIOS ] VBE Bios ID: vbe.c 2026-08-07
+03084930241i[BIOS  ] Booting from 0000:7c00
+03084930402i[SER   ] com1: FIFO enabled
+03598740710i[APIC1 ] Deliver INIT IPI
+03598740710i[CPU1  ] cpu software reset
+03598740710i[APIC1 ] allocate APIC id=1 (MMIO enabled) to 0xfee00000
+03598740710i[CPU1  ] CPU[1] is an application processor. Halting until SIPI.
+03598740710i[CPU1  ] CPUID[0x00000000]: 00000001 68747541 444d4163 69746e65
+03598740710i[CPU1  ] CPUID[0x00000001]: 00060f82 01010800 00002001 1789fbff
+03598740710i[CPU1  ] CPUID[0x80000000]: 80000018 68747541 444d4163 69746e65
+03598740710i[CPU1  ] CPUID[0x80000001]: 00060f82 0000059f 0000011f 2bd1fbff
+03598740710i[CPU1  ] CPUID[0x80000002]: 20444d41 69727554 74286e6f 3620296d
+03598740710i[CPU1  ] CPUID[0x80000003]: 32582034 626f4d20 20656c69 68636554
+03598740710i[CPU1  ] CPUID[0x80000004]: 6f6c6f6e 54207967 30362d4c 00000000
+03598740710i[CPU1  ] CPUID[0x80000005]: ff08ff08 ff20ff20 40020140 40020140
+03598740710i[CPU1  ] CPUID[0x80000006]: 00000000 42004200 02008140 00000000
+03598740710i[CPU1  ] CPUID[0x80000007]: 00000000 00000000 00000000 0000007f
+03598740710i[CPU1  ] CPUID[0x80000008]: 00003020 00000200 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000009]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x8000000a]: 00000001 00000040 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x8000000b]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x8000000c]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x8000000d]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x8000000e]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x8000000f]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000010]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000011]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000012]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000013]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000014]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000015]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000016]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000017]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPUID[0x80000018]: 00000000 00000000 00000000 00000000
+03598740710i[CPU1  ] CPU Features supported:
+03598740710i[CPU1  ] 		x87
+03598740710i[CPU1  ] 		486ni
+03598740710i[CPU1  ] 		pentium_ni
+03598740710i[CPU1  ] 		msr
+03598740710i[CPU1  ] 		p6ni
+03598740710i[CPU1  ] 		amd_implementation
+03598740710i[CPU1  ] 		mmx
+03598740710i[CPU1  ] 		debugext
+03598740710i[CPU1  ] 		vme
+03598740710i[CPU1  ] 		pse
+03598740710i[CPU1  ] 		pae
+03598740710i[CPU1  ] 		pge
+03598740710i[CPU1  ] 		mtrr
+03598740710i[CPU1  ] 		pat
+03598740710i[CPU1  ] 		legacy_syscall_sysret
+03598740710i[CPU1  ] 		sysenter_sysexit
+03598740710i[CPU1  ] 		clflush
+03598740710i[CPU1  ] 		sse
+03598740710i[CPU1  ] 		sse2
+03598740710i[CPU1  ] 		sse3
+03598740710i[CPU1  ] 		longmode
+03598740710i[CPU1  ] 		lm_lahf_sahf
+03598740710i[CPU1  ] 		nx
+03598740710i[CPU1  ] 		cmpxchg16b
+03598740710i[CPU1  ] 		rdtscp
+03598740710i[CPU1  ] 		ffxsr
+03598740710i[CPU1  ] 		altmovcr8
+03598740710i[CPU1  ] 		svm
+03598740710i[CPU1  ] 		xapic
+03598740710i[CPU1  ] 		xapicext
+03602340697i[APIC1 ] Deliver Start Up IPI
+03602340697i[CPU1  ] CPU 1 started up at 0700:00000000 by APIC
+03602341715i[APIC1 ] Deliver INIT IPI
+03602341715e[CPU0  ] #DB: Code/Data breakpoint hit - report debug trap on next instruction
+03602341718e[CPU0  ] SVM VMEXIT: event vector 0x01 type 3 error code=0x0000
+03602743097e[CPU0  ] #DB: Code/Data breakpoint hit - report debug trap on next instruction
+03602743099e[CPU0  ] SVM VMEXIT: event vector 0x01 type 3 error code=0x0000
+03603144478i[APIC1 ] Deliver Start Up IPI
+03603144478i[CPU1  ] CPU 1 started up by APIC, but was not halted at that time
+03603144478i[APIC1 ] Deliver Start Up IPI
+03603144478i[CPU1  ] CPU 1 started up by APIC, but was not halted at that time
+03603144478e[CPU0  ] #DB: Code/Data breakpoint hit - report debug trap on next instruction
+03603144482e[CPU0  ] SVM VMEXIT: event vector 0x01 type 3 error code=0x0000
+03603145858i[CPU1  ] SVM INIT Redirect to #SX
+03603145892w[CPU0  ] [CPU0] HLT instruction with IF=0!
+03603164213p[UNMAP ] >>PANIC<< Shutdown port: shutdown requested
+03603164213i[CPU0  ] CPU is in protected mode
+03603164213i[CPU0  ] CS.mode = 32 bit
+03603164213i[CPU0  ] SS.mode = 32 bit
+03603164213i[CPU0  ] EFER = 0x00001000: ffxsr nxe lma lme sce
+03603164213i[CPU0  ] | EAX=000a116e  EBX=00003800  ECX=08000000  EDX=00008900
+03603164213i[CPU0  ] | ESP=00007bf4  EBP=00000000  ESI=00008e30  EDI=00024000
+03603164213i[CPU0  ] | EFLAGS=00000046: id vip vif ac vm rf nt IOPL=0 of df if tf sf ZF af PF cf
+03603164213i[CPU0  ] | SEG sltr(index|ti|rpl)     base    limit G D
+03603164213i[CPU0  ] |  CS:0008( 0001| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU0  ] |  DS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU0  ] |  SS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU0  ] |  ES:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU0  ] |  FS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU0  ] |  GS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU0  ] | EIP=00008c29 (00008c28)
+03603164213i[CPU0  ] | CR0=0x60000011: pg CD NW ac wp ne ET ts em mp PE
+03603164213i[CPU0  ] | CR2=0x00000000
+03603164213i[CPU0  ] | CR3=0x00000000
+03603164213i[CPU0  ] | CR4=0x00000000: lass uintr pks cet pke smap smep keylock osxsave pcid fsgsbase smx vmx la57 umip osxmmexcpt osfxsr pce pge mce pae pse de tsd pvi vme
+03603164213i[CPU0  ] 0x0000000000008c28>> out dx, al : EE
+03603164213i[CPU1  ] CPU is in protected mode (halted)
+03603164213i[CPU1  ] CS.mode = 32 bit
+03603164213i[CPU1  ] SS.mode = 32 bit
+03603164213i[CPU1  ] EFER = 0x00001000: ffxsr nxe lma lme sce
+03603164213i[CPU1  ] | EAX=0008f000  EBX=00000000  ECX=c0010114  EDX=000000e9
+03603164213i[CPU1  ] | ESP=00006c00  EBP=00000000  ESI=00000000  EDI=00000000
+03603164213i[CPU1  ] | EFLAGS=00000006: id vip vif ac vm rf nt IOPL=0 of df if tf sf zf af PF cf
+03603164213i[CPU1  ] | SEG sltr(index|ti|rpl)     base    limit G D
+03603164213i[CPU1  ] |  CS:0008( 0001| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU1  ] |  DS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU1  ] |  SS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU1  ] |  ES:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU1  ] |  FS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU1  ] |  GS:0010( 0002| 0|  0) 00000000 ffffffff 1 1
+03603164213i[CPU1  ] | EIP=00007122 (00007122)
+03603164213i[CPU1  ] | CR0=0x60000011: pg CD NW ac wp ne ET ts em mp PE
+03603164213i[CPU1  ] | CR2=0x00000000
+03603164213i[CPU1  ] | CR3=0x00000000
+03603164213i[CPU1  ] | CR4=0x00000000: lass uintr pks cet pke smap smep keylock osxsave pcid fsgsbase smx vmx la57 umip osxmmexcpt osfxsr pce pge mce pae pse de tsd pvi vme
+03603164213i[CPU1  ] 0x0000000000007122>> add byte ptr ds:[eax], al : 0000
+03603164213i[CMOS  ] Last time: 1796931042 tz=utc (Thu Dec 10 19:30:42   2026)
+03603164213i[NOGUI ] bx_nogui_gui_c::exit() not implemented yet.
+03603164213i[      ] restoring default signal behavior
+03603164213i[SIM   ] quit_sim called with exit code 1

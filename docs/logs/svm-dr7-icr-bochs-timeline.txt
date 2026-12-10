@@ -1,0 +1,12 @@
+00001289518i[APIC1 ] Deliver INIT IPI
+00001289518i[APIC1 ] Deliver Start Up IPI
+00001289518i[CPU1  ] CPU 1 started up at 9F00:00000000 by APIC
+03598740710i[APIC1 ] Deliver INIT IPI
+03602340697i[APIC1 ] Deliver Start Up IPI
+03602340697i[CPU1  ] CPU 1 started up at 0700:00000000 by APIC
+03602341715i[APIC1 ] Deliver INIT IPI
+03603144478i[APIC1 ] Deliver Start Up IPI
+03603144478i[CPU1  ] CPU 1 started up by APIC, but was not halted at that time
+03603144478i[APIC1 ] Deliver Start Up IPI
+03603144478i[CPU1  ] CPU 1 started up by APIC, but was not halted at that time
+03603145858i[CPU1  ] SVM INIT Redirect to #SX
