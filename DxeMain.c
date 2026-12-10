@@ -3650,6 +3650,15 @@ Sse42HvExitBootServicesHook (
     }
   }
 
+#if SSE42HV_SVM_GIF_SELFTEST && SSE42HV_SVM_LAUNCH
+  //
+  // Diagnostic-only: every SVM test has run and the firmware's timer is live.
+  // Prove that a timer interrupt is taken (and that GIF=0 holds it) before the
+  // launch quiesces the timer, instead of inferring it from exit counts.
+  //
+  SvmGifEbsProbe ();
+#endif
+
   if (!mDeferredLaunchAttempted) {
     Status = Sse42HvDeferredLaunch (TRUE);
     if (EFI_ERROR (Status)) {
@@ -5619,6 +5628,16 @@ Sse42HvDxeEntry (
   // only in the original DXE image would be unreadable (or stale) there.
   //
   Sse42HvTscPublish ();
+
+  //
+  // Publish the virtual APIC_BASE state for every vCPU into the relocated copy
+  // now that the copy exists and before any guest can run.  The AP-wake path
+  // inside the launch guest resolves its own identity with RDMSR IA32_APIC_BASE;
+  // a lazily seeded slot there reads host state and returned 0, making
+  // GetApicId() answer 0 for the AP and stalling MpInitChangeApLoopCallback.
+  // See ApicPublishVirtualPlatform().
+  //
+  ApicPublishVirtualPlatform ();
 
   DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
 

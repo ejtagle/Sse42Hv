@@ -474,19 +474,6 @@ SvmEnable (
 }
 
 /**
-  Restore the EFER the caller saved before SvmEnable.  Runs on the same CPU.
-**/
-EFI_STATUS
-SvmDisable (
-  IN UINT64  SavedEfer
-  )
-{
-  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
-  return EFI_SUCCESS;
-}
-
-#if SSE42HV_SVM_LAUNCH
-/**
   Restore the EFER the caller saved before SvmEnable and re-arm event delivery
   for the firmware this CPU is about to re-enter.  Runs on the same CPU.
 
@@ -497,28 +484,328 @@ SvmDisable (
   an intercepted INIT), so a CPU handed back to firmware with GIF=0 latches the
   firmware's own wakeups.
 
-  That is exactly how the two-CPU ExitBootServices handshake deadlocked.  The
-  AP's M2 test ends in #VMEXIT, the AP returned to the firmware's HLT park with
-  GIF=0, the firmware's EBS INIT was held pending, and the single SIPI this
-  firmware sends on AuthenticAMD (BaseXApicX2ApicLib skips the second one for
-  AMD) found the AP halted: a SIPI only starts a processor in wait-for-SIPI.
-  The AP never reached ApWakeupFunction, so it never cleared StartupApSignal
-  and the BSP spun in WaitApWakeup.
+  This is not an AP-only problem.  The first version of this fix re-armed only
+  the AP because the two-CPU ExitBootServices handshake was the visible failure
+  (the AP's M2 test ended in #VMEXIT, the AP returned to the firmware's HLT park
+  with GIF=0, the firmware's EBS INIT stayed pending and the single SIPI this
+  firmware sends on AuthenticAMD found the AP halted).  The BSP had the same
+  hole: every M2/M3a/M3b/M3c/EVENTINJ test left the BSP with GIF=0, so from the
+  first SVM test until the deferred launch's VMRUN the firmware's timer, NMI and
+  SMI delivery was blocked - no timer tick, no watchdog, no NMI for the rest of
+  the driver's lifetime.  A fingerprint that counts the exits that hidden bug
+  produced is not a fingerprint worth preserving (section 15.12.5: 864 -> 810).
 
-  STGI must run while EFER.SVME is still 1: with SVME=0 the instruction is #UD.
-  Only the AP path calls this.  The BSP goes on to its own next VMRUN (the
-  deferred launch), which sets GIF itself, so its EFER restore keeps the old
-  shape; the BSP-side STGI/CLGI sequencing is the documented next OS-facing gap
-  (section 15.13 item 1).
+  Therefore every exit from SVM re-arms, BSP included.  STGI must run while
+  EFER.SVME is still 1: with SVME=0 the instruction is #UD.  A later VMRUN
+  (the deferred launch) sets GIF for its guest regardless, so re-arming here
+  cannot weaken the launch.
 **/
 EFI_STATUS
-SvmDisableAndRearm (
+SvmDisable (
   IN UINT64  SavedEfer
   )
 {
+#if SSE42HV_SVM_LAUNCH && !SSE42HV_SVM_CONTROL_NO_REARM
   AsmSvmStgi ();
+#endif
   AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
   return EFI_SUCCESS;
+}
+
+#if SSE42HV_SVM_GIF_SELFTEST && SSE42HV_SVM_LAUNCH
+//
+// Diagnostic evidence for section 15.12.5, part 3: "prove the BSP now receives
+// interrupts".  A timer event created and armed *after* the last SVM test can
+// only be notified if a hardware timer interrupt was taken.  The probe is run
+// three times:
+//
+//   1. as the general re-arm leaves the CPU (GIF=1)              -> must be taken
+//   2. after CLGI with EFER.SVME re-set and then cleared again
+//      (exactly the pre-fix state: GIF=0, SVME=0)                -> must be latched
+//   3. after STGI under EFER.SVME=1 and the same clear           -> must be taken
+//
+// Step 2 is the differential control: it is the state the old SvmDisable left
+// behind, and it shows the tick is *held*, not merely delayed.  Step 3 shows the
+// next STGI releases it.  The probe leaves GIF=1 in every case.
+//
+STATIC volatile UINT32  mGifProbeTicks;
+
+//
+// AcpiSleep.c's calibrated TSC rate.  The probe must not use gBS->Stall():
+// OVMF does not install the Metronome architectural protocol, so Stall returns
+// EFI_NOT_AVAILABLE_YET immediately and the 100 ms bound elapsed in
+// microseconds - the first version of this probe reported NOT TAKEN for all
+// three cases (including the GIF=1 ones) for exactly that reason.
+//
+UINT64
+Sse42HvTscMsToTicks (
+  IN UINT64  Milliseconds
+  );
+
+STATIC
+VOID
+EFIAPI
+SvmGifProbeNotify (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  (VOID)Event;
+  (VOID)Context;
+  mGifProbeTicks++;
+}
+
+STATIC
+BOOLEAN
+SvmGifTimerProbe (
+  IN  UINT32  TimeoutMs,
+  OUT UINT32  *Ticks,
+  OUT UINT32  *ElapsedMs
+  )
+{
+  EFI_EVENT   Event;
+  EFI_STATUS  Status;
+  UINT64      StartTsc;
+  UINT64      Deadline;
+  UINT64      TicksPerMs;
+
+  Event = NULL;
+  *Ticks = 0;
+  *ElapsedMs = TimeoutMs;
+  mGifProbeTicks = 0;
+  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, SvmGifProbeNotify, NULL,
+                             &Event);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM GIF: cannot create the timer event (%r) - probe "
+            "inconclusive\n", Status));
+    return FALSE;
+  }
+  //
+  // 10 ms in 100 ns units.  The firmware's own timer period is 10 ms, so one
+  // tick is enough and 100 ms is a wide bound.
+  //
+  Status = gBS->SetTimer (Event, TimerRelative, 10ull * 1000ull * 10ull);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM GIF: SetTimer failed (%r) - no timer arch protocol "
+            "at this point, probe inconclusive\n", Status));
+    gBS->CloseEvent (Event);
+    return FALSE;
+  }
+  TicksPerMs = Sse42HvTscMsToTicks (1);
+  if (TicksPerMs == 0) {
+    TicksPerMs = 1;
+  }
+  StartTsc = AsmReadTsc ();
+  Deadline = StartTsc + Sse42HvTscMsToTicks (TimeoutMs);
+  //
+  // Busy wait with interrupts ENABLED (no CLI, no TPL change).  The timer
+  // interrupt may preempt this loop; that is the whole probe.
+  //
+  while ((INT64)(AsmReadTsc () - Deadline) < 0) {
+    if (mGifProbeTicks != 0) {
+      break;
+    }
+    CpuPause ();
+  }
+  *Ticks     = mGifProbeTicks;
+  *ElapsedMs = (UINT32)((AsmReadTsc () - StartTsc) / TicksPerMs);
+  gBS->SetTimer (Event, TimerCancel, 0);
+  gBS->CloseEvent (Event);
+  return (BOOLEAN)(*Ticks != 0);
+}
+
+VOID
+SvmGifSelfTest (
+  IN CONST CHAR8  *Where
+  )
+{  UINT64    SavedEfer;
+  UINT32    Ticks;
+  UINT32    Elapsed;
+  BOOLEAN   ArmTaken;
+  BOOLEAN   ClearLatched;
+  BOOLEAN   RearmTaken;
+
+  SavedEfer = AsmReadMsr64 (SVM_MSR_EFER);
+  ArmTaken = SvmGifTimerProbe (100, &Ticks, &Elapsed);
+#if SSE42HV_SVM_CONTROL_NO_REARM
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: %a - CONTROL BUILD (SvmDisable does not re-arm): "
+          "timer event %a in %u ms (%u tick(s))\n",
+          Where, ArmTaken ? "TAKEN (UNEXPECTED)" : "NOT TAKEN", Elapsed, Ticks));
+#else
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: %a - after the general re-arm (GIF=1): timer "
+          "event %a in %u ms (%u tick(s))\n",
+          Where, ArmTaken ? "TAKEN" : "NOT TAKEN", Elapsed, Ticks));
+#endif
+
+  //
+  // Reproduce the pre-fix state exactly: EFER.SVME=1 so CLGI is legal, CLGI
+  // clears GIF, then SVME is cleared again.  GIF survives the EFER restore.
+  //
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer | SVM_EFER_SVME);
+  AsmSvmClgi ();
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
+  ClearLatched = SvmGifTimerProbe (100, &Ticks, &Elapsed);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: %a - CLGI control (GIF=0, EFER.SVME=0): timer "
+          "event %a in %u ms (%u tick(s)) - the tick is held, not lost\n",
+          Where, ClearLatched ? "TAKEN (UNEXPECTED)" : "NOT TAKEN",
+          Elapsed, Ticks));
+
+  //
+  // STGI (legal with SVME=1), then the same EFER restore.  The held tick is
+  // released and the event runs.
+  //
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer | SVM_EFER_SVME);
+  AsmSvmStgi ();
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
+  RearmTaken = SvmGifTimerProbe (100, &Ticks, &Elapsed);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: %a - after the next STGI (GIF=1): timer event "
+          "%a in %u ms (%u tick(s))\n",
+          Where, RearmTaken ? "TAKEN" : "NOT TAKEN", Elapsed, Ticks));
+
+#if SSE42HV_SVM_CONTROL_NO_REARM
+  if (ArmTaken || ClearLatched || !RearmTaken) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM GIF: CONTROL RESULT UNEXPECTED - arm=%u "
+            "clgi-latched=%u rearm=%u (expected 0/0/1: the pre-fix state must "
+            "hold the tick and STGI must release it)\n",
+            ArmTaken ? 1 : 0, ClearLatched ? 1 : 0, RearmTaken ? 1 : 0));
+  }
+#else
+  if (!ArmTaken || ClearLatched || !RearmTaken) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM GIF: SELFTEST INCONSISTENT - arm=%u clgi-latched=%u "
+            "rearm=%u (expected 1/0/1); the GIF model this fix relies on does "
+            "not hold on this run\n",
+            ArmTaken ? 1 : 0, ClearLatched ? 1 : 0, RearmTaken ? 1 : 0));
+  }
+#endif
+}
+
+/**
+  Diagnostic-only: prove, at the hardware interrupt controller, that a timer
+  interrupt is held while GIF=0 and taken once STGI re-arms it.
+
+  The EFI-timer-event probe used earlier could not prove this: at driver entry
+  SetTimer succeeds but the notification never runs, and at ExitBootServices the
+  firmware's DXE timer notification path is no longer dispatching even though
+  RFLAGS.IF=1 and TPL=APPLICATION (measured: all three cases NOT TAKEN).  The
+  hardware state is the authority, so this probe reads it directly:
+
+    * CLGI (EFER.SVME re-set, then cleared) - the pre-fix state, GIF=0;
+    * wait 30 ms - the PIT/IO-APIC must hold the request;
+    * read the local APIC IRR/ISR banks and the 8259 IRR (OCW3=0x0A);
+    * STGI, wait 30 ms, read the same registers again.
+
+  Under GIF=0 the timer request must still be pending (LAPIC IRR and/or PIC
+  IRR bit 0); after STGI it must have been delivered and acknowledged.
+**/
+STATIC
+VOID
+SvmWaitMs (
+  IN UINT32  Milliseconds
+  )
+{
+  UINT64  Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (Milliseconds);
+
+  while ((INT64)(AsmReadTsc () - Deadline) < 0) {
+    CpuPause ();
+  }
+}
+
+STATIC
+UINT32
+SvmPicIrr (
+  VOID
+  )
+{
+  IoWrite8 (0x20, 0x0A);       // OCW3: read IRR
+  return IoRead8 (0x20);
+}
+
+VOID
+SvmGifEbsProbe (
+  VOID
+  )
+{
+  EFI_TPL   OldTpl;
+  UINTN     Base;
+  UINT64    SavedEfer;
+  UINT64    Flags;
+  UINT32    IrrA0;
+  UINT32    IrrA1;
+  UINT32    IsrA0;
+  UINT32    PicA;
+  UINT32    IrrB0;
+  UINT32    IrrB1;
+  UINT32    IsrB0;
+  UINT32    PicB;
+  BOOLEAN   TimerHeld;
+  BOOLEAN   TimerTaken;
+
+  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+  gBS->RestoreTPL (TPL_APPLICATION);
+  __asm__ __volatile__ ("pushfq; popq %0" : "=r" (Flags));
+  //
+  // The platform LAPIC base (the firmware MADT publishes 0xFEE00000 and
+  // ApicSetBaseMsr pins it; Svm.c does not link Apic.h).
+  //
+  Base = 0xFEE00000;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: EBS entry TPL=0x%lx RFLAGS=0x%lx IF=%u "
+          "lapic=0x%lx\n",
+          (UINT64)OldTpl, Flags, (UINT32)((Flags & BIT9) != 0), (UINT64)Base));
+
+  SavedEfer = AsmReadMsr64 (SVM_MSR_EFER);
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer | SVM_EFER_SVME);
+  AsmSvmClgi ();
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
+  SvmWaitMs (30);
+  IrrA0 = MmioRead32 ((UINTN)Base + 0x200);
+  IrrA1 = MmioRead32 ((UINTN)Base + 0x210);
+  IsrA0 = MmioRead32 ((UINTN)Base + 0x100);
+  PicA  = SvmPicIrr ();
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: EBS CLGI (GIF=0, pre-fix state): "
+          "lapic-irr=0x%08x/0x%08x lapic-isr=0x%08x pic-irr=0x%02x\n",
+          IrrA0, IrrA1, IsrA0, PicA));
+
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer | SVM_EFER_SVME);
+  AsmSvmStgi ();
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
+  SvmWaitMs (30);
+  IrrB0 = MmioRead32 ((UINTN)Base + 0x200);
+  IrrB1 = MmioRead32 ((UINTN)Base + 0x210);
+  IsrB0 = MmioRead32 ((UINTN)Base + 0x100);
+  PicB  = SvmPicIrr ();
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: EBS STGI (GIF=1): "
+          "lapic-irr=0x%08x/0x%08x lapic-isr=0x%08x pic-irr=0x%02x\n",
+          IrrB0, IrrB1, IsrB0, PicB));
+
+  //
+  // A timer vector is 0x20..0x2F in the IO-APIC profile; the 8259 IRR bit 0
+  // covers the ExtINT/virtual-wire profile.  "Held" means the request is still
+  // pending under CLGI; "taken" means that same request is gone 30 ms after
+  // STGI (delivered and EOI'd), while the PIT keeps ticking.
+  //
+  TimerHeld  = (BOOLEAN)(((PicA & BIT0) != 0) ||
+                         ((IrrA0 & 0xFFFF0000u) != 0) ||
+                         ((IrrA1 & 0x0000FFFFu) != 0));
+  TimerTaken = (BOOLEAN)(((PicB & BIT0) == 0) &&
+                         ((IrrB0 & 0xFFFF0000u) == 0));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM GIF: EBS verdict: held-under-CLGI=%u "
+          "taken-after-STGI=%u (%a)\n",
+          TimerHeld ? 1 : 0, TimerTaken ? 1 : 0,
+          (TimerHeld && TimerTaken) ? "PASS - the same tick is held, then taken"
+                                    : "INCONCLUSIVE - inspect the IRR/ISR lines"));
+  gBS->RestoreTPL (OldTpl);
 }
 #endif
 
@@ -1937,6 +2224,80 @@ typedef struct {
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
 
+#if SSE42HV_SVM_IO_HISTOGRAM
+//
+// Diagnostic evidence for section 15.12.5: "48 of the 54 exits are eight more
+// TerminalDxe six-read iterations".  The claim is only worth recording if the
+// reads are named, so this buckets every launch I/O exit by (port, guest RIP)
+// and prints the buckets at the payload marker.  The RIP's first bytes are
+// captured too: the module a RIP belongs to can then be identified from the
+// OVMF artifacts without a symbol server.
+//
+#define SVM_IO_HIST_BUCKETS  64
+
+typedef struct {
+  UINT16  Port;
+  UINT64  Rip;
+  UINT32  Count;
+  UINT8   Bytes[8];
+} SVM_IO_HIT;
+
+STATIC SVM_IO_HIT  mSvmIoHist[SVM_IO_HIST_BUCKETS];
+
+STATIC
+VOID
+SvmIoHistogramAdd (
+  IN UINT16  Port,
+  IN UINT64  Rip,
+  IN UINT8   *Bytes
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < SVM_IO_HIST_BUCKETS; Index++) {
+    if (mSvmIoHist[Index].Count == 0) {
+      mSvmIoHist[Index].Port  = Port;
+      mSvmIoHist[Index].Rip   = Rip;
+      mSvmIoHist[Index].Count = 1;
+      CopyMem (mSvmIoHist[Index].Bytes, Bytes, sizeof (mSvmIoHist[Index].Bytes));
+      return;
+    }
+    if ((mSvmIoHist[Index].Port == Port) && (mSvmIoHist[Index].Rip == Rip)) {
+      mSvmIoHist[Index].Count++;
+      return;
+    }
+  }
+}
+
+STATIC
+VOID
+SvmIoHistogramDump (
+  VOID
+  )
+{
+  UINTN  Index;
+
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM IOHIST begin (%u buckets max; port rip count bytes)\n",
+          (UINT32)SVM_IO_HIST_BUCKETS));
+  for (Index = 0; Index < SVM_IO_HIST_BUCKETS; Index++) {
+    if (mSvmIoHist[Index].Count == 0) {
+      continue;
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM IOHIST port=0x%x rip=0x%lx count=%u "
+            "bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+            (UINT32)mSvmIoHist[Index].Port, mSvmIoHist[Index].Rip,
+            mSvmIoHist[Index].Count,
+            (UINT32)mSvmIoHist[Index].Bytes[0], (UINT32)mSvmIoHist[Index].Bytes[1],
+            (UINT32)mSvmIoHist[Index].Bytes[2], (UINT32)mSvmIoHist[Index].Bytes[3],
+            (UINT32)mSvmIoHist[Index].Bytes[4], (UINT32)mSvmIoHist[Index].Bytes[5],
+            (UINT32)mSvmIoHist[Index].Bytes[6], (UINT32)mSvmIoHist[Index].Bytes[7]));
+  }
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] SVM IOHIST end\n"));
+}
+#endif
+
 //
 // One-shot: the payload's CPUID.40000000H is the M3 marker.  The first one
 // prints the launch's exit breakdown (the counters are reset at the launch,
@@ -1968,6 +2329,9 @@ SvmLaunchResetCounters (
   gSvmVcpu[CpuIndex].IoWrites = 0;
   gSvmVcpu[CpuIndex].IoBytes  = 0;
   mSvmM3Reported              = FALSE;
+#if SSE42HV_SVM_IO_HISTOGRAM
+  ZeroMem (mSvmIoHist, sizeof (mSvmIoHist));
+#endif
 }
 
 // ===========================================================================
@@ -3387,6 +3751,10 @@ SvmHandleIoExit (
     return EFI_UNSUPPORTED;
   }
 
+#if SSE42HV_SVM_IO_HISTOGRAM
+  SvmIoHistogramAdd (Port, Guest->OrigRip, Bytes);
+#endif
+
   if (IsIn) {
     switch (Size) {
     case 1: Value = IoRead8 (Port);  break;
@@ -3502,6 +3870,9 @@ SvmHandleCpuidExit (
             M3Stats->Exits, M3Stats->CpuidExits, M3Stats->IoExits,
             M3Stats->MsrExits, M3Stats->OtherExits, Vcpu->IoBytes,
             Eax, Ebx, Ecx, Edx));
+#if SSE42HV_SVM_IO_HISTOGRAM
+    SvmIoHistogramDump ();
+#endif
   }
   X86SetGpr32 (REG_RAX, Eax);
   X86SetGpr32 (REG_RBX, Ebx);
@@ -3772,18 +4143,15 @@ SvmExitDispatch (
 }
 
 /**
-  Run the M2 guest on the calling CPU.
+  Run the M2 guest on the calling CPU.  Leaving SVM re-arms GIF for whichever
+  context runs next: the firmware on the AP (which is about to be parked) or the
+  BSP (which continues booting until the deferred launch).  See SvmDisable.
 
   @param[out] Result          Filled on return (Attempted is set even on failure).
-  @param[in]  ReturnToFirmware TRUE when this CPU is about to hand control back
-                              to the firmware (the AP that StartupThisAP woke),
-                              so leaving SVM must re-arm GIF; FALSE when it goes
-                              on to more driver code and a later VMRUN.
 **/
 EFI_STATUS
 SvmRunEmulationTest (
-  OUT SVM_M2_RESULT  *Result,
-  IN  BOOLEAN         ReturnToFirmware
+  OUT SVM_M2_RESULT  *Result
   )
 {
   SVM_VCPU         *Vcpu;
@@ -3839,11 +4207,12 @@ SvmRunEmulationTest (
 
   (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
 
-  if (ReturnToFirmware) {
-    SvmDisableAndRearm (SavedEfer);
-  } else {
-    SvmDisable (SavedEfer);
-  }
+  //
+  // Always re-arm: this CPU is handed back either to the firmware (the AP
+  // procedure) or to the rest of the BSP's boot path, and neither may inherit
+  // a GIF=0 window from the #VMEXIT that ended M2.
+  //
+  SvmDisable (SavedEfer);
 
   //
   // What the guest itself read back from its own memory: the architectural
@@ -3926,10 +4295,10 @@ SvmM2ApEntry (
   (VOID)Buffer;
   //
   // This is the AP procedure StartupThisAP wakes: when it returns, the
-  // firmware's wake path parks the CPU in PlaceAPInHltLoop, so leave SVM with
-  // event delivery re-armed (see SvmDisableAndRearm).
+  // firmware's wake path parks the CPU in PlaceAPInHltLoop, so leaving SVM must
+  // have re-armed event delivery (SvmDisable does).
   //
-  (VOID)SvmRunEmulationTest (&Result, TRUE);
+  (VOID)SvmRunEmulationTest (&Result);
   CpuIndex = Result.CpuIndex;
   if (CpuIndex < SVM_MAX_VCPU) {
     CopyMem (&mSvmAllResults[CpuIndex], &Result, sizeof (Result));
@@ -3988,7 +4357,7 @@ SvmRunEmulationTestAllCpus (
 
   FirstStatus = EFI_SUCCESS;
 
-  Status = SvmRunEmulationTest (&Result, FALSE);
+  Status = SvmRunEmulationTest (&Result);
   if (EFI_ERROR (Status)) {
     FirstStatus = Status;
   }

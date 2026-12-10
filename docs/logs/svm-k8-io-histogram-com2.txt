@@ -1,0 +1,19 @@
+COM2 excerpts - the 48 I/O exits of the 54-exit BSP GIF delta, named by (port, guest RIP)
+
+Control build: SSE42HV_SVM_CONTROL_NO_REARM=1, SSE42HV_SVM_IO_HISTOGRAM=1, cpu: count=1, model=turion64_tyler.
+Launch summary 850 (cpuid=13 io=831 msr=6).
+
+[Sse42Hv] SVM IOHIST begin (64 buckets max; port rip count bytes)
+[Sse42Hv] SVM IOHIST port=0x2FD rip=0x3EC3FB65 count=52 bytes=EC 48 00 00 00 00 00 00
+[Sse42Hv] SVM IOHIST port=0x3FD rip=0x3EDCC61E count=739 bytes=EC A8 00 00 00 00 00 00
+[Sse42Hv] SVM IOHIST port=0x3F8 rip=0x3EDCC6C7 count=40 bytes=EE 48 00 00 00 00 00 00
+[Sse42Hv] SVM IOHIST end
+
+Fixed build: SSE42HV_SVM_CONTROL_NO_REARM=0, SSE42HV_SVM_IO_HISTOGRAM=1, same image otherwise.
+Launch summary 796 (cpuid=9 io=783 msr=4).
+
+[Sse42Hv] SVM IOHIST begin (64 buckets max; port rip count bytes)
+[Sse42Hv] SVM IOHIST port=0x2FD rip=0x3EC3FCF2 count=48 bytes=EC 48 00 00 00 00 00 00
+[Sse42Hv] SVM IOHIST port=0x3FD rip=0x3EDCC61E count=695 bytes=EC A8 00 00 00 00 00 00
+[Sse42Hv] SVM IOHIST port=0x3F8 rip=0x3EDCC6C7 count=40 bytes=EE 48 00 00 00 00 00 00
+[Sse42Hv] SVM IOHIST end

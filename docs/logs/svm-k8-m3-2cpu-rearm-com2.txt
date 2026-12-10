@@ -1,0 +1,7 @@
+COM2 excerpt - 2-CPU SVM arm after the general BSP GIF re-arm
+
+Bochs 3.1, cpu: count=2, model=turion64_tyler, final clean OVMF-ci-launcher.fd SHA256 DECEE070...DE854.
+Launch exits 1159 (cpuid=20 io=1130 msr=9), down from 1224 with the AP-only re-arm.
+
+[Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+[Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=1159 (cpuid=20 io=1130 msr=9 other=0), io bytes=1130, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
