@@ -34,7 +34,7 @@ The sequence, and what each step should look like:
 
 | # | you do | you should see |
 |---|---|---|
-| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` logo/splash, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [C] Config  [D] Diag  [R/Esc] Rescan`.  If the hypervisor line says `NOT ACTIVE`, the red band above the table names the cause and the driver's own refusal (v60; `D` shows the full record and the CPUID/MSR facts).  If an attached disk carries this project's `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, a red two-line `HYPERVISOR BYPASSED` banner says so (section 5) |
+| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` logo/splash, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [C] Config  [D] Diag  [R/Esc] Re-walk`.  If the hypervisor line says `NOT ACTIVE`, the red band above the table names the cause and the driver's own refusal (v60; `D` shows the full record and the CPUID/MSR facts).  If an attached disk carries this project's `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, a red two-line `HYPERVISOR BYPASSED` banner says so (section 5) |
 | 2 | boot the OS installer from that menu (select its entry, `Enter`) | the installer's own first screen: Windows Setup, or a Linux distro's boot menu.  The manager loads `\Sse42HvDxe.efi` **before** starting the loader, so the installer runs inside the firmware the driver has prepared, and the deferred VMLAUNCH fires in that loader's own `ExitBootServices` |
 | 3 | install the OS normally, choosing the blank disk | the installer partitions as **GPT**: ESP + MSR + OS partition (Windows also adds its recovery partition).  It copies the OS, writes its own EFI boot files, then **reboots** |
 | 4 | let it reboot | **nothing boots.**  No OS, no menu, no error attributable to this project - the disk simply has no legacy boot path yet.  This is expected; see below |
@@ -257,16 +257,19 @@ Two more facts about the menu that decide what happens when you are not looking:
   or, when every entry is, keeps the menu up and waits for `Enter` - an explicit
   choice by the user, never a silent one;
 * if the entry list is empty the menu does not guess and does not lock up: it
-  says `No bootable media - plug one in and press R to rescan` on the status
-  line, keeps **every key working** (`R`/`Esc` rescan, `S`, `A`, `C`, `D`) and,
-  when the 10 s countdown expires with nothing found, stays up and waits for a
-  key instead of halting (v60, first real-hardware boot: the old code printed
-  `Halted: no bootable EFI media` and stopped, which made "plug the stick in
-  and rescan" impossible).  The sentence is specific when the enumeration can
-  name the cause: `Only this menu's own loader is present`,
-  `Bootable FAT32 volume found but unbound`, `Volumes found but none carries a
-  bootable loader` or `No storage device enumerated by the firmware` - and `D`
-  shows the numbers behind it (see below).
+  says `No bootable entry - reboot with the medium inserted (R re-walks
+  only)` on the status line, keeps **every key working** (`R`/`Esc` re-walk,
+  `S`, `A`, `C`, `D`) and, when the 10 s countdown expires with nothing found,
+  stays up and waits for a key instead of halting (v60, first real-hardware
+  boot: the old code printed `Halted: no bootable EFI media` and stopped,
+  which made "insert the medium and re-walk" impossible).  `R` cannot create a
+  drive the BIOS never exposed: the legacy-USB INT13 handler and its drive
+  mapping are built at POST, so a medium plugged in after boot needs a
+  **reboot**, not a re-walk.  The sentence is specific when the enumeration can
+  name the cause: `Only this menu's own loader` (with the
+  `blk/disk/sfs/opened` counts), `FAT32 volume unbound`, `No bootable loader`
+  or `No storage` - and `D` shows the numbers and per-handle device paths
+  behind it (see below).
 
 The **hypervisor** line is a diagnosis, not a verdict (v60): when it reads
 `NOT ACTIVE` it names the cause (`MSR 0x3A=0x1 LOCKED off: enable VT-x in BIOS
@@ -285,7 +288,7 @@ and is cancelled by any other key.
 
 The **install screen** has its own keys, and they are not the menu's:
 `[Up/Down]` select a disk, `[V]` verify only, `[I]` install/repair, `[U]`
-uninstall, `[R]` rescan the disk list, `[Esc]` back to the menu.  `[I]` and
+uninstall, `[R]` re-walk the disk list, `[Esc]` back to the menu.  `[I]` and
 `[U]` both land on a confirmation screen that proceeds only when the word
 `INSTALL` (or `UNINSTALL`) is typed and `Enter` pressed - not a `y/n`.
 `[C]` is the menu's settings screen (section 9); the install screen does not

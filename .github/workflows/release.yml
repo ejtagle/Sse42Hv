@@ -941,6 +941,8 @@ jobs:
             --require 'diag cpuid1 ecx=' \
             --require 'diag feature-control' \
             --require 'diag media sfs_handles=' \
+            --require 'VOLDIAG handles: BlockIo=[1-9]' \
+            --require 'VOLDIAG volumes opened=[1-9]' \
             --require 'no bootable media - the timeout expired' \
             --forbid 'Halted' \
             --forbid 'diag line too long' \
@@ -992,6 +994,8 @@ jobs:
             --require 'diag cpuid1 ecx=' \
             --require 'diag feature-control' \
             --require 'diag media sfs_handles=' \
+            --require 'VOLDIAG handles: BlockIo=[1-9]' \
+            --require 'VOLDIAG volumes opened=[1-9]' \
             --require 'no bootable media - the timeout expired' \
             --forbid 'Halted' \
             --forbid 'diag line too long' \

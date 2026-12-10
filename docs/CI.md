@@ -2508,3 +2508,28 @@ booted looked exactly like a loader that never dispatched.
 `README.md` §8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI
 claim is wrong.
+
+## The INT13 board probe (2026-12-09)
+
+The 99f0f05 release on the P5G41T-M LX showed an empty boot-entry table and
+the sentence `Only this menu's own loader is present`.  That sentence is the
+`self-only` verdict, which requires a published `EFI_BLOCK_IO` handle and a
+FAT32 volume with `\EFI\BOOT\BOOTX64.EFI` read through it, so the board's
+INT13 enumeration had worked; the empty table lists boot entries (there is no
+second loader) and `No media found` was a message that could not name its own
+cause.  `docs/INT13_BOARD_PROBE.md` records the proof, the limits
+(no hotplug, boot-services-only block I/O) and the new artefacts:
+
+* `VOLDIAG` counts and per-`SimpleFileSystem` device path/`OpenVolume`
+  status, on the status line, COM1 and the `[D]` media page;
+* the `[D]` `BIOS INT13` page: `DL`, `AH=15h` type, `AH=41h` EDD,
+  `AH=48h` sector count/size, `AH=08h` geometry, an LBA 0 read, and the
+  readable-drive set before/after `AH=00h`/`11h`/`0Dh`/`15h` resets
+  (only drives that were not readable are reset, so the boot volume is never
+  disturbed);
+* the empty-list text now says a newly plugged medium needs a **reboot** and
+  that `R` only re-walks the drives the firmware already exposes.
+
+The release probe requires `VOLDIAG handles: BlockIo=[1-9]` and
+`VOLDIAG volumes opened=[1-9]`; the `bootmenu-pcivga` diagautotest arm
+requires the `BIOS INT13` page and the before/after sets.

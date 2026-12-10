@@ -138,6 +138,17 @@ jobs:
         run: python3 tools/fv_block_producers.py hw/blobs/duet/fv/DUETEFIMAINFV.Fv
 
       # ---------------------------------------------------------------------
+      # One BlockIo per physical medium: the shipped volume has Int13BlockIoDxe
+      # and no native ATA/AHCI/SCSI/USB block driver.  A native driver added
+      # back would give an internal disk a second EFI_BLOCK_IO handle (two
+      # caches, one disk) and a native USB binding could clear the EHCI legacy
+      # bit that the BIOS INT13 emulation depends on.  This guard makes that a
+      # red check instead of a silent duplicate.
+      # ---------------------------------------------------------------------
+      - name: The DUET firmware volume has exactly one block producer (INT 13h)
+        run: python3 tools/fv_block_producers.py hw/blobs/duet/fv/DUETEFIMAINFV.Fv
+
+      # ---------------------------------------------------------------------
       # MANIFEST.sha256 identifies the 89 large artifacts that are deliberately
       # not in git.  They will be absent in CI - that is expected and must not
       # fail the job.  What must fail: a malformed manifest, a duplicate path,
