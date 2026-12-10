@@ -2409,10 +2409,10 @@ callback `MpInitChangeApLoopCallback` (`UefiCpuPkg/Library/MpInitLib/
 DxeMpLib.c`): it wakes every AP into `RelocateApLoop` and then spins in
 `while (mNumberToFinish > 0) CpuPause ();`.  This is **inferred** from the
 source plus the AP1 SIPI and the absence of any further exit; the 1-CPU run is
-**proved**.  The next gate is therefore the SVM backend's AP lifecycle: the
-firmware expects the APs it woke to complete the MP callback, and this backend
-has no AP launch/park path (section 14.6).  A 2-CPU M3 needs that parity, or a
-single-CPU rig contract.
+**proved**.  The next gate is the rig's AP lifecycle: the firmware expects the
+APs it woke to complete the MP callback, and neither backend's 2-CPU arm gets
+past it (the VT-x 2-CPU run stalls at the same callback).  A 2-CPU M3 needs
+that AP launch/park parity, or a single-CPU rig contract.
 
 ### 15.12.4 VT-x and the shipped profile
 
@@ -2506,7 +2506,7 @@ rows; every number is from a run of the image named beside it.
 | **The loop (this round, pre-fix)** | 3,169 I/O exits = 9 M3c + 3,160 launch = 526 six-read iterations + 4.  Each iteration is `TerminalDxe`'s 20 ms `TimerEvent` handler (`SerialIo->GetControl`: MSR, MCR, then `SerialReceiveTransmit`: LSR) for COM1 and COM2.  The guest's first instruction after VMRUN is `gBS->RestoreTPL(OldTpl)`; `CoreRestoreTpl`'s `while (gEventPending)` re-dispatches the event because the handler takes longer than 20 ms with the synchronous per-exit COM2 log. |
 | **The fix (this round)** | `SvmLaunchQuiesceTimer()` stops the firmware timer through `EFI_TIMER_ARCH_PROTOCOL.SetTimerPeriod(0)` and drains pending notifications in root mode before `RaiseTPL`; `SVM_IO_LOG_LIMIT` caps the per-exit DEBUG at 64 while counters keep counting.  No gate or KAT changed; `Emulator.c` untouched. |
 | **M3 (this round)** | **reached on 1 CPU**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary: `SVM M3: payload CPUID.40000000H reached - launch exits=864 (cpuid=13 io=845 msr=6 other=0), io bytes=845`. |
-| **2-CPU next gate (this round)** | **inferred**: after the timer fix the guest sends INIT-SIPI to AP1 and then stops with no further exits; `UefiCpuPkg/Library/MpInitLib/DxeMpLib.c`'s `MpInitChangeApLoopCallback` waits in `while (mNumberToFinish > 0) CpuPause ();`.  The 2-CPU run needs the SVM AP launch/park lifecycle; 1 CPU is proved. |
+| **2-CPU next gate (this round)** | **inferred**: after the timer fix the guest sends INIT-SIPI to AP1 and then stops with no further exits; `UefiCpuPkg/Library/MpInitLib/DxeMpLib.c`'s `MpInitChangeApLoopCallback` waits in `while (mNumberToFinish > 0) CpuPause ();`.  The VT-x 2-CPU arm stalls at the same callback, so the next gate is the rig's AP launch/park lifecycle (not an SVM-only defect); 1 CPU is proved. |
 | **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`. |
 | **Phase-5d log** | `docs/logs/svm-k8-m3-marker-com1.txt` and `svm-k8-m3-marker-com2.txt` (the 1-CPU M3 run above). |
 | **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free: **631,104 B**, SHA256 `F88FAA0FD3FC01949E6C2F956C615F4110000B68AE2035639AF8813CEC2C7527`, **0** SVM instructions; the same build with `-SvmLaunch`: **696,800 B**, SHA256 `BA10BDAB64693C65BAF7CC5C474005270C0003603508FB0B26E50420D422623E`, exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`). |
