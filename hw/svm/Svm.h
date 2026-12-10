@@ -306,8 +306,8 @@ typedef struct {
   UINT16  InterceptDrRead;          ///< 0x004 DR0-DR15 read intercepts
   UINT16  InterceptDrWrite;         ///< 0x006 DR0-DR15 write intercepts
   UINT32  InterceptExceptions;      ///< 0x008 exception-vector intercepts
-  UINT64  Intercept;                ///< 0x00C instruction intercepts (bits 0-63)
-  UINT8   Reserved1[0x28];          ///< 0x014-0x03B
+  UINT64  Intercept;                ///< 0x00C-0x013: APM words 00Ch (v3) + 010h (v4)
+  UINT8   Reserved1[0x28];          ///< 0x014-0x03B (APM word 014h/v5 is unused here)
   UINT16  PauseFilterThreshold;     ///< 0x03C
   UINT16  PauseFilterCount;         ///< 0x03E
   UINT64  IopmBasePa;               ///< 0x040 physical address of the I/O bitmap
@@ -495,9 +495,24 @@ SVM_STATIC_ASSERT (sizeof (SVM_VMCB)                                   == SVM_VM
 
 //
 // ---------------------------------------------------------------------------
-// Intercept bits.  The 64-bit Intercept field is two 32-bit vectors: bits
-// 0-31 = intercept vector 1 (same numbering as APM Table B-4), bits 32-63 =
-// vector 2.  Arithmetic intercept bits are named SVM_INTERCEPT_* directly.
+// Intercept bits.
+//
+// The 64-bit Intercept field at VMCB offset 00Ch covers two architectural
+// 32-bit intercept words: field bits 0-31 are offset 00Ch (APM vector 3),
+// bits 32-63 are offset 010h (APM vector 4).  A third word follows at 014h
+// (APM vector 5); this driver defines nothing in it.  Do not call the halves
+// "vector 1" and "vector 2": the APM's vector numbers are 3, 4 and 5, and the
+// old shorthand collided with them.  The APM table for these words is
+// Table B-1 (Table C-1 in the Pacifica 33047 reference manual); APM Table B-4
+// is the SEV-ES VMSA save layout, not a VMCB control-area table.
+//
+// The list below is a subset, not an enumeration.  It is the APM 24593
+// Rev 3.32 (October 2019) naming up to RDPRU (010h bit 14), and it
+// deliberately omits that revision's EFER-write trap (010h bit 15), its
+// CR0-CR15 write traps (010h bits 16-31) and MCOMMIT (014h bit 3), plus
+// everything later revisions added in 014h.  Those bits are absent here
+// because this driver does not use them, not because the architecture lacks
+// them: absence from this list is not evidence of absence from the CPU.
 // ---------------------------------------------------------------------------
 //
 #define SVM_INTERCEPT_INTR            BIT0
@@ -553,6 +568,11 @@ SVM_STATIC_ASSERT (sizeof (SVM_VMCB)                                   == SVM_VM
 // EXITCODE values (APM Vol. 2 Appendix C).  These are not VMX exit reasons:
 // the numbering is different and the set is different, so the dispatcher
 // table is rewritten rather than translated.
+//
+// The instruction-intercept codes are a bit offset, not an arbitrary table:
+// 060h + bit for 00Ch, 080h + bit for 010h, 0A0h + bit for 014h.  So
+// 0x06E = 00Ch bit 14 (RDTSC), 0x06F = bit 15 (RDPMC) and 0x076 = bit 22
+// (INVD).  0x076 is VMEXIT_INVD; there is no VMEXIT_STARTUP.
 // ---------------------------------------------------------------------------
 //
 #define SVM_EXIT_CR0_READ             0x000
