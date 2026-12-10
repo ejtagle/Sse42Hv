@@ -9162,10 +9162,15 @@ DiagBuildLines (
     } else {
       DiagAddLine (INSTALL_STYLE_NORMAL, "    rd=%r sig=--", Block->ReadStatus);
     }
-    if (Block->HaveSector0) {
+    if (Block->HaveSector0 && !Block->LogicalPartition) {
+      //
+      // Only a whole-disk LBA 0 is an MBR.  A partition handle's LBA 0 is
+      // its FAT boot sector, so its bytes 446..461 are cluster data, not an
+      // entry; printing them as one would be worse than not printing them.
+      //
       DiagAddLine (
         INSTALL_STYLE_NORMAL,
-        "    e0 boot=%02x type=%02x start=%d count=%d",
+        "    e0 boot=%02x type=%02x start=0x%08x count=0x%08x",
         (UINT32)Block->MbrBoot,
         (UINT32)Block->MbrType,
         Block->MbrStart,
