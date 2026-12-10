@@ -201,7 +201,7 @@ jobs:
 
           def run_jobs(run_id):
               data, error = gh_api(
-                  "repos/%s/actions/runs/%s/jobs?per_page=100&filter=all" % (repo, run_id)
+                  "repos/%s/actions/runs/%s/jobs?per_page=100&filter=latest" % (repo, run_id)
               )
               if data is None:
                   return [], error
@@ -270,6 +270,16 @@ jobs:
                   return {"wf": workflow, "state": "pending", "note": error, "run": None,
                           "required": [], "ignored": [], "notes": []}
               jobs, jobs_error = run_jobs(run["id"])
+              # Belt and braces against an API that also returns earlier
+              # attempts: keep only the newest run_attempt of each job name
+              # (matrix legs share a name, so keep every job of that attempt).
+              newest = {}
+              for job in jobs:
+                  name = job.get("name") or str(job.get("id"))
+                  attempt = int(job.get("run_attempt") or 1)
+                  newest[name] = max(newest.get(name, attempt), attempt)
+              jobs = [job for job in jobs
+                      if int(job.get("run_attempt") or 1) == newest[job.get("name") or str(job.get("id"))]]
               ytext, yaml_error = workflow_yaml(workflow)
               notes = []
               if ytext is None:
