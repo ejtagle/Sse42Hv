@@ -1,0 +1,35 @@
+name: permprobe
+
+# TEMPORARY diagnostic (removed immediately): can the Actions token create a
+# tag and a draft release on this repository?  Dispatched by hand only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Report token permissions and try tag + release creation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -x
+          echo "--- repo view (token identity/permissions) ---"
+          gh api "repos/$GITHUB_REPOSITORY" --jq '{full_name, permissions}' || true
+          echo "--- tag create ---"
+          gh api -i -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/zz-tagprobe-$GITHUB_RUN_ID" \
+            -f sha="$GITHUB_SHA" 2>&1 | head -25 || true
+          echo "--- release create (draft) ---"
+          gh api -i -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="zz-permprobe-$GITHUB_RUN_ID" \
+            -f name="zz permprobe" \
+            -F draft=true \
+            -f target_commitish="$GITHUB_SHA" 2>&1 | head -40 || true
