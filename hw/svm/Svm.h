@@ -1859,6 +1859,30 @@ SvmVcpuPrepareForLaunch (
   );
 
 /**
+  Phase A AP path (SvmAp.c): pre-stage every AP into SVM at driver init, then
+  park them from an ExitBootServices notification.  SvmApPrepareLaunch()
+  refuses (and the launch is therefore not armed) when an AP cannot be staged
+  or the stub cannot be installed; SvmApVerifyLaunchInvariant() refuses the
+  launch unless the guest-visible set is exactly the virtualized BSP and every
+  other machine CPU was pre-staged.  SvmApAllParked() is evidence only - the
+  enforcement is the guest halt in the notification if a park fails.
+**/
+EFI_STATUS
+SvmApPrepareLaunch (
+  VOID
+  );
+
+EFI_STATUS
+SvmApVerifyLaunchInvariant (
+  IN UINT32  GuestVisibleCpus
+  );
+
+BOOLEAN
+SvmApAllParked (
+  VOID
+  );
+
+/**
   Re-seed the guest-visible CR and MSR views from the VMCB.  Called after a VMCB
   is filled from live state, so every value the exit path answers a read from
   starts as the guest's launch state.
