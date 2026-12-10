@@ -441,7 +441,7 @@ cluster size, free space), and then **every byte range that will be written**:
 ```
     LBA 0, bytes 0..445      446 B  stage 1 (sha256 6aed1017b6df22bd...)
     LBA 2048, sector 0       512 B  DUET bs32 boot sector + this ESP's BPB
-    \EFILDR20              483328 B  the loader (replaced if different)
+    \EFILDR20              495616 B  the loader (replaced if different)
     \EFIVAR.BIN             16384 B  NV store (created only if absent)
     \Sse42HvDxe.efi        605888 B  the hypervisor (replaced if different)
     \EFI\BOOT\BOOTX64.EFI   95456 B  the boot manager (replaced if different)

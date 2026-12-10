@@ -25,7 +25,7 @@ and the boot manager into one redistributable USB image:
 LBA 0                 Mbr.com (DuetPkg) + one ACTIVE partition entry, type 0x0C
 LBA 2048              FAT32 VBR = bs32-vbr-fix.com with this volume's BPB grafted in
                       (BPB_HiddSec = 2048, the partition's real start LBA)
-  \EFILDR20           the patched DUET firmware volume (Efildr20)     483,328 B
+  \EFILDR20           the patched DUET firmware volume (Efildr20)     495,616 B
   \EFIVAR.BIN         DUET's NV variable store, preallocated contiguous 16,384 B
   \Sse42HvDxe.efi     the hypervisor (prod profile)
   \EFI\BOOT\BOOTX64.EFI   the boot manager
@@ -47,6 +47,35 @@ anything` and halts - the fail-closed property the old `Sse42HvLauncher.efi`
 had.  Only then does it enumerate media.  It never calls `ExitBootServices`
 itself, so the hypervisor's deferred launch still happens exactly where it did
 before: inside the selected loader's `ExitBootServices`.
+
+## The USB diagnostic image (separate, built on demand)
+
+`Sse42Hv_UsbDiag.img` is **not** built by this release workflow and is not the
+boot image above.  It is a diagnostic-only DUET volume with the native USB
+stack and `UsbDiagDxe`, assembled from the same MBR/VBR/FAT32 builder with
+`--diag`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
+    -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
+    -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
+    -OutDir E:\scratch\out
+python hw/release/mk_bootusb.py --diag `
+    --efildr E:\scratch\out\Efildr20 --label USB-DIAG `
+    --out out/Sse42Hv_UsbDiag.img --json out/usbdiag_layout.json
+```
+
+The volume carries only `\EFILDR20` (the diagnostic DUET firmware) and
+`\EFIVAR.BIN`; there is no hypervisor and no boot manager, because the
+diagnostic freezes the CPU at t=25 s before any of them could run.  It is a
+single raw DD image and **replaces** `Sse42Hv_BootUSB.img` on the stick, so it
+is published under its own name, never instead of the release image.
+
+What the screen means, what to photograph and which BIOS toggles to try are in
+[`../../docs/USB_DIAG_BOARD.md`](../../docs/USB_DIAG_BOARD.md).  Releases that
+carry the asset publish `Sse42Hv_UsbDiag.img`, its `.xz` and their `.sha256`
+files beside the boot image; a release that does not carry them is still a
+complete release of the boot image.
 
 ## Write mode (Rufus)
 

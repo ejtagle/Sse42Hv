@@ -130,7 +130,7 @@ non-USB variant's are in `hw/bochs/README.md` §7.
 ## 3. The DUET patch series
 
 `\EFILDR20` is `edk2-stable201808` at
-`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus **seven** patches, applied in
+`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus **twelve** patches, applied in
 `series` order
 ([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
 Each one fixes a concrete failure:
@@ -144,6 +144,10 @@ Each one fixes a concrete failure:
 | `0005` build configuration | RELEASE builds, `PcdMaxVariableSize = 0x1000` for the installer's `Boot####` entries, build the new modules, drop `GraphicsConsoleDxe` |
 | `0006` BDS EndOfDxe | signals `gEfiEndOfDxeEventGroupGuid` once FV drivers are dispatched - without it `SecurityStubDxe` rejects every image outside the DUET FV with `EFI_ACCESS_DENIED` - and always re-enumerates boot options, because DUET persists `\EFIVAR.BIN` and a stick moved to another port would otherwise point at a device that is not there |
 | `0007` BiosVideo thunk EFLAGS | writes `0x0202` to the word the 16-bit handler's `IRET` pops as `EFLAGS`, before every `AsmThunk16`.  Uninitialised, that word could carry `TF=1`, and the resulting single-step trap was delivered after `mov cr0` had entered long mode with a dummy real-mode IDT loaded: `#GP -> #DF ->` triple fault.  This is the fault that black-screened the target board's PCI-VGA topology |
+| `0008` INT13 single path | exposes every BIOS drive through INT 13h as `EFI_BLOCK_IO_PROTOCOL` + `BLOCK_IO2` (EDD AH=41h/48h/42h/43h with the CHS fallback), read-write, no cache, and (in 0008 alone) removes the native USB/ATA/SCSI/floppy stacks from the volume; 0010/0011 re-add them under the dedup rule below.  This is the path that mounts the volume the board's BIOS actually booted from |
+| `0009` legacy-USB handoff PCD | restores `PcdTurnOffUsbLegacySupport|TRUE`: `EhciDxe` and `UhciDxe` perform the UEFI-over-legacy handoff only when that FeaturePcd is true, and `MdeModulePkg.dec` defaults it to false.  The shipped volume contains no USB driver, so it is dormant until one is added back |
+| `0010` native USB on request | re-adds `UhciDxe`, `EhciDxe`, `UsbBusDxe`, `UsbKbDxe`, `UsbMassStorageDxe`, each `[Depex]`-gated on `gSse42HvUsbNativePolicyProtocolGuid`, so DXE Core leaves them undispatched until the boot manager claims the controllers.  Rewrites `EhcClearLegacySupport()` to the Clover sequence (SMI disable, stale OS-owned clear, OS claim, wait, force-clear) and fails the binding closed if the BIOS will not release the controller |
+| `0011` ATA/SCSI/NVMe + dedup | re-adds `SataControllerDxe`, `AtaAtapiPassThru`, `AtaBusDxe`, `ScsiBusDxe`, `ScsiDiskDxe` and `NvmExpressDxe`, so an internal disk has a native path and the installer has a target even when the BIOS refuses `INT 13h AH=43h`.  `Int13Dedup.c` keeps **one BlockIo per physical medium**: it reads sector 0 through INT 13h and from each of the four legacy ATA channels, and suppresses the INT 13h drive when the 512 bytes and the capacity match (native wins).  A drive with no native match - the USB stick behind the BIOS's legacy emulation - stays exposed through INT 13h.  NVMe is present but has never been exercised: Bochs has no NVMe model |
 
 Two details are worth knowing before rebuilding:
 
@@ -158,7 +162,7 @@ Two details are worth knowing before rebuilding:
 
 CI now rebuilds the firmware volume from source (`build.yml` `duet-fv`, gating):
 Python 2.7, NASM 3.02 and the runner's v142 toolset, and the job fails unless the
-rebuilt `DUETEFIMAINFV.Fv` equals the committed blob.  The `Efildr20` wrapper
+rebuilt `DUETEFIMAINFV.Fv` equals the committed blob (1,048,576 B, 16 x 64 KiB blocks for the unified series; `Efildr20` 495,616 B after the page table moved to `0x71000`).  The `Efildr20` wrapper
 around it is not byte-stable, because PostBuild LZMA-compresses two PE images
 whose headers carry build-time state; the loader that ships is the pinned blob.
 See [Verification](Verification).

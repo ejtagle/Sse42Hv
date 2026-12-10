@@ -16,10 +16,10 @@ hw/
 
 Start with:
 
-* [`duet/README.md`](duet/README.md) - exact upstream tag, the eight patches and
+* [`duet/README.md`](duet/README.md) - exact upstream tag, the twelve patches and
   what each one fixes, the bs32 VBR patch, and the full build recipe.
 * [`bochs/README.md`](bochs/README.md) - the pinned Bochs 3.1.devel baseline
-  (upstream commit `8012eb41a`), the **ten-patch series** in `bochs/patches/`
+  (upstream commit `8012eb41a`), the **fifteen-patch series** in `bochs/patches/`
   that adds the remote debugger pipe, the VGA/keyboard/log-ring remote control,
   the ACPI S3 waking vector, the Merom CPU model, the USB backing-image swap,
   the adapter-side framebuffer capture and the read-only ICH7 SPI flash

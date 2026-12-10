@@ -35,6 +35,12 @@
   Sse42HvInt13Probe.c
   Sse42HvInt13Probe.h
   #
+  # Read-only USB host-controller probe for [D] and the native claim path
+  # behind [U].  See Sse42HvUsbProbe.c.
+  #
+  Sse42HvUsbProbe.c
+  Sse42HvUsbProbe.h
+  #
   # Install / verify / repair of a GPT disk with an ESP (A on the menu).  The
   # logic lives in hw/install and is staged here by build-bootmenu.ps1; the two
   # generated headers carry the exact stage-1 and ESP-VBR bytes this build
@@ -133,6 +139,10 @@
   PcdLib
 
 [Protocols]
+  gEfiUsbIoProtocolGuid                           ## CONSUMES (connect-until-stable: the
+                                                  ##          UsbIo children the host-controller
+                                                  ##          bind creates after the one-shot
+                                                  ##          connect-all snapshot)
   gEfiSimpleFileSystemProtocolGuid                ## CONSUMES (media enumeration)
   gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
   gEfiDiskIoProtocolGuid                          ## CONSUMES (VOLDIAG handle counts:
@@ -148,11 +158,19 @@
   gEfiGraphicsOutputProtocolGuid                  ## CONSUMES (graphical splash; the
                                                   ##          legacy VBE path is used when
                                                   ##          no GOP is installed)
+  gEfiPciIoProtocolGuid                           ## CONSUMES (read-only USB host
+                                                  ##          controller probe for [D],
+                                                  ##          and the controllers [U]
+                                                  ##          connects the native drivers to)
 
 [Guids]
   gEfiFileInfoGuid                                ## CONSUMES (own image size)
   gEfiAcpiTableGuid                               ## CONSUMES (RSDP, ACPI 1.0)
   gEfiAcpi20TableGuid                             ## CONSUMES (RSDP, ACPI 2.0+)
+  gEfiDxeServicesTableGuid                        ## CONSUMES ([U] installs the USB
+                                                  ##          policy protocol and calls
+                                                  ##          gDS->Dispatch so the gated
+                                                  ##          native drivers load on request)
 
 [BuildOptions]
   #

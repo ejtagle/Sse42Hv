@@ -1,0 +1,88 @@
+{
+  "tag": "ohci",
+  "pass": true,
+  "scope": "usbhc_legacy_on_ohci proves the loaded driver bound the emulated OHCI function at Pci(0x2,0x0).  usb2hc_on_ohci and the volume/BlockIo checks are the USB2 acceptance gate for the ported driver; they are expected to fail for the legacy EFI_USB_HC_PROTOCOL OhciDxe in this workspace, which DUET's UsbBusDxe cannot consume.",
+  "checks": {
+    "start_marker": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "end_marker": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "ohcidxe_loaded": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "usb2hc_on_ohci": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "usbhc_legacy_on_ohci": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "usb_volume_on_ohci": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "blockio_usb": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "ohci_pci_function": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    },
+    "ohci_port_connected": {
+      "expected": true,
+      "found": true,
+      "pass": true
+    }
+  },
+  "named_stops": [],
+  "boot_image": "C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\tmp\\ohci\\probe-img\\ohci-shell13.img",
+  "boot_image_sha256": "342458a51fc6ffa74a49af5725b5239c5e4a2892ffd222b0e30633546b077e88",
+  "usb_image": "C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\tmp\\ohci\\probe-img\\ohci-usb.img",
+  "usb_image_sha256": "cfa4f550c395e7c34ea42b203fcc5591e7d8493f7f3d02d238a88a001a88e1cd",
+  "bochs": "C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\work\\duet\\bochs_usb\\obj-release\\bochs.exe",
+  "bochs_sha256": "12b14e12c0787274c191897530b8b4be5f348a2482ce404dc91db805f57de616",
+  "bios_sha256": "1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167",
+  "usb2hc_guid": "3E745226-9818-45B6-A2AC-D7CD0E8BA2BC",
+  "blockio_guid": "964E5B21-6459-11D2-8E39-00A0C969723B",
+  "markers": [
+    "OHCI-PROBE-BEGIN",
+    "OHCI-PROBE-DONE"
+  ],
+  "evidence": {
+    "usb2hc": [
+      "5C: 240612B7-A063-11D4-9A3A-0090273FC14D USBHostControler USBHostController2 PCIIO DevicePath(PciRoot(0x0)/Pci(0x2,0x0))",
+      "Handle dump by protocol 'USBHostController2'",
+      "5C: 240612B7-A063-11D4-9A3A-0090273FC14D USBHostControler USBHostController2 PCIIO DevicePath(PciRoot(0x0)/Pci(0x2,0x0))"
+    ],
+    "usbhc_legacy": [
+      "Handle dump by protocol 'USBHostControler'"
+    ],
+    "usb_paths": [
+      "6A: DiskIO DiskInfo BlockIO USBIO DevicePath(..0)/Pci(0x2,0x0)/USB(0x0,0x0))",
+      "Interface Protocol #...: 50 DevicePath(7F134898)   PciRoot(0x0)/Pci(0x2,0x0)/USB(0x0,0x0)",
+      "EFI System Partition : No BlockIO(7F11F030)   Fixed MId:2 bsize 200, lblock 1FFFF (67,108,864), partition rw !cached DevicePath(7F134C98)   PciRoot(0x0)/Pci(0x2,0x0)/USB(0x0,0x0)/HD(1,MBR,0x00000000,0x800,0x20000)",
+      "Ctrl[6A] PciRoot(0x0)/Pci(0x2,0x0)/USB(0x0,0x0)"
+    ]
+  },
+  "run": {
+    "wall_s": 124.6,
+    "stop_reason": "stop-marker",
+    "returncode": 1,
+    "bochsrc": "C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\tmp\\ohci\\probe-run13\\bochsrc_ohci.txt"
+  }
+}
