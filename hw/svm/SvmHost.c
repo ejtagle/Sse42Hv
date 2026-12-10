@@ -594,6 +594,22 @@ SvmArmDeferredLaunch (
   SvmHostSyncScalar (&gSvmVcpu[CpuIndex].Published,
                      sizeof (SVM_VCPU_PUBLISHED));
 
+  //
+  // Phase A: pre-stage every AP into SVM and install the below-1-MiB park
+  // stub + its EBS notification.  This runs at driver entry because boot
+  // services (MP services, page allocation) are needed; the APs are not
+  // VMRUNed yet - the firmware's own EBS AP handshake has to complete first,
+  // and that happens inside the launch guest.  A failure is a refusal to arm.
+  //
+  Status = SvmApPrepareLaunch ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: AP pre-stage failed (%r) - the deferred launch "
+            "stays unarmed; the OS continues natively with no split-brain "
+            "APs\n", Status));
+    return Status;
+  }
+
   if (SvmHostCheckCopySync () != 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] SVM: copy-sync drift after arming - NOT arming the "
@@ -1038,6 +1054,23 @@ SvmDeferredLaunch (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] SVM: guest CPU pin failed (%r) - refusing the deferred "
             "launch; the OS continues natively on the real CPU\n", Status));
+    SvmDisable (SavedEfer);
+    AsmWriteCr3 ((UINTN)HostCr3);
+    return Status;
+  }
+
+  //
+  // Phase A enforcement at the launch point: the guest's visible set is the
+  // BSP, and every other machine CPU must have been pre-staged into SVM.  The
+  // park itself is the EBS notification's job (the firmware's AP handshake
+  // must complete first); if it fails there, that notification halts the
+  // guest rather than letting the OS run beside a native AP.
+  //
+  Status = SvmApVerifyLaunchInvariant (mSvmGuestCpuCount);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: AP invariant failed (%r) - refusing the deferred "
+            "launch\n", Status));
     SvmDisable (SavedEfer);
     AsmWriteCr3 ((UINTN)HostCr3);
     return Status;

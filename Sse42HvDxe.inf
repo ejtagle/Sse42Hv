@@ -80,7 +80,9 @@
   #
   Svm.c
   SvmHost.c
+  SvmAp.c
   Svm.h
+  SvmApParkBlob.h
   SvmDecode.c
   SvmDecode.h
   SvmDecodeTests.h

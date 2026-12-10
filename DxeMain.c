@@ -3681,6 +3681,20 @@ Sse42HvExitBootServicesHook (
 
   Status = mOriginalExitBootServices (ImageHandle, MapKey);
   if (!EFI_ERROR (Status)) {
+#if SSE42HV_SVM_LAUNCH
+    //
+    // The original ExitBootServices has returned, so the firmware's own EBS
+    // notification (CpuDxe's MpInitChangeApLoopCallback) has already completed
+    // its INIT-SIPI handshake with the still-native APs.  That is the only
+    // safe point to park them: parking before it would swallow the firmware's
+    // INIT and the handshake would never finish.  If the deferred SVM launch
+    // succeeded this code is running as the launch guest - SvmApParkAfterEbs
+    // uses no boot services and never executes STGI.
+    //
+    if (mDeferredLaunchSucceeded) {
+      SvmApParkAfterEbs ();
+    }
+#endif
     Sse42HvExitBootServicesBookkeeping ();
   }
   return Status;
