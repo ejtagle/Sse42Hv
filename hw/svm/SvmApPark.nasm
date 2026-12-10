@@ -1,5 +1,5 @@
 ; ---------------------------------------------------------------------------
-; SvmApPark.nasm - the low-memory AP park stub (Phase A).
+; SvmApPark.nasm - the low-memory AP park/start stub (Phase A + ICR capture).
 ;
 ; This file is NOT assembled by the EDK II build.  It is the source of truth
 ; for hw/svm/SvmApParkBlob.h, which carries the assembled bytes plus the byte
@@ -22,13 +22,29 @@
 ;   * the host then clears the VMMCALL intercept (bit 33) and sets the guest
 ;     RIP past the vmmcall; the second VMRUN runs the guest's `hlt` with the
 ;     HLT intercept CLEAR, so the AP parks halted inside its VMCB.  The INIT
-;     intercept stays armed.
+;     intercept stays armed.  From here a physical INIT - the OS's, not a
+;     synthetic one - is #VMEXIT(INIT) and this stub runs again.
 ;
-; After #VMEXIT(INIT) this stub reads EFER (which the HSAVE reload restored
-; with SVME=1), records it, and halts.  It contains no STGI and never returns,
-; so the pending INIT is never taken: taking it would clear EFER and reset the
-; core to the reset vector.  That is the single most dangerous detail of the
-; AP park path.
+; PHASE B (the ICR capture): after #VMEXIT(INIT) the stub publishes InitSeen,
+;   disposes of nothing yet (the INIT stays pending with GIF=0) and waits,
+;   bounded, for the sender CPU's VMM to publish the SIPI vector VV it read
+;   from the sender's ICR.  When VV arrives it:
+;     * sets VM_CR.R_INIT (bit 1) so the pending INIT becomes a guest #SX
+;       (vector 30) instead of a reset;
+;     * clears the INIT intercept (bit 3) and arms HLT (bit 24) so the started
+;       guest's halt comes back as #VMEXIT(HLT) evidence;
+;     * writes the real-mode IVT gate IVT[30] in the status page as
+;       VV:0000, so the #SX handler *is* the SIPI vector (CS=VV<<8, IP=0),
+;       exactly where a real SIPI would have started the AP;
+;     * points VMCB CS.Base/CS.Selector/RIP at VV<<12 / VV<<8 / 0, sets the
+;       VMCB IDTR at the status page (limit 0x3FF) and VMRUNs.
+;   The started guest executes whatever the OS wrote at VV<<12.  A timeout
+;   publishes StartTimeout and halts in host mode, leaving the pending INIT
+;   held: no VV, no start, and the AP stays parked (fail-closed).
+;
+; After the started guest's HLT the stub records exit code/RAX/RIP/CS.base and
+; halts.  It contains no STGI and never returns, so the pending INIT is never
+; taken accidentally: taking it would clear EFER and reset the core.
 ; ---------------------------------------------------------------------------
 
 BITS 16
@@ -81,8 +97,7 @@ table_count_imm: equ $ - 4
     add esi, 16
     loop .scan
     mov al, '?'
-    jmp .emit
-
+    jmp .emit_halt
 .found:
     mov ebx, [esi + 4]              ; VMCB physical address
     mov edx, [esi + 8]              ; HSAVE physical address
@@ -135,8 +150,16 @@ table_count_imm: equ $ - 4
     mov eax, ebx
     vmrun
 
+    ; ------------------------------------------------------------------
     ; #VMEXIT(INIT 0x063).  GIF is now 0 and the INIT is still pending.
-    ; There is no STGI after this point, on purpose.
+    ; Publish the report the sender CPU's VMM arms the capture on, then
+    ; wait for VV.  There is no STGI after this point, on purpose.
+    ; EAX is the VMCB physical address (host RAX restored by #VMEXIT); the
+    ; status page is a fixed page of the same per-CPU block (VMCB + 0x8000),
+    ; so EBP is recovered rather than trusted across the guest.
+    ; ------------------------------------------------------------------
+    mov ebp, eax
+    add ebp, 0x8000
     mov ecx, [eax + 0x70]
     mov [ebp + 8], ecx              ; ExitCode
     mov dword [ebp + 12], 1         ; InitSeen
@@ -145,13 +168,98 @@ table_count_imm: equ $ - 4
     and eax, 0x1000
     mov [ebp + 16], eax             ; EferSvme
     mov al, 'I'
-    jmp .emit
+    mov dx, 0x2F8
+    out dx, al
+
+    ;
+    ; Wait for the sender's VMM to publish VV.  The loop is host-mode code
+    ; (no VMCB active), bounded so a miss can never leave a half-started AP:
+    ; the timeout path halts with the INIT still pending and VV unpublished.
+    ;
+    mov ecx, 0x20000000
+.wait_vv:
+    cmp dword [ebp + 0x30], 0       ; VvValid
+    jne .start
+    pause
+    dec ecx
+    jnz .wait_vv
+    mov dword [ebp + 0x48], 1       ; StartTimeout
+    mov al, 'T'
+    jmp .emit_halt
+
+.start:
+    ;
+    ; VV: bits 7:0 of the sender's ICR, masked to 19:0 / 31:24 and range
+    ; checked by the C side.  VV=0 is refused there; VV is 1..255 here.
+    ;
+    mov eax, [ebp + 0x2C]           ; VV
+
+    ; IVT[30] in the status page = VV:0000 (offset 16 bits, segment 16 bits).
+    mov edx, eax
+    shl edx, 8                      ; segment = VV << 8
+    shl edx, 16
+    mov [ebp + 0x78], edx
+
+    ; VM_CR.R_INIT = 1: pending INIT -> guest #SX (vector 30), not a reset.
+    push eax
+    mov ecx, 0xC0010114
+    rdmsr
+    or eax, 2
+    wrmsr
+    pop eax
+
+    ; INIT intercept off (bit 3), HLT intercept on (bit 24).
+    and dword [ebx + 0x00C], 0xFFFFFFF7
+    or  dword [ebx + 0x00C], 0x01000000
+
+    ; CS.Base = VV << 12, CS.Selector = VV << 8, RIP = 0.
+    mov edx, eax
+    shl edx, 12
+    mov [ebx + 0x418], edx          ; CS.Base low dword
+    mov dword [ebx + 0x41C], 0      ; CS.Base high dword
+    mov edx, eax
+    shl edx, 8
+    mov [ebx + 0x410], dx           ; CS.Selector
+    mov dword [ebx + 0x578], 0      ; Save.Rip
+    mov dword [ebx + 0x57C], 0
+
+    ; Real-mode IDT: the status page, limit 0x3FF.  #SX reads IVT[30].
+    mov [ebx + 0x488], ebp          ; IDTR.Base
+    mov dword [ebx + 0x48C], 0
+    mov word  [ebx + 0x484], 0x3FF ; IDTR.Limit
+
+    mov dword [ebp + 0x34], 1       ; Starting
+    mov al, 'S'
+    mov dx, 0x2F8
+    out dx, al
+    mov eax, ebx
+    vmrun
+
+    ; ------------------------------------------------------------------
+    ; Back from the started guest: record the #VMEXIT (the test guest's HLT;
+    ; a real trampoline's intercepts reach the same record).  EAX is the VMCB
+    ; physical address again; EBX/EBP may have been clobbered by the guest,
+    ; so the status pointer is re-derived from the per-CPU block layout.
+    ; ------------------------------------------------------------------
+    mov ebp, eax
+    add ebp, 0x8000
+    mov ecx, [eax + 0x70]
+    mov [ebp + 0x38], ecx           ; StartExitCode
+    mov ecx, [eax + 0x5F8]          ; Save.Rax of the guest at the exit
+    mov [ebp + 0x3C], ecx
+    mov ecx, [eax + 0x578]          ; Save.Rip
+    mov [ebp + 0x40], ecx
+    mov ecx, [eax + 0x418]          ; CS.Base (VV << 12)
+    mov [ebp + 0x44], ecx
+    mov dword [ebp + 0x34], 2       ; Started (with a recorded exit)
+    mov al, 'X'
+    jmp .emit_halt
 
 .bad:
     mov [ebp + 8], ecx
     mov al, 'E'
 
-.emit:
+.emit_halt:
     mov dx, 0x2F8                   ; COM2: a fixed one-byte marker per AP
     out dx, al
 
@@ -160,7 +268,7 @@ table_count_imm: equ $ - 4
     hlt
     jmp .halt
 
-times 0x300 - ($ - $$) db 0
+times 0x300 - ($ - $$) db 0x90
 gdt:
     dq 0
     dq 0x00CF9A000000FFFF           ; 0x08: flat 32-bit code
