@@ -591,6 +591,22 @@ SSE42HV-BOOTMENU: USB native result blocks 2->4 new_blocks=2 volumes 1->2 entrie
 SSE42HV-BOOTMENU: USB native OK - native mass storage published 4 block(s), 2 volume(s)
 ```
 
+The `[D]` media page (and COM1, at every enumeration) now also carries the
+producer split and the PCI answer, so `blk=11` on the board explains itself:
+
+```
+SSE42HV-BOOTMENU: VOLDIAG blockio drivers: int13=N usb=N ata=N other=N total=N
+SSE42HV-BOOTMENU: VOLDIAG pci: PciIo=N 1d fn0-7=PPPP---P valid=1
+```
+
+`int13` counts the handles carrying `Int13BlockIoDxe`'s vendor node, `usb` a
+`USB()` node, `ata` an ATA/SATA/SCSI node and `other` the rest; the four sum to
+`BlockIo`.  `PciIo` is the number of published `EFI_PCI_IO_PROTOCOL` handles (0
+means none at all), and the mask is the root bridge's own `00:1d.0-7` read, the
+same characters the diagnostic image prints.  On the board the expected reading
+is `PciIo=9`-ish (the five controllers plus the other PCI functions) and
+`1d fn0-7=PPPP---P`; see `docs/PCI_USB_ENUMERATION.md`.
+
 So, measured: the policy installs, `gDS->Dispatch()` runs the six gated
 drivers, the connect-until-stable loop settles after **1** pass with **1**
 `UsbIo` handle, the OHCI port enumerates, `UsbMassStorageDxe` publishes a

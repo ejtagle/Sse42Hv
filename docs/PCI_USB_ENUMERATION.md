@@ -187,14 +187,32 @@ On the board the decisive line is:
 * with the patch applied the same run is unchanged (no regression), and the
   raw table, the handle list and the verdict are identical.
 
-**Inferred for the board (needs the v2 photograph):**
+**Board result (2026-12-10, the board's own photograph of the v2 early
+frame): the hidden-function-0 hypothesis does NOT apply to this board.**
 
-* that `00:1d.0` is the function that does not answer, and that the remaining
-  functions do.  The lspci list proves the functions exist on the bus; the
-  `WORLD 1` + `00:1f.2 enumerated` pair proves the bus driver can publish
-  devices on this root bridge; the code audit above leaves the function-0
-  break as the only in-tree mechanism that drops a present device.  Patch
-  0013 is the change that removes it.  The presence mask is what confirms it.
+```
+1d fn0-7=PPPP---P  with-pciio=5  first-raw=0.0s
+00:1d.7 8086:27cc b0=FE9F7C00     (BAR programmed)
+00:1d.0 8086:27c8 b4=0000C401     (BAR programmed)
+```
+
+All five functions (0-3 and 7) answer the firmware's own config cycle and all
+five were published as `PciIo` handles, with their BARs assigned.  Patch 0013
+removes a real in-tree bug (the function-0 break) but it is **not** the reason
+this board reported `WORLD 1`; the earlier `WORLD 1` was the v1 image, and the
+v2/17-block image's early frame already shows the controllers.  The remaining
+USB question is below the PCI layer (world 2/3/5), not visibility.
+
+The menu image carries the same answer in a form that does not depend on the
+diagnostic image: `[D]` page 1 prints
+`VOLDIAG: blockio int13=N usb=N ata=N other=N  PciIo=N` and
+`VOLDIAG: 1d fn0-7=PPPP---P` (the same root-bridge read).  The shipped menu's
+`blk=11` (eleven `BlockIo` handles) cannot happen without a working `PciIo`
+implementation, so the diagnostic image's `pciio=0/0` at t=3.0 s was a
+**timing snapshot**, not a board fact: the PciIo handles appear when BDS's
+connect-all runs, and the diagnostic's own `pciio-first=` is 13.5-19.0 s in
+Bochs.  The raw `PPPP---P` mask it printed at t=3.0 s is the part that was
+already board evidence.
 
 ## Reproducing the Bochs control
 

@@ -75,6 +75,16 @@ final screen, cancels its timer and stops the CPU.  Stopping is deliberate:
 nothing (BDS, the menu, an OS) may repaint over the evidence.  **Photograph
 the frozen screen.**
 
+It paints the report on **both** surfaces: `0xB8000` and, when a GOP is up, the
+GOP framebuffer (an 8x16 font, 1x/2x integer scale, one Blt per text row).  The
+board's BDS switches the display to its 800x600 VBE setup mode through the
+ConSplitter virtual GOP at about 1.4 s; from then on `0xB8000` is no longer
+scanned out, and an instrument that painted only that buffer went black after
+two or three seconds while still sampling normally.  The GOP path keeps the
+report visible; the text path keeps working on a machine whose BDS never
+switches.  `hw/duet/diag/FINDINGS.md` §v4 has the measured Bochs A/B
+(`slot1=pcivga`: old = flat frame, new = the report on the 800x600 frame).
+
 It runs as a DXE driver from inside the firmware volume, because that is the
 only code that executes when the firmware enumerated no volume: an
 application on the stick cannot be loaded in the failing world.
@@ -103,13 +113,16 @@ powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
     -PageTableOffset 0x78000 -OutDir E:\scratch\out
 ```
 
-The 13-patch v2 volume is **17 blocks** (1,114,112 B) and its compressed loader
-is 476,821 B, past the shipped loader's `0x73000` page table.
+The 13-patch v4 volume is **17 blocks** (1,114,112 B) and its compressed loader
+is 478,103 B, past the shipped loader's `0x73000` page table.  The earlier v2
+build measured 476,821 B; the +1,282 B is the GOP painter (the 8x16 font and
+the 80x25 renderer).
 `-PageTableOffset 0x78000` is the diagnostic envelope: the script rewrites
 `GenPage.c`, the three boot-stub immediates and PostBuild's GenPage calls in
 the **scratch tree only**, so the shipped FV/loader are untouched.  The table
 ends at `0x9E000` and `Efildr20` is 516,096 B; a clean build and a rerun
-produced the same FV (`CF8B726B...2E607174`) - see
+produced the same FV (`CF8B726B...2E607174` for v2; `D82150D3...4159F938`
+for the v4 build) - see
 [`FINDINGS.md`](FINDINGS.md) §v3.
 
 `-EdkRoot` must already carry a `Conf/` for the local toolchain (the same

@@ -1701,7 +1701,7 @@ leaves the menu frame (the header band is absent), which is exactly "the page
 painted into the void".  The measured from/to pair is committed at
 `docs/screenshots/diag-page-gfx-before.png` (old code, menu still on screen)
 and `docs/screenshots/diag-page-gfx-fixed.png` (the `[D]` page on the menu's
-framebuffer, 1024x768); both runs log `diag-autotest PASS pages=3 lines=60`.
+framebuffer, 1024x768); both stored runs log `diag-autotest PASS pages=3 lines=60` (the 2026-12-10 v4 build adds the two VOLDIAG producer/PCI lines and logs `pages=3 lines=62`).
 `docs/screenshots/diag-page-gfx-800x600.png` is the live 800x600 capture of
 the same page (`gfx menu begin mode=800x600x32`, screenshot buffer
 `0x20000000`, `h=600 stride=800 bpp=4`).  `tools/diag_visibility_selftest.py`

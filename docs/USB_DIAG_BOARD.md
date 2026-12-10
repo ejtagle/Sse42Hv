@@ -63,6 +63,29 @@ functions the bus driver published.  That single line separates *absent from
 the bus*, *present but unbound*, and *present and bound*; see
 [`PCI_USB_ENUMERATION.md`](PCI_USB_ENUMERATION.md) for the decision table.
 
+**v4 (this tree): the report survives BDS leaving VGA text mode.**  The board's
+17-block image showed its early frame and then went black at 2-3 s: BDS's
+`BdsSetConsoleMode(TRUE)` sets the ConSplitter virtual GOP to the 800x600 setup
+mode, after which `0xB8000` is not scanned out.  The instrument was still
+sampling (COM1 reached `FINAL`); only its surface was gone.  `UsbDiagDxe` now
+paints the same 80x25 rows on the active GOP as well, so the frozen page is
+visible on both a text-mode and a VBE machine.  Measured A/B in
+`hw/duet/diag/FINDINGS.md` §v4 (`slot1=pcivga`: old frame flat, new frame is
+the report at 800x600x32).  Photograph the `FINAL` page; it is now the page on
+the screen, not only the page in the text buffer.
+
+**The menu image answers the PCI question too.**  The shipped boot manager's
+`[D]` page 1 now prints, next to the media counts:
+
+```
+  VOLDIAG: BlockIo=N DiskIo=N SimpleFs=N Partition=N opened=N rejected=N
+  VOLDIAG: blockio int13=N usb=N ata=N other=N  PciIo=N
+  VOLDIAG: 1d fn0-7=PPPP---P  (raw bus 0 dev 1d; P=present)
+```
+
+so the board's `blk=11` can be split by producer and the `PciIo`/`1d` question
+can be answered from the stable menu image, without flashing the diagnostic.
+
 The v1 final screen is frozen at `t=25.0s samples=50  FINAL`.  A photograph of
 the whole screen is the deliverable.  Read it in this order:
 
@@ -250,7 +273,8 @@ python hw/release/mk_bootusb.py --diag `
 **The v2 image needs its own loader envelope.**  `UsbDiagDxe` pushes the
 unified volume from 16 to **17 blocks** (1,114,112 B, 50,856 B free), and the
 17-block `Efildr20Pure` measures **476,821 B** - more than the shipped
-loader's `0x73000` page-table offset.  `build_usb_diag.ps1` therefore rewrites
+loader's `0x73000` page-table offset.  (The v4 build measures 478,103 B, still
+under the 0x78000 envelope.)  `build_usb_diag.ps1` therefore rewrites
 `EFI_PAGE_BASE_OFFSET_IN_LDR` and the three boot-stub immediates **in the
 scratch tree only** (`-PageTableOffset`, default `0x78000`) and passes the
 matching `-f`/`-b` pair to GenPage.  The diagnostic table sits at
@@ -258,12 +282,15 @@ matching `-f`/`-b` pair to GenPage.  The diagnostic table sits at
 (`C9AC7280...`) and its `Efildr20` blob (`C27A16BF...`) are **not** rebuilt or
 changed; do not apply the diagnostic offset to the shipped platform.
 
-Measured from a clean patched tree on 2026-12-10: FV
+Measured from a clean patched tree on 2026-12-10: the **v2** build was FV
 `CF8B726B...2E607174` (1,114,112 B, 50,856 B free), `Efildr20`
 `7A2E3AA3...738A20E2` (516,096 B), assembled image
-`71A24A79...AB58213` (269,980,672 B).  A clean build and a GenFds/PostBuild
-rerun produced the same FV and loader; the FV is the reproducibility contract
-(as for the shipped volume).
+`71A24A79...AB58213` (269,980,672 B).  The **v4** build (GOP painter) is FV
+`D82150D3...4159F938` (1,114,112 B, 48,008 B free), `Efildr20Pure` 478,103 B,
+`Efildr20` `8CE1EE8A...CFEA9AE` (516,096 B); a clean build and a
+GenFds/PostBuild rerun produced the same FV and loader.  The FV is the
+reproducibility contract (as for the shipped volume); the 0x78000 envelope
+still fits the v4 payload.
 
 `-LegacyPcdOff` rebuilds the pre-0009 behaviour and exists only for the A/B
 measurement; `-SeedBootOrder` and `-PreFixedBds` are the older A/B fixtures.

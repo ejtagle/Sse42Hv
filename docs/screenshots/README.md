@@ -41,8 +41,9 @@ so the framebuffer still holds the menu - the page was never on the surface.
 **After** (1024x768): the same page painted through `InstallPaint()` is on the
 menu's own framebuffer (red header band, every indented body row, blue key
 band); the run also shows that the graphics painter used to skip any row whose
-first character was a space.  Both 1024x768 runs log
-`diag-autotest PASS pages=3 lines=60`, which is why the check is
+first character was a space.  Both stored 1024x768 runs log
+`diag-autotest PASS pages=3 lines=60`; the 2026-12-10 v4 build adds two
+VOLDIAG producer/PCI lines and logs `lines=62`, which is why the check is
 [`tools/diag_visibility_check.py`](../../tools/diag_visibility_check.py) on the
 frame, not the marker stream (`docs/CI.md`, "The [D] visibility check").
 
@@ -57,7 +58,7 @@ that band missing on this frame.  Build: the same menu source with
 records `SSE42HV-BOOTMENU: gfx menu begin mode=800x600x32 gop
 base=0xC0000000`, `screenshot present end bytes=1920000 pages=469
 buffer=0x20000000 h=600 stride=800 bpp=4`, `diag screen page=1..3 of=3` and
-`diag-autotest PASS pages=3 lines=60`.  The raw BX_MEMDUMP is 1,920,000 B
+`diag-autotest PASS pages=3 lines=60`; the v4 build logs `lines=62`.  The raw BX_MEMDUMP is 1,920,000 B
 SHA256 `E9EB178B...B8B3`; the PNG is the conversion of exactly those bytes.
 The 800x600 layout derives `line=14`, key rows **313..326**; the old row-410
 check fails this frame, the resolution-independent check passes it.

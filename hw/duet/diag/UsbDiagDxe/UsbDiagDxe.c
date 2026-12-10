@@ -72,6 +72,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DiskIo.h>
+#include <Protocol/GraphicsOutput.h>
 #include <Protocol/PciIo.h>
 #include <Protocol/PciRootBridgeIo.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -79,6 +80,8 @@
 #include <Protocol/SimplePointer.h>
 #include <Protocol/Usb2HostController.h>
 #include <Protocol/UsbIo.h>
+
+#include "UsbDiagFont.h"
 
 //
 // Set to 1 by the A/B experiment build only.  It writes a one-entry
@@ -343,6 +346,246 @@ DiagSerialStr (
 }
 
 //
+// ------------------------------------------------- GOP graphics surface ----
+//
+// 0xB8000 is only the display while the VGA is in a text mode.  BDS can leave
+// it: `PlatformBdsPolicyBehavior()` -> `PlatformBdsEnterFrontPage()` calls
+// `BdsSetConsoleMode(TRUE)`, which finds the ConSplitter's *virtual* GOP on
+// gST->ConsoleOutHandle and sets the setup mode (PcdSetupVideo* = 800x600) on
+// the physical VBE GOP.  From that moment the front page and this driver both
+// write 0xB8000, and nothing scans it out: the report is still produced (COM1
+// carries every sample) but the screen is blank.  Measured in Bochs with a PCI
+// VGA adapter (`pci: ..., slot1=pcivga`), the same topology as the board's
+// IGD: the VBE 800x600x32 mode is set at t=1.4 s and the 0xB8000 dump is blank
+// while COM1 reaches FINAL at t=25 s.
+//
+// Paint the same 80x25 rows on the active GOP surface too.  The text path is
+// kept as-is, so a machine whose BDS never switches (or whose firmware has no
+// GOP) still shows the report on the VGA text buffer.  The last paint before
+// the freeze is the one that matters: BDS is suspended in the timer callback,
+// so it cannot switch the mode again afterwards.
+//
+STATIC EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *mGfxRow;
+STATIC UINTN                          mGfxRowPixels;
+
+//
+// Standard VGA text-mode palette, Blue/Green/Red order for
+// EFI_GRAPHICS_OUTPUT_BLT_PIXEL.  Only attributes 0x07 (normal) and 0x0F
+// (header) are used by this report, but the table is the whole 16 entries so a
+// future row style cannot silently paint black-on-black.
+//
+STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mGfxPalette[16] = {
+  { 0x00, 0x00, 0x00, 0x00 },   // 0 black
+  { 0xAA, 0x00, 0x00, 0x00 },   // 1 blue
+  { 0x00, 0xAA, 0x00, 0x00 },   // 2 green
+  { 0xAA, 0xAA, 0x00, 0x00 },   // 3 cyan
+  { 0x00, 0x00, 0xAA, 0x00 },   // 4 red
+  { 0xAA, 0x00, 0xAA, 0x00 },   // 5 magenta
+  { 0x00, 0x55, 0xAA, 0x00 },   // 6 brown
+  { 0xAA, 0xAA, 0xAA, 0x00 },   // 7 light grey
+  { 0x55, 0x55, 0x55, 0x00 },   // 8 dark grey
+  { 0xFF, 0x55, 0x55, 0x00 },   // 9 bright blue
+  { 0x55, 0xFF, 0x55, 0x00 },   // 10 bright green
+  { 0xFF, 0xFF, 0x55, 0x00 },   // 11 bright cyan
+  { 0x55, 0x55, 0xFF, 0x00 },   // 12 bright red
+  { 0xFF, 0x55, 0xFF, 0x00 },   // 13 bright magenta
+  { 0x55, 0xFF, 0xFF, 0x00 },   // 14 yellow
+  { 0xFF, 0xFF, 0xFF, 0x00 }    // 15 white
+};
+
+/**
+  The active GOP.
+
+  The ConOut handle is asked first: it is the surface BDS itself drives (the
+  ConSplitter installs a virtual GOP there and forwards its Blt to the physical
+  adapter), so it is the one whose SetMode made the text buffer invisible.  The
+  protocol database is the fallback for an earlier phase where ConSplitter has
+  not started yet.
+**/
+STATIC
+EFI_GRAPHICS_OUTPUT_PROTOCOL *
+DiagGfxFind (
+  VOID
+  )
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
+
+  Gop = NULL;
+  if ((gST->ConsoleOutHandle != NULL) &&
+      !EFI_ERROR (gBS->HandleProtocol (
+                    gST->ConsoleOutHandle,
+                    &gEfiGraphicsOutputProtocolGuid,
+                    (VOID **) &Gop
+                    )) &&
+      (Gop != NULL) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL))
+  {
+    return Gop;
+  }
+
+  Gop = NULL;
+  if (!EFI_ERROR (gBS->LocateProtocol (
+                    &gEfiGraphicsOutputProtocolGuid,
+                    NULL,
+                    (VOID **) &Gop
+                    )) &&
+      (Gop != NULL) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL))
+  {
+    return Gop;
+  }
+
+  return NULL;
+}
+
+STATIC
+VOID
+DiagGfxPaint (
+  VOID
+  )
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
+  UINTN                         Width;
+  UINTN                         Height;
+  UINTN                         CellW;
+  UINTN                         CellH;
+  UINTN                         Scale;
+  UINTN                         XOff;
+  UINTN                         YOff;
+  UINTN                         Row;
+  UINTN                         Col;
+  UINTN                         Gx;
+  UINTN                         Gy;
+  UINTN                         Sx;
+  UINTN                         Sy;
+  UINTN                         Pixel;
+  UINTN                         Pixels;
+  UINT8                         Attr;
+  UINT8                         Fg;
+  UINT8                         Bg;
+  UINT8                         Ch;
+  UINT8                         Bits;
+  CONST UINT8                   *Glyph;
+
+  Gop = DiagGfxFind ();
+  if (Gop == NULL) {
+    // No GOP anywhere: the machine is on the VGA text buffer, as before.
+    return;
+  }
+
+  Width  = Gop->Mode->Info->HorizontalResolution;
+  Height = Gop->Mode->Info->VerticalResolution;
+  CellW  = Width / DIAG_COLS;
+  CellH  = Height / DIAG_ROWS;
+
+  //
+  // A mode smaller than the native 8x16 cell cannot carry the 80x25 report
+  // legibly; the text buffer is still painted, and this is not the board's
+  // 800x600 mode.  Refusing here is better than clipping rows off-screen.
+  //
+  if ((CellW < USB_DIAG_FONT_WIDTH) || (CellH < USB_DIAG_FONT_HEIGHT)) {
+    return;
+  }
+
+  //
+  // Integer scale: 1x on 640x480/800x600/1024x768, 2x on 1280x1024 and larger.
+  // The glyph is centred in its cell so the 80 columns line up with the
+  // text-mode layout even though the pixel cell is wider than 8.
+  //
+  Scale = CellW / USB_DIAG_FONT_WIDTH;
+  if ((CellH / USB_DIAG_FONT_HEIGHT) < Scale) {
+    Scale = CellH / USB_DIAG_FONT_HEIGHT;
+  }
+  if (Scale < 1) {
+    Scale = 1;
+  }
+  if (Scale > 2) {
+    Scale = 2;
+  }
+  XOff = (CellW - USB_DIAG_FONT_WIDTH * Scale) / 2;
+  YOff = (CellH - USB_DIAG_FONT_HEIGHT * Scale) / 2;
+
+  Pixels = Width * CellH;
+  if (Pixels > mGfxRowPixels) {
+    if (mGfxRow != NULL) {
+      gBS->FreePool (mGfxRow);
+      mGfxRow = NULL;
+      mGfxRowPixels = 0;
+    }
+    if (EFI_ERROR (gBS->AllocatePool (
+                      EfiBootServicesData,
+                      Pixels * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL),
+                      (VOID **) &mGfxRow
+                      )))
+    {
+      mGfxRow = NULL;
+      return;
+    }
+    mGfxRowPixels = Pixels;
+  }
+  if (mGfxRow == NULL) {
+    return;
+  }
+
+  for (Row = 0; Row < DIAG_ROWS; Row++) {
+    Attr = mAttr[Row];
+    Bg   = (UINT8) ((Attr >> 4) & 0x0F);
+    Fg   = (UINT8) (Attr & 0x0F);
+
+    for (Pixel = 0; Pixel < Pixels; Pixel++) {
+      mGfxRow[Pixel] = mGfxPalette[Bg];
+    }
+
+    for (Col = 0; Col < DIAG_COLS; Col++) {
+      Ch = (UINT8) mScreen[Row][Col];
+      if ((Ch < USB_DIAG_FONT_FIRST_CHAR) || (Ch > USB_DIAG_FONT_LAST_CHAR)) {
+        Ch = ' ';
+      }
+      Glyph = mUsbDiagFont8x16[Ch - USB_DIAG_FONT_FIRST_CHAR];
+      for (Gy = 0; Gy < USB_DIAG_FONT_HEIGHT; Gy++) {
+        Bits = Glyph[Gy];
+        if (Bits == 0) {
+          continue;
+        }
+        for (Gx = 0; Gx < USB_DIAG_FONT_WIDTH; Gx++) {
+          if ((Bits & (UINT8) (0x80u >> Gx)) == 0) {
+            continue;
+          }
+          for (Sy = 0; Sy < Scale; Sy++) {
+            for (Sx = 0; Sx < Scale; Sx++) {
+              UINTN  Px;
+              UINTN  Py;
+
+              Px = Col * CellW + XOff + Gx * Scale + Sx;
+              Py = Gy * Scale + YOff + Sy;
+              if ((Px < Width) && (Py < CellH)) {
+                mGfxRow[Py * Width + Px] = mGfxPalette[Fg];
+              }
+            }
+          }
+        }
+      }
+    }
+
+    //
+    // One Blt per text row: the source is one row of cells, so the buffer is
+    // Width * CellH pixels at worst, and a slow adapter Blt is paid 25 times
+    // once per painted second (and once per frozen page) - never per glyph.
+    //
+    Gop->Blt (
+           Gop,
+           mGfxRow,
+           EfiBltBufferToVideo,
+           0,
+           0,
+           0,
+           Row * CellH,
+           Width,
+           CellH,
+           Width * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
+           );
+  }
+}
+
+//
 // ------------------------------------------------------------- VGA text ----
 //
 STATIC
@@ -368,6 +611,13 @@ DiagFlush (
       Vga[Row * DIAG_COLS + Col] = (UINT16) (((UINT16) Attr << 8) | (UINT8) Ch);
     }
   }
+
+  //
+  // The same rows on the GOP surface, when one is up.  Text mode and a VBE
+  // mode both end up carrying the report; whichever the firmware scans out is
+  // the one the operator photographs.
+  //
+  DiagGfxPaint ();
 }
 
 STATIC

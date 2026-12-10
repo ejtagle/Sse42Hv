@@ -80,6 +80,22 @@ VOLDIAG handles: BlockIo=N DiskIo=N SimpleFs=N Partition=N
 VOLDIAG volumes opened=N rejected=N
 ```
 
+The `[D]` media page now carries the same counts **plus** the two lines that
+make `blk=11` explain itself (2026-12-10, v4):
+
+```
+  VOLDIAG: blockio int13=N usb=N ata=N other=N  PciIo=N
+  VOLDIAG: 1d fn0-7=PPPP---P  (raw bus 0 dev 1d; P=present)
+```
+
+`int13` counts `BlockIo` handles whose device path carries the INT13 driver's
+vendor node, `usb` a `USB()` node, `ata` an `ATA`/`SATA`/`SCSI` node and
+`other` everything else; the four sum to `BlockIo`.  `PciIo` is the number of
+`EFI_PCI_IO_PROTOCOL` handles the firmware published (0 means none at all),
+and the mask is the root bridge's own `Pci.Read` of `00:1d.0-7`, the same read
+the standalone diagnostic prints.  COM1 gets both lines at every enumeration,
+so a serial capture answers the PCI question without opening `[D]`.
+
 | counts | meaning | where the fix is |
 |---|---|---|
 | `BlockIo=0` | the block producer never bound | `Int13BlockIoDxe`/dispatch/BIOS, not the menu |

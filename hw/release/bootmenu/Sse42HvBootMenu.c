@@ -64,6 +64,8 @@
 #include <Protocol/DevicePath.h>
 #include <Protocol/DiskIo.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/PciIo.h>
+#include <Protocol/PciRootBridgeIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/SimpleTextOut.h>
@@ -385,6 +387,13 @@ typedef struct {
   UINTN            BlockHandles;
   UINTN            DiskHandles;
   UINTN            PartitionHandles;
+  UINTN            PciIoHandles;
+  UINTN            BlockInt13;
+  UINTN            BlockUsb;
+  UINTN            BlockAta;
+  UINTN            BlockOther;
+  UINT8            Mask1d;
+  BOOLEAN          Mask1dValid;
   UINTN            OpenedCount;
   UINTN            SfsRejected;
   UINTN            Entries;
@@ -3425,6 +3434,162 @@ Done:
 }
 
 /**
+  The INT13 BlockIo driver's vendor device path node.  It is the same value
+  DuetPkg/Int13BlockIoDxe/Int13BlockIo.c publishes, and the same value the
+  diagnostic prints as "Int13(80)"; kept here because this application cannot
+  see the firmware's internal header.
+**/
+STATIC CONST EFI_GUID  mInt13BlockIoGuid = {
+  0x6f2a9c14, 0x3b7d, 0x4e58, { 0x9a, 0x61, 0x2c, 0x84, 0x7f, 0x05, 0xd3, 0x11 }
+};
+
+//
+// Which producer published a BlockIo handle.  The question `blk=11` cannot
+// answer is whether those eleven handles came from the BIOS path, a native
+// SATA/USB stack, or neither - the counts are per producer, not just a total.
+//
+#define DIAG_BLK_INT13  1
+#define DIAG_BLK_USB    2
+#define DIAG_BLK_ATA    3
+#define DIAG_BLK_OTHER  4
+
+STATIC
+UINTN
+DiagBlockKind (
+  IN EFI_HANDLE  Handle
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+
+  Node = DevicePathFromHandle (Handle);
+  while ((Node != NULL) && !IsDevicePathEnd (Node)) {
+    if ((DevicePathType (Node) == HARDWARE_DEVICE_PATH) &&
+        (DevicePathSubType (Node) == HW_VENDOR_DP) &&
+        CompareGuid (&((VENDOR_DEVICE_PATH *) Node)->Guid, &mInt13BlockIoGuid))
+    {
+      return DIAG_BLK_INT13;
+    }
+
+    if (DevicePathType (Node) == MESSAGING_DEVICE_PATH) {
+      switch (DevicePathSubType (Node)) {
+      case MSG_USB_DP:
+        return DIAG_BLK_USB;
+      case MSG_ATAPI_DP:
+      case MSG_SATA_DP:
+      case MSG_SCSI_DP:
+        return DIAG_BLK_ATA;
+      default:
+        break;
+      }
+    }
+
+    Node = NextDevicePathNode (Node);
+  }
+
+  return DIAG_BLK_OTHER;
+}
+
+/**
+  The 00:1d function-0..7 presence mask, read through the root bridge's own
+  config cycle - the same read the diagnostic's `1d fn0-7=` line uses, so the
+  two screens are directly comparable.  `P` is a vendor id other than 0xFFFF,
+  `-` is 0xFFFF.
+
+  *Valid is set only when a root bridge actually performed the read: an
+  all-absent mask is evidence ("the bus answers, the device does not"), a
+  failed read is not, and the caller prints `?` for the latter.
+**/
+STATIC
+UINT8
+DiagPci1dMask (
+  OUT BOOLEAN  *Valid
+  )
+{
+  EFI_HANDLE                       *Handles;
+  UINTN                            Count;
+  UINTN                            Index;
+  UINTN                            Function;
+  EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL  *RootBridge;
+  UINT16                           Vendor;
+  UINT8                            Mask;
+
+  *Valid = FALSE;
+  Mask   = 0;
+  Handles = NULL;
+  Count   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiPciRootBridgeIoProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    return 0;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    RootBridge = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (
+                          Handles[Index],
+                          &gEfiPciRootBridgeIoProtocolGuid,
+                          (VOID **) &RootBridge
+                          )) ||
+        (RootBridge == NULL))
+    {
+      continue;
+    }
+
+    for (Function = 0; Function < 8; Function++) {
+      Vendor = 0xFFFF;
+      if (EFI_ERROR (RootBridge->Pci.Read (
+                                   RootBridge,
+                                   EfiPciWidthUint16,
+                                   EFI_PCI_ADDRESS (0, 0x1D, Function, 0),
+                                   1,
+                                   &Vendor
+                                   )))
+      {
+        continue;
+      }
+      *Valid = TRUE;
+      if (Vendor != 0xFFFF) {
+        Mask |= (UINT8) (1u << Function);
+      }
+    }
+  }
+
+  FreePool (Handles);
+  return Mask;
+}
+
+/**
+  "PPPP---P" for the mask, or "????????" when Valid is FALSE (no root bridge
+  answered the read).  Kept in one place so the COM1 line, the [D] page and the
+  diagnostic's own page use the same eight characters.
+**/
+STATIC
+CONST CHAR8 *
+DiagMaskText (
+  IN UINT8    Mask,
+  IN BOOLEAN  Valid,
+  OUT CHAR8   *Text
+  )
+{
+  UINTN  Function;
+
+  for (Function = 0; Function < 8; Function++) {
+    if (!Valid) {
+      Text[Function] = '?';
+    } else {
+      Text[Function] = (((Mask >> Function) & 1u) != 0) ? 'P' : '-';
+    }
+  }
+  Text[8] = '\0';
+  return Text;
+}
+
+/**
   Refresh the media half of the diagnosis: how many SimpleFileSystem handles
   the firmware published, how many EFI_BLOCK_IO handles, and what the block
   devices carry.  Called from EnumerateEntries(), so every rescan refreshes it,
@@ -3443,6 +3608,10 @@ DiagGatherMedia (
   mDiagMedia.BlockHandles  = 0;
   mDiagMedia.DiskHandles   = CountHandles (&gEfiDiskIoProtocolGuid);
   mDiagMedia.PartitionHandles = 0;
+  mDiagMedia.BlockInt13    = 0;
+  mDiagMedia.BlockUsb      = 0;
+  mDiagMedia.BlockAta      = 0;
+  mDiagMedia.BlockOther    = 0;
   mDiagMedia.Blocks        = 0;
   mDiagMedia.Volumes       = 0;
   mDiagMedia.Fat32         = 0;
@@ -3450,6 +3619,24 @@ DiagGatherMedia (
   mDiagMedia.LoaderVolumes = 0;
   mDiagMedia.UnboundLoaders = 0;
   mDiagMedia.Entries       = mEntryCount;
+
+  //
+  // The PCI question, answered on the same screen as the volume question:
+  // did the firmware publish any PciIo handle at all, and does its own config
+  // cycle see the five ICH7 USB functions at 00:1d?
+  //
+  mDiagMedia.PciIoHandles = CountHandles (&gEfiPciIoProtocolGuid);
+  mDiagMedia.Mask1d       = DiagPci1dMask (&mDiagMedia.Mask1dValid);
+  {
+    CHAR8  MaskText[9];
+
+    LogLine (
+      "SSE42HV-BOOTMENU: VOLDIAG pci: PciIo=%d 1d fn0-7=%a valid=%d",
+      (UINT32) mDiagMedia.PciIoHandles,
+      DiagMaskText (mDiagMedia.Mask1d, mDiagMedia.Mask1dValid, MaskText),
+      mDiagMedia.Mask1dValid ? 1 : 0
+      );
+  }
 
   ZeroMem (mDiagMedia.Block, sizeof (mDiagMedia.Block));
   ZeroMem (mDiagMedia.Vol, sizeof (mDiagMedia.Vol));
@@ -3480,7 +3667,7 @@ DiagGatherMedia (
   {
     mDiagMedia.BlockHandles = Count;
 
-    for (Index = 0; (Index < Count) && (mDiagMedia.Blocks < MENU_DIAG_BLOCK_MAX); Index++) {
+    for (Index = 0; Index < Count; Index++) {
       EFI_BLOCK_IO_PROTOCOL           *Bio;
       EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *SimpleFs;
       BOOLEAN                         HasSfs;
@@ -3488,6 +3675,22 @@ DiagGatherMedia (
       Bio     = NULL;
       SimpleFs = NULL;
       HasSfs  = FALSE;
+
+      //
+      // Count every producer, including the handles beyond the table limit:
+      // the per-driver counts must sum to BlockHandles even when the display
+      // table is full.
+      //
+      switch (DiagBlockKind (Handles[Index])) {
+      case DIAG_BLK_INT13: mDiagMedia.BlockInt13++; break;
+      case DIAG_BLK_USB:   mDiagMedia.BlockUsb++;   break;
+      case DIAG_BLK_ATA:   mDiagMedia.BlockAta++;   break;
+      default:             mDiagMedia.BlockOther++; break;
+      }
+
+      if (mDiagMedia.Blocks >= MENU_DIAG_BLOCK_MAX) {
+        continue;
+      }
 
       if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) ||
           (Bio == NULL))
@@ -3512,6 +3715,15 @@ DiagGatherMedia (
     }
 
     FreePool (Handles);
+
+    LogLine (
+      "SSE42HV-BOOTMENU: VOLDIAG blockio drivers: int13=%d usb=%d ata=%d other=%d total=%d",
+      (UINT32) mDiagMedia.BlockInt13,
+      (UINT32) mDiagMedia.BlockUsb,
+      (UINT32) mDiagMedia.BlockAta,
+      (UINT32) mDiagMedia.BlockOther,
+      (UINT32) mDiagMedia.BlockHandles
+      );
   }
 
   //
@@ -8733,6 +8945,37 @@ DiagBuildLines (
     (UINT32) mDiagMedia.OpenedCount,
     (UINT32) mDiagMedia.SfsRejected
     );
+  //
+  // The two lines that separate `blk=11` into "which producer" and answer the
+  // PCI question without the standalone diagnostic image: does ANY PciIo handle
+  // exist, and does the root bridge's own config cycle see 00:1d.0-7?
+  //
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  VOLDIAG: blockio int13=%d usb=%d ata=%d other=%d  PciIo=%d",
+    (UINT32) mDiagMedia.BlockInt13,
+    (UINT32) mDiagMedia.BlockUsb,
+    (UINT32) mDiagMedia.BlockAta,
+    (UINT32) mDiagMedia.BlockOther,
+    (UINT32) mDiagMedia.PciIoHandles
+    );
+  {
+    CHAR8  MaskText[9];
+
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  VOLDIAG: 1d fn0-7=%a  (raw bus 0 dev 1d; P=present)",
+      DiagMaskText (mDiagMedia.Mask1d, mDiagMedia.Mask1dValid, MaskText)
+      );
+  }
+  //
+  // When no root bridge answered, say so on the page rather than printing an
+  // all-question-mark mask that looks like a failed read only by accident.
+  //
+  if (!mDiagMedia.Mask1dValid) {
+    DiagAddLine (INSTALL_STYLE_WARN,
+                 "  PCI: no root bridge answered the 00:1d config read");
+  }
   for (Index = 0; Index < MENU_DIAG_SFS_MAX; Index++) {
     CHAR8  PathLine[128];
 

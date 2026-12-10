@@ -170,7 +170,7 @@ $diagSrc = Join-Path $repo "hw\duet\diag\UsbDiagDxe"
 if (-not (Test-Path (Join-Path $diagSrc "UsbDiagDxe.inf"))) { throw "missing $diagSrc" }
 $diagDst = Join-Path $edk "DuetPkg\UsbDiagDxe"
 New-Item -ItemType Directory -Force -Path $diagDst | Out-Null
-Copy-Item (Join-Path $diagSrc "*.c"), (Join-Path $diagSrc "*.inf") $diagDst -Force
+Copy-Item (Join-Path $diagSrc "*.c"), (Join-Path $diagSrc "*.h"), (Join-Path $diagSrc "*.inf") $diagDst -Force
 
 $usbInfs = @(
     "MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf",

@@ -162,6 +162,10 @@
                                                   ##          controller probe for [D],
                                                   ##          and the controllers [U]
                                                   ##          connects the native drivers to)
+  gEfiPciRootBridgeIoProtocolGuid                 ## CONSUMES (the 1d fn0-7 presence
+                                                  ##          mask on [D]: raw bus-0
+                                                  ##          config reads, independent of
+                                                  ##          whether a PciIo was published)
 
 [Guids]
   gEfiFileInfoGuid                                ## CONSUMES (own image size)

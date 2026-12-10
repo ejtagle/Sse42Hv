@@ -2201,6 +2201,8 @@ jobs:
             --require 'diag-screen line=.*EFI_BLOCK_IO' \
             --require 'diag-screen line=.*BIOS INT13 - live per-drive probe' \
             --require 'diag-screen line=.*VOLDIAG: BlockIo=' \
+            --require 'diag-screen line=.*VOLDIAG: blockio int13=' \
+            --require 'diag-screen line=.*VOLDIAG: 1d fn0-7=' \
             --require 'int13 .*d80' \
             --require 'int13 readable before=' \
             --require 'int13 readable before=.*after=' \

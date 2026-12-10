@@ -55,6 +55,7 @@
   gEfiSimpleFileSystemProtocolGuid
   gEfiDiskIoProtocolGuid
   gEfiDevicePathProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
   gEfiUsb2HcProtocolGuid
   gEfiUsbIoProtocolGuid
   gEfiSimpleTextInputExProtocolGuid

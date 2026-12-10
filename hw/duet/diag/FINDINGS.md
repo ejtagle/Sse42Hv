@@ -394,3 +394,72 @@ A cosmetic defect found while checking the pages: page 2's header was
 `SSE42HV PCI MAP 1/3` (copy-paste), which would mislabel the board photograph;
 it is now `2/3`.
 
+## v4 (2026-12-10): why the board screen went black, and the GOP painter
+
+The board's 17-block image painted its early frame (the `1d fn0-7=PPPP---P`
+page) and then the display went black after two or three seconds; it never
+came back.  The instrument itself was still running - the board photo proves
+the early page, and the Bochs reproduction below proves the timer reaches
+`FINAL` while the display is already gone.
+
+**Mechanism, measured in Bochs 3.1 with a PCI VGA adapter**
+(`pci: enabled=1, chipset=i440fx, slot1=pcivga` - the same PCI-VGA topology as
+the board's G41 IGD, and the configuration that makes DUET's
+`BiosVideoThunkDxe` bind):
+
+```
+01405045386i[BXVGA ] VBE set bpp (32)
+01405045398i[BXVGA ] VBE set xres (800)
+01405045410i[BXVGA ] VBE set yres (600)
+01405045494i[BXVGA ] VBE enabling x 800, y 600, bpp 32, 1920000 bytes visible
+```
+
+The mode is set at **1.405 s** and its resolution is exactly the setup PCD
+(`PcdSetupVideoHorizontalResolution/VerticalResolution` = 800x600).  The path
+is `BdsEntry -> PlatformBdsPolicyBehavior -> PlatformBdsEnterFrontPage ->
+BdsSetConsoleMode(TRUE)`: `gST->ConsoleOutHandle` carries the ConSplitter's
+**virtual** GOP (ConSplitter installs one whenever the physical VGA has a GOP),
+and `SetMode` on it forwards to the `BiosVideo` VBE GOP.  From that moment the
+setup front page paints through `ConOut` into `0xB8000` and this driver does the
+same - and **nothing scans out 0xB8000**.  The screen is not resetting,
+halting, or receiving a fault: it is a video-mode transition the instrument
+never followed.  That is why "it never reaches FINAL" was a misreading - COM1
+says `t=25.0s ... FINAL` in the same run whose screen is blank.
+
+**Reproduction (old image, Bochs, `slot1=pcivga`)**
+
+* COM1: `SSE42HV USB DIAG v2 ... t=25.0s samples=50 FINAL`, `WORLD 3`.
+* `0xB8000` dump: 2,025 bytes of spaces - BDS's `ClearScreen` after the mode
+  switch; the instrument's later paints go to a buffer nobody displays.
+* `BX_VGA_RGB`: `capture FAILED (FLAT-FRAME) - all 1920000 bytes read 0xff`;
+  the adapter's live window is `0xC0000000-0xC0FFFFFF`, and the frame there is
+  flat too.  There is no report on the surface the operator sees.
+
+**Fix: paint the report on both surfaces.**  `UsbDiagDxe` now writes the same
+80x25 rows to the active GOP as well as to `0xB8000` (an 8x16 font taken from
+the driver's own panic-screen font, integer 1x/2x scale, cell-centred).  The
+GOP is looked up on `gST->ConsoleOutHandle` first (the surface BDS itself
+drives) and in the protocol database as a fallback.  The text path is
+unchanged, so a machine whose BDS never switches (or has no GOP) still shows
+the report on the VGA text buffer.  The final paint happens inside the timer
+callback before the freeze, so BDS cannot switch the mode again afterwards.
+
+**A/B, same image and Bochs configuration (test image, old vs new source)**
+
+| build | display capture | COM1 |
+|---|---|---|
+| old | `BX_VGA_RGB: capture FAILED (FLAT-FRAME)` (no frame written) | `FINAL` at t=25.0 s |
+| new | `BX_VGA_RGB: frame 0xc0000000 800x600x32 = 1920000 bytes, 3 distinct byte values`; the PNG shows the report (17,765 non-black pixels) | `FINAL` at t=25.0 s |
+| new, no `slot1=pcivga` | `BX_VGA_DUMP` final screen is the report (text-mode path unchanged) | `FINAL` at t=25.0 s |
+
+The 3 distinct byte values are the painter's palette: `0x00` background,
+`0xAA` body (`DIAG_TEXT_ATTR` 0x07) and `0xFF` header (`DIAG_HEAD_ATTR` 0x0F).
+The diagnostic FV in that new test image is `D82150D3...` (1,114,112 B,
+48,008 B free) and its `Efildr20` is `8CE1EE8A...` (516,096 B); the old
+17-block image was FV `CF8B726B...` / loader `7A2E3AA3...`.  The **shipped**
+FV (`C9AC7280...`) and loader (`C27A16BF...`) are untouched.
+
+**Conclusion for the operator:** the black screen is the **video mode**, not
+the instrument, not a BDS failure and not a hardware fault.  The new image
+keeps the report visible after BDS leaves VGA text mode; the old image's COM1
+output was always complete.
