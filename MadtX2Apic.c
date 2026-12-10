@@ -1507,6 +1507,159 @@ Sse42HvMadtDisableUnvirtualized (
   return Disabled;
 }
 
+//
+// The OS-facing CPU pin (SVM launch).  At most this many Enabled flags are
+// recorded for the undo path; a MADT with more processor entries than this is
+// not a platform this backend can prove a CPU set for, and the caller refuses
+// because the return value counts the enabled entries it could not clear.
+//
+#define MADT_PIN_MAX 32
+
+STATIC UINT32  *mMadtPinFlags[MADT_PIN_MAX];
+STATIC UINT32   mMadtPinValues[MADT_PIN_MAX];
+STATIC UINTN    mMadtPinCount;
+STATIC UINT8   *mMadtPinTable;
+STATIC UINT32   mMadtPinLength;
+
+/**
+  Leave exactly one enabled processor in the firmware's MADT.  See the header
+  for the contract; this is the implementation.
+**/
+UINTN
+Sse42HvMadtKeepOnlyProcessor (
+  IN  UINT32   KeepApicId,
+  OUT BOOLEAN  *Found,
+  OUT UINT32   *KeptApicId,
+  OUT UINTN    *Disabled
+  )
+{
+  UINT8    *Sdt;
+  UINTN     SlotOffset;
+  UINTN     EntrySize;
+  UINT8    *Madt;
+  UINTN     Len;
+  UINTN     Src;
+  UINTN     Enabled;
+  UINTN     DisabledCount;
+  BOOLEAN   Changed;
+
+  if (Found != NULL) {
+    *Found = FALSE;
+  }
+  if (KeptApicId != NULL) {
+    *KeptApicId = 0xFFFFFFFFu;
+  }
+  if (Disabled != NULL) {
+    *Disabled = 0;
+  }
+  mMadtPinCount  = 0;
+  mMadtPinTable  = NULL;
+  mMadtPinLength = 0;
+
+  Madt = AcpiLocateTable (MADT_SIG, &Sdt, &SlotOffset, &EntrySize);
+  if (Madt == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT pin: no MADT - cannot prove the guest's CPU set\n"));
+    return 0;
+  }
+  Len = *(UINT32 *)(Madt + 4);
+  if (Len <= MADT_ENTRY_START || Len > 0x10000 ||
+      (AcpiChecksum (Madt, Len) != Madt[ACPI_HDR_CHECKSUM])) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT pin: table length/checksum invalid (len=0x%lx) - "
+            "refusing to modify it\n", (UINT64)Len));
+    return 0;
+  }
+
+  if (Found != NULL) {
+    *Found = TRUE;
+  }
+  mMadtPinTable  = Madt;
+  mMadtPinLength = (UINT32)Len;
+
+  Enabled       = 0;
+  DisabledCount = 0;
+  Changed       = FALSE;
+  Src           = MADT_ENTRY_START;
+  while (Src + 2 <= Len) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  ApicId;
+    UINT32  *Flags;
+
+    if (E < 2 || Src + E > Len) {
+      break;
+    }
+    if ((Type == MADT_TYPE_LAPIC) && (E >= MADT_LAPIC_LEN)) {
+      ApicId = Madt[Src + 3];
+      Flags  = (UINT32 *)(Madt + Src + 4);
+    } else if ((Type == MADT_TYPE_LX2APIC) && (E >= MADT_LX2APIC_LEN)) {
+      ApicId = *(UINT32 *)(Madt + Src + 4);
+      Flags  = (UINT32 *)(Madt + Src + 8);
+    } else {
+      Src += E;
+      continue;
+    }
+
+    if (ApicId == KeepApicId) {
+      if (KeptApicId != NULL) {
+        *KeptApicId = ApicId;
+      }
+      if ((*Flags & 0x1u) != 0) {
+        Enabled++;
+      }
+    } else if ((*Flags & 0x1u) != 0) {
+      if (mMadtPinCount < MADT_PIN_MAX) {
+        mMadtPinFlags[mMadtPinCount]  = Flags;
+        mMadtPinValues[mMadtPinCount] = *Flags;
+        mMadtPinCount++;
+      }
+      *Flags &= ~1u;
+      Changed = TRUE;
+      DisabledCount++;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT pin: disabled processor entry APIC ID %u (this "
+              "VMM does not virtualize it)\n", ApicId));
+    }
+    Src += E;
+  }
+
+  if (Changed) {
+    Madt[ACPI_HDR_CHECKSUM] = AcpiChecksum (Madt, Len);
+    AcpiLogChecksum ("MADT pin", Madt, Len);
+  }
+  if (Disabled != NULL) {
+    *Disabled = DisabledCount;
+  }
+  return Enabled;
+}
+
+/**
+  Undo the MADT pin.  See the header.
+**/
+VOID
+Sse42HvMadtUndoKeepOnlyProcessor (
+  VOID
+  )
+{
+  UINTN  i;
+
+  if (mMadtPinCount == 0) {
+    return;
+  }
+  for (i = 0; i < mMadtPinCount; i++) {
+    if (mMadtPinFlags[i] != NULL) {
+      *mMadtPinFlags[i] = mMadtPinValues[i];
+    }
+  }
+  if ((mMadtPinTable != NULL) && (mMadtPinLength != 0)) {
+    mMadtPinTable[ACPI_HDR_CHECKSUM] =
+      AcpiChecksum (mMadtPinTable, mMadtPinLength);
+    AcpiLogChecksum ("MADT pin undo", mMadtPinTable, mMadtPinLength);
+  }
+  mMadtPinCount = 0;
+}
+
 /**
   Enumerate the platform's processors from the firmware's MADT.
 

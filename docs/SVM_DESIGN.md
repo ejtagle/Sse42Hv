@@ -1902,8 +1902,8 @@ the *order* relative to the legacy path, and that is what 0016 fixes.
 | 2 | MSRPM + IOPM policy and handlers | **done**; the I/O exit is proved and the harness ordering is fixed; the TSC offset and the PM1_CNT row remain |
 | 3 | CPUID overlay reuse | open (the intercept exists and forwards to hardware) |
 | 4 | Deferred launch at EBS | built, hooked and **armed**; the relocated-call check, the identity-map test and the launcher's ReadyToBoot handoff are measured (section 15.8).  The launch itself waits on the launcher's 10 ms handoff timer, which did not signal in the run - the new gate |
-| 5 | AP park + SIPI | open (design risk) |
-| 6 | MADT for the vCPUs | open |
+| 5 | AP park + SIPI | open (design risk); the complete design is section 16.3 option 2.  The guest CPU set is pinned to the virtualized BSP in the meantime (section 16.4), so no AP is advertised to the OS |
+| 6 | MADT for the vCPUs | **the fallback half is done**: the guest's MADT advertises only the BSP and the CPUID topology matches it (section 16.4).  A MADT that describes virtual APs is part of option 2, not of this round |
 | 7 | S3 re-arm | open; the PM1_CNT row belongs here |
 | 8 | Guest self-test | open |
 | 9 | KAT parity | the MSR/I/O policy KAT is **83/83** (the three failures were test defects, section 15.7); CR table (35) green; register canary and AP-park KAT open |
@@ -2816,13 +2816,398 @@ unchanged (`total=146`, same marker).
   paths were not re-run in this round.**  They share `ApicPublishVirtualPlatform`
   and the general re-arm, but their AP lifecycles are different and are the
   first thing to re-measure.
-* **M3's OS-AP path is still unimplemented.**  The deferred launch virtualizes
-  the BSP only; the AP stays native.  That is what the firmware's
-  ExitBootServices INIT-SIPI handshake and the 2-CPU M3 run exercise, not an OS
-  bringing its own APs up under SVM.  No OS has booted on this backend.
+* **M3's OS-AP path: the guest CPU set is pinned, full AP virtualization is
+  still unimplemented.**  The deferred launch virtualizes the BSP only; the AP
+  stays native.  Section 16 closes the *consistency* half of that gap the
+  sound way available on a K8: the launch clears every non-BSP `Enabled` flag
+  in the ACPI MADT (and reports the same count in the CPUID topology leaves),
+  so the guest never sees an AP it would start with `INIT`-`SIPI` on bare
+  metal.  What that does **not** do is give the guest the APs: the machine's
+  second CPU is unused by the guest.  Full AP virtualization - the guest's own
+  `INIT-SIPI-SIPI` starting an AP under SVM, with its own VMCB - remains open;
+  section 16.3 has the design, its cost, and why it is a separate round.  No OS
+  has booted on this backend.
 * **No board result.**  Every SVM number in this document is Bochs/OVMF, not a
   K8/K10 board.  The backend is still `SSE42HV_SVM_BACKEND=0` and the shipped
   driver refuses on usable AMD-V hardware; the fail-closed refusal is unchanged.
+
+## 16. The OS-facing AP path: what a K8 permits, the CPU-set pin, and the full design
+
+**Status.** The *fallback* is implemented and proved in Bochs/OVMF: the launch
+now pins the guest-visible CPU set to the one CPU this backend actually
+virtualizes (the BSP), in the ACPI MADT and in the CPUID topology leaves, and
+refuses the launch when it cannot prove that set.  Full AP virtualization - an
+OS `INIT`-`SIPI`-`SIPI` starting an AP under SVM, with that AP's own VMCB - is
+**not** implemented; section 16.3 records its design, cost estimate and the
+reason it is a separate round.  Every number here is Bochs/OVMF, not a K8/K10
+board.
+
+### 16.1 What a K8 permits
+
+The round's starting statement was "SVM has no intercept for INIT or SIPI".
+Measured against the APM, that is true for exactly half of the sequence, and the
+half that is false changes the design: **INIT is interceptable; SIPI is not.**
+Neither fact is sufficient on its own, because the OS delivers the pair to a CPU
+that is not running this VMM.
+
+**16.1.1 INIT: an intercept bit exists, and it really is architectural.**
+APM Vol. 2 (24593, Rev. 3.46, October 2026) section 15.13.4, p. 546:
+
+> The INIT intercept allows the VMM to intercept the assertion of INIT while a
+> guest is running.  An intercepted INIT remains pending until the VMM sets GIF
+> [...], at which point it either takes effect or is redirected.
+
+Table B-1 (VMCB control area), p. 780, vector 3 at offset `00Ch`: bit 0
+`Intercept INTR`, bit 1 `Intercept NMI`, bit 2 `Intercept SMI`, **bit 3
+`Intercept INIT`**, bit 4 `Intercept VINTR`.  Table 15-12, p. 559, gives the
+state machine: `GIF=1` and INIT intercept set means `#VMEXIT(INIT)` with the
+INIT still pending; `GIF=0` holds it; with the intercept clear the INIT is
+taken normally.  Section 15.21.8, p. 558, adds the sentence that matters for an
+APIC-sent INIT: "The actions initiated by the INIT pin may also be initiated by
+an incoming APIC INIT interrupt; the mechanisms described here apply in either
+case."  So an `INIT` IPI to a CPU that is executing one of our VMCBs can be
+turned into an exit.
+
+**16.1.2 SIPI: there is no intercept bit, no exit code, and no exit reason.**
+Table B-1 lists three intercept vectors (`00Ch`, `010h`, `014h`) and not one
+SIPI/STARTUP bit; Appendix C's `SVM` intercept-code table has no SIPI code
+(the INIT exit is `0x063`).  This is not an omission in one revision: the SIPI
+is an APIC message delivery, not a guest instruction, and no SVM control-area
+field names it.  KVM is the cross-reference the APM cannot provide: its
+`svm_exit_handlers[]` table (`arch/x86/kvm/svm/svm.c`) has `SVM_EXIT_INTR`,
+`SVM_EXIT_NMI`, `SVM_EXIT_SMI` - and no INIT or SIPI entry.  KVM handles an
+AP's INIT/SIPI as vCPU/APIC state (AVIC, the APIC-access page, or its own APIC
+page); with `npt=0` it falls back to its shadow MMU (`mmu/shadows`), which is
+how it can still trap MMIO.  A K8 has none of those APIC-virtualization
+facilities.
+
+A second architectural fact follows from the APIC chapter, section 16.5
+(p. 673) and the INIT delivery description (p. 675): the ICR is the
+interrupt-command register at APIC MMIO offset `300h`, and "in the INIT state,
+the target APIC is responsive only to the STARTUP IPI".  A CPU that is not in
+the INIT state ignores a SIPI entirely.  A CPU that *is* in the INIT state is
+outside the guest: it has been reset (INIT reinitializes CRs/segments/GPRs,
+section 15.21.8) and is no longer running a VMCB, so nothing intercepts the
+STARTUP IPI that follows.
+
+**16.1.3 The sender's xAPIC ICR is MMIO and, without NPT, untrappable.**
+On K8 there is no nested paging: CPUID `Fn8000_000A_EDX[0]` is 0 (the backend
+probes it as `HasNpt`), and VMCB offset `090h` bit 0 `NP_ENABLE` (Table B-1,
+p. 784) is the opt-in the CPU checks.  APM section 15.25.2, p. 572, is explicit
+about the no-NPT state: "when nested paging is disabled, the VMM's paging
+control registers are stored in the host state save area and the paging control
+registers from the guest VMCB are the only active versions of those registers"
+- i.e. the guest's page tables are the hardware's, and guest-physical equals
+system-physical.  The OS's ICR store to `0xFEE00300` therefore reaches the real
+local APIC as an ordinary memory write.  SVM's intercept set (Table B-1) is
+instruction, exception, MSR and I/O events: there is no data-memory intercept,
+and without a second translation level there is no NPT violation to take
+instead.
+
+The one way to trap that store is to make the **guest's own page tables** map
+the LAPIC page not-present, let the store take `#PF`, and intercept exception
+14 through the VMCB's exception-intercept vector (Table B-1, `008h`).  That is
+shadow paging: the VMM has to own CR3, translate every guest page-table write,
+handle 2 MiB mappings (the OS maps the LAPIC identity page that way), tolerate
+the OS remapping the page, and reproduce the guest's own page-fault semantics.
+`Svm.c` has no shadow MMU - the launch runs with the firmware's CR3 as the live
+CR3, and only the synthetic test guests use the CR handlers.  The VT-x
+backend's shadow pager (`VmxExit.c`) is a separate subsystem, not a transplant.
+
+**16.1.4 The MSRPM does cover the x2APIC ICR - the one architectural lever.**
+MSR 0x830 (`IA32_X2APIC_ICR`) is inside the MSRPM's first vector: APM Table
+15-8, p. 540, maps MSRPM bytes `000h`-`7FFh` to MSRs
+`0000_0000h`-`0000_1FFFh`; at two bits per MSR the ICR's read/write bits are at
+offset `(0x830 >> 2) = 0x20Ch`, and section 15.11 (p. 540) says `MSR_PROT`
+intercepts a per-MSR access, and any MSR outside the four ranges
+unconditionally.  A guest `WRMSR 0x830` is therefore a trap on a K8.
+
+The catch is the same one VT-x has: a K8 also has no x2APIC
+(`CPUID.1H:ECX[21] = 0`).  A guest only uses MSR 0x830 if the VMM *tells* it
+that the platform is x2APIC - faking the CPUID bit and publishing MADT type-9
+entries - and then emulating every x2APIC MSR the OS touches: TPR/EOI, APIC ID,
+LDR/DFR, SVR, ISR/TMR/IRR, the LVT entries, the timer and the ICR/self-IPI.
+That is a virtual platform (the VT-x backend's `Cpuid.c` + `MadtX2Apic.c` +
+`Msr.c` x2APIC path, which is itself an optional `PcdSse42HvForceX2ApicPlatform`
+profile), not an intercept-bit change.
+
+**16.1.5 SVM has no `WAIT_FOR_SIPI` guest state.**  VMX's guest activity state
+(`WAIT_FOR_SIPI`) and the SIPI-induced VM exit (reason 4) are the two facilities
+the VT-x xAPIC profile relies on.  The SVM VMCB has no activity-state field at
+all: Tables B-1 and B-2 (pp. 780-790) define the control area and the state-save
+area, and neither contains one.  SVM's HLT intercept stops a guest, but a later
+hardware SIPI to that guest produces no exit and cannot be observed.
+
+### 16.2 The VT-x path, and why it cannot be copied
+
+The VT-x side is the working reference, and it is worth stating exactly which
+half of it is portable.
+
+* The deferred launch virtualizes the BSP at `ExitBootServices`; the APs are
+  virtualized separately (`V40_CPU1_ONLINE.md`), each with its own VMCS, and an
+  INIT to an AP in VMX non-root **always** exits (reason 3; there is no opt-out
+  bit in the pin-based controls).  `HandleInit` (`VmxExit.c`) puts that AP into
+  the VMCS `WAIT_FOR_SIPI` activity state without touching its guest RIP/RSP/CR
+  state, so the follow-up SIPI can start it in real mode.
+* A SIPI delivered to a non-root CPU in `WAIT_FOR_SIPI` is exit reason 4, and
+  `HandleSipi` runs `SipiEmulateAndLaunch` (`Sipi.c`).  Wolfdale has no
+  "unrestricted guest", so a real-mode VM entry with `CR0.PE=0` is rejected:
+  the trampoline the OS wrote is interpreted in VM86 (LGDT/`mov cr0` take #GP,
+  the handler applies the transition in the VMCS) until it reaches protected
+  mode, and then the AP is VMRESUMEd there.
+* In the default xAPIC profile the physical INIT and SIPI are **not**
+  suppressed: the hardware delivers them, and the two mandatory exits model
+  them.  In the optional x2APIC-only profile (`PcdSse42HvForceX2ApicPlatform`)
+  the guest's `WRMSR 0x830` is intercepted by the MSR bitmap, the driver decodes
+  delivery mode/destination, records the SIPI vector, withholds the physical
+  ICR write for APs it owns, and kicks the AP with a physical INIT (which always
+  exits) so `HandleInit` runs the same VM86 launch.  `Msr.c` documents the
+  xAPIC blind spot in the same words the APM does: no APIC-access
+  virtualization, no EPT, and an MMIO store is not an I/O-port access.
+
+On a K8 the default VT-x profile is not available: it needs the activity state
+and the SIPI exit, and SVM has neither (16.1.5).  The x2APIC profile's
+sender-side half *is* portable, because the MSRPM is the MSR bitmap's SVM
+equivalent (16.1.4) - but the rest of that profile (the virtual x2APIC platform)
+and the per-AP VMCS/SVM park are exactly the multi-round work.  That is the
+complete path, and it is not a VMCS-field port.
+
+### 16.3 The options, ranked
+
+| # | option | mechanism | cost | correctness consequence |
+|---|---|---|---|---|
+| 1 | **Pin the guest CPU set (implemented)** | Clear the MADT `Enabled` bit of every processor except the BSP; report the same count in CPUID topology; refuse unless the guest sees exactly the BSP | one round; ~150 lines + a MADT helper + an opt-in proof | **Sound.** Every CPU the OS can run is the virtualized BSP, so feature emulation is consistent by construction.  The machine's APs are unused by the guest (SMP lost).  Reachable today and provable end to end. |
+| 2 | **Virtualize the APs and trap the sender's ICR** | Fake x2APIC (CPUID bit + MADT type-9), intercept MSR 0x830 via the MSRPM, decode INIT/SIPI, withhold the physical ICR write, park each AP (INIT intercept / HLT) and launch its own VMCB in real mode at the SIPI vector; handle the firmware's EBS handshake through the same path | 3-6 rounds: virtual x2APIC platform (all MSR classes), per-AP VMCB/park, sender-side state machine, real-mode CR/MSR handling, the EBS handshake, plus hardware validation | **Complete answer.** Sound in principle on K8: the only mechanism that can see the SIPI vector without a shadow MMU.  Unproven on silicon and much larger than one round; a half-built version (APs visible but not launchable, or launched native) is *worse* than option 1. |
+| 3 | **Shadow paging to trap the LAPIC page** | Own CR3, shadow the guest's page tables, keep `0xFEE00000` not-present, handle the resulting `#PF` and emulate the ICR | port/write a shadow MMU: multi-round, high risk | Could give the full answer without x2APIC, but it is the largest option and it changes the memory model of every guest.  Not viable on this codebase today. |
+| 4 | **Cooperative (paravirtual) AP entry** | The guest's AP trampoline calls into the VMM | small | Requires guest cooperation and a modified OS/loader; not acceptable for the unmodified-Windows premise. |
+
+**Decision.**  Option 2 is the right complete design but is a multi-round
+subsystem, and the round's rule is not to present a design as implemented.
+Option 1 is the strongest *sound* answer reachable now: it removes the
+inconsistency rather than papering over it.  It is explicitly the fallback, and
+the test that would let it be retired is in section 16.6.
+
+### 16.4 What was implemented: the CPU-set pin and the launch #UD path
+
+Four pieces, all inside `#if SSE42HV_SVM_LAUNCH` except the MADT helper:
+
+1. **`Sse42HvMadtKeepOnlyProcessor()`** (`MadtX2Apic.c` / `.h`).  Locates the
+   firmware MADT through the RSDP/RSDT/XSDT exactly like the existing MADT
+   rewrite, validates its length and checksum, then walks the type-0 and type-9
+   processor structures.  Every entry whose APIC ID is not the BSP has its
+   `Enabled` flag (bit 0) cleared; the table checksum is repaired in place.  It
+   records the changed flag words so `Sse42HvMadtUndoKeepOnlyProcessor()` can
+   put them back, and returns the number of *enabled* entries that matched the
+   BSP: `1` is the only acceptable answer, `0` (no MADT, no matching entry) and
+   `>1` (a duplicate) are refusals.
+
+2. **`SvmPinGuestCpuSet()`** (`SvmHost.c`).  Reads the BSP's APIC ID from
+   `CPUID.1H:EBX[31:24]`, calls the helper, and checks that exactly one enabled
+   entry remains and that it is the BSP's ID.  It runs in `SvmDeferredLaunch()`
+   **after** `SvmEnable()` (so a failed SVM enable never touches the table) and
+   **before** `VMRUN`, on the relocated copy, with the identity map active.  A
+   failure returns `EFI_SECURITY_VIOLATION`, disables SVM, restores the host CR3
+   and refuses the launch.  If the launch returns in host mode with *zero*
+   exits (VMRUN did not enter the guest), the pin is undone: a refused launch
+   leaves the machine's CPU list as the firmware published it.
+
+3. **The launch VMCB intercepts #UD** (vector 6).  This is the fix the proof
+   run itself produced: the launch VMCB used to carry
+   `InterceptExceptions = 0`, so a `POPCNT`/`CRC32` in the OS-facing guest was
+   delivered natively to the firmware's IDT - the run printed an OVMF
+   `X64 Exception Type - 06(#UD)` dump and stopped.  Every M2/M3 test guest had
+   the #UD intercept; the launch guest, the one that matters to the OS, did
+   not.  With `BIT6` set, a #UD in the launch guest takes the same
+   `SvmEmulateAtRip()` path as M2: the emulator handles the instruction and the
+   guest continues, and an instruction the emulator does not own is re-injected
+   into the guest's own IDT as the architectural #UD.  This is product
+   behaviour, not test scaffolding, and the feature-consistency proof depends
+   on it.
+
+4. **CPUID topology** (`SvmHandleCpuidExit()`).  Once the pin has run,
+   `SvmHostGuestCpuCount()` is non-zero and the handler rewrites
+   `CPUID.1H:EBX[23:16]` to the pinned count and `CPUID.80000008H:ECX[7:0]` to
+   `count - 1`.  A guest that cross-checks the MADT against CPUID sees the same
+   one CPU.  Before the pin (`GuestCpus == 0`, every M1/M2/M3a/M3b/M3c test
+   guest) nothing is rewritten, so the existing tests and their fingerprints are
+   untouched.
+
+The **invariant** is:
+
+```
+guest_visible_cpus  <=  virtualized_cpus
+                    =   1 (the BSP)          [this round]
+```
+
+and the launch enforces it by refusing when it cannot prove
+`guest_visible_cpus == 1` with that one entry being the BSP.  Full AP
+virtualization raises the right-hand side (one VMCB per AP); it does not lower
+the left-hand side by hiding CPUs the OS could use.
+
+**What this is not.**  It is not AP virtualization, and it is not SMP: the
+guest sees one CPU and the machine's other CPUs stay in the firmware's park,
+unused by the OS.  It is also not a substitute for the CPUID overlay work
+(section 13.7 item 3): the SVM guest still sees the hardware CPUID, so today it
+is not told it has SSE4.2 at all.  The pin is what makes the *eventual* overlay
+sound without doing the AP work first: the only CPU that will ever report the
+overlay is the one under SVM.
+
+### 16.5 Evidence, measured
+
+Environment, for every number below: the OVMF-ci-launcher rig built from this
+tree (`out/ap-fallback2/OVMF-ci-launcher.fd`, SHA256 `518BFA13...94D80BCC` for
+the CPU-pin runs; `out/ap-proof/...`, SHA256 `B70AEDE7...844342` for the proof),
+the local `BX_SUPPORT_SVM=1` Bochs binary, `turion64_tyler` (K8 rev G, NPT=0)
+with `BX_SVM_IOPM_ALL_CPL=1` for SVM and `core2_penryn_t9600` for VT-x, 1024 MiB,
+and `run2.ps1` (deletes `*.lock`, stops on the COM1 marker).  All of it is
+Bochs/OVMF; there is no K8/K10 board result.
+
+**The control.**  The same scripts, the same rig and the same host run against
+the unmodified tree (`0072853`) reproduce the pinned fingerprints exactly:
+**1 CPU 810** (`cpuid=9 io=797 msr=4`) and **2 CPUs 1164**
+(`cpuid=20 io=1135 msr=9`), both with the payload marker and
+`SVM M2: PASS on 2 CPU(s)`.  That is the tree those numbers describe, so a
+difference below is a property of this change, not of the rig.
+
+| measurement | baseline (`0072853`) | this tree |
+|---|---|---|
+| M3, 1 CPU | **810** (9/797/4), marker | **809** (9/796/4), marker |
+| M3, 2 CPUs | **1164** (20/1135/9), marker | **1171** (20/1142/9), marker |
+| M2 | PASS on 2 CPU(s) | PASS on 2 CPU(s) |
+| guest CPU pin | - | `MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 1 AP entr(ies)` |
+| guest-visible MADT | 2 enabled | **1 enabled of 2**: `ids=0E,1D` from the guest |
+| guest CPUID SSE4.2 | hardware (0 on this K8) | 0, and POPCNT/CRC32 still correct |
+| guest SSE4.2 proof | - | `popcnt(0x12345678)=13`, `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` |
+| VT-x, 2 CPUs | (prior rounds: `146`) | marker + `MpInitChangeApLoopCallback() done!` (summary `total=155`) |
+| profiles | 0 / 8 | **0 / 8** (below) |
+
+Profile re-measure from this tree (`build-profiles.ps1`, both warning-free):
+shipped `SSE42HV_SVM_LAUNCH=0` **632,096 B**, SHA256
+`28A9A9E90E9AEA0E5243D940ABE118A396D9D805CB6878D69EC175073B1D0887`, **0**
+`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi` instructions; launch
+`SSE42HV_SVM_LAUNCH=1` **700,096 B**, SHA256
+`9787D8EC4F774F11C8650731297EE7C7E5962A7BC9A71C213BD9CE0C66EE6F7F`, exactly **8**
+(three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The launch
+image is 68,000 B larger than the shipped one; the pin adds no SVM instruction.
+`SSE42HV_SVM_BACKEND` is still 0 in `SvmBuildFlags.h` and the fail-closed
+refusal path is untouched.
+
+**16.5.1 The fingerprints moved, all of it I/O, and it is the documented
+fragile class.**  810 -> 809 is `-1` I/O; 1164 -> 1171 is `+7` I/O; CPUID and
+MSR counts are unchanged in both, and the first 64 I/O exits (the only ones the
+log prints) are the same ports, guest RIPs and values in every run.  The
+difference is late `TerminalDxe` LSR polls, the same class section 15.12.5
+already records: the landed KAT fix moved the 2-CPU count +5 the same way.  The
+cause here is the pre-`VMRUN` work the pin adds (the MADT walk plus its log
+lines) and the deliberately changed guest-visible platform, i.e. boot timing -
+not a changed guest path (the 1-CPU case, where the MADT and CPUID values are
+already "1", moved too).  The functional invariants are unchanged: the marker
+is reached, M2 passes on both CPUs, the EBS AP handshake completes, and the
+VT-x arm still reaches its marker.  The exact 810/1164 are **not** reproduced on
+this tree and are recorded, not excused; per section 15.12.5 a future change that
+wants them back must bisect the pre-`VMRUN` timing, not revert the pin.
+
+**16.5.2 The feature-consistency proof (the launcher's opt-in block).**  The
+committed launcher is unchanged (`CI_LAUNCHER_AP_PROOF` defaults to 0).  A
+test-only copy with the block enabled runs after `ExitBootServices` returned -
+i.e. as the launched guest - reads the guest-visible MADT through the RSDP, and
+executes the two instructions a real K8 does not implement:
+
+```
+CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
+CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
+CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2
+             instructions it executed on that CPU were emulated
+```
+
+`ids=0E,1D` is the launcher's own encoding: APIC ID 0 **E**nabled, APIC ID 1
+**D**isabled.  The guest is told SSE4.2 is absent (`ECX[20]=0`) and still gets
+the architectural POPCNT/CRC32 answers: the instructions were taken as `#UD`
+exits and emulated on the only CPU the guest can run.  That is the property the
+fallback exists to preserve - there is no second CPU on which they could behave
+natively.
+
+The proof also produced the defect it fixes: before the launch VMCB intercepted
+`#UD`, the same launcher crashed the guest with an OVMF
+`X64 Exception Type - 06(#UD)` dump at the first `POPCNT`.  The launch guest
+had `InterceptExceptions = 0` while every synthetic test guest had `BIT6`; the
+emulation the product exists for was therefore **not active on the OS-facing
+CPU**.  That is now item 3 of section 16.4 and the proof above is its
+regression.
+
+**Proved vs inferred.**
+
+| claim | state |
+|---|---|
+| INIT is interceptable, SIPI is not | **proved by the APM text** (section 16.1); not measured on silicon |
+| the launch pins the guest-visible MADT to the BSP | **proved** in Bochs (guest reads 1 of 2 enabled; driver logs the pin) |
+| the SSE4.2 path is emulated on the launched guest | **proved** (CPUID says absent; POPCNT/CRC32 return the architectural values) |
+| every CPU the guest can run is virtualized | **proved for this tree** by construction of the pin (1 visible = 1 virtualized) and the MADT count |
+| the OS honours a disabled MADT entry and never starts the APs | **inferred** from ACPI semantics; not measured with a production OS here |
+| the native APs stay parked after EBS | **inferred** from the firmware park; the EBS handshake is measured only through the marker |
+| the CPUID topology leaves report the pinned count | **implemented and code-pathed**; the guest-side print is a board item (16.6) |
+
+### 16.6 What a real K8 board must confirm
+
+1. **The part and its features**: `CPUID Fn8000_000A EDX[0] = 0` (no NPT) and
+   `Fn8000_0001 ECX[2] = 1` (SVM) at the exact family/model/revision; the pin
+   uses only `CPUID.1H:EBX[31:24]` and the MADT.
+2. **The MADT is the OS's table**: it is writable (`EfiAcpiReclaimMemory`), the
+   checksum repair is accepted, and no component caches the pre-EBS table.  A
+   firmware that republishes or re-reads it after the pin would defeat it.
+3. **The OS honours `Enabled = 0`** on type-0 and type-9 processor entries
+   (Windows and Linux both do, but this is a guest-OS behaviour, not an
+   architecture guarantee).  An OS that enumerates from the MP table, SRAT or
+   SMBIOS instead of the MADT needs those pinned too; otherwise move the pin
+   into the generation of the tables the OS actually parses.
+4. **The native APs stay parked** after the firmware's EBS handshake: no SMI,
+   NMI or firmware wake runs code on them after the OS starts.  The Bochs run
+   only shows the marker; a board with a watchdog or SMI source needs the AP
+   state read at runtime.
+5. **The firmware's own EBS AP handshake still completes** with the patched
+   MADT (it uses MP services, not the MADT, in this OVMF tree; another firmware
+   might differ).
+6. **The #UD path**: the guest's IDT is valid after EBS, and an instruction the
+   emulator does not own is re-injected as the architectural `#UD` rather than
+   becoming a silent stop.
+7. **MSRPM layout** if option 2 is pursued: the APM Table 15-8 placement of
+   `IA32_X2APIC_ICR` (offset `20Ch` for MSR `830h`) must be confirmed on the
+   part; the backend's encoder already programs both placements for the ranges
+   where its labels and the harness differ (section 14.3 item 1).
+8. **The exit counts are harness fingerprints** (section 15.12.5), not product
+   requirements; 810/1164/809/1171 transfer nowhere.
+
+### 16.7 What remains
+
+* **Full AP virtualization (option 2 of 16.3) is the remaining product work.**
+  Its pieces, in dependency order: (a) a virtual x2APIC platform for the
+  launched guest - CPUID `ECX[21]`, MADT type-9, the APIC MSRs the OS touches;
+  (b) a per-AP VMCB/HSAVE/host-stack park, entered before `ExitBootServices`
+  and surviving it, with the INIT intercept armed; (c) the sender-side ICR
+  state machine (INIT/SIPI decode, withhold the physical write, publish the
+  vector); (d) a real-mode VMCB launch at the SIPI vector with CR/MSR intercepts
+  for the trampoline; (e) the firmware EBS handshake routed through the same
+  path.  The SVM backend already runs real-mode guests natively (no VM86
+  interpreter is needed, unlike VT-x) and the VMCB/CR/MSR machinery exists, but
+  the AP park and the x2APIC platform do not.  Estimate: 3-6 focused rounds,
+  with a board run before it is called done.  Until then the pin is the sound
+  answer: one CPU, all of it virtualized.
+* **The CPUID overlay (SSE4.2 advertisement)** is still open (section 13.7 item
+  3).  With the pin, enabling it becomes sound for the one guest CPU; until
+  then the SVM guest is not told it has SSE4.2 even though the emulator is now
+  armed on that CPU.
+* **A real-OS run of the pin**: boot Windows or Linux through the launch and
+  confirm it enumerates one processor and never sends `INIT`-`SIPI` to the
+  parked APs.  The proof launcher is a synthetic guest, not an OS.
+* **The exact 810/1164** are not reproduced on this tree (16.5.1).  If the
+  project wants them back as the pinned fingerprint, bisect the pre-`VMRUN`
+  timing (the MADT walk and its log lines) against the baseline; do not drop
+  the pin to restore a count.
+* **No board result**, the backend is still `SSE42HV_SVM_BACKEND=0`, and the
+  fail-closed refusal is unchanged.
+
+---
 
 ## Appendix A: evidence collected in this round
 
@@ -2899,6 +3284,12 @@ rows; every number is from a run of the image named beside it.
 | **VT-x 2-CPU root cause (proved)** | APDBG at the EBS wake, pre-fix: `apic=0 initapic=1 mode=1 apicbase=0x0 idx=0 state=0`.  The guest-visible `IA32_APIC_BASE` came from the relocated copy's unset shadow, which lazily seeded the host MSR (0).  The VM86-to-protected transition was already correct (CPL0 CR/MSR exits at `0x3F565043`/`0x3F56505A`; 64-bit CpuDxe at `0x3F0FBFA3`). |
 | **VT-x 2-CPU fix and result** | `ApicPublishVirtualPlatform()` seeds and publishes `mApicBaseMsr`/`mApicBaseValid`/`mX2ApicMode` after `VmxHostPrepare()` and at the x2APIC lock.  After: `apic=1 mode=2 apicbase=0xFEE00C00 idx=1`, `RelocateApLoop entered`, `WhoAmI Success`, `exit-summary why=ebs total=146 (0=119 1=27)` (the summary precedes the wake), `MpInitChangeApLoopCallback() done!`, marker on COM1.  VT-x 1 CPU unchanged: `total=146`, marker. |
 | **Profiles (post-merge re-measure, `1debd79`)** | `build-profiles.ps1 -Profiles prod` warning-free: **632,096 B**, SHA256 `0DB43C82F84708AE49AEEA775767ACCCA77E42B8871C1E994692230FE4FF0E29`, **0** SVM instructions; the same build with `-SvmLaunch`: **697,792 B**, SHA256 `436B10DE03331F70BFEA6144C03E73E4D8640F366FA445AFA6DA1C25ABB6F9FE`, exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The +640 B shipped / +640 B launch over the phase-5b rows is master's post-branch work landing beside the SVM branch (the `EmulatorKAT.c` XSAVE_LEGACY_FDP fix among it), not new SVM code: the shipped image still contains **0** SVM instructions.  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
+
+| **§16 CPU-set pin, code** | `Sse42HvMadtKeepOnlyProcessor()` / `Sse42HvMadtUndoKeepOnlyProcessor()` in `MadtX2Apic.c`; `SvmPinGuestCpuSet()` + `SvmHostGuestCpuCount()` in `hw/svm/SvmHost.c`, called from `SvmDeferredLaunch()` after `SvmEnable()` and before `VMRUN`; `CPUID.1H:EBX[23:16]` / `CPUID.80000008H:ECX[7:0]` masked in `SvmHandleCpuidExit()` once the pin has run; the launch VMCB now sets `InterceptExceptions = BIT6` (the #UD emulation path).  Refusal on any pin failure. |
+| **§16 fallback runs (this tree, `turion64_tyler`)** | 1 CPU **809** (`cpuid=9 io=796 msr=4`), 2 CPUs **1171** (`cpuid=20 io=1142 msr=9`), both markers reached and `SVM M2: PASS on 2 CPU(s)`.  The unmodified tree run on the same rig reproduces **810** (9/797/4) and **1164** (20/1135/9).  Pin log: `guest CPU pin - MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 1 AP entr(ies)`; launch log `guest CPUs=1 (MADT-pinned)`.  The movement is all I/O, the first 64 logged exits are identical, and it is the fragile-fingerprint class of section 15.12.5.  Logs: `docs/logs/svm-k8-osap-cpupin-1cpu-*.txt`, `-2cpu-*.txt`. |
+| **§16 feature-consistency proof** | The test-only launcher (`CI_LAUNCHER_AP_PROOF=1`, default 0) runs after `ExitBootServices` returned: `guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D`; `guest CPUID.1H:ECX=0x00002001 SSE4.2=0`; `guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4`; `AP proof PASS`.  Before the #UD intercept landed, the same launcher stopped the guest with an OVMF `X64 Exception Type - 06(#UD)` - the launch guest did not intercept #UD, so the emulation was not active on the OS-facing CPU.  Logs: `docs/logs/svm-k8-osap-proof-*.txt`. |
+| **§16 VT-x 2-CPU regression (this tree)** | `core2_penryn_t9600`, 2 CPUs, same launcher: `launching BSP guest (VMLAUNCH, deferred)`, `guest CPUID hypervisor leaf OK`, `exit-summary why=ebs total=155 ... cpu-exits 0=128 1=27`, `MpInitChangeApLoopCallback() done!`, then COM1 `ExitBootServices returned` / `guest CPUID.40000000H eax=0x40000001 ...` / `guest workload done - halting`.  The exit-summary count is 155 here rather than the older 146 (boot timing on this tree); the marker and the AP handshake are the regression.  Logs: `docs/logs/svm-k8-osap-vtx-2cpu-*.txt`. |
+
 
 
 

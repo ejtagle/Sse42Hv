@@ -51,6 +51,52 @@ Sse42HvMadtDisableUnvirtualized (
   );
 
 /**
+  Leave exactly one enabled processor in the firmware's MADT: the entry whose
+  APIC ID is KeepApicId.  Every other type-0 "Processor Local APIC" and type-9
+  "Processor Local x2APIC" structure has its Enabled flag (bit 0) cleared, and
+  the table checksum is repaired in place.
+
+  This is the AMD-V launch's OS-facing CPU pin: the deferred launch virtualizes
+  the BSP only, so the guest must not see an AP it would start with INIT-SIPI
+  on bare metal.  The VT-x backend does not need it because it virtualizes every
+  CPU the MADT lists; the SVM backend's fallback is to advertise only the CPU it
+  really runs.
+
+  @param[in]  KeepApicId  APIC ID of the only processor entry to leave enabled
+                          (the BSP's).
+  @param[out] Found       TRUE when a MADT was located and its length/checksum
+                          were valid enough to modify.
+  @param[out] KeptApicId  APIC ID of the enabled entry that matched
+                          KeepApicId, or 0xFFFFFFFF when none did.
+  @param[out] Disabled    Number of processor entries whose Enabled bit was
+                          cleared.
+
+  @return Number of ENABLED processor entries whose APIC ID equals KeepApicId.
+          One is the only value the launch accepts; a table with no MADT, no
+          matching entry, or a duplicate matching entry answers 0 or >1 and the
+          launch refuses.
+**/
+UINTN
+Sse42HvMadtKeepOnlyProcessor (
+  IN  UINT32   KeepApicId,
+  OUT BOOLEAN  *Found,
+  OUT UINT32   *KeptApicId,
+  OUT UINTN    *Disabled
+  );
+
+/**
+  Undo Sse42HvMadtKeepOnlyProcessor(): restore the Enabled flags it cleared and
+  repair the checksum.  Called only when the launch never entered the guest
+  (VMRUN refused), so a failed launch leaves the machine's own CPU list exactly
+  as the firmware published it.  A no-op when nothing was changed or the table
+  was already consumed by a guest run.
+**/
+VOID
+Sse42HvMadtUndoKeepOnlyProcessor (
+  VOID
+  );
+
+/**
   v42 (audit F): known-answer test for the type-0/type-9 processor decoder with
   synthetic MADT records (type-9 UID and x2APIC ID deliberately differ).
 **/

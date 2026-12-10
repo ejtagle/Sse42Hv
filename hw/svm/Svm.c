@@ -3834,6 +3834,7 @@ SvmHandleCpuidExit (
   UINT32  Ebx;
   UINT32  Ecx;
   UINT32  Edx;
+  UINT32  GuestCpus;
   EFI_STATUS  Status;
 
   Linear = Vcpu->Vmcb->Save.Cs.Base + Guest->OrigRip;
@@ -3850,6 +3851,29 @@ SvmHandleCpuidExit (
   Eax  = Leaf;
   Ecx  = (UINT32)X86GetGpr32 (REG_RCX);
   AsmCpuidEx (Eax, Ecx, &Eax, &Ebx, &Ecx, &Edx);
+  //
+  // OS-facing CPU count (docs/SVM_DESIGN.md section 16).  The deferred launch
+  // virtualizes CPU0 only, and SvmPinGuestCpuSet() has already cleared every
+  // other MADT processor entry.  Report the same count from the topology
+  // leaves, so a guest that cross-checks CPUID against the MADT cannot conclude
+  // there are CPUs this VMM does not run.  GuestCpus is 0 for every pre-launch
+  // test guest (the pin has not run), so their values are untouched.
+  //
+  GuestCpus = SvmHostGuestCpuCount ();
+  if (GuestCpus != 0) {
+    if (Leaf == 1u) {
+      //
+      // CPUID.1H:EBX[23:16] = maximum addressable IDs for logical processors
+      // in this package.
+      //
+      Ebx = (Ebx & 0x00FFFFFFu) | ((GuestCpus & 0xFFu) << 16);
+    } else if (Leaf == 0x80000008u) {
+      //
+      // CPUID.80000008H:ECX[7:0] = number of physical cores - 1.
+      //
+      Ecx = (Ecx & ~0xFFu) | ((GuestCpus - 1u) & 0xFFu);
+    }
+  }
   //
   // M3: the payload's hypervisor-vendor leaf is the marker the CI launcher
   // prints.  Report the launch's own exit breakdown at the first one; the

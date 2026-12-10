@@ -1,0 +1,513 @@
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build diag1 | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU: GenuineIntel family 6 (0x6) model 0x17 stepping 0xA (Core 2 Penryn/Wolfdale), hardware SSE4.2=0
+[Sse42Hv] CPU gate: VT-x already enabled by firmware: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon-outside-smx=1)
+[Sse42Hv] VMX caps: basic=0xD810000000002B true-ctrls=1 pin.allowed1=0x3F proc.allowed1=0xF7F9FFFE exit.allowed1=0x4003FFFF entry.allowed1=0x3FFF cr4.fixed0=0x2000 cr4.fixed1=0x427FF misc=0x401E0
+[Sse42Hv] VMX caps found: ia32e-guest=1 extint-exit=1 msr-bitmaps=1 io-bitmaps=1 cr3-exit=1 nmi-exit=1 hlt/mwait-exit=1/1 pause-exit=1 ptimer=0 wait-for-sipi=1
+[Sse42Hv] CPU gate: INFO - VMX preemption timer unavailable (pin bit 6); reason-52 RIP sampling disabled (diagnostic only)
+[Sse42Hv] CPU gate: ACCEPT - family 6 model 0x17 (Core 2 Penryn/Wolfdale), no SSE4.2, all required VMX controls present
+[Gfx] no GOP protocol installed at this point
+[Gfx] no legacy BIOS environment (IVT[0x10]=0x0, BDA[0x413]=0) - VBE disabled
+[Gfx] self-test PASS (mode validation, font, layout)
+[Sse42Hv] debug ring lap-crossing KAT PASS
+[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)
+[Sse42Hv] raw CPUID.1: eax=0x1067A ebx=0x10800 ecx=0x408E3BD edx=0xBFE9FBFF (VMX=1 SSE4.1=1 SSE4.2=0 POPCNT=0)
+[Sse42Hv] self-test POPCNT OK: 0x10 (16 set bits in 0xF0F0F0F0)
+[Sse42Hv] self-test CRC32 -> 0x1E923211
+[Sse42Hv] self-test AESENC OK: xmm0=7A7B4E56 38782546 A8C0477A 3B813F43
+[Sse42Hv] self-test PCLMULQDQ OK: 2*3=6 (carryless)
+[RNG] LocateProtocol(Rng)
+[RNG] LocateProtocol -> Not Found, Rng=0
+[Sse42Hv] self-test RDRAND OK: eax=0x04CD4EC5 CF=1
+[Sse42Hv] self-test MOVBE OK: 0x12345678
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8498639D
+[Sse42Hv] self-test CPUID OK: ecx=0x8498639D (SSE4.1|SSE4.2|POPCNT|XSAVE|HYPERVISOR set; OSXSAVE mirrors CR4; VMX/MOVBE/AESNI/PCLMULQDQ/RDRAND hidden)
+[Sse42Hv] self-test CPUID hypervisor leaf: max=0x40000001 ebx=0x34657353 ecx=0x44764832 edx=0x6578
+[Sse42Hv] self-test XGETBV OK: xcr0=0x1
+[Sse42Hv] self-test XSETBV invalid AVX mask correctly rejected
+[Sse42Hv] self-test XSETBV x87+SSE OK: xcr0=0x3
+[Sse42Hv] self-test XSAVE OK: XSTATE_BV=0x3, area at 3ECF9300
+[Sse42Hv] self-test XRSTOR OK: XMM0 restored
+[Sse42Hv] x2APIC DFR write 0x0 ignored: read-only in x2APIC mode
+[Sse42Hv] x2APIC LDR write 0x42 ignored: read-only in x2APIC mode
+[Sse42Hv] x2APIC self-test OK: tpr=0x20 ldr=0x1 svr=0x10F isr=0x0 id=0
+[Sse42Hv] x2APIC forwarding self-test PASS (status=Success)
+[Sse42Hv] KAT AP-HLT-park ownership: PASS (6/6: state 0/1/2 parkable, state 3 and retired never)
+[Sse42Hv] KAT VM86 descriptor-table operand decode: PASS (12/12: 16-bit [disp16]/[bx+si]/[bp+di+d8]/[bp+d16], 32-bit [disp32]/[esi]/[SIB+d8]/[SIB+d32]/[ebp+d32], mod=3 rejected)
+[Sse42Hv] KAT VM86 HLT policy: PASS (12/12: IF=0/VIF=0 retires, IF=1 or VIF=1 parks, skip report 1..8/100k/1M)
+[Sse42Hv] KAT thunk nested PM: PASS (17/17: PE=1/PG=0 enters PM, PE=0 returns to VM86, the caller's own CR0 ends the thunk, paging inside the thunk is refused)
+[Sse42Hv] thunk nested protected mode: disabled (PcdSse42HvThunkNestedPm)
+[Sse42Hv] LMA derive self-test OK: PG&LME -> 1, PG=0 -> 0, LME=0 -> 0
+[Sse42Hv] KAT EFER fallback (PG=0 mask, shadow retained): PASS (6/6)
+[Sse42Hv] TSC: no usable reference (no ACPI PM timer, no CPUID.15H/16H) - keeping the conservative 3.2 GHz default (3200000 ticks/ms): every teardown wait over-runs on a slower part, which is the safe direction
+[KAT] === Emulator KAT harness begin ===
+[KAT] PASS POPCNT32_EAX_EBX
+[KAT] PASS POPCNT64_RAX_RBX
+[KAT] PASS POPCNT32_EAX_EBX_zero
+[KAT] PASS POPCNT32_EAX_EBX_allset
+[KAT] PASS POPCNT16_MEM_VM86
+[KAT] PASS POPCNT32_MEM_VM86_66
+[KAT] PASS POPCNT32_SSDI_VM86
+[KAT] PASS POPCNT64_MEM_RBX
+[KAT] PASS POPCNT32_MEM_ABS_MODE32
+[KAT] PASS POPCNT32_MEM_ABS_DSBASE_MODE32
+[KAT] PASS POPCNT64_REXB_R11
+[KAT]   17 POPCNT encodings match the per-encoding table
+[KAT] PASS POPCNT_ENCODINGS
+[KAT] PASS CRC32_byte_A
+[KAT] PASS CRC32_dword
+[KAT] PASS CRC32_word
+[KAT] PASS CRC32_byte_SIL_rex
+[KAT] PASS CRC32_byte_DIL_rex
+[KAT] PASS CRC32_byte_BPL_rex
+[KAT] PASS CRC32_byte_SPL_rex
+[KAT] PASS CRC32_byte_AH_norex
+[KAT] PASS CRC32_byte_CH_norex
+[KAT] PASS CRC32_byte_DH_norex
+[KAT] PASS CRC32_byte_BH_norex
+[KAT] PASS CRC32_byte_R8B
+[KAT] PASS CRC32_byte_R9B
+[KAT] PASS CRC32_byte_R10B
+[KAT] PASS CRC32_byte_R11B
+[KAT] PASS CRC32_byte_R12B
+[KAT] PASS CRC32_byte_R13B
+[KAT] PASS CRC32_byte_R14B
+[KAT] PASS CRC32_byte_R15B
+[KAT] PASS ALIGN_PCMPEQQ_UNALIGNED
+[KAT] PASS ALIGN_PCMPISTRI_UNALIGNED
+[KAT] PASS GUARD_NM_CR0_TS
+[KAT] PASS GUARD_UD_CR0_EM
+[KAT] PASS GUARD_UD_NO_OSFXSR
+[KAT] PASS GUARD_POPCNT_TS
+[KAT] PASS GUARD_CRC32_TS
+[KAT] PASS GUARD_MOVBE_TS
+[KAT] PASS GUARD_RDRAND_TS
+[KAT] PASS GUARD_RDSEED_TS
+[KAT] PASS GUARD_XSAVE_TS
+[KAT] PASS GUARD_XSAVE_NO_OSXSAVE
+[KAT] PASS GUARD_XGETBV_NO_OSXSAVE
+[KAT] PASS GUARD_XGETBV_TS_OK
+[KAT] XSAVE RFBM=0x1: XSTATE_BV=0x1 x87_written=1 sse_written=0 (expected x87=1 sse=0)
+[KAT] PASS XSAVE_PARTIAL_X87
+[KAT] XSAVE RFBM=0x2: XSTATE_BV=0x2 x87_written=0 sse_written=1 (expected x87=0 sse=1)
+[KAT] PASS XSAVE_PARTIAL_SSE
+[KAT] XSAVE RFBM=0x3: XSTATE_BV=0x3 x87_written=1 sse_written=1 (expected x87=1 sse=1)
+[KAT] PASS XSAVE_PARTIAL_BOTH
+[KAT] PASS XSAVE_XCR0_CONTRACT
+[KAT] PASS XSAVE_XCR0_INIT_SURVIVAL
+[KAT] PASS XSAVE_XGETBV_XSS
+[KAT] PASS XSAVE_XSETBV_CPL3
+[KAT] PASS XSAVE_XRSTOR_HEADER_OK
+[KAT] PASS XSAVE_XRSTOR_COMPACTED
+[KAT] PASS XSAVE_XRSTOR_COMP_BV
+[KAT] PASS XSAVE_XRSTOR_RESERVED
+[KAT] PASS XSAVE_XRSTOR_XSTATE_BV
+[KAT] PASS XSAVE_XRSTOR_MXCSR
+[KAT] PASS XSAVE_MXCSR_RESERVED
+[KAT] PASS XSAVE_XRSTOR_PARTIAL_XMM
+[KAT] PASS DECODE_REDUNDANT_PREFIXES
+[KAT] PASS DECODE_OVERLONG_REJECTED
+[KAT] PASS GUESTMEM_AD_READ
+[KAT] PASS GUESTMEM_NO_A_ON_FAULT
+[KAT] PASS GUESTMEM_PREFLIGHT_NO_AD
+[KAT] PASS APIC_SELF_IPI_DECODE
+[KAT] self-IPI 0x83F: ICR 0x0 -> 0x0, decoder drops 0 -> 1
+[KAT] PASS APIC_SELF_IPI_ROUTES
+[KAT] PASS VM86_INT_IRET_ROUNDTRIP
+[KAT] PASS PCMPEQQ_eq_lane0_neq_lane1
+[KAT] PASS PCMPGTQ_signed
+[KAT] PASS PTEST_partial_overlap
+[KAT] PASS PMULLD_basic
+[KAT] PASS PBLENDW_imm55
+[KAT] PASS PINSRD_lane1
+[KAT] PASS PINSRQ_lane1
+[KAT] PASS PEXTRD_lane2
+[KAT] PASS PEXTRQ_lane1
+[KAT] PASS AESENC_KAT
+[KAT] PASS AESENCLAST_KAT
+[KAT] PASS AESDEC_KAT
+[KAT] PASS AESDECLAST_KAT
+[KAT] PASS AESIMC_KAT
+[KAT] PASS AESKEYGENASSIST_rcon01
+[KAT] PASS PCLMULQDQ_lo_lo
+[KAT] PASS PCLMULQDQ_lo_hi
+[KAT] PASS PCLMULQDQ_hi_hi
+[KAT] begin RDRAND
+[KAT] RDRAND first emulate done
+[KAT] PASS RDRAND_EAX_behavioral
+[KAT] PASS RDSEED_EAX_behavioral
+[KAT] PASS MOVBE_load32
+[KAT] PASS MOVBE_store32
+[KAT] PASS PCMPISTRI_equal_any
+[KAT] PASS PCMPISTRI_word_eqany
+[KAT] PASS PCMPISTRI_word_ranges_signed
+[KAT] PASS PCMPISTRI_byte_ranges_signed
+[KAT] PASS PCMPISTRI_word_eqordered
+[KAT] PASS PCMPISTRI_byte_ranges_signboundary
+[KAT] PASS PCMPISTRI_word_full_len
+[KAT] PASS PCMPISTRI_word_nomatch_idx
+[KAT] PASS PCMPISTRM_equal_any
+[KAT] PASS PCMPESTRI_equal_any
+[KAT] PASS PCMPISTRI_MEM_RAX
+[KAT] PASS PCMPEQQ_REXR_XMM8
+[KAT] PASS PCMPEQQ_MEM16_VM86
+[KAT]   257 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ISTRI
+[KAT]   261 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ISTRM
+[KAT]   266 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ESTRI
+[KAT]   257 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ESTRM
+[KAT]   8 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_MODE16
+[KAT]   259 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_POLARITY1
+[KAT]   259 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_POLARITY3
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8C98639D
+[KAT] PASS CPUID_XSAVE_OSXSAVE
+[KAT] PASS CPUID_LEAF_0D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8498639D
+[KAT] PASS CPUID_LEAF_0B
+[KAT] PASS CPUID_TOPOLOGY_SHIFT
+[KAT] PASS TSC_CALIBRATION
+[KAT] PASS CPUID_MAXPHYADDR
+[KAT] PASS CPU_GATE_CORE2
+[KAT] PASS CPU_GATE_NETBURST
+[KAT] PASS CPU_GATE_BOUNDARIES
+[KAT] PASS MSR_CORE2_PASSTHROUGH
+[KAT] PASS MSR_WRITE_BITMAP
+[KAT] PASS MSR_DEVIATION_ALLOWLIST
+[KAT] PASS VM86_LAUNCH_MASKS
+[Sse42Hv] FLIGHT dump cpu0 why=self-test(r8=0xff) #1000 reason=0 (oldest first; r8/r9 are the guest's values at that exit)
+[KAT] PASS FLIGHT_SELF_TRIGGER
+[KAT] 1048 SSE4.1 oracle rows
+[KAT]   1048 SSE4.1 rows match the Bochs oracle
+[KAT] PASS SSE41_KAT
+[KAT] PASS SSE41_COVERAGE
+[KAT] PASS SSE41_ALIGN_MOVNTDQA
+[KAT] PASS SSE41_ALIGN_BLENDPS
+[KAT] PASS SSE41_ALIGN_PMOVSXBW
+[KAT] PASS SSE41_PEXTRW_C5_MEM
+[KAT] PASS SSE41_NO_66_UD
+[KAT] PASS SSE41_FP_XM
+[KAT] PASS SSE41_PINSRQ_PEXTRQ
+[KAT] PASS VMX_PDPT_PREDICATE
+[KAT] PASS GUESTMEM_PAE_CR3
+[KAT] PASS GUESTMEM_PAE_PDPTE_RSVD
+[KAT] PASS GUESTMEM_AD_REPLACE_PERMS
+[KAT] PASS GUESTMEM_AD_REPLACE_P0
+[KAT] PASS GUESTMEM_AD_REPLACE_2M
+[KAT] PASS GUESTMEM_AD_REPLACE_NX
+[KAT] PASS GUESTMEM_AD_REPLACE_XPAGE
+[KAT] XSAVE_LEGACY_FDP XRSTOR64 pass 0: fip=0x112345678 fdp=0x155667788
+[KAT] XSAVE_LEGACY_FDP XRSTOR64 pass 1: fip=0x112345678 fdp=0x155667788
+[KAT] PASS XSAVE_LEGACY_FDP
+[KAT] PASS XSAVE_MASK_ZERO_ACCESS
+[KAT] PASS XSAVE_HEADER_PRESERVE
+[KAT] PASS DECODE_16BIT_ADDR67
+[KAT] PASS DECODE_REPEATED_REX
+[KAT] PASS S3_PARK_A20_STUB
+[KAT] PASS CR3_VALUE_POLICY
+[KAT] PASS DR6_SINGLE_STEP_BS
+[KAT] PASS CPUID_LEAF_0B_CORE_COUNT
+[KAT] PASS VM86_STRING_IO_PREDICATE
+[KAT] PASS NMI_ENTRY_INFO_ONE_SHOT
+[Sse42Hv] CPUID emulation failed (Device Error) at rip=0x1000 - injecting #UD with RIP unadvanced (the instruction did not retire)
+[KAT] PASS CPUID_FAILURE_NO_RIP_ADVANCE
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[KAT] PASS XSETBV_EXIT_NO_RIP_ADVANCE
+[Sse42Hv] ACPI per-pass accounting KAT PASS (pass1 4/4, pass2 0/0)
+[KAT] PASS ACPI_SCAN_PER_PASS
+[KAT] PASS ARENA_BUDGET_ACCOUNTING
+[KAT] PASS PCLMULQDQ_carry
+[KAT] PASS PCLMULQDQ_lane01
+[KAT] PASS VM86_WINDOW_POLICY
+[KAT] PASS VM86_POPF_PREFIX_ORDER
+[KAT] PASS IO_INSN_LENGTH_DECODE
+[KAT] PASS STRING_IO_INDEX_WRAP
+[KAT] PASS SIPI_VECTOR_RANGE
+[KAT] PASS DIAG_RESET_SEMANTICS
+[KAT] PASS SLEEP_IO_FORMS
+[KAT] PASS S3_STUB_A20_ALL
+[KAT] PASS STRING_IO_PREFIX_RESUME
+[KAT] PASS STRING_IO_INDEX_STORE
+[KAT] PASS S3_WAKE_PDPT_BELOW_4G
+[KAT] PASS XGETBV_CPL
+[KAT] PASS AESKEYGENASSIST_EXPAND
+[KAT] PASS VM86_IMM8_OPERAND_OFFSET
+[KAT] PASS CR4_READ_SHADOW_VMXE
+[KAT] PASS SIPI_VM86_GP_INTERCEPT
+[KAT] === Summary: 174 passed, 0 failed ===
+[KAT] PASS SHA256_empty
+[KAT] PASS SHA256_bd
+[KAT] PASS SHA256_abc
+[KAT] PASS SHA256_fips448
+[KAT] PASS SHA256_fips896
+[KAT] PASS SHA256_len55
+[KAT] PASS SHA256_len56
+[KAT] PASS SHA256_len57
+[KAT] PASS SHA256_len63
+[KAT] PASS SHA256_len64
+[KAT] PASS SHA256_len65
+[KAT] PASS SHA256_len128
+[KAT] PASS SHA256_million_a
+[KAT] PASS AES128_FIPS197
+[KAT] PASS AESKEYGENASSIST_FIPS197
+[KAT] PASS AES128_FIPS197_DEC
+[KAT] PASS DRBG_UPDATE_NODATA
+[KAT] PASS DRBG_UPDATE_DATA
+[KAT] PASS MADT_TYPE0
+[KAT] PASS MADT_TYPE9_X2APIC_ID (id@+4, uid@+12)
+[KAT] PASS MADT_TYPE9_FLAGS_TRUNCATION (flags@+8, truncation)
+[KAT] PASS SLP_TYP classification (S3/S5/refuse/forward/found-unarmed)
+[Sse42Hv] ACPI _S3-removal self-test OK (renamed=4 [plain+root], s3typ=1, s5typ=0, checksum ok, idempotent; live scan: tables=0 found=0 renamed=0)
+[Sse42Hv] ACPI scan phase: entry
+[Sse42Hv] detected 2 logical CPU(s)
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] MADT: no ACPI table at driver entry - platform CPU list unavailable
+[Sse42Hv] VmxHost: image relocated orig=0x3EC70000 new=0x3EB7E000 size=0xF2000; arena=0x3ED66000 size=0x85000 (2 CPUs)
+[Sse42Hv] VmxHost: building identity page tables
+[Sse42Hv] VmxHost: 0 MMIO range(s) marked UC from the firmware memory map
+[Sse42Hv] VmxHost: host image/arena marked supervisor-only (U/S=0) in the identity map: image 0x3EB7E000+0xF2000 arena 0x3ED66000+0x85000
+[Sse42Hv] VmxHost: identity PT ok[Sse42Hv] VmxHost: GDT/TSS ok[Sse42Hv] VmxHost: private IDT ok[Sse42Hv] VmxHost: IA32_VMX_MISC=0x401E0 bit8 (WAIT_FOR_SIPI) = 1 (real hardware value)
+[Sse42Hv] VmxHost: identity PML4=0x3ED66000 GDT=0x3EDAA000 TSS=0x3EDAB000
+[RNG] DRBG state published to the relocated image (initialised=1, reseed=7)
+[Sse42Hv] APIC virtual platform: base[0]=0xFEE00900 valid[0]=1 base[1]=0xFEE00800 valid[1]=1 locked=0
+[Sse42Hv] initialising VMX...
+[Sse42Hv] VMX: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon=1)
+[Sse42Hv] VMX: VMXON region phys=0x3EDB0000 aligned=1 RevId=0x2B (IA32_VMX_BASIC=0xD810000000002B) readback=0x2B
+[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0x604 (PCD 0x604), PM1b_CNT 0x0
+[Sse42Hv] host stacks: one 32768-byte-stride pool at 0x3EDB8000, 2 slot(s) - the VM-exit CPU index is pointer arithmetic from HOST_RSP
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x0 Rsp=0x0 Rflags=0x0
+[Sse42Hv] EFER: local=0x500 live_msr=0x500 write_status=Success readback=0x500 VMCS field usable
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls=0x1E (NMI exiting armed; external-interrupt exiting disarmed until a VM86 phase arms it)
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] VMX: procbased ctrls readback=0x1601E37A (USE_MSR_BITMAPS bit 28 = 1, CR3-load bit15 = 1, CR3-store bit16 = 1, INVLPG bit9 = 1, PAUSE bit27 = 0, ACTIVATE_SECONDARY bit 31 = 0)
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] VMX: exception bitmap readback=0x40 (armed #UD=0x40; #GP is armed only while this CPU is in VM86, not at launch)
+[Sse42Hv] VMX: EFER+PAT via MSR-load lists (guest EFER=0x500 PAT=0x7040600070406, host EFER=0x500 PAT=0x7040600070406)
+[Sse42Hv] VMX: MSR auto-load/store lists armed and read back (2 entries)
+[Sse42Hv] VMX: IO bitmaps installed and PROC_USE_IO_BITMAPS (bit 25) set (proc=0x1601E37A, A=3EDB3000 B=3EDB4000)
+[Sse42Hv] CPU1: AP HLT park armed (HLT exiting set on this AP's VMCS; an IF=0 HLT becomes the WAIT_FOR_SIPI park)
+[Sse42Hv] VMX initialised on cpu1
+[Sse42Hv] VmxLaunchGuestForCpu ENTER: CpuIndex=1 GuestRip=0x3EC726DC GuestRsp=0x3F0F7EF0 GuestRflags=0x46
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x3EC726DC Rsp=0x3F0F7EF0 Rflags=0x46
+[Sse42Hv] EFER: local=0x500 live_msr=0x500 write_status=Success readback=0x500 VMCS field usable
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] GS CR0=0x80010033
+[Sse42Hv] GS CR4=0x2660
+[Sse42Hv] GS CR3=0x3FC01000
+[Sse42Hv] GS EFER=0x500
+[Sse42Hv] GS RIP=0x3EC726DC
+[Sse42Hv] GS RSP=0x3F0F7EF0
+[Sse42Hv] GS RFLAGS=0x46
+[Sse42Hv] GS ACTIVITY=0x0
+[Sse42Hv] GS CS_SEL=0x38
+[Sse42Hv] GS CS_BASE=0x0
+[Sse42Hv] GS CS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS CS_AR=0xB09B
+[Sse42Hv] GS SS_SEL=0x30
+[Sse42Hv] GS SS_BASE=0x0
+[Sse42Hv] GS SS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS SS_AR=0xD093
+[Sse42Hv] GS TR_SEL=0x18
+[Sse42Hv] GS TR_BASE=0x3EDAB180
+[Sse42Hv] GS TR_LIMIT=0x67
+[Sse42Hv] GS TR_AR=0x8B
+[Sse42Hv] GS GDTR_BASE=0x3F9EA000
+[Sse42Hv] GS GDTR_LIMIT=0x57
+[Sse42Hv] GS IDTR_BASE=0x3F0F80F0
+[Sse42Hv] GS IDTR_LIMIT=0xFFF
+[Sse42Hv] VMCS guest-state loaded; trampoline will issue vmlaunch
+[Sse42Hv] AP1 launched into VMX non-root (guest resumed)
+[Sse42Hv] index-check cpu=1 cpuid=1 rsp=0x3EDC7D30 pool=0x3EDB8000 slots=1054605312 gGuestCur=0x3EC46530 slotOff=1
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[[SSssee4422HHvv]]  aAlPl1 :A PCsR 3l aaucnccehsesd= 1i nrteog =V0M Xv anloune-=r0oxo0t ri
+[pS=s0ex432FH1v0]A FM2A2DT
+:[ SRsSeD4P2 HGvU]I DC PnUoItD .i1n  -c>o nefaixg= 0txa1b0l6e7 A( 6e bexn=t0rxi1e0s1)08
+0[0S s(ea4p2iHcvi]d =M1A)D Te:c xn=o0 xA8C4P9I8 6t3a9bDle
+ [aSts ed4r2iHvve]r  CePnUt1r:y  I-F =p0l aHtLfTo r-m>  CWPAUI Tl_iFsOtR _uSnIaPvIa iplaarbkl e#1
+ [(fSisrem4w2aHrve]  AAPP IpCa rvki;r ttuhael  npelxatt fSoIrPmI:  sbtaasret[s0 ]t=h0ixsF ECEP0U0 Dt0h0r ovuaglhi dS[i0p]i=.1c )ba
+se[1]=0xFEE00C00 valid[1]=1 locked=1
+[Sse42Hv] x2APIC platform locked for the OS: APIC_BASE[10]=1, ARCH_CAP_XAPIC_DISABLE reported (our own vendor, no KVM interface)
+[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=1, APIC_BASE[10]=1, MADT type-9 (x2APIC platform profile)
+[Sse42Hv] x2APIC-only platform profile selected at driver entry (PcdSse42HvForceX2ApicPlatform=TRUE); IO-APIC entry kept (PcdSse42HvLinuxDropIoApic=FALSE)
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] FADT not found - cannot claim physical APIC mode
+[Sse42Hv] MADT-REWRITE: ARMED profile=x2apic linux_drop_ioapic=0
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] ACPI surface: no RSDP in the config table
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] MADT not found - cannot force x2APIC
+[Sse42Hv] MADT rewrite status=Not Found converted=0
+[Sse42Hv] S3ResumePrepare: PcdSse42HvS3Enable runtime value = 0 (expect 1 for armed)
+[Sse42Hv] S3 resume support present but DISABLED by PcdSse42HvS3Enable - S3 stays refused (v0.18.0 safe behaviour)
+[Sse42Hv] S3 resume support not armed (Unsupported) - S3 sleep stays refused
+[Sse42Hv] gBS->ExitBootServices hooked (original 0x3FE82DC4) - launch point: this ExitBootServices call (deferred)
+[Sse42Hv] runtime-map compat: NOT armed - firmware vendor "" is not CLOVER, so no firmware runtime driver calls gBS after ExitBootServices; the post-EBS repair (and its write over OS-owned memory) cannot happen
+[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the OS loader's ExitBootServices call
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001H[Sse42Hv] ReadyToBoot: callback entered (S3 disarmed)
+[Gfx] no GOP protocol installed at this point
+[Sse42Hv] exit-summary why=ready-to-boot total=27 r10=20 r12=1 r28=1 r31=5 cpu-exits 0=0 1=27 fetchcache=on hit=1 miss=1 flush=1
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=4 size=4
+[Sse42Hv] ACPI checksum: FADT len=0x10C stored=0x40 sum=0x00
+[Sse42Hv] FADT: APIC_PHYSICAL claimed (flags 0x131 -> 0x80131, rev 5)
+[Sse42Hv] MADT-REWRITE: ARMED profile=x2apic linux_drop_ioapic=0
+[Sse42Hv] ACPI surface: rsdp=3FB7E000 RSDT=3FB7D000 entries=4
+[Sse42Hv] ACPI surface: [0] FACP @ 3FB7B000 len=0x10C
+[Sse42Hv] ACPI surface: FADT rev=5 flags=0x80131 apic_physical=1 apic_cluster=0
+[Sse42Hv] ACPI surface: [1] APIC @ 3FB7A000 len=0x62
+[Sse42Hv] ACPI surface: MADT type0=2 type9=0 ioapic=1 nmi=1 lapic_base=0xFEE00000 flags=0x1
+[Sse42Hv] ACPI surface: [2] HPET @ 3FB79000 len=0x38
+[Sse42Hv] ACPI surface: [3] SSDT @ 3FB78000 len=0x44
+[Sse42Hv] ACPI surface: DMA remapping tables: DMAR=absent IVRS=absent (this platform has no IOMMU)
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=4 size=4
+[Sse42Hv] MADT found=3FB7A000 len=0x62
+[Sse42Hv] MADT: advertise local APIC id 0x0 (uid 0x0) as x2APIC
+[Sse42Hv] MADT: advertise local APIC id 0x1 (uid 0x1) as x2APIC
+[Sse42Hv] ACPI checksum: MADT len=0x78 stored=0xCE sum=0x00
+[Sse42Hv] ACPI checksum: RSDT len=0x34 stored=0xB5 sum=0x00
+[Sse42Hv] MADT built: 2 type-9, 0 type-0, length 0x78
+[Sse42Hv] MADT rewritten (x2APIC profile): 3 entries converted (type-0 APIC -> type-9, type-4 NMI -> type-10), 3 entries kept unchanged (IO-APIC/legacy), 0 local APIC entries dropped (not virtualized), 0 LAPIC NMIs dropped, 0 LAPIC-address override droppe[Sse42Hv] MADT rewrite status=Success converted=3
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=4 size=4
+[Sse42Hv] MADT verify: 2 local x2APIC entries, 0 local APIC entries
+[Sse42Hv] MADT verify: type9=2 type0=0
+[Sse42Hv] MADT gate: ReadyToBoot before VMX init - deferring the final-MADT check to the entry point
+[Sse42Hv] ACPI sleep scan deferred to ReadyToBoot - retrying
+[Sse42Hv] ACPI scan phase: entry
+[Sse42Hv] ACPI scan phase: SDT ok, len=0x34
+[Sse42Hv] ACPI scan phase: entry 0
+[Sse42Hv] ACPI scan phase: entry 1
+[Sse42Hv] ACPI scan phase: entry 2
+[Sse42Hv] ACPI scan phase: entry 3
+[Sse42Hv] ACPI sleep-state scan: 2 DSDT/SSDT table(s), _S3 found=1 (policy applied at ReadyToBoot), PM1a_CNT port=0xB004 PM1b_CNT port=0x0 trusted=1, S3 SLP_TYP=1 S5 SLP_TYP=0
+[Sse42Hv] ACPI late scan re-armed PM1a_CNT trap 0x604 -> 0xB004, PM1b_CNT 0x0 -> 0x0
+[Sse42Hv] TSC: ACPI PM timer measurement (dPm=17898 dTsc=1999919) implies an implausible TSC rate - reference rejected
+[Sse42Hv] ACPI S3 policy: UNARMED - \_S3 REMOVED (1 definition(s) renamed): S3 resume would wake the OS without the hypervisor, so it is not offered; S3-typed writes are refused
+[Sse42Hv] ReadyToBoot: S3 is NOT armed at this point - no arm plan exists (PcdSse42HvS3Enable/S3TestArm disabled, or Prepare/Arm failed).  The ACPI S3 policy follows the FINAL armed state applied at ExitBootServices; if the arm fails there, \_S3 stays ren[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=4 size=4
+[Sse42Hv] MADT: firmware enumerates 2 processor(s)
+[Sse42Hv] VMX: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon=1)
+[Sse42Hv] VMX: VMXON region phys=0x3EDC8000 aligned=1 RevId=0x2B (IA32_VMX_BASIC=0xD810000000002B) readback=0x2B
+[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0xB004 (PCD 0x604), PM1b_CNT 0x0
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x0 Rsp=0x0 Rflags=0x0
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] EFER: local=0x500 live_msr=0x500 write_status=Device Error readback=0x0 VMCS field absent - shadow used, no further VMREAD
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls=0x1E (NMI exiting armed; external-interrupt exiting disarmed until a VM86 phase arms it)
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] VMX: procbased ctrls readback=0x1601E37A (USE_MSR_BITMAPS bit 28 = 1, CR3-load bit15 = 1, CR3-store bit16 = 1, INVLPG bit9 = 1, PAUSE bit27 = 0, ACTIVATE_SECONDARY bit 31 = 0)
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] VMX: exception bitmap readback=0x40 (armed #UD=0x40; #GP is armed only while this CPU is in VM86, not at launch)
+[Sse42Hv] VMX: EFER+PAT via MSR-load lists (guest EFER=0x500 PAT=0x7040600070406, host EFER=0x500 PAT=0x7040600070406)
+[Sse42Hv] VMX: MSR auto-load/store lists armed and read back (2 entries)
+[Sse42Hv] VMX: IO bitmaps installed and PROC_USE_IO_BITMAPS (bit 25) set (proc=0x1601E37A, A=3EDCB000 B=3EDCC000)
+[Sse42Hv] VMX initialised on cpu0
+[KAT] PASS COPY_SYNC (44 field(s) in sync across 2 CPU(s))
+[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...
+[Sse42Hv] VmxLaunchGuestForCpu ENTER: CpuIndex=0 GuestRip=0x3EC7ABB2 GuestRsp=0x3FE7F630 GuestRflags=0x46
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x3EC7ABB2 Rsp=0x3FE7F630 Rflags=0x46
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] EFER: local=0x500 live_msr=0x500 write_status=Device Error readback=0x0 VMCS field absent - shadow used, no further VMREAD
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] GS CR0=0x80010033
+[Sse42Hv] GS CR4=0x2668
+[Sse42Hv] GS CR3=0x3FC01000
+[Sse42Hv] GS EFER=0x3FC01000
+[Sse42Hv] GS RIP=0x3EC7ABB2
+[Sse42Hv] GS RSP=0x3FE7F630
+[Sse42Hv] GS RFLAGS=0x46
+[Sse42Hv] GS ACTIVITY=0x0
+[Sse42Hv] GS CS_SEL=0x38
+[Sse42Hv] GS CS_BASE=0x0
+[Sse42Hv] GS CS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS CS_AR=0xB09B
+[Sse42Hv] GS SS_SEL=0x30
+[Sse42Hv] GS SS_BASE=0x0
+[Sse42Hv] GS SS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS SS_AR=0xD093
+[Sse42Hv] GS TR_SEL=0x18
+[Sse42Hv] GS TR_BASE=0x3EDAB080
+[Sse42Hv] GS TR_LIMIT=0x67
+[Sse42Hv] GS TR_AR=0x8B
+[Sse42Hv] GS GDTR_BASE=0x3F9EB000
+[Sse42Hv] GS GDTR_LIMIT=0x47
+[Sse42Hv] GS IDTR_BASE=0x3BF3BE58
+[Sse42Hv] GS IDTR_LIMIT=0xFFF
+[Sse42Hv] VMCS guest-state loaded; trampoline will issue vmlaunch
+[Sse42Hv] index-check cpu=0 cpuid=0 rsp=0x3EDBFD30 pool=0x3EDB8000 slots=1054572544 gGuestCur=0x3EC463A0 slotOff=0
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x84B8639D
+[Sse42Hv] ACPI S3 policy: UNARMED - \_S3 REMOVED (0 definition(s) renamed): S3 resume would wake the OS without the hypervisor, so it is not offered; S3-typed writes are refused
+[KAT] PASS VM86GP_HALT_POLICY (PcdSse42HvVm86GpHalt=0: unhandled VM86 #GP -> skip instruction + resume (shipped))
+[Sse42Hv] === GUEST MODE SELF-TEST (VMX non-root) ===
+[Sse42Hv] guest cpuid(1) raw: eax=0x1067A ebx=0x10800 ecx=0x84B8639D edx=0xBFE9FBFF
+[Sse42Hv] guest CPUID exit OK: ecx=0x84B8639D (SSE4.1|SSE4.2|POPCNT|XSAVE|x2APIC|HYPERVISOR set; OSXSAVE follows CR4; VMX/MOVBE hidden)
+[Sse42Hv] guest OSXSAVE transition OK: cr4 0x668 -> 0x40668 (bit18 reads back, CPUID.1 ECX[27]=1); CPUID.0D = 0x3/0x240/0x240/0x0 and 0D.1 = 0x1/0x240; CPUID.0B.0 edx=0x0, 0B.1 eax=1 ebx=2 (expected shift 1, count 2)
+[Sse42Hv] guest CPUID hypervisor leaf OK
+[Sse42Hv] guest CRC32B OK: 0x1E923211
+[Sse42Hv] guest POPCNT OK: 16
+[Sse42Hv] guest x2APIC MSR OK: TPR saved=0x0 wrote=0x20 read=0x20
+[Sse42Hv] guest PCMPEQQ OK: lanes all-ones
+[Sse42Hv] guest PMULLD OK: 6,35,1,0
+[Sse42Hv] guest PEXTRD+PINSRD OK: 20,20,30,40
+[Sse42Hv] guest MOVBE load+store OK: 0x44332211 / 0x11223344
+[Sse42Hv] guest XGETBV OK: xcr0=0x3
+[Sse42Hv] guest RDRAND OK: 0x97F46AB4 != 0xD5FD57E5
+[Sse42Hv] IO exit #1: port=0xB004 size=2 OUT sleepPort=0xB004 bitmapA=0x3EDCB000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x0 (size 2) SLP_TYP=0 S3=0 S5=0 armed=0 chain=0 slptyp=1/1 class=0 facs=0x0 page=0x0
+[Sse42Hv] guest PM1a_CNT I/O exit OK: wrote 0x0000 to port 0xB004 (SLP_EN clear) and resumed
+[Sse42Hv] guest issuing S3-typed probe write 0x2400 to port 0xB004
+[Sse42Hv] IO exit #2: port=0xB004 size=2 OUT sleepPort=0xB004 bitmapA=0x3EDCB000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x2400 (size 2) SLP_TYP=1 S3=1 S5=0 armed=0 chain=0 slptyp=1/1 class=1 facs=0x0 page=0x0
+[Sse42Hv] guest PM1a_CNT S3-typed sleep REFUSED OK: wrote 0x2400 to port 0xB004 and stayed up under the hypervisor
+[Sse42Hv] ACPI _S3-removal self-test OK (renamed=4 [plain+root], s3typ=1, s5typ=0, checksum ok, idempotent; live scan: tables=2 found=1 renamed=0)
+[Sse42Hv] === GUEST SELF-TEST PASSED: 15 passed, 0 failed ===
+[Sse42Hv] ExitBootServices callback FIRED (launched=1)
+[Sse42Hv] exit-summary why=ebs total=155 r0=7 r10=87 r12=1 r28=25 r30=2 r31=20 r32=13 cpu-exits 0=128 1=27 fetchcache=on hit=4 miss=5 flush=15
+[Sse42Hv] VmxHost: ExitBootServices seen - exit path runs from relocated image at 0x3EB7E000
+[Sse42Hv] ExitBootServices: host state is in reserved memory - VM-exits remain fully operational
+[Sse42Hv] INIT: physical delivery suppressed to 1 AP(s) the driver owns - the sender-side launch starts this CPU
+[Sse42Hv] IPI: ICR=0xC4500 mode=5 (INIT) vector=0x0 dest=0x0 sh=3 -> APs wait-sipi
+[Sse42Hv] AP 1: SIPI 0x87 claimed 1 -> 2 (vector published before the claim)
+[Sse42Hv] SIPI: physical delivery suppressed to 1 AP(s) the driver owns - the sender-side launch starts this CPU
+[[SSssee4422HHvv]]  CSPIUP1I::  SCIPPUI1  vveecc=t0oxr8=70 x-8>7  lraeucnocrhd e(da c-t>i vSiItPyI= 3k iwcaki ttSoi pAiP=I1C  a1p S(tsaetned=e2r -ssiipdieP alraku=n1c)h,
+ [WSAsIeT4_2FHOvR]_ SCIPPUI1 :p aArPk )HL
+T[ Swsaet4c2hH vR]E TIIPRIE:D  I(CHRL=T0 xeCx4i6t8i7n gm ocdlee=a6r e(dS I-P It)h ivse cCtPoUr =i0sx 8o7w ndeeds tb=y0 xt0h es hO=S3  f-r>o mA Pnso ws iopni)-s
+e[eSnse
+42H[vS]s eC4P2UH1v:]  SSIIPPII :r epahly-smiocdael  edmeulliavteiroyn  sautp pprheysss e0dx 0t0o0 817 0A0P0( s()v etch=e0 xd8r7i)ve
+r[ Soswen4s2 H-v ]t hCeP Us1e:n dAePr -lsaiudnec hleadu nicnh  VsMt8a6r tast  t0hxi8s7 0C0P0U:0
+ [(Sisdee4n2tHivt]y  IpPaIg:i nIgC,R =C0Rx0C.4r6e8a7l =m0oxd8e0=060 0(0S3I1P Iv)i evwe=c0txo3r0= 0CxR847= 0dxe2s0t2=10 xV0M 8s6hV=m3e =-1>  TARP=s0 xs1i8p)i-
+se[eSnse
+42Hv] CPU1: VM86 interrupt arming ON (pin=0x1F exit=0x3EFFB) - external interrupts for this VM86 phase come through the IVT emulation
+[Sse42Hv] VM86 dt: SIPI guest LGDT at rip=0x28 addr32=0 ea=0x68 -> dsbase+ea=0x87068 limit=0x47 base=0x3F9EB000
+[Sse42Hv] SIPI/VM86: shadow paging ON at the PE transition (guest PG=0, real CR3=0x3EDA8000 stays identity)
+[Sse42Hv] SIPI/VM86: CPU1 left VM86 at rip=0x35 -> protected mode (cr0.real=0x80000033 view=0x33 shadowPaging=1)
+[Sse42Hv] CPU1: VM86 interrupt arming OFF (pin=0x1E exit=0x36FFB) - external interrupts back to native guest delivery
+[Sse42Hv] AP1: CR3 access=0 reg=1 value=0x3FC01000 rip=0x3F574043
+[Sse42Hv] MODE CR3s cpu1 rip=0x3F574043 csb=0x0 cr0=0x80000033 sh0=0x33 cr3=0x3EDA8000 sh3=0x3FC01000 sp=1 efer=0x0 a=0x3FC01000 b=0x3EDA8000 c=0x0
+[Sse42Hv] MODE EFER cpu1 rip=0x3F574051 csb=0x0 cr0=0x80000033 sh0=0x33 cr3=0x3EDA8000 sh3=0x3FC01000 sp=1 efer=0x100 a=0x100 b=0x0 c=0x100
+[Sse42Hv] AP1: CR0 access=0 reg=0 value=0x80000033 rip=0x3F57405A
+[Sse42Hv] MODE CR0w cpu1 rip=0x3F57405A csb=0x0 cr0=0x80000033 sh0=0x33 cr3=0x3EDA8000 sh3=0x3FC01000 sp=1 efer=0x100 a=0x80000033 b=0x33 c=0x0
+[Sse42Hv] MODE SPof cpu1 rip=0x3F57405A csb=0x0 cr0=0x80000033 sh0=0x80000033 cr3=0x3FC01000 sh3=0x3FC01000 sp=0 efer=0x100 a=0x80000033 b=0x3FC01000 c=0x0
+[Sse42Hv] LMA derived from CR0.PG=1 EFER.LME=1 (real PG=1): guest EFER 0x100 -> 0x500
+[Sse42Hv] MODE LMA cpu1 rip=0x3F57405A csb=0x0 cr0=0x80000033 sh0=0x80000033 cr3=0x3FC01000 sh3=0x3FC01000 sp=0 efer=0x500 a=0x100 b=0x500 c=0x80000033
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x3FC01000 rip=0x3F10AFA3
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x3FB6A000 rip=0x3FB6B00B
+[Sse42Hv] MODE CR3w cpu1 rip=0x3FB6B00B csb=0x0 cr0=0x80010033 sh0=0x80000033 cr3=0x3FB6A000 sh3=0x3FC01000 sp=0 efer=0x500 a=0x3FB6A000 b=0x3FC01000 c=0x0
