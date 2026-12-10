@@ -212,7 +212,14 @@ Not in this pass, and it is not a build flag.
   produced no BlockIo there - a harness limitation recorded in
   `hw/duet/diag/FINDINGS.md`, not a board result);
 * the image is a single 257.5 MiB raw file that boots without any other
-  payload.
+  payload;
+* the **v2 17-block** volume builds reproducibly (FV
+  `CF8B726B...2E607174`, 1,114,112 B, 50,856 B free) with its own loader
+  envelope (`0x78000`, table `0x98000..0x9E000`) and boots in Bochs to all
+  three pages (`t=25.0s`, `PCI MAP 2/3` and `3/3`, three COM1 screen dumps,
+  zero APIC panics).  The earlier 17-block artifact's APIC panic was a
+  truncated loader, not the volume size; `hw/duet/diag/FINDINGS.md` §v3 has
+  the log lines.
 
 **Inferred / to be settled by the board photograph:** which world the user's
 machine is in, whether its stick is BOT or UAS, and which BIOS toggle moves
@@ -220,20 +227,45 @@ it.  No board was available for this round.
 
 ## Build it yourself
 
-The diagnostic volume is derived from a patched `edk2-stable201808` tree with
-the full thirteen-patch series (patches 0009/0010 are required for the native-USB path; 0011 adds the internal-disk stack and the dedup rule), then assembled into the
-image with the same builder as the release image:
+The v2 diagnostic volume is derived from a patched `edk2-stable201808` tree
+with the full thirteen-patch series (patches 0009/0010 are required for the
+native-USB path; 0011 adds the internal-disk stack and the dedup rule; 0013
+is the PCI function-0 fix the v2 pages exist to confirm), then assembled into
+the image with the same builder as the release image:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
     -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
     -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
-    -OutDir E:\scratch\out
+    -PageTableOffset 0x78000 -OutDir E:\scratch\out
 python hw/release/mk_bootusb.py --diag `
     --efildr E:\scratch\out\Efildr20 --label USB-DIAG `
     --out E:\scratch\out\Sse42Hv_UsbDiag.img
 ```
 
+`-EdkRoot` must already carry a `Conf/` for the local toolchain (the same
+`Conf/tools_def.txt` setup `hw/duet/build_fv_ci.ps1` creates from
+`BaseTools/Conf/*.template`); `build_usb_diag.ps1` does not create it.
+
+**The v2 image needs its own loader envelope.**  `UsbDiagDxe` pushes the
+unified volume from 16 to **17 blocks** (1,114,112 B, 50,856 B free), and the
+17-block `Efildr20Pure` measures **476,821 B** - more than the shipped
+loader's `0x73000` page-table offset.  `build_usb_diag.ps1` therefore rewrites
+`EFI_PAGE_BASE_OFFSET_IN_LDR` and the three boot-stub immediates **in the
+scratch tree only** (`-PageTableOffset`, default `0x78000`) and passes the
+matching `-f`/`-b` pair to GenPage.  The diagnostic table sits at
+`0x98000..0x9E000` and `Efildr20` is 516,096 B.  The shipped volume
+(`C9AC7280...`) and its `Efildr20` blob (`C27A16BF...`) are **not** rebuilt or
+changed; do not apply the diagnostic offset to the shipped platform.
+
+Measured from a clean patched tree on 2026-12-10: FV
+`CF8B726B...2E607174` (1,114,112 B, 50,856 B free), `Efildr20`
+`7A2E3AA3...738A20E2` (516,096 B), assembled image
+`71A24A79...AB58213` (269,980,672 B).  A clean build and a GenFds/PostBuild
+rerun produced the same FV and loader; the FV is the reproducibility contract
+(as for the shipped volume).
+
 `-LegacyPcdOff` rebuilds the pre-0009 behaviour and exists only for the A/B
 measurement; `-SeedBootOrder` and `-PreFixedBds` are the older A/B fixtures.
-None of them is for an image handed to an operator.
+None of them is for an image handed to an operator.  `-NoBuild` re-runs only
+GenFds + PostBuild when the compiled modules have not changed.

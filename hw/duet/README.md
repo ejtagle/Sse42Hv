@@ -415,6 +415,31 @@ LZMA-compresses `DxeCore.efi`/`DxeIpl.efi`, whose PE headers carry build-time
 state); the **FV is**, and two clean builds produced the same FV and
 `DUETEFIMAINFV.z`.
 
+**The diagnostic variant has its own loader envelope.**  Adding `UsbDiagDxe`
+to the unified platform pushes the FV from 16 to **17 blocks** (1,114,112 B,
+50,856 B free) and `Efildr20Pure` from 469,227 B to **476,821 B** (0x74695),
+which is past the shipped `0x73000` page-table offset.  `build_usb_diag.ps1`
+therefore moves the diagnostic loader to `-PageTableOffset 0x78000`
+(`GenPage.c` plus the `0x98000`/`0x78000` immediates in
+`St16_64.com`/`St32_64.com`/`Start64.com`) **in the scratch tree only**, and
+passes the matching `-f`/`-b` pair to GenPage.  The diagnostic table runs
+`0x98000..0x9E000` (still 0x2000 below the VGA/EBDA hole) and the diagnostic
+`Efildr20` is 516,096 B (0x7E000).  The shipped volume
+(`C9AC7280...E766A2`) and its `C27A16BF...` loader blob are untouched: patch
+0011 and `hw/blobs/duet/fv` keep the shipped `0x73000` envelope.  A clean build
+from a deleted `Build/` tree and a GenFds/PostBuild rerun both produced the
+same diagnostic FV (`CF8B726B...2E607174`) and the same loader
+(`7A2E3AA3...738A20E2`); the assembled USB image is 269,980,672 B
+(`71A24A79...AB58213`).
+
+The 2026-12-10 attempt at this image panicked in Bochs; it was **not** the
+17-block volume.  Its PostBuild log shows `LzmaCompress` failing to open
+`DxeCore.efi` and `EfiLdrImage` failing on `DxeMain.z`, so the artifact carried
+a 36,970-byte `Efildr20Pure` (instead of 476,821 B); the APIC write at 32 s was
+the truncated loader executing, not an envelope overflow.  The script now
+fails if `DxeCore.efi` is missing and checks `Efildr20Pure <= offset` and
+`Efildr20 == offset + 0x6000` before it reports a bootable image.
+
 **NVMe is present, not proved.**  Bochs 3.1 has no NVMe model, so the FFS
 entry and the code path are compiled and in the volume, but no NVMe device has
 been exercised.  The BAR0 diagnostic extension - walk every `PciIo` handle,
