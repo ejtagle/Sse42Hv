@@ -1,0 +1,30 @@
+========================================================================
+                     Bochs x86 Emulator 3.1.devel
+            Bochs x86 Emulator 3.1.devel (local MSVC build)
+                  Compiled on Dec 10 2026 at 15:14:03
+========================================================================
+SVM ICR-CHAIN start
+Sap in guest
+1ap reported #VMEXIT(INIT)
+2X3results:
+  exit1=0x00000063  exit2=0x00000078
+  rax=0x0000BEEF  rip=0x00000003  csbase=0x00009000
+  icr=0x00000609  vv=0x00000009
+PASS
+SVM ICR-CHAIN end
+
+----------------------------------------------------------------------
+Environment (this run)
+
+host shell        : Windows PowerShell 5.1
+emulator (ICR)    : Bochs 3.1.devel local MSVC build, compiled 2026-11-25 23:20:18
+                    C:\...\edkenv\Bochs\bochs\obj-release\bochs.exe
+                    sha256 899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30
+emulator (SVM)    : same patched tree rebuilt with BX_SUPPORT_SVM=1 (scratch copy under E:)
+                    compiled 2026-12-10 15:14:03
+                    bochs-svm.exe sha256 352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61
+CPU model         : turion64_tyler (K8 rev G, SVM advertised, no x2APIC)
+CPU count         : 2
+IPS               : 1 000 000 000 (1 tick = 1 ns of emulated time; see pc_system.cc:
+                    time_usec() = time_ticks() / m_ips)
+guest output      : port 0xE9 (Bochs port_e9_hack=1, stdout), plus COM1 where noted

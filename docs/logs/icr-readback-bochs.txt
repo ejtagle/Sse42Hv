@@ -1,0 +1,49 @@
+========================================================================
+                     Bochs x86 Emulator 3.1.devel
+            Bochs x86 Emulator 3.1.devel (local MSVC build)
+                  Compiled on Nov 25 2026 at 23:20:18
+========================================================================
+ICRTEST start
+apic id=0x00 version=0x80050014
+icr reset: lo=0x000C469F hi=0x00000000
+pat wr=0x00000045 rd=0x00000045 hi=0x0F000000
+pat wr=0x00000145 rd=0x00000145 hi=0x0F000000
+pat wr=0x00000200 rd=0x00000200 hi=0x0F000000
+pat wr=0x00000300 rd=0x00000300 hi=0x0F000000
+pat wr=0x00000445 rd=0x00000445 hi=0x0F000000
+pat wr=0x00000500 rd=0x00000500 hi=0x0F000000
+pat wr=0x00000645 rd=0x00000645 hi=0x0F000000
+pat wr=0x00000745 rd=0x00000745 hi=0x0F000000
+pat wr=0x00040045 rd=0x00040045 hi=0x00000000
+pat wr=0x00040645 rd=0x00040645 hi=0x00000000
+pat wr=0xFFF32645 rd=0xFFF32645 hi=0x0F000000
+persist rd=0x00000645 ticks=0x02AEA541
+read twice: 0x00000645 0x00000645
+cost 10000 icr reads ticks=0x00017319 10000 ram reads ticks=0x00017319
+icr after INIT=0x0000C500
+Ttramp@7000=BA54B0FA31EE00E9
+ap cpu1 marker=0x1234 cs=0x7000 icr=0x00000607 ap own icr=0x00000000 ap id=0x00000001 ticks=0x000004EE
+hold read=0x00000607
+overwrite read=0x00000045
+sweep N=0x00000000 pre=0x00000645 post=0x00000045
+sweep N=0x00000064 pre=0x00000645 post=0x00000045
+sweep N=0x000003E8 pre=0x00000645 post=0x00000045
+sweep N=0x00002710 pre=0x00000645 post=0x00000045
+sweep N=0x000186A0 pre=0x00000645 post=0x00000045
+ICRTEST done
+
+----------------------------------------------------------------------
+Environment (this run)
+
+host shell        : Windows PowerShell 5.1
+emulator (ICR)    : Bochs 3.1.devel local MSVC build, compiled 2026-11-25 23:20:18
+                    C:\...\edkenv\Bochs\bochs\obj-release\bochs.exe
+                    sha256 899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30
+emulator (SVM)    : same patched tree rebuilt with BX_SUPPORT_SVM=1 (scratch copy under E:)
+                    compiled 2026-12-10 15:14:03
+                    bochs-svm.exe sha256 352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61
+CPU model         : turion64_tyler (K8 rev G, SVM advertised, no x2APIC)
+CPU count         : 2
+IPS               : 1 000 000 000 (1 tick = 1 ns of emulated time; see pc_system.cc:
+                    time_usec() = time_ticks() / m_ips)
+guest output      : port 0xE9 (Bochs port_e9_hack=1, stdout), plus COM1 where noted
