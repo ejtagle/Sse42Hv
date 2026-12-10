@@ -1,0 +1,54 @@
+diff --git a/DuetPkg/PciBusNoEnumerationDxe/PciEnumeratorSupport.c b/DuetPkg/PciBusNoEnumerationDxe/PciEnumeratorSupport.c
+index ca300cf6..16d685b9 100644
+--- a/DuetPkg/PciBusNoEnumerationDxe/PciEnumeratorSupport.c
++++ b/DuetPkg/PciBusNoEnumerationDxe/PciEnumeratorSupport.c
+@@ -217,13 +217,14 @@ Returns:
+                 (UINT8) Func
+                 );
+ 
+-      if (EFI_ERROR (Status) && Func == 0) {
+-        //
+-        // go to next device if there is no Function 0
+-        //
+-        break;
+-      }
+-
++      //
++      // A function that does not answer must NOT end the scan of this
++      // device.  A device can hide function 0 while its later functions
++      // still respond; the ICH7 USB controllers live at 00:1d.0-3 and
++      // 00:1d.7, and the old "no Function 0 => next device" break made
++      // all five disappear when 00:1d.0 did not answer.  Clover's
++      // OsxPciBusNoEnumerationDxe removed exactly this break.
++      //
+       if (!EFI_ERROR (Status)) {
+ 
+         //
+diff --git a/DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c b/DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c
+index f6335338..09c8ac95 100644
+--- a/DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c
++++ b/DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c
+@@ -186,16 +186,19 @@ Returns:
+                                        sizeof (VendorId) / sizeof (UINT16), 
+                                        &VendorId
+                                        );
+-        if ((EFI_ERROR (Status)) || ((VendorId == 0xffff) && (Function == 0))) {
++        if (EFI_ERROR (Status)) {
+           //
+-          // If the PCI Configuration Read fails, or a PCI device does not exist, then 
+-          // skip this entire PCI device
++          // A config read that fails ends this device.
+           //
+           break;
+         }
+         if (VendorId == 0xffff) {
+           //
+-          // If PCI function != 0, VendorId == 0xFFFF, we continue to search PCI function.
++          // A function that does not answer must not end the device scan:
++          // function 0 can be hidden while later functions still respond
++          // (the ICH7 USB controllers are 00:1d.0-3 and 00:1d.7).  The
++          // apertures this root bridge publishes must cover every function
++          // that does answer, or PciBus cannot serve its BARs later.
+           //
+           continue;
+         }

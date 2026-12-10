@@ -38,7 +38,32 @@ contain the hypervisor or the boot menu on purpose.
 
 ## What the screen shows
 
-The final screen is frozen at `t=25.0s samples=50  FINAL`.  A photograph of
+**v2 (this tree): three pages, six seconds each, cycling after the 25 s
+sample.**  Page 1 is the USB world below plus the new PCI block; page 2 is
+every `PciIo` handle with its BAR attributes (the NVMe BAR0 diagnostic); page
+3 is the raw config space of bus 0 with a `+PciIo` marker per function.  All
+three are also dumped to COM1 in full.  The published `usb-2026.12.09` image
+is v1 (one page); rebuild to get the PCI evidence.  The v2 block that settles
+the `00:1d` question:
+
+```
+PCI pciio=9/9 rb=1 raw0=9 pciio-first=13.5s
+1d fn0-7=PPPP---P  with-pciio=5  first-raw=0.0s
+RB0 bus=00-00 IO=present MEM32=present
+     IO   0000-FFFF
+     MEM32 C0000000-C00000FF
+00:1d.0 8086:27c8 cc=0c0300 ht=80 b0=00000000 b4=0000c801 PciIo=Y
+...
+00:1f.2 8086:27c0 cc=010601 ht=00 b0=00000000 b4=000001f0 PciIo=Y (control)
+```
+
+`1d fn0-7=` is the presence mask: `P` = the firmware's own config cycle
+returned a vendor id, `-` = 0xFFFF.  `with-pciio=` counts how many of those
+functions the bus driver published.  That single line separates *absent from
+the bus*, *present but unbound*, and *present and bound*; see
+[`PCI_USB_ENUMERATION.md`](PCI_USB_ENUMERATION.md) for the decision table.
+
+The v1 final screen is frozen at `t=25.0s samples=50  FINAL`.  A photograph of
 the whole screen is the deliverable.  Read it in this order:
 
 ```
