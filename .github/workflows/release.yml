@@ -643,6 +643,12 @@ jobs:
 
       - name: Write the release notes and the checksum
         shell: pwsh
+        env:
+          # The commit the image was BUILT FROM (the gated commit), not the
+          # workflow ref: on `workflow_run` the run's GITHUB_SHA is the default
+          # branch tip, and on `workflow_dispatch` it is the selected ref -
+          # either can be newer than the commit being released.
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
         run: |
           $ErrorActionPreference = "Stop"
           $hash = (Get-FileHash "out/$env:IMAGE_NAME" -Algorithm SHA256).Hash.ToLower()
@@ -678,8 +684,9 @@ jobs:
           $lines += "rEFInd, systemd-boot and a UEFI shell when present).  The first entry boots"
           $lines += "after a 10 s timeout."
           $lines += ""
-          $lines += "**Built from** commit ``$($env:GITHUB_SHA)`` by ``.github/workflows/release.yml``;"
-          $lines += "the three CI gates (verify, build, rig) were green for it.  The same bytes were"
+          $lines += "**Built from** commit ``$env:RELEASE_SHA`` by ``.github/workflows/release.yml``;"
+          $lines += "the required jobs of the three CI gates (verify, build, rig) were green for it"
+          $lines += "(the experimental arms are non-gating and may be red).  The same bytes were"
           $lines += "booted in Bochs through SeaBIOS - as a **USB mass-storage device** (OHCI) and as"
           $lines += "an ATA disk - before publication; the probe logs are in the workflow run."
           $lines += ""

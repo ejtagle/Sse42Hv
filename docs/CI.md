@@ -1468,19 +1468,64 @@ into the release workflow, which changes what those checks are, how their
 required statuses are named, and what a "green gate" means for every PR.  The
 cost of `workflow_run` is that its event only says *one* of the three finished,
 so the `gate` job asks the Actions API for the `verify`, `build` **and** `rig`
-runs of that exact commit and fails unless all three completed successfully:
+runs of that exact commit.
+
+**The gate reads the jobs, not the run's aggregate `conclusion`.**  The
+aggregate is not a statement about the jobs a release depends on: a job with
+`continue-on-error: true` keeps a failing experimental arm from failing its
+workflow, so `rig` reports `success` while the arm is red; and a run can be
+non-`success` for a reason that never touches a required job.  So the gate
+classifies every job of each of the three runs:
+
+* **required** - everything the workflow does not mark `continue-on-error:
+  true` and whose name does not say `EXPERIMENTAL`.  Every required job must
+  have completed `success`;
+* **ignored / non-gating** - the `continue-on-error: true` jobs and the jobs
+  explicitly named `EXPERIMENTAL...`.  Their conclusions are printed and never
+  gate.
+
+Nothing was deleted and no `continue-on-error` was removed: the distinction
+the repository already carries in `rig.yml` stays visible and stops deciding a
+release, and a genuinely required arm is never relaxed to make the gate pass.
+The wait is bounded (40 x 30 s) and covers required jobs only - an experimental
+arm that is red, or still running, does not hold the release.  The gate refuses
+anything that is not `master`, and refuses a commit whose required jobs are
+red or missing.  A `workflow_dispatch` run goes through the same check unless
+`skip_gate` is explicitly set - and that path sets `publish=false`, so a
+bypassed gate can build and probe but never publish.
+
+The log names both sets for every workflow, and the step summary carries the
+same table.  The lines below are from release run **48449089229**:
 
 ```
-for wf in verify build rig; do
-  gh api "repos/$REPO/actions/workflows/$wf.yml/runs?head_sha=$SHA" ...
-done
+  rig: run 48444171851 attempt 2 status=in_progress aggregate_conclusion=None
+    required jobs (13) - these decide the gate:
+      [success  ] GPT/ESP install
+      ...
+    ignored jobs (3) - non-gating by design:
+      [failure  ] boot Linux x2APIC guest - EXPERIMENTAL, not required (...)  <- `continue-on-error: true` in rig.yml
+      [in_progress] boot Linux 2-vCPU S3 guest - EXPERIMENTAL, not required (...)  <- `continue-on-error: true` in rig.yml
 ```
 
-It waits (bounded, 20 min) for a gate that is still running, refuses anything
-that is not `master`, and refuses a commit whose gates are red or missing.  A
-`workflow_dispatch` run goes through the same check unless `skip_gate` is
-explicitly set - and that path sets `publish=false`, so a bypassed gate can
-build and probe but never publish.
+**Measured.**  `rig` run **48441880934** (`bbc622f`) is `success` with all
+three experimental arms red; the gate reads `13/13 required success`, `3
+ignored (3 red)`.  `rig` run **48444171851** (`8bc346d`) had its required
+`GPT/ESP install` arm red in attempt 1; attempt 2 re-ran it green while the
+x2APIC arm stayed red and the 2-vCPU S3 arm was still running, and release run
+**48449089229** published `usb-2026.12.10-8bc346d` from that state.
+
+**The API returns every attempt unless asked.**  The first landing of the
+job-level gate asked the jobs API for `filter=all`; on a re-run that payload
+carries the attempt-1 `failure` next to the attempt-2 `in_progress`, and run
+**48448171996** refused the release on the stale conclusion (it printed
+"required jobs (26)").  The gate now asks for `filter=latest` and keeps only
+the newest `run_attempt` per job name; the same run then read 13 required / 3
+ignored from attempt 2, and the release gated on that.
+
+The release notes name the commit the image was **built from** - the gated
+commit from the `gate` job, not `GITHUB_SHA`, which is the workflow ref (the
+default-branch tip on `workflow_run`, the selected ref on `workflow_dispatch`)
+and can be newer than the released commit.
 
 ### The probe is a hard dependency of the publish job
 
