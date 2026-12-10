@@ -41,17 +41,17 @@ Select Item: 0x19
 Select Item: 0x19
 Select Item: 0x19
 Select Item: 0x0
-Cache FwCfg Name: QemuFwCfgSignature Item:0x0 Size: 0x4 
+Cache FwCfg Name: QemuFwCfgSignature Item:0x0 Size: 0x4
 Select Item: 0x1
-Cache FwCfg Name: QemuFwCfgInterfaceVersion Item:0x1 Size: 0x4 
+Cache FwCfg Name: QemuFwCfgInterfaceVersion Item:0x1 Size: 0x4
 Select Item: 0x19
-Cache FwCfg Name: QemuFwCfgFileDri Item:0x19 Size: 0x144 
+Cache FwCfg Name: QemuFwCfgFileDri Item:0x19 Size: 0x144
 Select Item: 0x20
-Cache FwCfg Name: etc/e820 Item:0x20 Size: 0x14 
+Cache FwCfg Name: etc/e820 Item:0x20 Size: 0x14
 Select Item: 0x24
-Cache FwCfg Name: etc/system-states Item:0x24 Size: 0x6 
+Cache FwCfg Name: etc/system-states Item:0x24 Size: 0x6
 Select Item: 0xE
-Cache FwCfg Name: BootMenu Item:0xE Size: 0x2 
+Cache FwCfg Name: BootMenu Item:0xE Size: 0x2
 QemuFwCfgInitCache Pass!!!
 CMOS:
 00: 31 00 20 00 11 00 05 10 12 26 26 02 00 80 00 00
