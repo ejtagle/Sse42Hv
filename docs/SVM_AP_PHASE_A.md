@@ -61,9 +61,10 @@ CpuDxe's would run after it because "edk2 queues same-TPL notifications FIFO".
 That is wrong, and it is the exact bug this revision fixes.  `CoreCreateEventEx`
 -> `CoreCreateEventInternal` inserts an `EVT_SIGNAL_EXIT_BOOT_SERVICES` event
 into `gEventSignalQueue` with `InsertHeadList (&gEventSignalQueue,
-&IEvent->SignalLink)` (`MdeModulePkg/Core/Dxe/Event/Event.c`), and
-`CoreNotifySignalList()` walks from `Head->ForwardLink` - the head is the
-**newest** registration.  A driver notification created after CpuDxe's
+&IEvent->SignalLink)` (`MdeModulePkg/Core/Dxe/Event/Event.c:506`), and
+`CoreNotifySignalList()` walks from `Head->ForwardLink`
+(`Event.c:256-257`) - the head is the **newest** registration.  A driver
+notification created after CpuDxe's
 therefore runs **before** CpuDxe's handshake, parks the APs, and then the
 firmware's INIT is intercepted (`#VMEXIT(INIT 0x63)`) and its SIPI dropped,
 so `MpInitChangeApLoopCallback` waits forever.  That was the observed hang.
@@ -74,8 +75,9 @@ Two different EDK II ordering mechanisms are easy to conflate, and conflating
 them is what produced the hang.  Both matter:
 
 * **TPL ordering.**  `CoreRestoreTpl()` dispatches the highest pending TPL
-  first: `PendingTpl = (UINTN)HighBitSet64 (gEventPending)` then
-  `CoreDispatchEventNotifies (gEfiCurrentTpl)` (`MdeModulePkg/Core/Dxe/Event/Tpl.c`).
+  first: `PendingTpl = (UINTN)HighBitSet64 (gEventPending)`
+  (`MdeModulePkg/Core/Dxe/Event/Tpl.c:142`) then
+  `CoreDispatchEventNotifies (gEfiCurrentTpl)` (`Tpl.c:152`).
   A `TPL_NOTIFY` notification therefore runs before any `TPL_CALLBACK`
   notification regardless of registration order - that is why `TPL_NOTIFY`
   beat `TPL_CALLBACK` in the earlier ReadyToBoot/EBS work.  This is about the
@@ -91,7 +93,7 @@ event any more: `Sse42HvExitBootServicesHook()` calls `SvmApParkAfterEbs()`
 after `mOriginalExitBootServices (ImageHandle, MapKey)` has returned.  At
 that point `CoreExitBootServices()` has already run
 `CoreNotifySignalList (&gEfiEventExitBootServicesGuid)`
-(`MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c`) and the notifications it queued
+(`MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c:820`) and the notifications it queued
 have been dispatched, CpuDxe's handshake included; control is still inside
 the wrapper, as the launch guest, before it returns to the OS loader.  The
 call is guarded by `mDeferredLaunchSucceeded`, which is only TRUE after
