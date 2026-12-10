@@ -27,9 +27,20 @@ jobs:
           gh api -i -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
             -f ref="refs/tags/zz-tagprobe-$GITHUB_RUN_ID" \
             -f sha="$GITHUB_SHA" 2>&1 | head -25 || true
-          echo "--- release create (draft) ---"
+          echo "--- release create (draft, API) ---"
           gh api -i -X POST "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="zz-permprobe-$GITHUB_RUN_ID" \
             -f name="zz permprobe" \
             -F draft=true \
             -f target_commitish="$GITHUB_SHA" 2>&1 | head -40 || true
+          echo "--- gh release create --latest with an asset (same code path as publish) ---"
+          echo "probe" > probe-asset.txt
+          gh release create "zz-ghprobe-$GITHUB_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "zz ghprobe" --notes "zz ghprobe" --latest \
+            probe-asset.txt 2>&1 | head -20 || true
+          echo "--- gh release create --latest targeting bf35845 ---"
+          gh release create "zz-ghprobe2-$GITHUB_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" --target bf358453476df1f05ac92f159ae2b04c6c3c903b \
+            --title "zz ghprobe2" --notes "zz ghprobe2" --latest \
+            probe-asset.txt 2>&1 | head -20 || true
