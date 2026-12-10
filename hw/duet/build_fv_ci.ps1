@@ -24,8 +24,12 @@
     The resulting DUETEFIMAINFV.Fv is compared with the committed blob's
     hash; the loader (Efildr20) is copied out as well but is not required to
     match byte-for-byte because PostBuild embeds the standalone DxeCore.efi /
-    DxeIpl.efi through the LZMA tool and those PE images carry build-time
-    headers - the *firmware volume* is the reproducible artifact.
+    DxeIpl.efi through the LZMA tool and those PE images carry the absolute
+    edk2 source path in their debug records - the *firmware volume* is the
+    reproducible artifact.  The loader is still validated structurally: the
+    build fails unless DxeCore.efi exists, Efildr20Pure fits under the
+    page-table offset GenPage was built with, and Efildr20 is exactly
+    offset + 0x6000 bytes.
 
 .PARAMETER EdkRoot
     A clean edk2-stable201808 (cb5f4f45) checkout with hw/duet/patches applied.
@@ -68,6 +72,12 @@ $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $log = Join-Path $OutDir "build-duet-fv.log"
 Set-Content -Path $log -Value "build_fv_ci: $(Get-Date -Format o)" -Encoding ascii
+
+# A failed run must not leave a previous run's accepted pair behind.  The
+# artifacts below are written only after every check passes.
+foreach ($stale in @("DUETEFIMAINFV.Fv", "Efildr20", "Efildr20Pure", "SHA256SUMS")) {
+    Remove-Item (Join-Path $OutDir $stale) -Force -ErrorAction SilentlyContinue
+}
 
 function Write-Log([string]$text) {
     Write-Host $text
@@ -234,26 +244,73 @@ if errorlevel 1 exit /b 94
 "@
 
 $fvDir = Join-Path $EdkRoot "Build\DuetPkgX64\$($BuildTarget)_$ToolChain\FV"
+$buildDir = Split-Path $fvDir -Parent
 $fv = Join-Path $fvDir "DUETEFIMAINFV.Fv"
 $efildr = Join-Path $fvDir "Efildr20"
+$pure = Join-Path $fvDir "Efildr20Pure"
+$dxeCore = Join-Path $buildDir "X64\DxeCore.efi"
 if (-not (Test-Path $fv)) { throw "build did not produce $fv" }
 if (-not (Test-Path $efildr)) { throw "build did not produce $efildr" }
+
+#
+# PostBuild's exit status is not the whole contract.  The stock script had no
+# `if errorlevel` after any of its steps, so it returned the status of its
+# last command (GenPage) even when LzmaCompress and EfiLdrImage had failed on
+# a missing DxeCore.efi; it then left Efildr20Pure = 36,970 B and padded
+# Efildr20 to *exactly* the shipped 495,616 B, which is why that hole passed
+# every earlier gate.  Patch 0005 now makes PostBuild fail at the first broken
+# step; the checks below make this script refuse a malformed loader even if a
+# future PostBuild regresses.  The FV hash further down pins the volume; these
+# three checks pin the wrapper that carries it.
+#
+if (-not (Test-Path $dxeCore)) {
+    throw ("DxeCore.efi was not produced ($dxeCore); PostBuild cannot build " +
+           "Efildr20 - the loader would be truncated")
+}
+if (-not (Test-Path $pure)) { throw "PostBuild produced no $pure" }
+
+# Patch 0011 sets GenPage's compiled-in page-table file offset.  Read it from
+# the patched source instead of duplicating the constant here.
+$genPageC = Join-Path $EdkRoot "BaseTools\Source\C\GenPage\GenPage.c"
+$pageOffsetMatch = [regex]::Match(
+    (Get-Content $genPageC -Raw),
+    '#define\s+EFI_PAGE_BASE_OFFSET_IN_LDR\s+0x([0-9A-Fa-f]+)')
+if (-not $pageOffsetMatch.Success) {
+    throw "EFI_PAGE_BASE_OFFSET_IN_LDR not found in $genPageC"
+}
+$pageOffset = [Convert]::ToUInt32($pageOffsetMatch.Groups[1].Value, 16)
+$pureBytes = (Get-Item $pure).Length
+if ($pureBytes -gt $pageOffset) {
+    throw (("Efildr20Pure is 0x{0:X} ({1} B), past the page-table offset " +
+            "0x{2:X}; the loader is truncated or the page-table offset is " +
+            "stale") -f $pureBytes, $pureBytes, $pageOffset)
+}
+$expectedEfildr = [int64]$pageOffset + 0x6000
+$efiBytes = (Get-Item $efildr).Length
+if ($efiBytes -ne $expectedEfildr) {
+    throw (("Efildr20 is 0x{0:X} ({1} B), expected 0x{2:X} ({3} B) = " +
+            "page-table offset 0x{4:X} + 0x6000 table") -f `
+           $efiBytes, $efiBytes, $expectedEfildr, $expectedEfildr, $pageOffset)
+}
+Write-Log (("loader envelope check: Efildr20Pure 0x{0:X} ({1} B) fits under " +
+            "the 0x{2:X} page-table offset; Efildr20 0x{3:X} ({4} B)") -f `
+           $pureBytes, $pureBytes, $pageOffset, $efiBytes, $efiBytes)
 
 $fvHash = (Get-FileHash $fv -Algorithm SHA256).Hash
 $efildrHash = (Get-FileHash $efildr -Algorithm SHA256).Hash
 Write-Log ("FV        {0} {1}" -f $fvHash, (Get-Item $fv).Length)
-Write-Log ("Efildr20  {0} {1}" -f $efildrHash, (Get-Item $efildr).Length)
-Copy-Item $fv (Join-Path $OutDir "DUETEFIMAINFV.Fv") -Force
-Copy-Item $efildr (Join-Path $OutDir "Efildr20") -Force
-if (Test-Path (Join-Path $fvDir "Efildr20Pure")) {
-    Copy-Item (Join-Path $fvDir "Efildr20Pure") (Join-Path $OutDir "Efildr20Pure") -Force
-}
-@(
-    "$fvHash  DUETEFIMAINFV.Fv",
-    "$efildrHash  Efildr20"
-) | Set-Content (Join-Path $OutDir "SHA256SUMS") -Encoding ascii
+Write-Log ("Efildr20  {0} {1} (Pure {2})" -f $efildrHash, (Get-Item $efildr).Length, $pureBytes)
 
 if ($fvHash -ne $ExpectedFvSha256) {
     throw "rebuilt FV is $fvHash, expected $ExpectedFvSha256 - the patch series no longer reproduces the shipped volume"
 }
+
+# Only a fully validated pair is published.
+Copy-Item $fv (Join-Path $OutDir "DUETEFIMAINFV.Fv") -Force
+Copy-Item $efildr (Join-Path $OutDir "Efildr20") -Force
+Copy-Item $pure (Join-Path $OutDir "Efildr20Pure") -Force
+@(
+    "$fvHash  DUETEFIMAINFV.Fv",
+    "$efildrHash  Efildr20"
+) | Set-Content (Join-Path $OutDir "SHA256SUMS") -Encoding ascii
 Write-Log "DUET FV REPRODUCED: $fvHash"
