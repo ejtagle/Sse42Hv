@@ -50,7 +50,7 @@ Get-ChildItem $installSrc -File -Recurse -Include *.c, *.h |
 
 foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDraw.h",
                       "Sse42HvGfxVideo.c", "Sse42HvGfxVideo.h",
-                      "Sse42HvGfxFont.h", "Sse42HvVersion.h")) {
+                      "Sse42HvGfxFont.h", "Sse42HvRefusal.h", "Sse42HvVersion.h")) {
     Copy-Item (Join-Path $RepoRoot $shared) $menuDst -Force
 }
 

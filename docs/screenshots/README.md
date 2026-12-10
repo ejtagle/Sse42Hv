@@ -29,6 +29,21 @@ Three rules apply to this directory:
 | [`bootmenu-1024x768x32.png`](bootmenu-1024x768x32.png) | 194,359 | 1024x768 | `EB8A82FC4259E48F7571E69042B64D0369A37821612269EA57CC506402B10DB9` |
 | [`bootmenu-800x600x32.png`](bootmenu-800x600x32.png) | 123,926 | 800x600 | `AF3283B6431FED27EC8E995B962D1332B9A58E18ADF193D61566F0FDE9EB4901` |
 | [`bootmenu-text-fallback.txt`](bootmenu-text-fallback.txt) | 6,561 | 80x25 | the no-VBE raw text dump + COM1 markers + the 0xB8000 attribute rows (table rows overwritten by the CSM, stated in the file) |
+| [`diag-page-gfx-before.png`](diag-page-gfx-before.png) | 193,347 | 1024x768 | `0909D328F513CB213AAE523115B0E1D6A50E31E51EE1A400A97763CD98B56CFD` |
+| [`diag-page-gfx-fixed.png`](diag-page-gfx-fixed.png) | 27,206 | 1024x768 | `E8428836E6DF776D229C265BDA478FFF3160D1EF461CA5F2189C48D280D5DB10` |
+
+The `diag-page-gfx-*` pair is the `[D]` visibility proof (Bochs 3.1,
+`-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1 -DSSE42HV_BOOTMENU_SCREENSHOT=1`, 1024x768
+VBE, the test-only RAM camera at `0x20000000`).  **Before**: the old
+`ShowDiagnostics()` ended the graphics mode and painted the 80x25 text buffer,
+so the framebuffer still holds the menu - the page was never on the surface.
+**After**: the same page painted through `InstallPaint()` is on the menu's own
+framebuffer (red header band, every indented body row, blue key band); the
+run also shows that the graphics painter used to skip any row whose first
+character was a space.  Both runs log `diag-autotest PASS pages=3 lines=60`,
+which is why the check is
+[`tools/diag_visibility_check.py`](../../tools/diag_visibility_check.py) on the
+frame, not the marker stream (`docs/CI.md`, "The [D] visibility check").
 
 Neither image contains WinPE media, a `.wim`, a disk image or any other
 Microsoft payload: both are framebuffer dumps, and nothing in them can be turned

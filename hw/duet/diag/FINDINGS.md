@@ -249,3 +249,59 @@ mechanism without a debugger.
   runtime flush would report `raw=0`.  The diagnostic volume re-adds USB *in
   addition to* INT13, so NVF keeps working through INT13; extending the probe to
   a USB-backed `BlockIo` is a patch-0001 change and is not in this round.
+
+## v2 (2026-12-10): the PCI map, and what it measured in Bochs
+
+The diagnostic grew a third question - *is the controller on the bus at all?* -
+because the board reported WORLD 1 while Linux/Windows list all five ICH7
+controllers.  v2 adds a PCI block to page 1, two more pages (the full PciIo
+handle list with BAR attributes, and the raw config space of bus 0) and the
+1d fn0-7= presence mask; all pages are dumped to COM1.
+
+Measured in Bochs 3.1 + SeaBIOS with the USB-enabled build and
+usb_ehci: enabled=1 (the model registers an EHCI with three UHCI companions,
+i.e. a **sparse multi-function USB device**: functions 0,1,2 and 7 answer,
+functions 3-6 return 0xFFFF - the same shape as the ICH7's 00:1d.0-3/7):
+
+`
+SSE42HV USB DIAG v2  DUET FV  t=25.0s samples=50  FINAL
+CTRL=5 bound=5 connected-ports=0 | USBIO=0 BLOCKIO=1(part=0) SFS=0 DISKIO=0
+C0 00:01.2 UHCI 8086:7020 bound ports=2 conn=0 leg=0000
+C1 00:02.0 UHCI 8086:24C2 bound ports=2 conn=0 leg=0000
+C2 00:02.1 UHCI 8086:24C4 bound ports=2 conn=0 leg=0000
+C3 00:02.2 UHCI 8086:24C7 bound ports=2 conn=0 leg=0000
+C4 00:02.7 EHCI 8086:24CD bound ports=6 conn=0 leg=01000001:OS
+PCI pciio=9/9 rb=1 raw0=9 pciio-first=13.5s
+1d fn0-7=--------  with-pciio=0  first-raw=never
+RB0 bus=00-00 IO=present MEM32=present
+     IO   0000-FFFF
+     MEM32 C0000000-C00000FF
+FIRST-SEEN usbio=never blkio=0.5s sfs=never
+`
+
+and the uncapped COM1 tables:
+
+`
+--- SSE42HV-PCI-PCIIO ---
+pciio-total=9 listed=9 root-bridges=1 raw-bus0=9 1d-mask=00
+io 00:02.7 8086:24CD cc=0C/03/20 b0=M:C0000000/100
+--- SSE42HV-PCI-RAW ---
+raw 00:02.0 8086:24C2 cc=0C0300 ht=80 b=0,0,0,0,C041,0 +PciIo
+raw 00:02.1 8086:24C4 cc=0C0300 ht=00 b=0,0,0,0,C061,0 +PciIo
+raw 00:02.2 8086:24C7 cc=0C0300 ht=00 b=0,0,0,0,C081,0 +PciIo
+raw 00:02.7 8086:24CD cc=0C0320 ht=00 b=C0000000,0,0,0,0,0 +PciIo
+`
+
+What that proves, and what it does not:
+
+* the 32x8 scan handles a sparse multi-function device and creates one PciIo
+  per answering function (functions 0,1,2,7 all present, 3-6 absent);
+* the root bridge's published apertures come from the answering functions'
+  BARs: MEM32 C0000000-C00000FF is exactly the EHCI BAR0 window, and the
+  IO range grew to 0-FFFF because the UHCI IO BARs decoded;
+* the instrument reports the mask, the handle presence, the raw BARs and the
+  apertures on one screen, which is the distinction the board needs;
+* it does **not** reproduce the board's failure: in this model function 0
+  answers.  The failure requires function 0 to return 0xFFFF, which is the
+  condition patch 0013 fixes; the board's v2 photograph is what confirms that
+  condition on the board.

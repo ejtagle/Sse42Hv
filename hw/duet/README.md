@@ -356,6 +356,35 @@ Without `UsbBusDxe`/`UsbMassStorageDxe` in the same volume an OHCI driver
 publishes no block device - which is why 0012 lands together with the two
 class drivers 0010 adds, not on its own.
 
+### `0013-duetpkg-pci-scan-hidden-function0.patch`
+
+Fixes the enumeration of a multi-function PCI device whose **function 0 does
+not answer** while its later functions do.  Both scanners carried the stock
+201808 short-cut:
+
+```c
+if (EFI_ERROR (Status) && Func == 0) {
+    break;                  // "no Function 0" => skip the device
+}
+```
+
+so functions 1-7 were never probed.  The ICH7 USB controllers are exactly that
+shape (00:1d.0-3 and 00:1d.7, i.e. a sparse multi-function device); on the
+P5G41T-M LX board the firmware reported no USB controller at all while
+`00:1f.2` on the same bus enumerated.  Clover's legacy fork
+(`OsxPciBusNoEnumerationDxe/PciEnumeratorSupport.c`) had already removed this
+break; 0013 does the same in:
+
+* `DuetPkg/PciBusNoEnumerationDxe/PciEnumeratorSupport.c` - functions 1-7 are
+  scanned even when function 0 does not answer; the `IS_PCI_MULTI_FUNC`
+  shortcut is kept for the case where function 0 *was* read;
+* `DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c` - a missing
+  function no longer ends the device scan, so every answering function's BARs
+  reach the root bridge's published apertures.
+
+The full reasoning, the Clover diff and the Bochs control are in
+[`../../docs/PCI_USB_ENUMERATION.md`](../../docs/PCI_USB_ENUMERATION.md).
+
 **Volume and loader measurement** (VS2019 14.29 / Python 2.7.18 / NASM 3.02,
 2026-12-09).  The six drivers plus the dedup object do not fit the old
 15-block envelope, and no driver was dropped:

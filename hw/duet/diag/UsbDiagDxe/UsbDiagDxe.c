@@ -67,11 +67,13 @@
 
 #include <Guid/GlobalVariable.h>
 #include <IndustryStandard/Acpi10.h>
+#include <IndustryStandard/Pci.h>
 #include <IndustryStandard/Usb.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DiskIo.h>
 #include <Protocol/PciIo.h>
+#include <Protocol/PciRootBridgeIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SimpleTextInEx.h>
 #include <Protocol/SimplePointer.h>
@@ -108,6 +110,24 @@
 #define DIAG_MAX_SFS         6
 #define DIAG_MAX_USB         4
 #define DIAG_PATH_CHARS      64
+//
+// The PCI half of the report.  Two independent views:
+//
+//   * mPciIo[]   - every EFI_PCI_IO_PROTOCOL the bus driver published, with
+//                  the BAR attributes GetBarAttributes() reports.  This is the
+//                  NVMe-BAR0 diagnostic: a controller with a BAR base of 0
+//                  shows up here as "bar0=M:00000000/0".
+//   * mRawPci[]  - what the bus itself answers, read through the root
+//                  bridge's Pci.Read, whether or not a PciIo exists.  A
+//                  device that answers here but has no PciIo is present but
+//                  unbound by the bus driver; a device that answers 0xFFFF is
+//                  absent from the bus as the firmware sees it.
+//
+#define DIAG_MAX_PCI_IO      20
+#define DIAG_MAX_RAW_PCI     40
+#define DIAG_MAX_RB          2
+#define DIAG_RAW_BUS_SPAN    4             // buses scanned raw, from MinBus
+#define DIAG_PCI_BARS        6
 
 #define DIAG_SAMPLE_US       500000        // 500 ms, in 100 ns units
 #define DIAG_FREEZE_TICKS    50            // 50 * 500 ms = 25 s
@@ -166,6 +186,67 @@ typedef struct {
   CHAR8                  Path[DIAG_PATH_CHARS];
 } DIAG_USB;
 
+//
+// One PciIo handle: the bus driver's own view.  Bar[] holds what
+// GetBarAttributes() reports, which is the *decoded* resource, not the raw
+// config dword: Type 0xFF means the attribute call failed, 0 means I/O and
+// 1 means memory (EFI_ACPI_ADDRESS_SPACE_TYPE_IO / _MEM).
+//
+typedef struct {
+  UINTN      Segment;
+  UINTN      Bus;
+  UINTN      Device;
+  UINTN      Function;
+  UINT16     VendorId;
+  UINT16     DeviceId;
+  UINT8      Class;
+  UINT8      SubClass;
+  UINT8      ProgIf;
+  BOOLEAN    BarValid[DIAG_PCI_BARS];
+  UINT8      BarType[DIAG_PCI_BARS];
+  UINT64     BarBase[DIAG_PCI_BARS];
+  UINT64     BarLen[DIAG_PCI_BARS];
+} DIAG_PCI_IO;
+
+//
+// One raw config-space function as the root bridge answers it.  Never
+// interpreted: VendorId 0xFFFF means the firmware's own config cycle said
+// "no function here".
+//
+typedef struct {
+  UINT8      Bus;
+  UINT8      Device;
+  UINT8      Function;
+  UINT16     VendorId;
+  UINT16     DeviceId;
+  UINT8      Class;
+  UINT8      SubClass;
+  UINT8      ProgIf;
+  UINT8      HeaderType;
+  UINT32     Bar[DIAG_PCI_BARS];
+  BOOLEAN    HasPciIo;
+} DIAG_RAW_PCI;
+
+//
+// One root bridge's published apertures, from Configuration().  This is the
+// EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR list the bus driver reads; a device BAR
+// that falls outside all of it cannot be served by this root bridge.
+//
+typedef struct {
+  BOOLEAN    Present;
+  UINT16     MinBus;
+  UINT16     MaxBus;
+  BOOLEAN    HasIo;
+  UINT64     IoBase;
+  UINT64     IoLimit;
+  BOOLEAN    HasMem32;
+  UINT64     Mem32Base;
+  UINT64     Mem32Limit;
+  BOOLEAN    HasMem64;
+  UINT64     Mem64Base;
+  UINT64     Mem64Limit;
+} DIAG_RB;
+
 STATIC CHAR8       mScreen[DIAG_ROWS][DIAG_COLS + 1];
 STATIC UINT8       mAttr[DIAG_ROWS];
 STATIC DIAG_CTRL   mCtrl[DIAG_MAX_CTRL];
@@ -191,6 +272,17 @@ STATIC UINTN       mTicks;
 STATIC UINTN       mFirstUsbIo;
 STATIC UINTN       mFirstBlk;
 STATIC UINTN       mFirstSfs;
+STATIC UINTN       mFirstPciIo;
+STATIC UINTN       mFirst1d;
+STATIC UINTN       mPciIoTotal;
+STATIC DIAG_PCI_IO mPciIo[DIAG_MAX_PCI_IO];
+STATIC UINTN       mPciIoCount;
+STATIC DIAG_RAW_PCI mRawPci[DIAG_MAX_RAW_PCI];
+STATIC UINTN       mRawPciCount;
+STATIC UINTN       mRawBus0Count;
+STATIC UINTN       mRaw1dMask;
+STATIC DIAG_RB     mRb[DIAG_MAX_RB];
+STATIC UINTN       mRbCount;
 STATIC EFI_EVENT   mTimer;
 STATIC BOOLEAN     mFrozen;
 STATIC EFI_STATUS  mSeedStatus;
@@ -623,6 +715,243 @@ DiagSampleController (
   }
 }
 
+// ---------------------------------------------------------------- PCI -----
+//
+// The USB question and the NVMe BAR0 question share one instrument: what the
+// bus driver published (PciIo + GetBarAttributes) next to what the hardware
+// answers (raw config cycles through the root bridge).  A device that answers
+// raw but has no PciIo is present-and-unbound; one that answers 0xFFFF is
+// absent from the firmware's bus.
+//
+STATIC
+VOID
+DiagPciReadHandle (
+  OUT DIAG_PCI_IO            *Io,
+  IN  EFI_PCI_IO_PROTOCOL    *PciIo
+  )
+{
+  UINT32                             Header[3];
+  UINTN                              Bar;
+  UINT64                             Supports;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Desc;
+
+  ZeroMem (Io, sizeof (*Io));
+
+  if (EFI_ERROR (PciIo->GetLocation (PciIo, &Io->Segment, &Io->Bus, &Io->Device, &Io->Function))) {
+    return;
+  }
+
+  ZeroMem (Header, sizeof (Header));
+  if (!EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 3, Header))) {
+    Io->VendorId = (UINT16) (Header[0] & 0xFFFF);
+    Io->DeviceId = (UINT16) (Header[0] >> 16);
+    Io->Class    = (UINT8) ((Header[2] >> 24) & 0xFF);
+    Io->SubClass = (UINT8) ((Header[2] >> 16) & 0xFF);
+    Io->ProgIf   = (UINT8) ((Header[2] >> 8) & 0xFF);
+  }
+
+  for (Bar = 0; Bar < DIAG_PCI_BARS; Bar++) {
+    Supports = 0;
+    Desc     = NULL;
+    if (EFI_ERROR (PciIo->GetBarAttributes (PciIo, (UINT8) Bar, &Supports, (VOID **) &Desc)) ||
+        (Desc == NULL)) {
+      continue;
+    }
+    Io->BarValid[Bar] = TRUE;
+    Io->BarType[Bar]  = (UINT8) Desc->ResType;
+    Io->BarBase[Bar]  = Desc->AddrRangeMin;
+    Io->BarLen[Bar]   = Desc->AddrLen;
+    FreePool (Desc);
+  }
+}
+
+STATIC
+VOID
+DiagPciScan (
+  VOID
+  )
+{
+  EFI_HANDLE                         *Handles;
+  UINTN                              Count;
+  UINTN                              Index;
+  EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL    *Rb;
+  EFI_PCI_IO_PROTOCOL                *PciIo;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Desc;
+  DIAG_RAW_PCI                       *Raw;
+  DIAG_RB                            *RbInfo;
+  UINT8                              Header[0x40];
+  UINT16                             Vendor;
+  UINT64                             Address;
+  UINTN                              Bus;
+  UINTN                              Device;
+  UINTN                              Function;
+  UINTN                              FirstBus;
+  UINTN                              BusSpan;
+  UINTN                              Bar;
+
+  mPciIoTotal   = 0;
+  mPciIoCount   = 0;
+  mRawPciCount  = 0;
+  mRawBus0Count = 0;
+  mRaw1dMask    = 0;
+  mRbCount      = 0;
+  ZeroMem (mPciIo, sizeof (mPciIo));
+  ZeroMem (mRawPci, sizeof (mRawPci));
+  ZeroMem (mRb, sizeof (mRb));
+
+  //
+  // 1. Every PciIo handle: the bus driver's view, with BAR attributes.
+  //
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPciIoProtocolGuid, NULL, &Count, &Handles))) {
+    mPciIoTotal = Count;
+    for (Index = 0; (Index < Count) && (mPciIoCount < DIAG_MAX_PCI_IO); Index++) {
+      PciIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPciIoProtocolGuid, (VOID **) &PciIo)) ||
+          (PciIo == NULL)) {
+        continue;
+      }
+      DiagPciReadHandle (&mPciIo[mPciIoCount], PciIo);
+      mPciIoCount++;
+    }
+    FreePool (Handles);
+  }
+  if ((mPciIoTotal != 0) && (mFirstPciIo == 0)) {
+    mFirstPciIo = mTicks;
+  }
+
+  //
+  // 2. The root bridge's own view: published apertures and raw config space.
+  //
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPciRootBridgeIoProtocolGuid, NULL, &Count, &Handles))) {
+    for (Index = 0; (Index < Count) && (mRbCount < DIAG_MAX_RB); Index++) {
+      Rb = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPciRootBridgeIoProtocolGuid, (VOID **) &Rb)) ||
+          (Rb == NULL)) {
+        continue;
+      }
+      RbInfo = &mRb[mRbCount];
+      ZeroMem (RbInfo, sizeof (*RbInfo));
+      RbInfo->Present = TRUE;
+
+      Desc = NULL;
+      if (!EFI_ERROR (Rb->Configuration (Rb, (VOID **) &Desc)) && (Desc != NULL)) {
+        while (Desc->Desc != ACPI_END_TAG_DESCRIPTOR) {
+          switch (Desc->ResType) {
+          case ACPI_ADDRESS_SPACE_TYPE_BUS:
+            RbInfo->MinBus = (UINT16) Desc->AddrRangeMin;
+            RbInfo->MaxBus = (UINT16) Desc->AddrRangeMax;
+            break;
+          case ACPI_ADDRESS_SPACE_TYPE_IO:
+            RbInfo->HasIo   = TRUE;
+            RbInfo->IoBase  = Desc->AddrRangeMin;
+            RbInfo->IoLimit = Desc->AddrRangeMax;
+            break;
+          case ACPI_ADDRESS_SPACE_TYPE_MEM:
+            if (Desc->AddrSpaceGranularity == 64) {
+              RbInfo->HasMem64   = TRUE;
+              RbInfo->Mem64Base  = Desc->AddrRangeMin;
+              RbInfo->Mem64Limit = Desc->AddrRangeMax;
+            } else {
+              RbInfo->HasMem32   = TRUE;
+              RbInfo->Mem32Base  = Desc->AddrRangeMin;
+              RbInfo->Mem32Limit = Desc->AddrRangeMax;
+            }
+            break;
+          default:
+            break;
+          }
+          Desc++;
+        }
+      }
+
+      FirstBus = RbInfo->MinBus;
+      BusSpan  = (UINTN) RbInfo->MaxBus - FirstBus + 1;
+      if ((RbInfo->MaxBus < FirstBus) || (BusSpan > DIAG_RAW_BUS_SPAN)) {
+        BusSpan = DIAG_RAW_BUS_SPAN;
+      }
+
+      for (Bus = FirstBus; Bus < FirstBus + BusSpan; Bus++) {
+        for (Device = 0; Device <= PCI_MAX_DEVICE; Device++) {
+          for (Function = 0; Function <= PCI_MAX_FUNC; Function++) {
+            //
+            // Deliberately no "function 0 absent => skip the device" here:
+            // the whole point is to see a device whose function 0 is hidden
+            // while its later functions still answer.
+            //
+            Address = EFI_PCI_ADDRESS (Bus, Device, Function, 0);
+            Vendor  = 0xFFFF;
+            if (EFI_ERROR (Rb->Pci.Read (Rb, EfiPciWidthUint16, Address, 1, &Vendor))) {
+              continue;
+            }
+            if (Vendor == 0xFFFF) {
+              continue;
+            }
+
+            ZeroMem (Header, sizeof (Header));
+            if (EFI_ERROR (Rb->Pci.Read (Rb, EfiPciWidthUint8, Address, sizeof (Header), Header))) {
+              continue;
+            }
+            if ((Header[0] == 0xFF) && (Header[1] == 0xFF)) {
+              continue;
+            }
+
+            if (Bus == FirstBus) {
+              mRawBus0Count++;
+              if (Device == 0x1D) {
+                mRaw1dMask |= LShiftU64 (1, Function);
+                if ((mFirst1d == 0) && (Function == 0)) {
+                  mFirst1d = (mTicks == 0) ? 1 : mTicks;
+                }
+              }
+            }
+
+            if (mRawPciCount >= DIAG_MAX_RAW_PCI) {
+              continue;
+            }
+            Raw = &mRawPci[mRawPciCount];
+            ZeroMem (Raw, sizeof (*Raw));
+            Raw->Bus        = (UINT8) Bus;
+            Raw->Device     = (UINT8) Device;
+            Raw->Function   = (UINT8) Function;
+            Raw->VendorId   = (UINT16) (Header[0] | ((UINT16) Header[1] << 8));
+            Raw->DeviceId   = (UINT16) (Header[2] | ((UINT16) Header[3] << 8));
+            Raw->ProgIf     = Header[0x09];
+            Raw->SubClass   = Header[0x0A];
+            Raw->Class      = Header[0x0B];
+            Raw->HeaderType = Header[0x0E];
+            for (Bar = 0; Bar < DIAG_PCI_BARS; Bar++) {
+              Raw->Bar[Bar] = (UINT32) Header[0x10 + Bar * 4] |
+                               ((UINT32) Header[0x11 + Bar * 4] << 8) |
+                               ((UINT32) Header[0x12 + Bar * 4] << 16) |
+                               ((UINT32) Header[0x13 + Bar * 4] << 24);
+            }
+            //
+            // Cross-reference with the handle list: this is the line that
+            // separates "absent" from "present but the bus driver did not
+            // publish an EFI_PCI_IO_PROTOCOL for it".
+            //
+            for (Index = 0; Index < mPciIoCount; Index++) {
+              if ((mPciIo[Index].Bus == Bus) &&
+                  (mPciIo[Index].Device == Device) &&
+                  (mPciIo[Index].Function == Function)) {
+                Raw->HasPciIo = TRUE;
+                break;
+              }
+            }
+            mRawPciCount++;
+          }
+        }
+      }
+      mRbCount++;
+    }
+    FreePool (Handles);
+  }
+}
+
 STATIC
 VOID
 DiagSample (
@@ -806,6 +1135,13 @@ DiagSample (
   mTextInCount  = DiagCountHandles (&gEfiSimpleTextInputExProtocolGuid);
   mPointerCount = DiagCountHandles (&gEfiSimplePointerProtocolGuid);
 
+  //
+  // The PCI half: the bus driver's handles and the hardware's own answers.
+  // Sampled after the USB list so a PciIo that appeared during this tick is
+  // not counted twice.
+  //
+  DiagPciScan ();
+
   if ((mUsbIoCount != 0) && (mFirstUsbIo == 0)) {
     mFirstUsbIo = mTicks;
   }
@@ -878,6 +1214,44 @@ DiagTickSeconds (
 }
 
 STATIC
+CHAR8
+DiagBarKind (
+  IN UINT8  ResType
+  )
+{
+  if (ResType == ACPI_ADDRESS_SPACE_TYPE_IO) {
+    return 'I';
+  }
+  if (ResType == ACPI_ADDRESS_SPACE_TYPE_MEM) {
+    return 'M';
+  }
+  return '?';
+}
+
+//
+// Find the raw-config entry for one bus:device.function, or NULL.
+//
+STATIC
+DIAG_RAW_PCI *
+DiagRawFind (
+  IN UINTN  Bus,
+  IN UINTN  Device,
+  IN UINTN  Function
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < mRawPciCount; Index++) {
+    if ((mRawPci[Index].Bus == Bus) &&
+        (mRawPci[Index].Device == Device) &&
+        (mRawPci[Index].Function == Function)) {
+      return &mRawPci[Index];
+    }
+  }
+  return NULL;
+}
+
+STATIC
 VOID
 DiagPaint (
   IN BOOLEAN  Final
@@ -896,7 +1270,7 @@ DiagPaint (
   mAttr[0] = DIAG_HEAD_ATTR;
   ROW (
     0,
-    "SSE42HV USB DIAG v1  DUET FV  t=%d.%01ds samples=%d%a",
+    "SSE42HV USB DIAG v2  DUET FV  t=%d.%01ds samples=%d%a",
     (UINT32) (mTicks / 2),
     (UINT32) ((mTicks % 2) * 5),
     (UINT32) mTicks,
@@ -991,6 +1365,143 @@ DiagPaint (
     }
     if (Buf[0] != '\0') {
       ROW (Row, "    %a", Buf);
+      Row++;
+    }
+  }
+
+  //
+  // PCI facts.  This block is the answer to "is the device absent, present
+  // but unbound, or present and bound?" and works even when there is no
+  // PciIo at all:
+  //
+  //   * one summary line: how many PciIo handles the bus driver published,
+  //     how many root bridges, how many raw devices answered on bus 0, and
+  //     when the first PciIo appeared (a late count is a timing finding);
+  //   * the 0:1D.0..7 presence mask (P = vendor != 0xFFFF, - = absent) and
+  //     how many of them have a PciIo;
+  //   * every root bridge's published bus/IO/MMIO apertures - a BAR outside
+  //     all of them cannot be served by that root bridge;
+  //   * one line per 0:1D function that answered, with its raw class/header
+  //     type and its BAR0/BAR4 dwords, plus the 0:1F.2 positive control.
+  //
+  if (Row < DIAG_ROWS - 6) {
+    CHAR8  FnMask[10];
+    UINTN  Fn;
+    UINTN  Have;
+    UINTN  DetailCap;
+
+    Have = 0;
+    for (Fn = 0; Fn < 8; Fn++) {
+      FnMask[Fn] = ((mRaw1dMask & LShiftU64 (1, Fn)) != 0) ? 'P' : '-';
+      if (mRawPciCount != 0) {
+        DIAG_RAW_PCI  *R;
+
+        R = DiagRawFind (0, 0x1D, Fn);
+        if ((R != NULL) && R->HasPciIo) {
+          Have++;
+        }
+      }
+    }
+    FnMask[8] = '\0';
+
+    mAttr[Row] = DIAG_HEAD_ATTR;
+    ROW (
+      Row,
+      "PCI pciio=%d/%d rb=%d raw0=%d pciio-first=%a",
+      (UINT32) mPciIoTotal,
+      (UINT32) mPciIoCount,
+      (UINT32) mRbCount,
+      (UINT32) mRawBus0Count,
+      DiagTickSeconds (mFirstPciIo, Buf2, sizeof (Buf2))
+      );
+    Row++;
+
+    ROW (
+      Row,
+      "1d fn0-7=%a  with-pciio=%d  first-raw=%a",
+      FnMask,
+      (UINT32) Have,
+      DiagTickSeconds (mFirst1d, Buf3, sizeof (Buf3))
+      );
+    Row++;
+
+    for (Index = 0; (Index < mRbCount) && (Row < DIAG_ROWS - 4); Index++) {
+      ROW (
+        Row,
+        "RB%d bus=%02x-%02x IO=%a MEM32=%a",
+        (UINT32) Index,
+        (UINT32) mRb[Index].MinBus,
+        (UINT32) mRb[Index].MaxBus,
+        mRb[Index].HasIo ? "present" : "NONE",
+        mRb[Index].HasMem32 ? "present" : "NONE"
+        );
+      Row++;
+      if (mRb[Index].HasIo) {
+        ROW (Row, "     IO   %04x-%04x", (UINT32) mRb[Index].IoBase, (UINT32) mRb[Index].IoLimit);
+        Row++;
+      }
+      if (mRb[Index].HasMem32) {
+        ROW (Row, "     MEM32 %08x-%08x", (UINT32) mRb[Index].Mem32Base, (UINT32) mRb[Index].Mem32Limit);
+        Row++;
+      }
+      if (mRb[Index].HasMem64) {
+        ROW (Row, "     MEM64 %08x-%08x", (UINT32) mRb[Index].Mem64Base, (UINT32) mRb[Index].Mem64Limit);
+        Row++;
+      }
+    }
+
+    //
+    // With controllers on screen the controller lines are the primary
+    // evidence, so the raw detail is capped; with none (the WORLD 1 case)
+    // every answering function is printed, which is the whole answer.
+    //
+    DetailCap = (mCtrlCount == 0) ? 8 : 3;
+    for (Fn = 0; (Fn < 8) && (DetailCap != 0) && (Row < DIAG_ROWS - 3); Fn++) {
+      DIAG_RAW_PCI  *R;
+
+      R = DiagRawFind (0, 0x1D, Fn);
+      if (R == NULL) {
+        continue;
+      }
+      ROW (
+        Row,
+        "00:1d.%x %04x:%04x cc=%02x%02x%02x ht=%02x b0=%08x b4=%08x PciIo=%a",
+        (UINT32) Fn,
+        R->VendorId,
+        R->DeviceId,
+        R->Class,
+        R->SubClass,
+        R->ProgIf,
+        R->HeaderType,
+        R->Bar[0],
+        R->Bar[4],
+        R->HasPciIo ? "Y" : "N"
+        );
+      Row++;
+      DetailCap--;
+    }
+
+    if ((mCtrlCount == 0) && (Row < DIAG_ROWS - 2)) {
+      DIAG_RAW_PCI  *R;
+
+      R = DiagRawFind (0, 0x1F, 2);
+      if (R != NULL) {
+        ROW (
+          Row,
+          "00:1f.2 %04x:%04x cc=%02x%02x%02x ht=%02x b0=%08x b4=%08x PciIo=%a (control)",
+          R->VendorId,
+          R->DeviceId,
+          R->Class,
+          R->SubClass,
+          R->ProgIf,
+          R->HeaderType,
+          R->Bar[0],
+          R->Bar[4],
+          R->HasPciIo ? "Y" : "N"
+          );
+      } else {
+        ROW (Row, "00:1f.2 ABSENT (raw vendor=0xffff) - control for the 1d line");
+      }
       Row++;
     }
   }
@@ -1126,6 +1637,269 @@ DiagPaint (
   DiagFlush ();
 }
 
+//
+// Page 2: every EFI_PCI_IO_PROTOCOL the bus driver published, with the BAR
+// attributes GetBarAttributes() reports.  This is the NVMe BAR0 diagnostic:
+// an NVMe controller the bus driver published shows its BAR0 base and length
+// here, and base=0 with length>0 is "the firmware never assigned it".
+//
+STATIC
+VOID
+DiagPaintPciHandles (
+  IN BOOLEAN  Final
+  )
+{
+  UINTN  Row;
+  UINTN  Index;
+  UINTN  Bar;
+  UINTN  Alt;
+  CHAR8  B0[32];
+  CHAR8  BAlt[32];
+  CHAR8  Kind[2];
+
+  DiagClear ();
+  mAttr[0] = DIAG_HEAD_ATTR;
+
+  ROW (
+    0,
+    "SSE42HV PCI MAP 1/3  PciIo handles=%d listed=%d%a",
+    (UINT32) mPciIoTotal,
+    (UINT32) mPciIoCount,
+    Final ? "  FINAL" : ""
+    );
+  ROW (1, "BARs from GetBarAttributes: I=io M=mem -=unknown  base/len hex");
+
+  Row = 2;
+  for (Index = 0; (Index < mPciIoCount) && (Row < DIAG_ROWS - 1); Index++) {
+    DIAG_PCI_IO  *H;
+
+    H = &mPciIo[Index];
+
+    Kind[0] = '?';
+    Kind[1] = '\0';
+    if (H->BarValid[0]) {
+      Kind[0] = DiagBarKind (H->BarType[0]);
+      AsciiSPrint (
+        B0,
+        sizeof (B0),
+        "%a:%08x/%x",
+        Kind,
+        (UINT32) H->BarBase[0],
+        (UINT32) H->BarLen[0]
+        );
+    } else {
+      AsciiSPrint (B0, sizeof (B0), "-");
+    }
+
+    Alt = 0xFF;
+    for (Bar = 1; Bar < DIAG_PCI_BARS; Bar++) {
+      if (H->BarValid[Bar] && ((H->BarBase[Bar] != 0) || (H->BarLen[Bar] != 0))) {
+        Alt = Bar;
+        break;
+      }
+    }
+    if (Alt != 0xFF) {
+      Kind[0] = DiagBarKind (H->BarType[Alt]);
+      AsciiSPrint (
+        BAlt,
+        sizeof (BAlt),
+        "b%d=%a:%08x/%x",
+        (UINT32) Alt,
+        Kind,
+        (UINT32) H->BarBase[Alt],
+        (UINT32) H->BarLen[Alt]
+        );
+    } else {
+      AsciiSPrint (BAlt, sizeof (BAlt), "b?=-");
+    }
+
+    ROW (
+      Row,
+      "%02x:%02x.%x %04x:%04x cc=%02x/%02x/%02x b0=%a %a",
+      (UINT32) H->Bus,
+      (UINT32) H->Device,
+      (UINT32) H->Function,
+      H->VendorId,
+      H->DeviceId,
+      H->Class,
+      H->SubClass,
+      H->ProgIf,
+      B0,
+      BAlt
+      );
+    Row++;
+  }
+
+  if (Row < DIAG_ROWS) {
+    ROW (Row, "base 0 with len>0 = BAR never assigned; -=no attribute returned");
+    Row++;
+  }
+  if (Row < DIAG_ROWS) {
+    ROW (Row, "page 1/3 USB world  2/3 this list  3/3 raw config - cycles 6s");
+    Row++;
+  }
+
+  DiagFlush ();
+}
+
+//
+// Page 3: the raw config space of bus 0, straight from the root bridge's
+// Pci.Read and independent of any driver.  A device that answers here but has
+// no PciIo is "present but the bus driver did not publish it"; a function that
+// answers 0xFFFF is absent from the firmware's bus.
+//
+STATIC
+VOID
+DiagPaintPciRaw (
+  IN BOOLEAN  Final
+  )
+{
+  UINTN  Row;
+  UINTN  Index;
+  UINTN  Shown;
+
+  DiagClear ();
+  mAttr[0] = DIAG_HEAD_ATTR;
+
+  ROW (
+    0,
+    "SSE42HV PCI MAP 3/3  raw config bus 0  devices=%d%a",
+    (UINT32) mRawBus0Count,
+    Final ? "  FINAL" : ""
+    );
+  ROW (1, "raw vendor:device class ht + BAR0..5 dwords; +PciIo = handle exists");
+
+  Row   = 2;
+  Shown = 0;
+  for (Index = 0; (Index < mRawPciCount) && (Row < DIAG_ROWS - 1); Index++) {
+    DIAG_RAW_PCI  *R;
+
+    R = &mRawPci[Index];
+    if (R->Bus != 0) {
+      continue;
+    }
+    ROW (
+      Row,
+      "%02x:%02x.%x %04x:%04x cc=%02x%02x%02x ht=%02x %x %x %x %x %x %x %a",
+      (UINT32) R->Bus,
+      (UINT32) R->Device,
+      (UINT32) R->Function,
+      R->VendorId,
+      R->DeviceId,
+      R->Class,
+      R->SubClass,
+      R->ProgIf,
+      R->HeaderType,
+      R->Bar[0],
+      R->Bar[1],
+      R->Bar[2],
+      R->Bar[3],
+      R->Bar[4],
+      R->Bar[5],
+      R->HasPciIo ? "+PciIo" : ""
+      );
+    Row++;
+    Shown++;
+  }
+
+  if (Row < DIAG_ROWS) {
+    ROW (
+      Row,
+      "shown %d of %d (COM1 carries the uncapped list; 1d mask=%02x)",
+      (UINT32) Shown,
+      (UINT32) mRawBus0Count,
+      (UINT32) (mRaw1dMask & 0xFF)
+      );
+    Row++;
+  }
+
+  DiagFlush ();
+}
+
+STATIC
+VOID
+DiagSerialPciDump (
+  VOID
+  )
+{
+  UINTN  Index;
+  UINTN  Bar;
+  CHAR8  Line[160];
+
+  DiagSerialStr ("\n--- SSE42HV-PCI-PCIIO ---\n");
+  AsciiSPrint (
+    Line,
+    sizeof (Line),
+    "pciio-total=%d listed=%d root-bridges=%d raw-bus0=%d 1d-mask=%02x\n",
+    (UINT32) mPciIoTotal,
+    (UINT32) mPciIoCount,
+    (UINT32) mRbCount,
+    (UINT32) mRawBus0Count,
+    (UINT32) (mRaw1dMask & 0xFF)
+    );
+  DiagSerialStr (Line);
+
+  for (Index = 0; Index < mPciIoCount; Index++) {
+    AsciiSPrint (
+      Line,
+      sizeof (Line),
+      "io %02x:%02x.%x %04x:%04x cc=%02x/%02x/%02x",
+      (UINT32) mPciIo[Index].Bus,
+      (UINT32) mPciIo[Index].Device,
+      (UINT32) mPciIo[Index].Function,
+      mPciIo[Index].VendorId,
+      mPciIo[Index].DeviceId,
+      mPciIo[Index].Class,
+      mPciIo[Index].SubClass,
+      mPciIo[Index].ProgIf
+      );
+    DiagSerialStr (Line);
+    for (Bar = 0; Bar < DIAG_PCI_BARS; Bar++) {
+      if (!mPciIo[Index].BarValid[Bar]) {
+        continue;
+      }
+      AsciiSPrint (
+        Line,
+        sizeof (Line),
+        " b%d=%c:%08x/%x",
+        (UINT32) Bar,
+        DiagBarKind (mPciIo[Index].BarType[Bar]),
+        (UINT32) mPciIo[Index].BarBase[Bar],
+        (UINT32) mPciIo[Index].BarLen[Bar]
+        );
+      DiagSerialStr (Line);
+    }
+    DiagSerialStr ("\n");
+  }
+
+  DiagSerialStr ("--- SSE42HV-PCI-RAW ---\n");
+  for (Index = 0; Index < mRawPciCount; Index++) {
+    AsciiSPrint (
+      Line,
+      sizeof (Line),
+      "raw %02x:%02x.%x %04x:%04x cc=%02x%02x%02x ht=%02x b=%x,%x,%x,%x,%x,%x %a\n",
+      (UINT32) mRawPci[Index].Bus,
+      (UINT32) mRawPci[Index].Device,
+      (UINT32) mRawPci[Index].Function,
+      mRawPci[Index].VendorId,
+      mRawPci[Index].DeviceId,
+      mRawPci[Index].Class,
+      mRawPci[Index].SubClass,
+      mRawPci[Index].ProgIf,
+      mRawPci[Index].HeaderType,
+      mRawPci[Index].Bar[0],
+      mRawPci[Index].Bar[1],
+      mRawPci[Index].Bar[2],
+      mRawPci[Index].Bar[3],
+      mRawPci[Index].Bar[4],
+      mRawPci[Index].Bar[5],
+      mRawPci[Index].HasPciIo ? "+PciIo" : ""
+      );
+    DiagSerialStr (Line);
+  }
+  DiagSerialStr ("--- END SSE42HV-PCI ---\n");
+}
+
 STATIC
 VOID
 DiagSerialDump (
@@ -1198,9 +1972,26 @@ DiagTick (
   if (mTicks >= DIAG_FREEZE_TICKS) {
     mFrozen = TRUE;
     gBS->SetTimer (mTimer, TimerCancel, 0);
-    DiagPaint (TRUE);
-    DiagSerialDump ();
-    CpuDeadLoop ();
+
+    //
+    // Three pages, six seconds each, cycling forever.  The CPU never returns
+    // to BDS, so nothing else can repaint over the evidence; the cycle is the
+    // diag's own, and every page is also dumped to COM1 in full.
+    //
+    for (;;) {
+      DiagPaint (TRUE);
+      DiagSerialDump ();
+      DiagSerialPciDump ();
+      gBS->Stall (6000000);
+
+      DiagPaintPciHandles (TRUE);
+      DiagSerialDump ();
+      gBS->Stall (6000000);
+
+      DiagPaintPciRaw (TRUE);
+      DiagSerialDump ();
+      gBS->Stall (6000000);
+    }
   }
 }
 
@@ -1222,12 +2013,14 @@ UsbDiagEntry (
   mFirstUsbIo = 0;
   mFirstBlk   = 0;
   mFirstSfs   = 0;
+  mFirstPciIo = 0;
+  mFirst1d    = 0;
   mFrozen     = FALSE;
   mSeedStatus = EFI_NOT_STARTED;
 
   DiagSerialInit ();
   DiagClear ();
-  ROW (0, "SSE42HV USB DIAG v1  DUET FV  (started, sampling)");
+  ROW (0, "SSE42HV USB DIAG v2  DUET FV  (started, sampling)");
   mAttr[0] = DIAG_HEAD_ATTR;
   DiagFlush ();
   DiagSerialStr ("\nSSE42HV-USB-DIAG: entry, sampling every 500 ms for 25 s\n");

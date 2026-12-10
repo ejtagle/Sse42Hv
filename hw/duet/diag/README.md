@@ -31,6 +31,26 @@ class/subclass/protocol in **hex** (`u0 cls=08/06/50`), because the earlier
 decimal form printed the BOT protocol `0x50` as `80` and was misread as
 "0x80 (UAS)".
 
+### v2: the PCI map (three pages)
+
+v1 answered the USB question only.  v2 adds the PCI question that has to be
+answered first - *is the controller absent from the bus, present but unbound,
+or present and bound?* - and cycles three pages (6 s each) after the 25 s
+sample; all three are also dumped to COM1 in full:
+
+| page | content |
+|---|---|
+| 1/3 | the USB world above **plus** `pciio=`, `rb=`, `raw0=`, `pciio-first=`, the `1d fn0-7=` presence mask, `with-pciio=`/`first-raw=`, the root bridge's published bus/IO/MMIO apertures, one line per `00:1d.f` that answered (`vendor:device class header-type BAR0 BAR4 PciIo=Y/N`) and `00:1f.2` as the positive control |
+| 2/3 | every `PciIo` handle: `bb:dd.f vendor:device class`, BAR0 and the first non-zero other BAR from `GetBarAttributes()` (`I`/`M`/`-` type, base/length).  This is the NVMe BAR0 diagnostic: base 0 with length > 0 = never assigned |
+| 3/3 | raw config space of bus 0, one line per answering function, with the six raw BAR dwords and `+PciIo` when a handle exists |
+
+The mask is the decisive field.  `P` means the firmware's own config cycle
+(`PciRootBridgeIo->Pci.Read`) returned a vendor id; `-` means 0xFFFF.  A
+device that answers raw but has no `PciIo` is present-and-unbound; one that
+answers 0xFFFF is absent as the firmware sees it.  `docs/PCI_USB_ENUMERATION.md`
+has the decision table and the enumeration fix (patch 0013) the mask was added
+to verify.
+
 ## The five worlds it distinguishes
 
 | verdict | meaning | what to look at next |

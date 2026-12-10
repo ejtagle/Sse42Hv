@@ -7090,8 +7090,29 @@ InstallPaintGfx (
         break;
     }
 
-    if (mInstallText[Row][0] != ' ') {
-      Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, Scale, 8, Y, mInstallText[Row], Rgb);
+    //
+    // Draw the row when it holds anything but blanks.  Testing only the FIRST
+    // character skips every indented line - and almost every [D] line starts
+    // with two spaces ("  VERDICT: ...", "  d80 ..."), so the graphics page
+    // showed its unindented headings with empty bodies.  The text painter
+    // (InstallPaintText) has no such test, which is why the same rows were
+    // complete on the 80x25 console.
+    //
+    {
+      BOOLEAN  Blank;
+      UINTN    Column;
+
+      Blank = TRUE;
+      for (Column = 0; Column < MENU_COLS; Column++) {
+        if (mInstallText[Row][Column] != ' ') {
+          Blank = FALSE;
+          break;
+        }
+      }
+
+      if (!Blank) {
+        Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, Scale, 8, Y, mInstallText[Row], Rgb);
+      }
     }
   }
 
@@ -8963,6 +8984,18 @@ UsbNativeClaimAndRescan (
   The detail screen: D on the menu.  Read-only, paged, and usable while the
   hypervisor is not active or the media list is empty - which is exactly when
   the two verdicts need explaining.
+
+  It paints in WHATEVER MODE THE MENU IS IN.  The rows are built once and go
+  through InstallPaint(), the installer's own painter, which is also what the
+  settings, install and [U] screens use: InstallPaintGfx() when a GOP/VBE mode
+  is up, InstallPaintText() for the 80x25 console.  It used to end the
+  graphics mode first and paint the text buffer only; on a board whose menu is
+  drawn on the VBE framebuffer that put the whole screen where nobody looks
+  (the text buffer is not scanned out), so the screen "did not appear" while
+  the medium was being read.  Ending the mode is also not a reliable way back:
+  Sse42HvBootGfxBegin() deliberately does not change a graphics mode that a
+  previous boot stage left up, and Sse42HvBootGfxEnd() has nothing to restore
+  in that case.
 **/
 STATIC
 VOID
@@ -8972,17 +9005,10 @@ ShowDiagnostics (
 {
   EFI_INPUT_KEY  Key;
   BOOLEAN        Got;
-  BOOLEAN        WasGraphical;
   UINTN          Page;
   UINTN          Pages;
   UINTN          Row;
   UINTN          Index;
-
-  WasGraphical = Sse42HvBootGfxActive ();
-  if (WasGraphical) {
-    Sse42HvBootGfxEnd ();
-    ClearScreenBoth ();
-  }
 
   //
   // Refresh the media half: a rescan may have happened since the menu was
@@ -9067,12 +9093,6 @@ ShowDiagnostics (
     );
   CpuDeadLoop ();
 #endif
-
-  if (WasGraphical) {
-    if (!Sse42HvBootGfxBegin ()) {
-      ClearScreenBoth ();
-    }
-  }
 }
 
 #if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)

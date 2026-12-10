@@ -1,4 +1,4 @@
-﻿# Continuous integration: exactly what a green check proves
+# Continuous integration: exactly what a green check proves
 
 This repository is a hypervisor for a **specific real CPU** (45/65 nm Core 2)
 whose only verified execution environment is **Bochs 3.1**, with two CPU
@@ -1643,6 +1643,42 @@ the `SSE42HV-BOOTMENU:` marker stream, the firmware console echo of the same
 screen rows and the INT13 driver's own `INT13: disk 0x80 ... RW` line (in a
 headless run the VGA snapshot hook can stay blank - that is a property of the
 display backend, not of the image).
+
+### The [D] visibility check (added 2026-12-10)
+
+The COM1 markers above prove the screen **model** was built, paged and logged.
+They do not prove the pixels reached the surface an operator is looking at,
+and that gap was a real board defect: `ShowDiagnostics()` ended the graphics
+mode first and painted only the 80x25 text buffer, so on a VBE menu the page
+went to a buffer nothing scanned out while the `diagauto` arm stayed green.
+
+`ShowDiagnostics()` now keeps whatever mode the menu is in and paints through
+`InstallPaint()` (the installer's painter: `InstallPaintGfx()` for a GOP/VBE
+mode, `InstallPaintText()` for the console).  The graphics painter also had a
+row filter that skipped every line whose first character was a space, i.e.
+almost every indented `[D]` line; it now skips only rows that are entirely
+blank.
+
+The check is a framebuffer read, not a log read:
+
+```powershell
+# the test-only camera writes the menu's framebuffer copy at 0x20000000;
+# megs must be > 512 so that address is RAM
+$env:BX_VGA_RGB   = "...\frame.bin"
+$env:BX_VGA_GEOM  = "1024x768x32,0x20000000"
+$env:BX_VGA_DUMP  = "...\vga.txt"
+python tools/diag_visibility_check.py frame.bin            # PASS/FAIL
+python tools/diag_visibility_check.py menu-frame.bin --expect menu
+```
+
+The tool asserts the diagnostics header band (`0x8B1A1A`), the key-hint band
+(`0x0000A0`) and a minimum number of text rows on the frame.  `--expect menu`
+is the A/B baseline: the same arm with the old code leaves the menu frame
+(the header band is absent), which is exactly "the page painted into the
+void".  The measured pair is committed at
+`docs/screenshots/diag-page-gfx-before.png` (old code, menu still on screen)
+and `docs/screenshots/diag-page-gfx-fixed.png` (the `[D]` page on the menu's
+framebuffer); both runs log `diag-autotest PASS pages=3 lines=60`.
 
 ### The hypervisor-required gate arm
 

@@ -50,6 +50,7 @@
 
 [Protocols]
   gEfiPciIoProtocolGuid
+  gEfiPciRootBridgeIoProtocolGuid
   gEfiBlockIoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
   gEfiDiskIoProtocolGuid
