@@ -2501,12 +2501,13 @@ the same way.  (The 1-CPU run never noticed: it has no AP to wake.)
 path, so it must leave SVM with event delivery re-armed.  The BSP keeps plain
 `SvmDisable()`: its next SVM entry is the deferred launch's `VMRUN`, which sets
 GIF itself.  The BSP-side `STGI`/`CLGI` sequencing stays the documented next
-OS-facing gap (15.13 item 1).  Applying the same re-arm to the BSP was also
-measured: it is correct but changes the 1-CPU launch fingerprint from 864 to
-810 exits, because a timer interrupt that used to be latched until the launch
-guest's `RestoreTPL` is then serviced during boot (48 of the 54 exits are eight
-more TerminalDxe six-read iterations).  That variant is not shipped, so the
-pinned 1-CPU result is untouched.
+OS-facing gap (15.13 item 1).  Executing the same re-arm on the BSP was also
+**measured**: the 1-CPU launch fingerprint changes from 864 to 810 exits.  The
+54-exit delta is **inferred** to be one timer interrupt that used to stay
+latched until the launch guest's `RestoreTPL` and is then serviced during boot
+(48 of the 54 exits are eight more TerminalDxe six-read iterations, the rest
+CPUID/MSR exits); the mechanism was not instrumented separately because that
+variant is not shipped.  The pinned 1-CPU result is therefore untouched.
 
 **The 2-CPU result (proved).**  The same rig now shows the AP reset and started
 by the firmware's own INIT-SIPI:
