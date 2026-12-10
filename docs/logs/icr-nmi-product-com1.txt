@@ -1,0 +1,12 @@
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+MpInitChangeApLoopCallback() done!
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
+CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
+CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2 instructions it executed on that CPU were emulated
+CI-LAUNCHER: AP-start test: parked APIC ID 1, vector 0x8F, target 0x0008F000
+CI-LAUNCHER: AP-start PASS - the captured VV started the parked AP at VV << 12 and its guest wrote the marker
+CI-LAUNCHER: guest workload done - halting

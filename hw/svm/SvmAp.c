@@ -114,6 +114,14 @@ typedef struct {
   UINT32  StartCsBase;          ///< 0x44 CS.base = VV << 12
   UINT32  StartTimeout;         ///< 0x48 the stub saw no VV within its bound
   UINT32  Reserved2;            ///< 0x4C
+  UINT32  BspApicId;            ///< 0x50 sender's APIC ID (filled by the BSP)
+  UINT32  DoorbellSeq;          ///< 0x54 set by the AP BEFORE it rings
+  UINT32  DoorbellAck;          ///< 0x58 the sender's host consumed that ring
+  UINT32  DoorbellTakes;        ///< 0x5C host NMIs consumed on that exit
+  UINT32  NmiExits;             ///< 0x60 #VMEXIT(0x61) seen by the sender
+  UINT32  RealForwarded;        ///< 0x64 real NMIs injected into the guest
+  UINT32  GuestNmiCount;        ///< 0x68 guest NMI handler count (rig only)
+  UINT32  DoorbellEnable;       ///< 0x6C the caller's host NMI gate is up
 } SVM_AP_PARK_STATUS;
 
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, Entered) == 0x00, "Entered offset");
@@ -131,6 +139,14 @@ STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartRax) == 0x3C, "StartRax offse
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartRip) == 0x40, "StartRip offset");
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartCsBase) == 0x44, "StartCsBase offset");
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartTimeout) == 0x48, "StartTimeout offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, BspApicId) == 0x50, "BspApicId offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, DoorbellSeq) == 0x54, "DoorbellSeq offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, DoorbellAck) == 0x58, "DoorbellAck offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, DoorbellTakes) == 0x5C, "DoorbellTakes offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, NmiExits) == 0x60, "NmiExits offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, RealForwarded) == 0x64, "RealForwarded offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, GuestNmiCount) == 0x68, "GuestNmiCount offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, DoorbellEnable) == 0x6C, "DoorbellEnable offset");
 
 //
 // One parameter-table entry in the low page.  The stub matches on the APIC ID
@@ -236,6 +252,18 @@ STATIC UINT32   mSvmApIcrExitCode;
 STATIC UINT64   mSvmApIcrExitRip;
 STATIC UINT32   mSvmApIcrVv;
 STATIC BOOLEAN  mSvmApIcrReported;
+
+//
+// NMI doorbell state.  The AP writes DoorbellSeq in its status page before it
+// writes its LAPIC ICR; the sender's host consumes exactly one #VMEXIT(0x61)
+// per outstanding sequence.  Everything else is a real NMI and is forwarded.
+//
+STATIC BOOLEAN  mSvmApDoorbellCapable;  // the APs can ring the sender
+STATIC BOOLEAN  mSvmApDoorbellEnable;   // the sender's host NMI gate is usable
+STATIC UINT32   mSvmApBspApicId;        // the sender's initial xAPIC ID
+STATIC UINT32   mSvmApNmiExits;         // #VMEXIT(0x61) observed here
+STATIC UINT32   mSvmApRealForwarded;    // real NMIs injected into the guest
+STATIC BOOLEAN  mSvmApNmiReported;      // one informational line per mode
 
 /**
   Return the status record for one CPU.  Vcpu->Data is the per-CPU data page
@@ -689,6 +717,38 @@ SvmApPrepareLaunch (
             (UINT64)mSvmApTableCount));
   }
 
+  //
+  // The NMI doorbell needs a host gate on the sender.  The driver installs a
+  // 4 KiB IDT copy whose vector 2 points at the relocated NMI handler; the
+  // live IDT must fit that copy and must have a vector 2 slot.  Decide here,
+  // while a refusal can still be logged and the launch left unarmed, and make
+  // the same decision visible to the guest-side park (which writes it into
+  // every AP's status page).  No gate means no doorbell: the AP does not ring
+  // and the capture keeps its opportunistic arming only.
+  //
+  if (mSvmApTableCount != 0) {
+    UINT32           Ebx;
+    IA32_DESCRIPTOR  Idtr;
+
+    AsmCpuid (1, NULL, &Ebx, NULL, NULL);
+    mSvmApBspApicId = (Ebx >> 24) & 0xFFu;
+    AsmReadIdtr (&Idtr);
+    mSvmApDoorbellEnable = (BOOLEAN)((Idtr.Limit >= 0x2Fu) &&
+                                     (Idtr.Limit <= 0xFFFu));
+    mSvmApDoorbellCapable = mSvmApDoorbellEnable;
+    if (mSvmApDoorbellEnable) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM AP: NMI doorbell armed - sender APIC ID %u, "
+              "host IDT limit 0x%x fits the 4 KiB gate copy\n",
+              mSvmApBspApicId, (UINT32)Idtr.Limit));
+    } else {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] SVM AP: host IDT limit 0x%x cannot carry the NMI "
+              "doorbell gate - the APs will not ring and the ICR capture "
+              "keeps only its opportunistic arm\n", (UINT32)Idtr.Limit));
+    }
+  }
+
   mSvmApPrepared = TRUE;
   return EFI_SUCCESS;
 }
@@ -818,6 +878,18 @@ SvmApParkAfterEbs (
 
     ZeroMem (Status, sizeof (*Status));
     Status->ApicId = mSvmApApicId[Cpu];
+    //
+    // The NMI doorbell fields the low-memory stub reads on #VMEXIT(INIT).  The
+    // enable bit mirrors the LIVE launch VMCB (the same physical page the copy
+    // filled at VMRUN): if SvmHostInstallNmiGate() could not run,
+    // SvmLaunchGuestPrepare() did not arm SVM_INTERCEPT_NMI and the AP does
+    // not ring.  BspApicId is the xAPIC ID of the CPU that handles #VMEXIT(0x61).
+    //
+    Status->BspApicId = mSvmApBspApicId;
+    Status->DoorbellEnable =
+      ((gSvmVcpu[0].Vmcb != NULL) &&
+       ((gSvmVcpu[0].Vmcb->Control.Intercept & SVM_INTERCEPT_NMI) != 0))
+        ? 1u : 0u;
 
     IpiStatus = ApicSendInitIpi (mSvmApApicId[Cpu]);
     if (EFI_ERROR (IpiStatus)) {
@@ -1139,8 +1211,11 @@ SvmApIcrFirstPending (
 }
 
 /**
-  Disarm the clock intercepts in this VMCB.  The bits take effect at the next
-  VMRUN, which is the one the dispatcher performs after this exit returns.
+  Disarm the clock intercepts and the NMI doorbell in this VMCB.  The bits take
+  effect at the next VMRUN, which is the one the dispatcher performs after this
+  exit returns.  The NMI intercept is part of the same window: leaving it armed
+  after the capture/miss would turn every later real NMI into a host exit for
+  no reason (and the doorbell has already been consumed).
 **/
 STATIC
 VOID
@@ -1149,7 +1224,92 @@ SvmApIcrDisarm (
   )
 {
   Vmcb->Control.Intercept &= ~((UINT64)SVM_INTERCEPT_PAUSE |
-                               (UINT64)SVM_INTERCEPT_RDTSC);
+                               (UINT64)SVM_INTERCEPT_RDTSC |
+                               (UINT64)SVM_INTERCEPT_NMI);
+}
+
+/**
+  Arm PAUSE (bit 23) + RDTSC (bit 14) and start the capture window.  Called
+  from two places, both on the sender CPU: the NMI doorbell (the deterministic
+  entry) and SvmApIcrMaybeArm() (the opportunistic one, kept for the case where
+  the OS/launcher takes an interceptable exit between the AP's INIT and the
+  STARTUP).  The NMI intercept stays armed: real NMIs inside the window are
+  still forwarded through the host.
+**/
+STATIC
+VOID
+SvmApIcrArmNow (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     BOOLEAN    ViaDoorbell
+  )
+{
+  if ((mSvmApIcrArmedMask & (UINTN)1) != 0) {
+    //
+    // Already armed.  Do not restart the TSC/poll window: a second trigger
+    // must not extend the bound the first one started.
+    //
+    return;
+  }
+  Vmcb->Control.Intercept |= ((UINT64)SVM_INTERCEPT_PAUSE |
+                              (UINT64)SVM_INTERCEPT_RDTSC);
+  mSvmApIcrArmedMask = (UINTN)1;
+  mSvmApIcrArmTsc    = AsmReadTsc ();
+  mSvmApIcrPolls     = 0;
+  mSvmApIcrNarrowed  = 0;
+  SvmApSerial (ViaDoorbell ? "\r\n[AP-ICR-ARM] via NMI doorbell"
+                           : "\r\n[AP-ICR-ARM] via sender exit");
+}
+
+/**
+  Close the window with the named refusal: disarm PAUSE/RDTSC/NMI, never
+  publish VV, and leave the AP parked (the one-CPU pin stands).  Called on the
+  poll/TSC bounds, on the sender's HLT, and from the capture handler when the
+  sampled ICR is not a STARTUP for one of our APs.
+**/
+STATIC
+VOID
+SvmApIcrMiss (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     CONST CHAR8  *Why
+  )
+{
+  SvmApIcrDisarm (Vmcb);
+  mSvmApIcrDone = TRUE;
+  SvmApSerial ("\r\n[AP-ICR-MISS] ");
+  SvmApSerial (Why);
+  SvmApSerialHex (" polls=", mSvmApIcrPolls);
+  SvmApSerialHex (" icr=", mSvmApIcrLastIcrLo |
+                             (mSvmApIcrLastIcrHi & 0xFF000000u));
+  SvmApSerial ("\r\n");
+}
+
+/**
+  The bounds, checked on every sender exit (not only on a clock exit): with the
+  NMI intercept armed, a real NMI can bring us here even when the guest never
+  executes PAUSE/RDTSC, and that exit must be able to close a window whose
+  clock never came.  A miss never publishes VV.
+**/
+STATIC
+VOID
+SvmApIcrSweep (
+  IN OUT SVM_VMCB  *Vmcb
+  )
+{
+  UINT64  Now;
+
+  if (((mSvmApIcrArmedMask & (UINTN)1) == 0) || mSvmApIcrDone) {
+    return;
+  }
+
+  if (mSvmApIcrPolls >= SVM_AP_ICR_MAX_POLLS) {
+    SvmApIcrMiss (Vmcb, "poll-limit");
+    return;
+  }
+
+  Now = AsmReadTsc ();
+  if ((Now - mSvmApIcrArmTsc) > SVM_AP_ICR_TSC_WINDOW) {
+    SvmApIcrMiss (Vmcb, "window");
+  }
 }
 
 /**
@@ -1221,6 +1381,13 @@ SvmApIcrMaybeArm (
   //
   SvmApIcrReportStart ();
 
+  //
+  // Check the window bounds on every exit, not only on a clock exit: with the
+  // NMI intercept armed this runs on real-NMI exits too, and a window whose
+  // clock never came must still close by name.
+  //
+  SvmApIcrSweep (Vmcb);
+
   if (!mSvmApPrepared || (mSvmApMachineCpus <= 1) ||
       mSvmApIcrDone || (mSvmApIcrArmedMask != 0)) {
     return FALSE;
@@ -1230,13 +1397,7 @@ SvmApIcrMaybeArm (
     return FALSE;
   }
 
-  Vmcb->Control.Intercept |= ((UINT64)SVM_INTERCEPT_PAUSE |
-                              (UINT64)SVM_INTERCEPT_RDTSC);
-  mSvmApIcrArmedMask = (UINTN)1;
-  mSvmApIcrArmTsc    = AsmReadTsc ();
-  mSvmApIcrPolls     = 0;
-  mSvmApIcrNarrowed  = 0;
-  SvmApSerial ("\r\n[AP-ICR-ARM]");
+  SvmApIcrArmNow (Vmcb, FALSE);
   return TRUE;
 }
 
@@ -1373,13 +1534,7 @@ SvmApIcrHandleIntercept (
     Why = "window";
   }
   if (Why != NULL) {
-    SvmApIcrDisarm (Vmcb);
-    mSvmApIcrDone = TRUE;
-    SvmApSerial ("\r\n[AP-ICR-MISS]");
-    SvmApSerial (Why);
-    SvmApSerialHex (" polls=", mSvmApIcrPolls);
-    SvmApSerialHex (" icr=", IcrLo | (IcrHi & 0xFF000000u));
-    SvmApSerial ("\r\n");
+    SvmApIcrMiss (Vmcb, Why);
   }
   return TRUE;
 }
@@ -1394,6 +1549,199 @@ SvmApIcrCaptured (
   )
 {
   return mSvmApIcrSuccess;
+}
+
+// ===========================================================================
+// The NMI doorbell: the AP's INIT handler rings the sender so the sender gets
+// the #VMEXIT its VMCB needs; the sender classifies ours vs real, takes the
+// physical NMI in the host and forwards a real one through EVENTINJ type 2.
+// ===========================================================================
+
+/**
+  True when the launch VMCB should carry SVM_INTERCEPT_NMI: the gate copy was
+  installed in this relocated copy and the pre-staging decided an AP exists.
+**/
+BOOLEAN
+SvmApDoorbellArmAtLaunch (
+  VOID
+  )
+{
+  return (BOOLEAN)(mSvmApDoorbellCapable && mSvmApPrepared &&
+                   (mSvmApMachineCpus > 1) && SvmHostNmiGateReady ());
+}
+
+/**
+  Publish the doorbell decision into the sender's relocated copy.  The APs are
+  pre-staged in the ORIGINAL image; the copy's SvmLaunchGuestPrepare and the
+  exit path read these scalars, so SvmArmDeferredLaunch calls this right after
+  SvmApPrepareLaunch.
+**/
+VOID
+SvmApSyncDoorbellState (
+  VOID
+  )
+{
+  SvmHostSyncScalar (&mSvmApStatusPa, sizeof (mSvmApStatusPa));
+  SvmHostSyncScalar (&mSvmApMachineCpus, sizeof (mSvmApMachineCpus));
+  SvmHostSyncScalar (&mSvmApApicId, sizeof (mSvmApApicId));
+  SvmHostSyncScalar (&mSvmApDoorbellCapable, sizeof (mSvmApDoorbellCapable));
+  SvmHostSyncScalar (&mSvmApDoorbellEnable, sizeof (mSvmApDoorbellEnable));
+  SvmHostSyncScalar (&mSvmApBspApicId, sizeof (mSvmApBspApicId));
+  SvmHostSyncScalar (&mSvmApPrepared, sizeof (mSvmApPrepared));
+  //
+  // The launch invariant runs in the copy before the park, so it must see the
+  // pre-staging this image just did.  (The park re-syncs the same fields, but
+  // that happens after the launch and cannot satisfy the invariant.)
+  //
+  SvmHostSyncScalar (&mSvmApStagedMask, sizeof (mSvmApStagedMask));
+  SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));
+  SvmHostSyncScalar (&mSvmApAllParked, sizeof (mSvmApAllParked));
+  //
+  // The invariant also asks each staged CPU's status record through
+  // SvmApStatus(), i.e. gSvmVcpu[Cpu].Data, which the copy has for CPU0 only
+  // until the whole array is published.  Publishing the array also gives the
+  // copy the APs' VMCB/code pages, which the exit path may name.
+  //
+  SvmHostSyncScalar (&gSvmVcpu[0], sizeof (gSvmVcpu));
+}
+
+/**
+  Find a parked AP whose INIT is pending and whose doorbell has not been
+  consumed, and return its status record.
+**/
+STATIC
+SVM_AP_PARK_STATUS *
+SvmApDoorbellPending (
+  VOID
+  )
+{
+  UINTN                Cpu;
+  SVM_AP_PARK_STATUS   *Status;
+
+  if ((mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return NULL;
+  }
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    if (mSvmApStatusPa[Cpu] == 0) {
+      continue;
+    }
+    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
+    if ((Status->InitSeen == 1) &&
+        (Status->DoorbellEnable == 1) &&
+        (Status->DoorbellSeq != Status->DoorbellAck)) {
+      return Status;
+    }
+  }
+  return NULL;
+}
+
+/**
+  The #VMEXIT(0x61) half of the doorbell.  Runs on the sender's host with
+  GIF=0 (the intercepted NMI is still latched: APM Vol. 2 Table 15-13).
+
+  1. Take every pending NMI in the host: STGI releases the latch to the host
+     IDT vector 2 gate, CLGI re-masks.  This is what makes forwarding "not
+     twice": the physical NMI is consumed here, so the EVENTINJ copy the
+     caller sets is the guest's only NMI.
+  2. Classify with the AP's status flag.  An outstanding DoorbellSeq is ours:
+     consume it, arm PAUSE+RDTSC, and forward only the extra NMIs (a real NMI
+     that coalesced into the same take).  No outstanding sequence is real:
+     forward it.
+  3. If the host gate did not deliver anything, do not inject (that would
+     double-deliver a stale NMI); record the zero and keep going.
+**/
+BOOLEAN
+SvmApHandleNmi (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     UINTN      CpuIndex,
+  OUT    BOOLEAN    *Forward
+  )
+{
+  UINT32               Takes;
+  UINT32               Seq;
+  UINT32               Ack;
+  SVM_AP_PARK_STATUS   *Status;
+
+  *Forward = FALSE;
+
+  if ((Vmcb == NULL) || (CpuIndex != 0)) {
+    return FALSE;
+  }
+  if (!mSvmApDoorbellCapable) {
+    return FALSE;
+  }
+
+  Takes = SvmHostTakePendingNmi ();
+  mSvmApNmiExits++;
+
+  Status = SvmApDoorbellPending ();
+  Seq    = (Status == NULL) ? 0 : Status->DoorbellSeq;
+  Ack    = (Status == NULL) ? 0 : Status->DoorbellAck;
+
+  if ((Status != NULL) && (Seq != Ack)) {
+    //
+    // OURS.  The AP set its flag before it wrote the ICR, so an outstanding
+    // flag means this exit is the doorbell (or the doorbell plus a real NMI
+    // that coalesced into the same latch).  The flag is cleared here, before
+    // VMRUN, so a later real NMI is not mistaken for the doorbell.
+    //
+    Status->DoorbellAck   = Seq;
+    Status->DoorbellTakes = Takes;
+    if (!mSvmApIcrDone) {
+      SvmApIcrArmNow (Vmcb, TRUE);
+    }
+    if (Takes > 1) {
+      *Forward = TRUE;
+      mSvmApRealForwarded++;
+      Status->RealForwarded = mSvmApRealForwarded;
+      SvmApSerial ("\r\n[AP-ICR-NMI] doorbell+extra");
+    } else if (!mSvmApNmiReported) {
+      mSvmApNmiReported = TRUE;
+      SvmApSerial ("\r\n[AP-ICR-NMI] doorbell");
+    }
+  } else if (Takes != 0) {
+    //
+    // REAL.  No doorbell is outstanding: this NMI came from outside the
+    // guest.  Forward exactly one (the host-take already consumed the
+    // physical edge; the caller's EVENTINJ is the guest's copy).
+    //
+    *Forward = TRUE;
+    mSvmApRealForwarded++;
+    if (Status != NULL) {
+      Status->RealForwarded = mSvmApRealForwarded;
+    }
+    SvmApSerial ("\r\n[AP-ICR-NMI] real");
+  } else {
+    //
+    // The NMI was intercepted but the host gate delivered nothing.  Injecting
+    // would double-deliver; swallowing the guest's NMI is worse.  Do not
+    // inject and name it.
+    //
+    SvmApSerial ("\r\n[AP-ICR-NMI] host-take=0");
+  }
+
+  if (Status != NULL) {
+    Status->NmiExits = mSvmApNmiExits;
+  }
+  SvmApSerialHex (" takes=", Takes);
+  SvmApSerialHex (" doorbell=", Seq - Ack);
+  SvmApSerialHex (" real=", mSvmApRealForwarded);
+  SvmApSerial ("\r\n");
+  return TRUE;
+}
+
+/**
+  The sender halted with the capture still armed: no STARTUP can arrive, so
+  close the window by name.  The AP stays parked and the one-CPU pin stands.
+**/
+VOID
+SvmApIcrSenderHalted (
+  IN OUT SVM_VMCB  *Vmcb
+  )
+{
+  if (((mSvmApIcrArmedMask & (UINTN)1) != 0) && !mSvmApIcrDone) {
+    SvmApIcrMiss (Vmcb, "sender-hlt");
+  }
 }
 
 #endif // SSE42HV_SVM_LAUNCH

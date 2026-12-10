@@ -1,0 +1,9 @@
+ap in guest
+VDNNtextconfig: notify callback called with event type 07d6
+FAIL - no doorbell (guest HLTed first)
+  ap_init_exit=0x00000063  bsp_nmi_exit1=0x00000061  bsp_nmi_exit2=0x00000000  bsp_capture_exit=0x00000000  ap_hlt_exit=0x00000000
+  host_nmi_takes=0x00000000  guest_nmi_count=0x00000002  real_forwarded=0x00000000  nmi_exits=0x00000001  exits=0x00000002
+  icr=0x00000000  vv=0x00000000  csbase=0x00000000  rax=0x00000000  rip=0x00000000
+  ap_marker=0x00000000
+FAIL - verdict
+CONTROL PASS - double delivery demonstrated (guest_nmi_count=2)
