@@ -18,7 +18,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 | commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
-| local state captured | 30 modified files (three are boot-stub binaries) + 22 new files, as the thirteen patches below |
+| local state captured | 34 modified files (three are boot-stub binaries) + 39 new files, as the thirteen patches below |
 
 Apply the patches to a clean checkout, in `series` order:
 
@@ -49,8 +49,8 @@ are CRLF as well. Two things follow:
   must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
 The patch series was checked against a clean `cb5f4f45` worktree: all thirteen
-apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (52 paths:
-30 modified, 22 added; three of the modifications are the one-immediate
+apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (73 paths:
+34 modified, 39 added; three of the modifications are the one-immediate
 boot-stub binary patches in 0011), and the resulting paths were compared with
 the patched build tree.  The only differences are pre-existing line endings in four added
 files that never enter the firmware volume (0003's `Edd.h`/`LegacyThunk.c` are
@@ -410,10 +410,11 @@ the `0x71000` offset the earlier build had chosen; patch 0011 carries
 `0x93000`/`0x73000` immediate pair in each of `St16_64.com`, `St32_64.com` and
 `Start64.com`), so the table sits at `0x93000` and ends at `0x99000` - still
 `0x7000` below the `0xA0000` VGA/EBDA hole.  0013 grows the pure loader only to
-469,227 B, leaving 1,813 B of headroom under the offset.  `Efildr20` is not byte-reproducible (PostBuild
-LZMA-compresses `DxeCore.efi`/`DxeIpl.efi`, whose PE headers carry build-time
-state); the **FV is**, and two clean builds produced the same FV and
-`DUETEFIMAINFV.z`.
+469,227 B, leaving 1,813 B of headroom under the offset.  `Efildr20` is not
+byte-reproducible across build roots (its PE debug records carry the absolute
+edk2 source path); the **FV is**, and two clean builds at different paths
+produced the same FV and `DUETEFIMAINFV.z`.  The measurements and what the
+build gates on are in the next section.
 
 **The diagnostic variant has its own loader envelope.**  Adding `UsbDiagDxe`
 to the unified platform pushes the FV from 16 to **17 blocks** (1,114,112 B,
@@ -439,6 +440,61 @@ a 36,970-byte `Efildr20Pure` (instead of 476,821 B); the APIC write at 32 s was
 the truncated loader executing, not an envelope overflow.  The script now
 fails if `DxeCore.efi` is missing and checks `Efildr20Pure <= offset` and
 `Efildr20 == offset + 0x6000` before it reports a bootable image.
+
+### Reproducibility: the FV is the contract, the loader is path-dependent
+
+Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
+3.02) and recorded because each was learned the hard way:
+
+* **`DUETEFIMAINFV.Fv` is path-independent and reproducible.**  Two clean
+  `edk2-stable201808` trees at different absolute paths, with the same
+  thirteen patches and toolchain, build the same
+  `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`
+  volume and the same `DUETEFIMAINFV.z`.
+* **`Efildr20` is path-dependent.**  `PostBuild` LZMA-compresses the
+  standalone `DxeCore.efi` / `DxeIpl.efi`, and their PE debug records embed
+  the absolute edk2 source path (the compiler is handed paths below
+  `%WORKSPACE%`, which `build.py` lowercases, so the records read
+  `c:\users\...\tmp\0013-build\edk2-a\MdePkg\...`).  The same series built at
+  `tmp\0013-build\edk2-a` and `tmp\0013-build\edk2-b` produced the same FV but
+  `Efildr20`
+  `C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`
+  (`Efildr20Pure`
+  `405595151351F4169CA74A50219611D7D8315E15B926539DCC32411164B865AD`,
+  469,227 B) from `edk2-a`, and
+  `167C0E51812A0B9CE6F34DAA338B27C6425449F32EA938D2512CC74399F6FDD7`
+  (`Efildr20Pure`
+  `6CC5AA0C217D775FA1F39F4501A7B8D6C3174C25DA46B6F805900D9C21941648`,
+  469,232 B) from `edk2-b`.  Earlier rounds recorded `995343BC...` and
+  `7A2E3AA3...` for other scratch roots.  The shipped `C27A16BF...` blob is
+  the `edk2-a` build; that path is the only reason its loader hash is
+  meaningful.
+* **The assembler is part of the FV contract too.**  The same `IoFifo.iii`
+  assembled by the pinned NASM 3.02 and by NASM 2.16.03 gives different
+  421-byte objects (`C07CB7B6...` vs `82AB8C38...`), and a full build on this
+  host with 2.16.03 produced FV `6167ECA5...`, which the `C9AC7280...` gate
+  rejects.  That is why the CI installs NASM 3.02; no loader check depends on
+  the assembler version.
+
+The **FV hash is therefore the reproducibility contract**, and the loader is
+validated by **size and internal consistency**, never by hash.  `build_fv_ci.ps1`
+refuses a build unless:
+
+* `Build\...\X64\DxeCore.efi` exists (PostBuild's first input; without it the
+  stock script emitted a 36,970-byte `Efildr20Pure` and still exited 0);
+* `Efildr20Pure` fits under the page-table file offset compiled into
+  `BaseTools\Source\C\GenPage\GenPage.c` (patch 0011: `0x73000`), so the
+  table cannot overwrite the compressed loader;
+* `Efildr20` is exactly that offset + `0x6000` (the six 4 KiB identity
+  tables GenPage appends) - 495,616 B for the shipped envelope.
+
+Those checks run before anything is copied to the output directory, so a
+failed build cannot leave a previous run's accepted pair behind.  The
+companion fix is in `hw/duet/patches/0005`: `DuetPkg/PostBuild.bat` now exits
+non-zero at the first failed step instead of returning the status of its last
+command, and `build.py` now propagates that non-zero exit instead of returning
+the pre-PostBuild status.  The controlled experiment (DxeCore.efi deleted) is
+in the build section below.
 
 **NVMe is present, not proved.**  Bochs 3.1 has no NVMe model, so the FFS
 entry and the code path are compiled and in the volume, but no NVMe device has
@@ -639,7 +695,8 @@ MdePkg BaseLib thunk instead of instantiating `EFI_LEGACY_BIOS_PROTOCOL`.
 
 ### `0005-duetpkg-build-config.patch`
 
-`DuetPkgX64.dsc` / `DuetPkg.fdf` / `DuetPkg.dec`:
+`DuetPkgX64.dsc` / `DuetPkg.fdf` / `DuetPkg.dec` / `DuetPkg/PostBuild.bat` /
+`BaseTools/Source/Python/build/build.py`:
 
 * `BUILD_TARGETS = DEBUG|RELEASE` (the shipped images are RELEASE);
 * `PcdMaxVariableSize = 0x1000` - the default 1 KiB cap is tight for the
@@ -649,6 +706,17 @@ MdePkg BaseLib thunk instead of instantiating `EFI_LEGACY_BIOS_PROTOCOL`.
 * drop `GraphicsConsoleDxe` from the FDF (the images use the text console and
   the hardware ConOut milestones);
 * publish `gDuetNvFlushProtocolGuid` in the package DEC;
+* `PostBuild.bat` fails fast: every `LzmaCompress`, `EfiLdrImage`, `copy` and
+  `GenPage` call is followed by `if errorlevel 1`, which prints the failing
+  step and exits 1.  The stock script checked nothing, so a missing
+  `DxeCore.efi` produced a truncated loader with exit 0 (see "Reproducibility"
+  above); a missing-argument invocation now exits 2 instead of falling through;
+* `build.py`: the PostBuild handler sets `ReturnCode = POSTBUILD_ERROR` before
+  `Conclusion = "Failed"`.  The 201808 code logged `error F008: Postbuild
+  process is not success!` and printed `- Failed -`, but returned the
+  pre-PostBuild status (0), so a direct `build.py` caller still treated the
+  truncated build as a success.  (The shipped path is `build_fv_ci.ps1`, whose
+  loader guard also catches this state, so the two fixes overlap on purpose.)
 * whitespace cleanups in the FDF/DSC.
 
 ### `0006-intelframeworkmodulepkg-bds-endofdxe.patch`
@@ -744,11 +812,42 @@ run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
 and **fails unless `DUETEFIMAINFV.Fv` equals
 `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
-14.29) from two clean trees.  `Efildr20` is uploaded with the FV, but its hash
-is not the reproducibility contract: PostBuild LZMA-compresses the standalone
-`DxeCore.efi`/`DxeIpl.efi`, whose PE headers are build-time dependent, so the
-wrapper differs even when the volume is identical.  The shipped loader remains
-the locally built `C27A16BF...` blob; the CI job proves the FV inside it.
+14.29, NASM 3.02) from two clean trees at different paths.  `Efildr20` is
+uploaded with the FV, but its hash is not the reproducibility contract:
+PostBuild LZMA-compresses the standalone `DxeCore.efi`/`DxeIpl.efi`, whose PE
+debug records embed the absolute edk2 source path, so the wrapper differs when
+the tree is built from a different root even though the volume is identical
+(measurements in "Reproducibility" above).  The shipped loader remains the
+locally built `C27A16BF...` blob; the CI job proves the FV inside it.
+
+Before the FV hash is even checked, the script validates the loader envelope
+(see "Reproducibility" above): `X64\DxeCore.efi` must exist, `Efildr20Pure`
+must fit under the page-table offset read from the patched `GenPage.c`, and
+`Efildr20` must be exactly offset + `0x6000` bytes.  A build that fails any of
+those publishes nothing - not even a stale pair from an earlier run, because
+the output files are removed at start and the `SHA256SUMS` file is written
+only after every check passes.  The `Efildr20` hash itself is deliberately not
+pinned: it is path-dependent, and a legitimate build from another root must
+still pass.
+
+The hole this closes was measured on 2026-12-10.  With `DxeCore.efi` deleted,
+the stock `DuetPkg/PostBuild.bat` printed `Error: Can not open input file` and
+`EfiLdrImage: ERROR 0001`, then **exited 0** because it had no `if errorlevel`
+between its steps and returned the status of its last command (`GenPage`).  It
+left `Efildr20Pure` = 36,970 B and an `Efildr20` padded to the shipped
+495,616 B; the old `build_fv_ci.ps1` accepted that pair (the FV was still
+`C9AC7280...`) and the only symptom on hardware was the 768-line
+`>>PANIC<< APIC write at unaligned address` stream from the truncated loader.
+Patch 0005 now makes `PostBuild.bat` exit 1 at the first failed step and name
+it (`LzmaCompress DxeMain.z (DxeCore.efi)` for this experiment); the guard
+above rejects the same state even if a future script regresses.  The same
+patch also fixes the second half of the hole: the 201808 `build.py` logs
+`error F008: Postbuild process is not success!` and prints `- Failed -`, but
+returns the status computed *before* PostBuild (0), so it must set
+`ReturnCode = POSTBUILD_ERROR` in the handler for the failure to reach the
+caller's exit code.  Both behaviours were reproduced end-to-end on this host
+with the shipped FV: before the fix the script exited 0 with a 47CC0366...
+loader; after it, the build exits non-zero and publishes nothing.
 
 
 

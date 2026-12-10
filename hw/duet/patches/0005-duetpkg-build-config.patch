@@ -124,3 +124,83 @@ index ee97dc2da2203e16967aff891406517176f8fe99..1563e1a68273adfadd18a61f34f690d0
 +
 +
 +
+diff --git a/DuetPkg/PostBuild.bat b/DuetPkg/PostBuild.bat
+index e7f2778..667a999 100644
+--- a/DuetPkg/PostBuild.bat
++++ b/DuetPkg/PostBuild.bat
+@@ -50,12 +50,15 @@ echo set TOOL_CHAIN_TAG=%TOOL_CHAIN_TAG%>> %WORKSPACE%\DuetPkg\SetEnv_%PROCESSOR
+ 
+ echo Compressing DUETEFIMainFv.FV ...
+ %BASETOOLS_DIR%\LzmaCompress -e -o %BUILD_DIR%\FV\DUETEFIMAINFV.z %BUILD_DIR%\FV\DUETEFIMAINFV.Fv
++if errorlevel 1 set "POSTBUILD_FAILED=LzmaCompress DUETEFIMAINFV.z" & goto Fail
+ 
+ echo Compressing DxeMain.efi ...
+ %BASETOOLS_DIR%\LzmaCompress -e -o %BUILD_DIR%\FV\DxeMain.z %BUILD_DIR%\%PROCESSOR%\DxeCore.efi
++if errorlevel 1 set "POSTBUILD_FAILED=LzmaCompress DxeMain.z (DxeCore.efi)" & goto Fail
+ 
+ echo Compressing DxeIpl.efi ...
+ %BASETOOLS_DIR%\LzmaCompress -e -o %BUILD_DIR%\FV\DxeIpl.z %BUILD_DIR%\%PROCESSOR%\DxeIpl.efi
++if errorlevel 1 set "POSTBUILD_FAILED=LzmaCompress DxeIpl.z (DxeIpl.efi)" & goto Fail
+ 
+ echo Generate Loader Image ...
+ if "%PROCESSOR%"=="IA32" goto GENERATE_IMAGE_IA32
+@@ -63,21 +66,40 @@ if "%PROCESSOR%"=="X64" goto GENERATE_IMAGE_X64
+ 
+ :GENERATE_IMAGE_IA32
+ %BASETOOLS_DIR%\EfiLdrImage.exe -o %BUILD_DIR%\FV\Efildr32 %BUILD_DIR%\%PROCESSOR%\EfiLoader.efi %BUILD_DIR%\FV\DxeIpl.z %BUILD_DIR%\FV\DxeMain.z %BUILD_DIR%\FV\DUETEFIMAINFV.z
++if errorlevel 1 set "POSTBUILD_FAILED=EfiLdrImage Efildr32 (IA32)" & goto Fail
+ copy /b %BOOTSECTOR_BIN_DIR%\Start.com+%BOOTSECTOR_BIN_DIR%\Efi32.com2+%BUILD_DIR%\FV\Efildr32 %BUILD_DIR%\FV\Efildr
++if errorlevel 1 set "POSTBUILD_FAILED=copy Efildr (IA32)" & goto Fail
+ copy /b %BOOTSECTOR_BIN_DIR%\Start16.com+%BOOTSECTOR_BIN_DIR%\Efi32.com2+%BUILD_DIR%\FV\Efildr32 %BUILD_DIR%\FV\Efildr16
++if errorlevel 1 set "POSTBUILD_FAILED=copy Efildr16 (IA32)" & goto Fail
+ copy /b %BOOTSECTOR_BIN_DIR%\Start32.com+%BOOTSECTOR_BIN_DIR%\Efi32.com2+%BUILD_DIR%\FV\Efildr32 %BUILD_DIR%\FV\Efildr20
++if errorlevel 1 set "POSTBUILD_FAILED=copy Efildr20 (IA32)" & goto Fail
+ goto end
+ 
+ :GENERATE_IMAGE_X64
+ %BASETOOLS_DIR%\EfiLdrImage.exe -o %BUILD_DIR%\FV\Efildr64 %BUILD_DIR%\%PROCESSOR%\EfiLoader.efi %BUILD_DIR%\FV\DxeIpl.z %BUILD_DIR%\FV\DxeMain.z %BUILD_DIR%\FV\DUETEFIMAINFV.z
++if errorlevel 1 set "POSTBUILD_FAILED=EfiLdrImage Efildr64 (X64)" & goto Fail
+ copy /b %BOOTSECTOR_BIN_DIR%\Start64.com+%BOOTSECTOR_BIN_DIR%\Efi64.com2+%BUILD_DIR%\FV\Efildr64 %BUILD_DIR%\FV\EfildrPure
++if errorlevel 1 set "POSTBUILD_FAILED=copy EfildrPure (X64)" & goto Fail
+ %BASETOOLS_DIR%\GenPage.exe %BUILD_DIR%\FV\EfildrPure -o %BUILD_DIR%\FV\Efildr
++if errorlevel 1 set "POSTBUILD_FAILED=GenPage Efildr (X64)" & goto Fail
+ copy /b %BOOTSECTOR_BIN_DIR%\St16_64.com+%BOOTSECTOR_BIN_DIR%\Efi64.com2+%BUILD_DIR%\FV\Efildr64 %BUILD_DIR%\FV\Efildr16Pure
++if errorlevel 1 set "POSTBUILD_FAILED=copy Efildr16Pure (X64)" & goto Fail
+ %BASETOOLS_DIR%\GenPage.exe %BUILD_DIR%\FV\Efildr16Pure -o %BUILD_DIR%\FV\Efildr16
++if errorlevel 1 set "POSTBUILD_FAILED=GenPage Efildr16 (X64)" & goto Fail
+ copy /b %BOOTSECTOR_BIN_DIR%\St32_64.com+%BOOTSECTOR_BIN_DIR%\Efi64.com2+%BUILD_DIR%\FV\Efildr64 %BUILD_DIR%\FV\Efildr20Pure
++if errorlevel 1 set "POSTBUILD_FAILED=copy Efildr20Pure (X64)" & goto Fail
+ %BASETOOLS_DIR%\GenPage.exe %BUILD_DIR%\FV\Efildr20Pure -o %BUILD_DIR%\FV\Efildr20
++if errorlevel 1 set "POSTBUILD_FAILED=GenPage Efildr20 (X64)" & goto Fail
+ goto end
+ 
+ :Help
+ echo Usage: This script will be run automatically after build.
++exit /b 2
+ :end
++exit /b 0
++
++:Fail
++echo.
++echo PostBuild: FAILED - %POSTBUILD_FAILED%
++echo PostBuild: the loader image was not assembled; build.py must treat this as a failed build.
++exit /b 1
+diff --git a/BaseTools/Source/Python/build/build.py b/BaseTools/Source/Python/build/build.py
+index 6ad0e38..67faf3a 100644
+--- a/BaseTools/Source/Python/build/build.py
++++ b/BaseTools/Source/Python/build/build.py
+@@ -2552,6 +2552,14 @@ def Main():
+             MyBuild.LaunchPostbuild()
+             Conclusion = "Done"
+         except:
++            #
++            # LaunchPostbuild() raises on a non-zero PostBuild exit, but
++            # ReturnCode was computed before PostBuild, so without this the
++            # process would still exit 0 after printing "- Failed -" (the
++            # 201808 build.py logs F008 but does not propagate it).  Make the
++            # failure visible to every caller, not just to the log.
++            #
++            ReturnCode = POSTBUILD_ERROR
+             Conclusion = "Failed"
+     elif ReturnCode == ABORT_ERROR:
+         Conclusion = "Aborted"
