@@ -2568,6 +2568,34 @@ boot (`SVM M2: PASS on 2 CPU(s)`); the launch itself runs only on the BSP
 because the AP is not virtualized in this design - it is the CPU the firmware
 hands to the OS.
 
+**Post-merge re-measure: 1164, and its bisected cause (measured 2026-12-10).**
+The branch merged into `master` at `7a6fd4b`; the same OVMF launcher and the same
+Bochs binary, rebuilt from the merge tree, reach the same marker,
+`MpInitChangeApLoopCallback() done!` and `SVM M2: PASS on 2 CPU(s)`, but report
+`launch exits=1164 (cpuid=20 io=1135 msr=9 other=0), io bytes=1135`.  The whole
++5 is I/O; CPUID and MSR counts did not move.
+
+The cause is **bisected, not inferred**: (1) the branch-tip evidence firmware
+(`OVMF-ci-launcher.fd`, SHA256 `DECEE070...FA4DE854`, built from `3e941c5`)
+still reports **1159** under the same rig; (2) rebuilding the merged tree with
+only `EmulatorKAT.c` swapped back
+to its `3e941c5` content restores **1159**; (3) restoring master's landed
+`adf513e` (`XSAVE_LEGACY_FDP`) KAT fix returns **1164**.  The +5 is therefore
+the landed KAT fix shifting boot timing by one terminal poll tick, **not** an
+SVM change and not the merge resolution.  The five extra I/O exits are not
+decomposed by port/RIP in this round; the class split (`io +5`, `cpuid +0`,
+`msr +0`) is measured.
+
+**The 2-CPU launch count is fragile, and that is the real lesson.**  It counts
+one particular guest's exits in this OVMF/launcher image, so an unrelated
+change to boot timing (the KAT fix added two FXSAVE/XRSTOR passes and changed
+the image layout) can move it.  A future change that moves it is **not
+automatically a regression** and must be bisected one file at a time, as above,
+before anyone calls it one.  What must hold is the invariant: the payload
+marker is reached from the launch, the firmware's ExitBootServices AP callback
+completes (`MpInitChangeApLoopCallback() done!`), `M2: PASS on 2 CPU(s)`, and
+`GIF=1 whenever firmware runs`.  On the merged tree all four hold at 1164.
+
 **The 1-CPU result is the new pinned 810:** `launch exits=810 (cpuid=9 io=797
 msr=4 other=0)` and the same marker, on the same image.  The delivered lines are
 `docs/logs/svm-k8-m3-2cpu-rearm-com1.txt` / `-com2.txt` and
@@ -2642,6 +2670,11 @@ state=1` -> `invoke RelocateApLoop` -> `RelocateApLoop entered apic=1` ->
 total=146`, same marker.  Both 2-CPU arms now complete.
 
 ## 15.13 The two remaining AP-side gaps, closed
+
+**Status: both closed (2026-12-10).**  Item 1, the BSP GIF re-arm, is closed in
+section 15.13.1; item 2, the VT-x AP's APIC identity, is closed in section
+15.13.2.  The only *SVM* work left is the OS-AP path and real hardware, listed
+in section 15.13.3.
 
 ### 15.13.1 The BSP GIF re-arm: hazard, change, fingerprint, proof
 
@@ -2745,9 +2778,9 @@ It is called once after `VmxHostPrepare()` and again from
 `ApicLockX2ApicPlatform()`.  `ApicSetBaseMsr` already pins the base and only
 lets the guest toggle the two software enables, so a live-MSR seed could never
 be the guest's platform.  This is **product code**, not launch-only: the
-shipped image carries it (section Appendix A: 631,456 B, +352 over the previous
-shipped image), which is correct - a VT-x platform whose AP cannot resolve its
-own APIC identity is broken regardless of the AMD-V bring-up.
+shipped image carries it (632,096 B after the merge with master, Appendix A),
+which is correct - a VT-x platform whose AP cannot resolve its own APIC identity
+is broken regardless of the AMD-V bring-up.
 
 **The result.**  VT-x 2 CPUs now complete.  The `why=ebs` summary is taken before the AP wake, so it still reads `total=146 (cpu-exits 0=119 1=27)`; the diagnostic build's 155 counted the instrumented handshake.  The proof of completion is:
 `MpInitChangeApLoopCallback() done!` and the marker on COM1.  After the fix
@@ -2759,11 +2792,18 @@ unchanged (`total=146`, same marker).
 
 ### 15.13.3 What remains for real hardware
 
-* **The 810 fingerprint is a harness fingerprint,** not a product requirement.
-  It counts one particular VMRUN guest's exits on this OVMF/launcher image;
+* **The exit counts are harness fingerprints,** not product requirements.
+  They count one particular VMRUN guest's exits on this OVMF/launcher image;
   another firmware's timer period or terminal driver will produce a different
-  number.  What transfers is the invariant: GIF=1 whenever the firmware runs,
-  and the timer is serviced during boot.
+  number.  The 1-CPU number is 810 on the branch and after the merge; the
+  2-CPU number is 1159 on the branch and **1164 after the merge**, because the
+  landed KAT fix moves boot timing (section 15.12.5, bisected).  The move
+  864 -> 810 is likewise a property of this harness (the same image before and
+  after the BSP re-arm), not a performance or compatibility claim about the
+  product.  What transfers is the invariant: **GIF=1 whenever firmware runs**,
+  the timer is serviced during boot, the payload marker is reached, the EBS AP
+  callback completes, and `M2: PASS on 2 CPU(s)` holds.  A future change that
+  moves an exit count is not automatically a regression; bisect it first.
 * **The timer is proven; NMI/SMI are not directly injected.**  GIF holds all
   three classes, and the same STGI releases them, but only the maskable timer
   path is measured here.  An NMI-delivery experiment needs a Bochs extension (or
@@ -2776,6 +2816,13 @@ unchanged (`total=146`, same marker).
   paths were not re-run in this round.**  They share `ApicPublishVirtualPlatform`
   and the general re-arm, but their AP lifecycles are different and are the
   first thing to re-measure.
+* **M3's OS-AP path is still unimplemented.**  The deferred launch virtualizes
+  the BSP only; the AP stays native.  That is what the firmware's
+  ExitBootServices INIT-SIPI handshake and the 2-CPU M3 run exercise, not an OS
+  bringing its own APs up under SVM.  No OS has booted on this backend.
+* **No board result.**  Every SVM number in this document is Bochs/OVMF, not a
+  K8/K10 board.  The backend is still `SSE42HV_SVM_BACKEND=0` and the shipped
+  driver refuses on usable AMD-V hardware; the fail-closed refusal is unchanged.
 
 ## Appendix A: evidence collected in this round
 
@@ -2836,15 +2883,14 @@ rows; every number is from a run of the image named beside it.
 | **The fix (this round)** | `SvmLaunchQuiesceTimer()` stops the firmware timer through `EFI_TIMER_ARCH_PROTOCOL.SetTimerPeriod(0)` and drains pending notifications in root mode before `RaiseTPL`; `SVM_IO_LOG_LIMIT` caps the per-exit DEBUG at 64 while counters keep counting.  No gate or KAT changed; `Emulator.c` untouched. |
 | **M3 (this round)** | **reached on 1 CPU**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary: `SVM M3: payload CPUID.40000000H reached - launch exits=864 (cpuid=13 io=845 msr=6 other=0), io bytes=845`. |
 | **2-CPU next gate (this round)** | **proved** by a diagnostic PAUSE intercept: 35 of the last 64 pauses, including #62/#63, are at `0x3F0FC8B2`; `CpuDxe.efi` is loaded at `0x3F0F1000`, offset `0xB8B2` is the `pause` in `CpuDxe.map`'s `WaitApWakeup` (`0xB89C..0xB8B8`), and `MpLib.c`'s `WaitApWakeup` spins until the AP clears `StartupApSignal`.  The INIT-SIPI is delivered but the AP never clears it, so `MpInitChangeApLoopCallback` never reaches `while (mNumberToFinish > 0)`.  The VT-x 2-CPU arm stalls at the same callback, so it is not SVM-only.  Log: `docs/logs/svm-k8-m3-2cpu-pause-com2.txt`.  Root cause and fix: section 15.12.5. |
-| **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`, but section 15.12.5 shows a different mechanism on VT-x (the VM86 SIPI emulation, not GIF). |
+| **VT-x regression (this round)** | **passes, 2 CPUs now complete**: `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`, then `MpInitChangeApLoopCallback() done!` and the COM1 marker (`ExitBootServices returned`, guest CPUID, `guest workload done - halting`).  1 CPU unchanged (full marker).  The earlier 2-CPU stall was the AP's zero guest-visible APIC base, not GIF; the stated VM86-SIPI cause is disproved in section 15.13.2. |
 | **Phase-5d log** | `docs/logs/svm-k8-m3-marker-com1.txt` and `svm-k8-m3-marker-com2.txt` (the 1-CPU M3 run above). |
 | **2-CPU AP-wakeup root cause** | **proved**: the AP is halted (`state=1` HLT) with `gif=0` when the firmware's EBS INIT is delivered; the INIT is latched (`pend=0x4`) and the single AMD SIPI is dropped (`state=1`, not wait-for-SIPI), so `ApWakeupFunction` never runs and `StartupApSignal` is never cleared.  `#VMEXIT` clears GIF (APM Vol. 2 section 15.6) and nothing in the driver executed `STGI`.  State read with a local, uncommitted `BX_SUPPORT_SVM=1` Bochs build that prints activity state, event mask, pending events and GIF at `deliver_INIT`/`deliver_SIPI`. |
-| **2-CPU AP-wakeup fix** | `SvmDisableAndRearm()` (`STGI`, then restore `EFER`; `STGI` is #UD once `SVME=0`) used by the AP's M2 procedure (`SvmM2ApEntry`) before it returns to the firmware wake path; the BSP keeps plain `SvmDisable()` because its next SVM entry is the deferred launch's `VMRUN`, which sets GIF.  The BSP-side sequencing remains the open item of 15.13. |
-| **M3 on 2 CPUs (this round)** | **reached**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary `SVM M3: payload CPUID.40000000H reached - launch exits=1224 (cpuid=24 io=1189 msr=11 other=0), io bytes=1189`; `SVM M2: PASS on 2 CPU(s)` earlier in the same boot.  The launch guest runs on the BSP only (the AP is native by design). |
-| **M3 on 1 CPU (unchanged)** | `launch exits=864 (cpuid=13 io=845 msr=6 other=0)`, same marker, same image. |
-| **VT-x 2 CPUs (this round)** | gate still passes (`exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`), marker still not reached, **but not the GIF bug**: `gif=1 vmx=1 vmx_guest=1` at the EBS SIPI; the driver's VM86 SIPI emulation runs the firmware's real-mode wakeup in the guest, then Bochs reports `LGDT: CPL != 0 causes #GP` / `MOV_RdCR0: CPL!=0 not in real mode` / `MOV_CR0Rd: CPL!=0 not in real mode`, so `ApWakeupFunction` is never reached.  A separate fix. |
-| **Profiles (phase 5b + this round)** | Shipped prod build: **631,456 B**, SHA256 `35AB225242318F2853B5288B2B83BA4564D7AF074FF228FB5B24803EF4084108`, 0 warnings, **0** SVM instructions.  `-SvmLaunch` build: **697,152 B**, SHA256 `230CC7CF8EEFB282C927A54AE86190F3500C99AB8D4D80674E1676ADB150E1F7`, exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The prod image grew 352 B over the previous round (631,104) because `ApicPublishVirtualPlatform()` is a product fix, not launch-only; the launch image grew 96 B.  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
-| **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free: **631,104 B**, SHA256 `3F426C0A9BC7EB458A758BA33FBEC8E5D7F48A87AB48C6BD860CE7B452178030`, **0** SVM instructions; the same build with `-SvmLaunch`: **697,056 B**, SHA256 `C0219A03C590E3B0D0EEA877587D33D9048E91BBE3454D220849C549FA112508`, exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The launch image is 256 bytes larger than the previous round's 696,800 for `SvmDisableAndRearm()`; the shipped image is the same size and contains no new code. |
+| **2-CPU AP-wakeup fix** | First attempt: `SvmDisableAndRearm()` (`STGI`, then restore `EFER`; `STGI` is #UD once `SVME=0`) used by the AP's M2 procedure only.  **Superseded** by the general fix in 15.13.1: `SvmDisable()` re-arms on every CPU (BSP included), which is what makes the firmware's timer/INIT delivery work before the deferred launch.  The BSP-side sequencing is **closed**, not open. |
+| **M3 on 2 CPUs (general re-arm)** | **reached**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`; `MpInitChangeApLoopCallback() done!`.  Branch-tip VMM summary `SVM M3: payload CPUID.40000000H reached - launch exits=1159 (cpuid=20 io=1130 msr=9 other=0), io bytes=1130`; **post-merge (`7a6fd4b`) the same rig reports 1164 (20/1135/9)** - the +5 is the landed KAT fix's boot-timing shift, bisected by swapping only `EmulatorKAT.c` back to `3e941c5` (restores 1159); section 15.12.5.  `SVM M2: PASS on 2 CPU(s)` earlier in the same boot.  The launch guest runs on the BSP only (the AP is native by design). |
+| **M3 on 1 CPU (general re-arm)** | `launch exits=810 (cpuid=9 io=797 msr=4 other=0)`, same marker, same image. |
+| **VT-x 2 CPUs (this round)** | **completes**: `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27` (the summary precedes the AP wake), then `MpInitChangeApLoopCallback() done!` and the marker on COM1.  The earlier "VM86 SIPI emulation" explanation is **disproved**; the three Bochs VM86 lines are intercepted instructions and the real defect was the AP's guest-visible `IA32_APIC_BASE` reading 0 (section 15.13.2). |
+| **Profiles (phase 5b, before the merge)** | Shipped prod build: **631,456 B**, SHA256 `35AB225242318F2853B5288B2B83BA4564D7AF074FF228FB5B24803EF4084108`, 0 warnings, **0** SVM instructions.  `-SvmLaunch` build: **697,152 B**, SHA256 `230CC7CF8EEFB282C927A54AE86190F3500C99AB8D4D80674E1676ADB150E1F7`, exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The prod image grew 352 B over the phase-5c round (631,104) because `ApicPublishVirtualPlatform()` is a product fix, not launch-only.  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
 | **2-CPU evidence log** | `docs/logs/svm-k8-m3-2cpu-fixed-com1.txt` (COM1 marker) and `svm-k8-m3-2cpu-fixed-com2.txt` (COM2 summary and the firmware EBS handshake). |
 
 | **General BSP GIF re-arm (this round)** | `SvmDisable()` executes `STGI` before restoring `EFER` on every CPU; `SvmDisableAndRearm()`/`ReturnToFirmware` removed.  **1-CPU launch fingerprint 864 -> 810**: `810 (cpuid=9 io=797 msr=4 other=0)` vs `864 (cpuid=13 io=845 msr=6 other=0)`.  **2-CPU launch 1224 -> 1159** (`cpuid=20 io=1130 msr=9`), `MpInitChangeApLoopCallback() done!` and the marker both still reached. |
@@ -2852,8 +2898,7 @@ rows; every number is from a run of the image named beside it.
 | **BSP timer delivery proved** | `SvmGifEbsProbe()` at the ExitBootServices hook reads the interrupt controller: entry `TPL=0x4 RFLAGS=0x206 IF=1`; CLGI (pre-fix GIF=0) leaves `lapic-irr=0x00000000/0x00000001` - vector 0x40, the IO-APIC timer - pending; after `STGI` `lapic-irr=0x00000000/0x00000000` (delivered, EOI'd); 8259 not in the path (`pic-irr=0x00` both times).  Verdict `held-under-CLGI=1 taken-after-STGI=1 PASS`.  The same image still pins `launch exits=810`.  Log: `docs/logs/svm-k8-gif-ebs-probe-com2.txt`. |
 | **VT-x 2-CPU root cause (proved)** | APDBG at the EBS wake, pre-fix: `apic=0 initapic=1 mode=1 apicbase=0x0 idx=0 state=0`.  The guest-visible `IA32_APIC_BASE` came from the relocated copy's unset shadow, which lazily seeded the host MSR (0).  The VM86-to-protected transition was already correct (CPL0 CR/MSR exits at `0x3F565043`/`0x3F56505A`; 64-bit CpuDxe at `0x3F0FBFA3`). |
 | **VT-x 2-CPU fix and result** | `ApicPublishVirtualPlatform()` seeds and publishes `mApicBaseMsr`/`mApicBaseValid`/`mX2ApicMode` after `VmxHostPrepare()` and at the x2APIC lock.  After: `apic=1 mode=2 apicbase=0xFEE00C00 idx=1`, `RelocateApLoop entered`, `WhoAmI Success`, `exit-summary why=ebs total=146 (0=119 1=27)` (the summary precedes the wake), `MpInitChangeApLoopCallback() done!`, marker on COM1.  VT-x 1 CPU unchanged: `total=146`, marker. |
-| **Profiles (phase 5b + this round)** | Shipped prod build: **631,456 B**, SHA256 `35AB225242318F2853B5288B2B83BA4564D7AF074FF228FB5B24803EF4084108`, 0 warnings, **0** SVM instructions.  `-SvmLaunch` build: **697,152 B**, SHA256 `230CC7CF8EEFB282C927A54AE86190F3500C99AB8D4D80674E1676ADB150E1F7`, exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The prod image grew 352 B over the previous round (631,104) because `ApicPublishVirtualPlatform()` is a product fix, not launch-only; the launch image grew 96 B.  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
-| **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free, **0** SVM instructions; the same build with `-SvmLaunch` exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
+| **Profiles (post-merge re-measure, `7a6fd4b`)** | `build-profiles.ps1 -Profiles prod` warning-free: **632,096 B**, SHA256 `96B2627BA66459789272D9704DB29E7CEBEB4AE3AD7AB913BC1888A1CEBADAF9`, **0** SVM instructions; the same build with `-SvmLaunch`: **697,792 B**, SHA256 `84EC29A314924458FC9137D8A374349F8B7FC558761FF3E375FF557D81CAB174`, exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The +640 B shipped / +640 B launch over the phase-5b rows is master's post-branch work landing beside the SVM branch (the `EmulatorKAT.c` XSAVE_LEGACY_FDP fix among it), not new SVM code: the shipped image still contains **0** SVM instructions.  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
 
 
 

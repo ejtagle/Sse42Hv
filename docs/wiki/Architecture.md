@@ -334,12 +334,18 @@ this backend (they stay until the SVM equivalents are proven), and `EFER.SVME`
 switches automatically on entry/exit, so the VT-x MSR load-list machinery
 disappears.
 
-**Status.**  Phases 1-4 are merged (`feat/svm-amd-v`, minimal `VMRUN`, M2
+**Status.**  Phases 1-5b are merged (`feat/svm-phase5b`, minimal `VMRUN`, M2
 POPCNT/CRC32 on 1 and 2 CPUs, M3a paging, `EVENTINJ`, the 100/100 length decoder,
-M3b CR intercepts and the `CR0.PG` illusion) and run on Bochs's K8/K10 models.
-It is **not shipping**: `SSE42HV_SVM_BACKEND=0`, so the release driver detects
-usable AMD-V and refuses; no OS has booted on the backend and no AMD board has
-run it.  The full parity list is §13.7 of the design document.
+M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps and the
+deferred launch).  The launch reaches the M3 payload marker on 1 CPU
+(`launch exits=810 = 9/797/4`) and 2 CPUs (`=1159 = 20/1130/9` at the branch
+tip, `=1164 = 20/1135/9` after the merge because the landed KAT fix shifts boot
+timing, bisected; `MpInitChangeApLoopCallback() done!` holds at both), and the
+VT-x 2-CPU control arm completes
+too (`total=146`, marker).  It is **not shipping**: `SSE42HV_SVM_BACKEND=0`, so
+the release driver detects usable AMD-V and refuses; no OS has booted on the
+backend and no AMD board has run it.  NMI/SMI delivery, the VT-x LAPIC-base
+assumption and any board result remain unproven.  The full parity list is §13.7 of the design document.
 
 ## 12. The panic screen
 

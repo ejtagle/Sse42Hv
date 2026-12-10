@@ -189,7 +189,11 @@ final answer, not an open TODO.
 * **Real flash** - the ICH7/AMD SB/nVidia MCP readers have only run against Bochs
   models; real ROM Armor, GPIO routing, part size and timing are unproven.
 * **The AMD-V backend** - not shipping (`SSE42HV_SVM_BACKEND=0`); no OS boot and
-  no K8/K10 board.  The merged scaffold runs its bring-up tests in Bochs only.
+  no K8/K10 board.  The phased bring-up runs in Bochs only: the deferred launch
+  reaches the M3 marker on 1 and 2 CPUs, but NMI/SMI delivery is not directly
+  injectable (only the timer path is measured), M3's OS-AP path is
+  unimplemented (the launch virtualizes the BSP only), and there is no board
+  result.
 
 ---
 

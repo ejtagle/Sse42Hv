@@ -25,7 +25,9 @@ CPU that looks newer than the silicon actually is.  There are **two backends**:
 the **Intel VT-x** backend is the shipping one (Core 2, 45/65 nm, and the
 NetBurst family the gate admits); the **AMD-V (SVM)** backend for K8/K10 is
 **in progress and not shipping** (`SSE42HV_SVM_BACKEND=0`, so the shipped driver
-detects AMD-V and refuses to install a backend it does not have yet).
+detects AMD-V and refuses to install a backend it does not have yet).  Its
+deferred launch now reaches the payload marker on 1 and 2 CPUs in Bochs; it has
+not booted an OS and has never run on a K8/K10 board.
 
 > The processor features this driver advertises are provided by **software
 > emulation, not by the hardware**.  `NOTICE` lists them one by one, and
@@ -98,7 +100,7 @@ emulator, and from what no board has ever done:
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | Intel VT-x backend | **yes** (all five profiles) | KAT `174/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **everything on the board** |
-| AMD-V (SVM) backend | **no**: `SSE42HV_SVM_BACKEND=0`; merged scaffold only | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder and CR policy in Bochs | no OS boot, no K8/K10 board |
+| AMD-V (SVM) backend | **no**: `SSE42HV_SVM_BACKEND=0`; phased bring-up only | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=810`; 2-CPU `=1159` at the branch tip, `=1164` after the merge because the landed KAT fix shifts boot timing - the +5 is I/O only, bisected) in Bochs | NMI/SMI delivery, the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | never executed on the silicon |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, no board |
 | VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
@@ -152,13 +154,18 @@ the host.  There are two containers:
   is what the five shipping profiles build and what every release image boots.
 * **AMD-V / SVM (in progress, not shipping).**  `VMCB`, `VMRUN`, the
   architectural `VM_HSAVE_PA` host-state page, `EVENTINJ`, the instruction-length
-  decoder and the CR intercept policy.  The work is merged on `master`
-  (`feat/svm-amd-v`, phases 1-4, `docs/SVM_DESIGN.md`) but
-  `hw/svm/SvmBuildFlags.h` sets `SSE42HV_SVM_BACKEND=0`: the shipped driver
-  detects usable AMD-V, logs that the hardware is usable, and **refuses** rather
-  than install an Intel-shaped backend on an AMD part.  A `SSE42HV_SVM_LAUNCH=1`
-  build runs the minimal `VMRUN` test on the Bochs K8/K10 models; no OS has
-  booted on it and no K8/K10 board has run it.
+  decoder, the CR intercept policy, the MSR/I/O permission maps and the deferred
+  launch.  The work is merged on `master` through phase 5b (`feat/svm-phase5b`,
+  `docs/SVM_DESIGN.md` §15.12-§15.13) but `hw/svm/SvmBuildFlags.h` sets
+  `SSE42HV_SVM_BACKEND=0`: the shipped driver detects usable AMD-V, logs that
+  the hardware is usable, and **refuses** rather than install an Intel-shaped
+  backend on an AMD part.  A `SSE42HV_SVM_LAUNCH=1` build runs the bring-up on
+  the Bochs K8/K10 models and now reaches the payload marker on 1 CPU
+  (`launch exits=810 = 9/797/4`) and 2 CPUs (`=1159 = 20/1130/9` at the branch
+  tip, `=1164 = 20/1135/9` after the merge; the +5 is the landed KAT fix's
+  boot-timing shift, not SVM code), with `MpInitChangeApLoopCallback() done!`;
+  no OS has booted on it and no K8/K10
+  board has run it.  The VT-x 2-CPU arm completes as well (`total=146`, marker).
 
 The emulator, the KAT battery, the CPUID/MSR overlays, the guest page-table
 walker, the APIC/MADT/S3 policy, the panic screen and the whole boot/install
@@ -964,7 +971,7 @@ check as a hardware result.
 | **VT-enable flow**, Bochs (CI run `48290850820`, job `148278215299`, commit `240d005`) | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
 | **BIOS analyser corpus**, local acceptance (`15c523a`, analysis version 5) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  Every common field is byte-identical to the version-4 baseline and the 19 new `tc_*` fields are zero on all 1288 Intel cores.  Version 5 adds Phoenix/TrustedCore: the three HP `sp48125` images decode to 34 modules (21 LZINT) each and are refused `REFUSED_TC_GATE_NOT_VM_CR` — the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §15.1, `docs/TRUSTEDCORE_VTX_ANALYSIS.md` §9) |
 | **SPI reader**, Bochs `boot-spi` (`patch 0009`/`0010`) | the unmodified `VtxReadRom()` reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP); each 1 MiB dump is byte-identical to the synthetic flash (`sha256 41fc069c...fdddf`); a deliberate program opcode is refused (`docs/SPI_ROM_BACKENDS.md` §5) |
-| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion; the backend is **not shipping** (`SSE42HV_SVM_BACKEND=0`) and no OS booted |
+| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, and the deferred launch/M3 marker on 1 CPU (`launch exits=810 = 9/797/4`) and 2 CPUs (`=1159 = 20/1130/9` at the branch tip, `=1164 = 20/1135/9` after the merge because the landed KAT fix shifts boot timing; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)` at both numbers); VT-x 2 CPUs also completes (`why=ebs total=146 (119/27)`, marker); the backend is **not shipping** (`SSE42HV_SVM_BACKEND=0`), no OS booted, and no board ran it |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
 | Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
@@ -1067,8 +1074,13 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   It never writes when the image's checksums do not verify, when the battery bit
   is clear, or when `[Y]` is not pressed.
 * **AMD-V is not shipping.**  `SSE42HV_SVM_BACKEND=0`; the driver detects usable
-  AMD-V and refuses.  The merged scaffold and its Bochs bring-up tests are not a
-  supported backend, and the AMD CI arm is not part of the release gate.
+  AMD-V and refuses.  The phased bring-up and its Bochs evidence are not a
+  supported backend: 2-CPU payload completion is proved on both backends, but
+  NMI/SMI delivery is not directly injectable (only the timer path is measured),
+  the VT-x APIC-base fix assumes the architectural `0xFEE00000` (not relocated),
+  M3's OS-AP path is unimplemented (the launch virtualizes the BSP only), no OS
+  has booted under SVM, and **no board result exists** for either backend.  The
+  AMD profile arm is not part of the `verify`/`build`/`rig` release gate.
 * **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
   guest kernel can read or write the hypervisor.  This is a compatibility shim
   for a trusted single-tenant guest, not a security boundary
