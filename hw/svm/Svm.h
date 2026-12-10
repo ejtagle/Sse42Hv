@@ -1720,6 +1720,18 @@ SvmHostCheckCopySync (
   );
 
 /**
+  Number of CPUs the guest is told it has, or 0 before the launch pin ran.
+  The deferred launch virtualizes CPU0 only, so SvmPinGuestCpuSet() (SvmHost.c)
+  clears the Enabled flag of every other MADT processor entry and this returns
+  1; Svm.c's CPUID handler then reports the same count in the topology leaves.
+  Every earlier SVM test guest runs with 0 and sees the hardware values.
+**/
+UINT32
+SvmHostGuestCpuCount (
+  VOID
+  );
+
+/**
   Arm the deferred launch: prepare the BSP's VMCB/HSAVE/bitmaps and remember
   that ExitBootServices must launch.  Allocation happens HERE (at driver entry),
   never at ExitBootServices.

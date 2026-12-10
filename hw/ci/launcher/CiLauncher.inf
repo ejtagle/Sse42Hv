@@ -34,6 +34,8 @@
 
 [Guids]
   gEfiEventReadyToBootGuid
+  gEfiAcpi20TableGuid
+  gEfiAcpi10TableGuid
 
 [Protocols]
   gSse42HvProtocolGuid                        ## CONSUMES

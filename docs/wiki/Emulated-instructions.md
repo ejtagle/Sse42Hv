@@ -69,6 +69,18 @@ canary and the AP-park KAT are listed as open in
 and the backend is not shipping (`SSE42HV_SVM_BACKEND=0`).  A green SVM
 bring-up run is not a KAT-parity claim.
 
+The **launched** guest is the one that matters, and it now exercises the
+emulator itself: the launch VMCB intercepts `#UD` (`BIT6`), so the proof
+launcher, running after `ExitBootServices`, reads `CPUID.1H:ECX[20]=0` (no
+SSE4.2) and still gets `popcnt(0x12345678)=13` and
+`crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` from the emulator, then prints
+`AP proof PASS`.  Before that fix the launch VMCB carried
+`InterceptExceptions=0`: a `POPCNT` went to the firmware's `X64 Exception Type -
+06(#UD)` dump, and **M3 demonstrated the launch, not emulation on the launched
+CPU**.  The same proof reads the pinned MADT (`enabled=1 of 2`): the guest sees
+one CPU by design, so there is no native CPU on which those instructions could
+behave differently.
+
 ## 2. POPCNT - 17 encodings, one table
 
 `F3 0F B8 /r`.  Operand size: `66` selects 16 bits, `REX.W` selects 64, otherwise

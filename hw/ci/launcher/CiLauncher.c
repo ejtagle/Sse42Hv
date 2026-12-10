@@ -48,12 +48,28 @@
 
 #include <Uefi.h>
 #include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Guid/EventGroup.h>
+#include <Guid/Acpi.h>
 
 #define CI_COM1_BASE  0x3F8
+
+//
+// TEST-ONLY, OFF IN THE COMMITTED IMAGE: the OS-AP feature-consistency proof
+// (docs/SVM_DESIGN.md section 16).  At 1 the launcher, after ExitBootServices
+// has returned and it is running as the hypervisor's guest, reads the
+// guest-visible MADT and executes POPCNT/CRC32C - instructions a real K8 #UDs
+// and this hypervisor emulates - then prints both results.  With 1 CPU visible
+// and that CPU virtualized, the two facts together are the proof.  The rig
+// build flips the staged copy only (rebuild-driver.ps1-style edit); a stock
+// image compiles the block out and is byte-identical.
+//
+#ifndef CI_LAUNCHER_AP_PROOF
+#define CI_LAUNCHER_AP_PROOF  0
+#endif
 
 STATIC EFI_HANDLE  mImageHandle = NULL;
 
@@ -194,6 +210,295 @@ CiExitBootServices (
   return Status;
 }
 
+#if CI_LAUNCHER_AP_PROOF
+
+STATIC UINT32
+CiPeek32 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT32)P[0] | ((UINT32)P[1] << 8) | ((UINT32)P[2] << 16) |
+         ((UINT32)P[3] << 24);
+}
+
+STATIC UINT64
+CiPeek64 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT64)CiPeek32 (P) | ((UINT64)CiPeek32 (P + 4) << 32);
+}
+
+STATIC BOOLEAN
+CiSig4 (
+  IN CONST UINT8  *P,
+  IN CONST CHAR8  *S
+  )
+{
+  return (BOOLEAN)((P[0] == (UINT8)S[0]) && (P[1] == (UINT8)S[1]) &&
+                   (P[2] == (UINT8)S[2]) && (P[3] == (UINT8)S[3]));
+}
+
+STATIC VOID
+CiPutDec (
+  IN UINT64  V
+  )
+{
+  CHAR8  Buf[21];
+  UINTN  Pos = sizeof (Buf);
+
+  Buf[--Pos] = '\0';
+  do {
+    Buf[--Pos] = (CHAR8)('0' + (V % 10));
+    V /= 10;
+  } while (V != 0);
+  CiPuts (&Buf[Pos]);
+}
+
+STATIC VOID
+CiPutHex32 (
+  IN UINT32  V
+  )
+{
+  STATIC CONST CHAR8  Hex[] = "0123456789ABCDEF";
+  UINTN               Index;
+
+  CiPuts ("0x");
+  for (Index = 0; Index < 8; Index++) {
+    CiPutC (Hex[(V >> ((7 - Index) * 4)) & 0xF]);
+  }
+}
+
+STATIC UINT8 *
+CiFindRsdp (
+  VOID
+  )
+{
+  UINTN  i;
+
+  if ((gST == NULL) || (gST->ConfigurationTable == NULL)) {
+    return NULL;
+  }
+  for (i = 0; i < gST->NumberOfTableEntries; i++) {
+    if ((CompareGuid (&gST->ConfigurationTable[i].VendorGuid,
+                      &gEfiAcpi20TableGuid) ||
+         CompareGuid (&gST->ConfigurationTable[i].VendorGuid,
+                      &gEfiAcpi10TableGuid)) &&
+        CiSig4 ((CONST UINT8 *)gST->ConfigurationTable[i].VendorTable,
+                "RSD ")) {
+      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+    }
+  }
+  return NULL;
+}
+
+STATIC UINT8 *
+CiFindAcpiTable (
+  IN CONST CHAR8  *Sig
+  )
+{
+  UINT8   *Rsdp;
+  UINT8   *Sdt;
+  UINT32  Len;
+  UINTN   EntrySize;
+  UINTN   Count;
+  UINTN   i;
+
+  Rsdp = CiFindRsdp ();
+  if (Rsdp == NULL) {
+    return NULL;
+  }
+  if (Rsdp[15] >= 2) {
+    Sdt       = (UINT8 *)(UINTN)CiPeek64 (Rsdp + 24);
+    EntrySize = 8;
+  } else {
+    Sdt       = (UINT8 *)(UINTN)CiPeek32 (Rsdp + 16);
+    EntrySize = 4;
+  }
+  if ((Sdt == NULL) || !(CiSig4 (Sdt, "RSDT") || CiSig4 (Sdt, "XSDT"))) {
+    return NULL;
+  }
+  Len = CiPeek32 (Sdt + 4);
+  if ((Len < 36) || (Len > 0x10000)) {
+    return NULL;
+  }
+  Count = (Len - 36) / EntrySize;
+  for (i = 0; i < Count; i++) {
+    UINT8  *T;
+
+    T = (UINT8 *)(UINTN)((EntrySize == 8) ?
+                         CiPeek64 (Sdt + 36 + i * 8) :
+                         CiPeek32 (Sdt + 36 + i * 4));
+    if ((T != NULL) && CiSig4 (T, Sig)) {
+      return T;
+    }
+  }
+  return NULL;
+}
+
+//
+// The instructions a real K8 (this rig's turion64_tyler) does not implement.
+// Both are #UD on the physical CPU; the SVM backend's #UD intercept hands them
+// to the emulator, so a guest that executes them and gets the architectural
+// answer has necessarily been emulated.  Clang emits the actual SSE4.2 opcodes.
+//
+STATIC UINT32
+CiPopcnt (
+  IN UINT32  V
+  )
+{
+  UINT32  R;
+
+  __asm__ __volatile__ ("popcnt %1, %0" : "=r" (R) : "r" (V));
+  return R;
+}
+
+STATIC UINT32
+CiCrc32c (
+  IN UINT32  Seed,
+  IN UINT32  V
+  )
+{
+  UINT32  R = Seed;
+
+  __asm__ __volatile__ ("crc32 %1, %0" : "+r" (R) : "r" (V));
+  return R;
+}
+
+/**
+  The OS-facing feature-consistency proof.  Runs *after* ExitBootServices has
+  returned, i.e. as the hypervisor's guest, on the only CPU the guest was told
+  it has:
+
+    1. read the guest-visible ACPI MADT and count its Enabled processors;
+    2. read the guest-visible CPUID.1H:ECX[20] (SSE4.2);
+    3. execute POPCNT and CRC32C and compare with the architectural answers.
+
+  A guest that sees one CPU, is told SSE4.2 is absent, and still gets 13 and
+  0x92A950E4 from those instructions did not execute them natively: they were
+  intercepted and emulated on that CPU.  That is the property the fallback
+  buys - no CPU the OS can run lacks the emulation.
+**/
+STATIC VOID
+CiApProof (
+  VOID
+  )
+{
+  UINT8   *Madt;
+  UINT32  Len;
+  UINT32  Src;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT32  Bsp;
+  UINT32  Ids[8];
+  UINT32  EnabledFlags[8];
+  UINTN   IdCount;
+  UINTN   Enabled;
+  UINTN   Entries;
+  UINTN   NonBsp;
+  UINTN   i;
+  UINT32  Pop;
+  UINT32  Crc;
+  UINT32  Sse42;
+
+  AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+  Bsp    = (Ebx >> 24) & 0xFFu;
+  Sse42  = (Ecx >> 20) & 1u;
+  Pop    = CiPopcnt (0x12345678u);
+  Crc    = CiCrc32c (0x9ABCDEF0u, 0x11223344u);
+
+  Madt = CiFindAcpiTable ("APIC");
+  if (Madt == NULL) {
+    CiMark ("AP proof FAIL - no MADT visible to the guest");
+    return;
+  }
+  Len = CiPeek32 (Madt + 4);
+  if ((Len < 44) || (Len > 0x10000)) {
+    CiMark ("AP proof FAIL - MADT length implausible");
+    return;
+  }
+
+  IdCount  = 0;
+  Enabled  = 0;
+  Entries  = 0;
+  NonBsp   = 0;
+  Src      = 44;
+  while (Src + 2 <= Len) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  Id;
+    UINT32  Flags;
+
+    if ((E < 2) || (Src + E > Len)) {
+      break;
+    }
+    if ((Type == 0u) && (E >= 8u)) {
+      Id    = Madt[Src + 3];
+      Flags = CiPeek32 (Madt + Src + 4);
+    } else if ((Type == 9u) && (E >= 16u)) {
+      Id    = CiPeek32 (Madt + Src + 4);
+      Flags = CiPeek32 (Madt + Src + 8);
+    } else {
+      Src += E;
+      continue;
+    }
+
+    Entries++;
+    if ((Flags & 1u) != 0) {
+      Enabled++;
+      if (Id != Bsp) {
+        NonBsp++;
+      }
+    }
+    if (IdCount < 8) {
+      Ids[IdCount]          = Id;
+      EnabledFlags[IdCount] = Flags & 1u;
+      IdCount++;
+    }
+    Src += E;
+  }
+
+  CiPuts ("CI-LAUNCHER: guest MADT: enabled=");
+  CiPutDec (Enabled);
+  CiPuts (" of ");
+  CiPutDec (Entries);
+  CiPuts (" processor entr(ies), bsp_id=");
+  CiPutDec (Bsp);
+  CiPuts (" ids=");
+  for (i = 0; i < IdCount; i++) {
+    CiPutDec (Ids[i]);
+    CiPuts (EnabledFlags[i] != 0 ? "E" : "D");
+    if ((i + 1) < IdCount) {
+      CiPuts (",");
+    }
+  }
+  CiPuts ("\n");
+
+  CiPuts ("CI-LAUNCHER: guest CPUID.1H:ECX=");
+  CiPutHex32 (Ecx);
+  CiPuts (" SSE4.2=");
+  CiPutDec (Sse42);
+  CiPuts ("\n");
+
+  CiPuts ("CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=");
+  CiPutDec (Pop);
+  CiPuts (" crc32c(0x9ABCDEF0,0x11223344)=");
+  CiPutHex32 (Crc);
+  CiPuts ("\n");
+
+  if ((Enabled == 1) && (NonBsp == 0) && (Sse42 == 0) &&
+      (Pop == 13u) && (Crc == 0x92A950E4u)) {
+    CiMark ("AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the "
+            "SSE4.2 instructions it executed on that CPU were emulated");
+  } else {
+    CiMark ("AP proof FAIL - see the MADT/CPUID/instruction lines above");
+  }
+}
+
+#endif // CI_LAUNCHER_AP_PROOF
+
 /**
   The handoff itself: the OS-loader-equivalent point.  Called from the
   ReadyToBoot notification after every notification queued behind it has been
@@ -255,6 +560,10 @@ CiHandoff (
     AsmCpuid (0x00000000, &Eax, &Ebx, &Ecx, &Edx);
     (VOID)AsmReadTsc ();
   }
+
+#if CI_LAUNCHER_AP_PROOF
+  CiApProof ();
+#endif
 
   CiMark ("guest workload done - halting");
 

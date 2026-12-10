@@ -190,10 +190,17 @@ final answer, not an open TODO.
   models; real ROM Armor, GPIO routing, part size and timing are unproven.
 * **The AMD-V backend** - not shipping (`SSE42HV_SVM_BACKEND=0`); no OS boot and
   no K8/K10 board.  The phased bring-up runs in Bochs only: the deferred launch
-  reaches the M3 marker on 1 and 2 CPUs, but NMI/SMI delivery is not directly
-  injectable (only the timer path is measured), M3's OS-AP path is
-  unimplemented (the launch virtualizes the BSP only), and there is no board
-  result.
+  reaches the M3 marker on 1 and 2 CPUs (809 / 1171; the pre-pin 810/1164 moved,
+  I/O-only boot timing, design §16.5.1), and the launch VMCB intercepts `#UD`,
+  so the emulator is active on the OS-facing CPU.  The guest sees **one** CPU by
+  design: the MADT/CPUID are pinned to the one virtualized BSP and the launch
+  refuses if it cannot prove `guest_visible_cpus <= virtualized_cpus`.  That is
+  a soundness property, not a limitation to apologise for; it does mean SMP is
+  not offered under SVM.  Full AP virtualization is designed and costed but
+  **not implemented**.  NMI/SMI delivery is not directly injectable (only the
+  timer path is measured), and there is no board result.  What is **inferred,
+  not proved**: that a production OS honours `Enabled=0` and never starts the
+  parked APs - the guest-side proof is a synthetic launcher.
 
 ---
 

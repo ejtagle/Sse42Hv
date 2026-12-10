@@ -63,6 +63,11 @@
 // stack-local pointer, not the emulator's API.
 //
 #include "Emulator.h"
+//
+// The OS-facing CPU pin edits the firmware's MADT at the launch, so the guest
+// cannot see a processor this backend does not run.
+//
+#include "MadtX2Apic.h"
 
 //
 // The PE/COFF relocator and the host-physical translation live in VmxHost.c and
@@ -124,6 +129,16 @@ STATIC UINT64   mSvmLaunchHostCr3 = 0;
 STATIC UINT64   mSvmLaunchHsavedCr3 = 0;
 STATIC UINT64   mSvmLaunchHsavedRip = 0;
 STATIC UINT32   mSvmLaunchExitCount = 0;
+
+//
+// The OS-facing CPU set (docs/SVM_DESIGN.md section 16).  The deferred launch
+// virtualizes CPU0 only, so the guest must be told it has one CPU; these record
+// the pin and whether it modified the firmware's MADT (so a launch that never
+// entered the guest can put the table back).
+//
+STATIC BOOLEAN  mSvmGuestCpuPinDone = FALSE;
+STATIC UINT32   mSvmGuestCpuCount = 0;
+STATIC UINTN    mSvmGuestApEntriesDisabled = 0;
 
 /**
   Physical address of the relocated copy, or 0.  The exit path's own addresses
@@ -623,8 +638,14 @@ SvmDeferredLaunchArmed (
   from the CPU with BaseLib's intrinsics and the three descriptor-table helpers.
 
   The intercept set is deliberately small: I/O (the marker's UART), MSR (the
-  policy's rows), CPUID (so the payload's probe is observable), HLT and
-  SHUTDOWN.  No CR intercepts: SVM runs the guest with the guest's own CR
+  policy's rows), CPUID (so the payload's probe is observable), HLT, SHUTDOWN,
+  and #UD.  The #UD intercept is the product path, not a test one: an
+  instruction this CPU lacks (POPCNT/CRC32/SSE4.2 on a K8) has to be handed to
+  the emulator for the OS-facing guest exactly as it is for every M2/M3 guest.
+  Without it a #UD in the launch guest is delivered natively to the firmware's
+  own IDT (the exception dump the proof run produced before this round's fix),
+  and the emulation the product exists for never runs on the CPU the OS sees.
+  No CR intercepts: SVM runs the guest with the guest's own CR
   registers natively - the host's CRs are in the HSAVE page - so a firmware
   context switch is none of the VMM's business, unlike on VT-x where the CR
   mask has to own the host's paging bits.
@@ -660,7 +681,7 @@ SvmLaunchGuestPrepare (
   Vmcb->Control.Intercept = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
                             SVM_INTERCEPT_IO | SVM_INTERCEPT_MSR |
                             SVM_INTERCEPT_CPUID;
-  Vmcb->Control.InterceptExceptions = 0;
+  Vmcb->Control.InterceptExceptions = BIT6;  // vector 6 = #UD -> emulator
   Vmcb->Control.IopmBasePa  = Vcpu->Published.IopmPhysical;
   Vmcb->Control.MsrpmBasePa = Vcpu->Published.MsrpmPhysical;
   Vmcb->Control.GuestAsid   = Vcpu->Published.CpuIndex + 1;
@@ -838,6 +859,111 @@ SvmLaunchQuiesceTimer (
 }
 
 /**
+  Number of CPUs the guest is told it has, or 0 before the launch pin ran.
+  Svm.c's CPUID handler uses it to keep the topology leaves consistent with the
+  pinned MADT; every earlier SVM test guest runs with 0 and sees the hardware
+  values unchanged.
+**/
+UINT32
+SvmHostGuestCpuCount (
+  VOID
+  )
+{
+  return mSvmGuestCpuCount;
+}
+
+/**
+  Pin the guest-visible CPU set to the CPUs this backend actually virtualizes.
+
+  The deferred launch runs on CPU0 and only CPU0 is ever put under SVM: the APs
+  stay native and are parked by the firmware.  An OS that sees an AP in the MADT
+  sends it the standard INIT-SIPI-SIPI and runs its trampoline on bare metal,
+  where every instruction this driver emulates (#UD -> POPCNT/CRC32/SSE4.2) is
+  a real fault.  That is a split brain, not a performance question: the BSP
+  would advertise features the APs do not have.
+
+  The sound response for a BSP-only launch is to not advertise the APs.  This
+  clears the Enabled flag of every processor entry in the firmware's MADT except
+  the BSP's, repairs the checksum, and requires exactly one entry - the BSP's own
+  APIC ID, read from CPUID - to remain enabled.  Anything else (no MADT, a
+  checksum/length the code cannot trust, no BSP entry, a duplicate entry, an
+  entry count beyond the pin's undo record) refuses the launch: a guest whose
+  CPU list cannot be proven is not launched.
+
+  This is the *fallback* of section 16, not full AP virtualization: the guest
+  gets one CPU instead of the machine's two, but every CPU it can run is the
+  virtualized one, so feature emulation is consistent by construction.
+
+  @param[out] Count  Receives 1 on success.
+
+  @retval EFI_SUCCESS             The MADT now advertises exactly the BSP.
+  @retval EFI_SECURITY_VIOLATION  The CPU set could not be proven; refuse.
+**/
+STATIC
+EFI_STATUS
+SvmPinGuestCpuSet (
+  OUT UINT32  *Count
+  )
+{
+  UINT32      Eax;
+  UINT32      Ebx;
+  UINT32      Ecx;
+  UINT32      Edx;
+  UINT32      BspApicId;
+  UINT32      KeptApicId;
+  UINTN       Enabled;
+  UINTN       Disabled;
+  BOOLEAN     Found;
+
+  if (Count == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  *Count = 0;
+  if (mSvmGuestCpuPinDone) {
+    *Count = mSvmGuestCpuCount;
+    return EFI_SUCCESS;
+  }
+
+  //
+  // The BSP's APIC ID as the architecture reports it.  CPUID.1H:EBX[31:24] is
+  // the initial APIC ID on this CPU class (xAPIC mode; the launch does not
+  // enable x2APIC, and a K8 has none).
+  //
+  AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+  BspApicId = (Ebx >> 24) & 0xFFu;
+
+  Enabled = Sse42HvMadtKeepOnlyProcessor (BspApicId, &Found, &KeptApicId,
+                                          &Disabled);
+  if (!Found) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: guest CPU pin FAILED - no usable MADT, so the "
+            "guest's CPU set cannot be proven; refusing the launch\n"));
+    return EFI_SECURITY_VIOLATION;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: guest CPU pin - MADT enabled=%lu (BSP APIC ID %u, "
+          "kept entry %u), disabled %lu AP entr(ies); the guest will see %lu "
+          "CPU(s), all virtualized\n",
+          (UINT64)Enabled, BspApicId, KeptApicId, (UINT64)Disabled,
+          (UINT64)Enabled));
+
+  if ((Enabled != 1) || (KeptApicId != BspApicId)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: guest CPU pin FAILED - enabled=%lu kept=%u BSP=%u; "
+            "the guest would see a CPU this VMM does not run - refusing the "
+            "launch\n", (UINT64)Enabled, KeptApicId, BspApicId));
+    return EFI_SECURITY_VIOLATION;
+  }
+
+  mSvmGuestApEntriesDisabled = Disabled;
+  mSvmGuestCpuCount          = (UINT32)Enabled;
+  mSvmGuestCpuPinDone        = TRUE;
+  *Count                     = mSvmGuestCpuCount;
+  return EFI_SUCCESS;
+}
+
+/**
   The deferred launch.  Called from the gBS->ExitBootServices wrapper with boot
   services still usable, or from the notification fallback after they are not:
   nothing here allocates, opens a protocol or calls a boot service.
@@ -900,15 +1026,32 @@ SvmDeferredLaunch (
     return Status;
   }
 
+  //
+  // The OS-facing CPU set.  The guest must see exactly the CPUs this backend
+  // runs under SVM (CPU0), or an AP it sees would be started natively.  A
+  // failure refuses the launch: this is a safety property, not a warning.
+  // Runs after SvmEnable (so a failed enable leaves the MADT untouched) and
+  // before the VMRUN.
+  //
+  Status = SvmPinGuestCpuSet (&mSvmGuestCpuCount);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: guest CPU pin failed (%r) - refusing the deferred "
+            "launch; the OS continues natively on the real CPU\n", Status));
+    SvmDisable (SavedEfer);
+    AsmWriteCr3 ((UINTN)HostCr3);
+    return Status;
+  }
+
   mSvmLaunchEntered   = TRUE;
   mSvmLaunchExitCount = 0;
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] SVM: deferred launch - entry rip=0x%Lx (in copy=%u), "
-          "guest rip=0x%Lx cr3=0x%Lx, host identity CR3=0x%Lx, VMCB=0x%Lx, "
-          "exit path copy=0x%Lx..0x%Lx\n",
+          "guest rip=0x%Lx cr3=0x%Lx, guest CPUs=%u (MADT-pinned), host "
+          "identity CR3=0x%Lx, VMCB=0x%Lx, exit path copy=0x%Lx..0x%Lx\n",
           mSvmLaunchEntryRip, mSvmLaunchEntryInCopy,
-          mSvmLaunchGuestRip, (UINT64)mSvmGuestCr3,
+          mSvmLaunchGuestRip, (UINT64)mSvmGuestCr3, mSvmGuestCpuCount,
           (UINT64)mSvmPml4Physical, (UINT64)Vcpu->Published.VmcbPhysical,
           (UINT64)mSvmRelocatedBase,
           (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize)));
@@ -966,6 +1109,22 @@ SvmDeferredLaunch (
           "%u exit(s); guest rip=0x%Lx cr3=0x%Lx, host CR3=0x%Lx\n",
           (UINT64)Result, mSvmLaunchExitCount, mSvmLaunchGuestRip,
           mSvmLaunchGuestCr3, (UINT64)AsmReadCr3 ()));
+  //
+  // No exit at all means the VMRUN itself did not enter the guest (or the
+  // guest halted before the harness could count one): put back the Enabled
+  // flags the CPU pin cleared, so a refused launch leaves the machine's own
+  // CPU list exactly as the firmware published it.  Once the guest has run, the
+  // table is the guest's (the OS loader may have consumed it), so it is left
+  // alone.
+  //
+  if ((mSvmLaunchExitCount == 0) && mSvmGuestCpuPinDone &&
+      (mSvmGuestApEntriesDisabled != 0)) {
+    Sse42HvMadtUndoKeepOnlyProcessor ();
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: launch never entered the guest - restored the %lu "
+            "MADT processor entr(ies) the CPU pin disabled\n",
+            (UINT64)mSvmGuestApEntriesDisabled));
+  }
   SvmDisable (SavedEfer);
   AsmWriteCr3 ((UINTN)HostCr3);
   return (Result == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;

@@ -1,0 +1,121 @@
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU gate: AMD K8 rev G (Turion 64 X2 / Athlon 64 X2), family 15 (0xF) model 0x68 stepping 0x2, 64-bit=1, hardware SSE4.2=0
+[Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=1; CPUID.8000000AH rev=1 NASID=64 EDX=0x0 (NPT=0 LBR=0 SVMLock=0 NRIP=0 VMCBClean=0 FlushByASID=0 DecodeAssist=0)
+[Sse42Hv] CPU gate: AMD-V VM_CR=0x0 (SVMDIS=0 LOCK=0) EFER=0x500 (SVME=0)
+[Sse42Hv] CPU gate: AMD-V already enabled by firmware: VM_CR.SVMDIS=0, EFER.SVME=0
+[Sse42Hv] CPU gate: AMD-V hardware is usable (K8 rev G (Turion 64 X2 / Athlon 64 X2), NPT=0, NRIP=0, decode-assist=0), but this build has no installable AMD-V backend: SSE42HV_SVM_BACKEND=0, SSE42HV_SVM_LAUNCH=1. Refusing rather than installing the Intel-[Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 at RIP=0x3F009005 (CPUID, guest RAX=0x80000001); VMRUN #2 EXITCODE=0x78 at RIP=0x3F009007 (HLT); 2 exits total
+[Sse42Hv] SVM M2: CPU0 (PASS) vmcb=0x3F944000 hsave=0x3F945000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F94B005 UD2=0x46@0x3F94B018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC2B38F rsp=0x3FE781F8 rax=0x3F944000 -> 1/1/1)
+[Sse42Hv] SVM M2: CPU1 (PASS) vmcb=0x3F92C000 hsave=0x3F92D000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F933005 UD2=0x46@0x3F933018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC2B38F rsp=0x3F0E7D28 rax=0x3F92C000 -> 1/1/1)
+[Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+[Sse42Hv] SVM M3a: CPU0 (PASS) vmcb=0x3F944000 cr3=0x3F94E000 X=0x3F951000 -> Y=0x3F94C000 (host-CR3: 0x3F951000) exits=3 (ud=2 hlt=1 other=0) emulated=2
+[Sse42Hv] SVM M3a: CPU0 ud1@0x3F94B000 ud2@0x3F94B012 popcnt=13 crc32=0x92A950E4 verdict=1 decode=1/3
+[Sse42Hv] SVM M3a: CPU0 control exits=3 (ud=2 hlt=1 other=0) emulated=2 popcnt=32 crc32=0x831EEF9D verdict=0 fault=0 vec=0x0 cr2=0x0
+[Sse42Hv] SVM M3a: PASS on 1 CPU(s) - X resolved through the guest's CR3 0x3F94E000 to a different frame; guest read 13/0x92A950E4 verdict=1; control read 32/0x831EEF9D verdict=0 fault=0, so the hook is load-bearing
+[Sse42Hv] SVM M3b: CPU0 (PASS) vmcb=0x3F944000 hostCr3=0x3FC01000 guestCr3=0x3F94E000 V=0x3F951000->Y=0x3F94C000 exits=10 (ud=1 hlt=1 cr=5+3 other=0)
+[Sse42Hv] SVM M3b: CPU0 intercepts cr0w=1 cr3w=1 cr4w=1 cr3-while-armed=1 pg@0x3F94B02A gp=0 entry(cr0=0x11 cr3=0x0) back(cr0=0x80000011 cr3=0x3F94E000 cr4=0x20) popcnt=13 verdict=1
+[Sse42Hv] SVM M3b: CPU0 controls A(crw=0 cr0=0x11 cr3=0x0 verdict=0) B(cr3Entry=0x3FC01000 leakedHostCr3=1 verdict=1)
+[Sse42Hv] SVM M3b: PASS on 1 CPU(s) - the guest's `mov cr4`/`mov cr3`/`mov cr0` were intercepted (1/1/1) and it read back exactly what it wrote (cr0=0x80000011 cr3=0x3F94E000 cr4=0x20)
+[Sse42Hv] SVM M3b: PASS - its POPCNT operand resolved through its own tables (13), no CR it could see ever held the host's CR3 (0x3FC01000), control A read back cr3=0x0 verdict=0 and control B read the host CR3 (leak=1), so both halves of the mechanism ar[Sse42Hv] SVM CR policy: PASS - 35/35 cases; no host-owned CR0/CR4 bits on SVM, PG is not in FIXED0, every refused transition is named
+[Sse42Hv] SVM M3c: probe intercept=0x99040000 iopm[0x7F]=0xFF msrpm[0x820]=0xFF code=0000F430 00000000 00000000 00000000
+[Sse42Hv] SVM: CPU0 MSR VM_CR (0xC0010114) read REFUSED at RIP=0x3F94B053 - the guest may not touch an SVM control MSR
+[Sse42Hv] SVM: CPU0 MSR VM_HSAVE_PA (0xC0010117) write REFUSED at RIP=0x3F94B06B - the guest may not touch an SVM control MSR
+[Sse42Hv] SVM: CPU0 MSR VM_CR (0xC0010114) read REFUSED at RIP=0x3F94B053 - the guest may not touch an SVM control MSR
+[Sse42Hv] SVM M3c I/O: rip=0x3F94B000 code=BA FD 03 EC A2 14 C1 94 3F BA F8 03 B8 4D 00 00
+[Sse42Hv] SVM: CPU0 I/O #1 OUT port=0x3F8 size=1 value=0x33 len=1 rip=0x3F94B01D exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #2 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3F94B029 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #3 OUT port=0x3F8 size=1 value=0x2D len=1 rip=0x3F94B035 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #4 OUT port=0x3F8 size=1 value=0x49 len=1 rip=0x3F94B041 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #5 OUT port=0x3F8 size=1 value=0x4F len=1 rip=0x3F94B04D exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #6 OUT port=0x3F8 size=1 value=0x2D len=1 rip=0x3F94B059 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #7 OUT port=0x3F8 size=1 value=0x4F len=1 rip=0x3F94B065 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #8 OUT port=0x3F8 size=1 value=0x4B len=1 rip=0x3F94B071 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #9 OUT port=0x3F8 size=1 value=0xA len=1 rip=0x3F94B07D exitinfo1=0x3F80110
+[Sse42Hv] SVM M3c: CPU0 (PASS) vmcb=0x3F944000 hsave=0x3F945000 exits=8 (msr=7 io=9 hlt=1 other=0) msr(r=4 w=3 refused=2 unknown=0) io(r=0 w=9 bytes=9 exit=0x7B run=10 hlt=1 other=0/0x0 rip=0x3F94B01D..0x3F94B07D) efer(entry=0x0 back=0x801) pat=0x70406 gp[Sse42Hv] SVM M3c: CPU0 controls A(msrExits=1 eferEntry=0x1000 gp=0) B(ioExits=0 sent=10 lsr=0x0); host PAT 0x7040600070406 -> 0x7040600070406 (the guest's PAT write never reached it)
+[Sse42Hv] SVM M3c: PASS on 1 CPU(s) - the guest's RDMSR EFER/PAT and OUT/IN were intercepted (7 MSR, 9 I/O exits), it read back exactly what it wrote (efer=0x801 pat=0x70406), RDMSR VM_CR and WRMSR VM_HSAVE_PA were REFUSED with #GP(0) and its own handler [Sse42Hv] SVM MSR/IO policy: PASS - 83/83 cases; 21 MSR rows (14 intercepted, 7 pass-through), 8 UART ports intercepted, both MSRPM layouts programmed
+[Sse42Hv] SVM EVENTINJ: CPU0 (PASS) vmcb=0x3F944000 exits=2 (ud=1 hlt=1 other=0) emulated=0 injected=1 ud2@0x3F94B040 idt=0x3F952000/0x7FF handler=0x5EED1234 continued=0xC0DE5678
+[Sse42Hv] SVM EVENTINJ: PASS on 1 CPU(s) - the guest's own IDT handler ran (0x5EED1234) and the guest continued after IRET (0xC0DE5678) after 1 injected event(s)
+[Sse42Hv] SVM decode: PASS - 100/100 real encodings, bounds-check=PASS; the decoder read INVLPG through the M3a guest's own paging at X+0x100 and returned 3 bytes (decode=1)
+[Sse42Hv] SVM: identity map at 0x3FB60000 (0..4 GiB, 2 MiB pages, 4 tables)
+[Sse42Hv] SVM: launch copy orig=0x3EC2A000 new=0x3EB0F000 size=0x11B000, identity PML4=0x3FB60000 (both EfiReservedMemoryType, below 4 GiB)
+[Sse42Hv] SVM: relocated call PASS - probe ran at 0x3EB213BD, copy 0x3EB0F000..0x3EC2A000, original 0x3EC3C3B2; SvmDeferredLaunch 0x3EC3C53A relocates to 0x3EB2153A
+[Sse42Hv] gBS->ExitBootServices hooked (original 0x3FE82DC4) - launch point: this ExitBootServices call (deferred)
+[Sse42Hv] SVM: deferred launch ARMED (Success) - relocated copy 0x3EB0F000, identity PML4 0x3FB60000, ExitBootServices hook Success
+[Sse42Hv] SVM: TEST marker protocol published (Success) so the CI launcher can reach ExitBootServices on an AMD machine
+[Sse42Hv] SVM identity map: PASS - host CR3 0x3FC01000 -> 0x3FB60000 (identity PML4), guest installed CR3 0x3F94E000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5, exit-path rip=0x3EC68296 (in copy=0)
+[Sse42Hv] REFUSAL: stage=SVM M2 test step=2/2 failed=0 status=Unsupported v0=0x3 v1=0x2 v2=0xD v3=0x92A950E4: AMD-V works: M2 emulated POPCNT+CRC32 on 2 CPU(s); guest read 13/0x92A950E4 correctly after 2 #UDs, 3 exits; M3a resolved a guest memory operand [Sse42Hv] refusal record published (stage 14) - the boot menu can now name the reason
+[Sse42Hv] SVM: staying resident - the armed deferred launch and its ExitBootServices wrapper live in this image
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001H[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, calling SvmDeferredLaunch through the relocated address 0x3EB2153A (DXE image 0x3EC3C53A, copy base 0x3EB0F000)
+[Sse42Hv] SVM: launch quiesce - firmware timer period=0 (Success), draining pending notifications in root mode
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=4 size=4
+[Sse42Hv] MADT pin: disabled processor entry APIC ID 1 (this VMM does not virtualize it)
+[Sse42Hv] ACPI checksum: MADT pin len=0x62 stored=0x10 sum=0x00
+[Sse42Hv] SVM: guest CPU pin - MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 1 AP entr(ies); the guest will see 1 CPU(s), all virtualized
+[Sse42Hv] SVM: deferred launch - entry rip=0x3EB21573 (in copy=1), guest rip=0x0 cr3=0x3FC01000, guest CPUs=1 (MADT-pinned), host identity CR3=0x3FB60000, VMCB=0x3F944000, exit path copy=0x3EB0F000..0x3EC2A000
+[Sse42Hv] SVM: launch prepare - guest rip=0x3EB216F1 rsp=0x3FE7F530 rflags=0x46 cr0=0x80010033 cr3=0x3FC01000 cr4=0x668 efer=0x1500 tpr=0
+[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x3FE7F3B0, guest rip at exit=0x3EC3AB65; caller-stack frame would be 0x3FE7F4A0..0x3FE7F528, overwritten bytes=0x178; host frame 0x3F95BE78..0x3F95BF00, overlap=0x0; canonical exitcode=0x7B recorded=0x[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x7B - exit path rip=0x3EB4D296 (in copy=1, copy 0x3EB0F000..0x3EC2A000), HSAVE rip=0x3EB10463, host CR3=0x3FB60000, guest CR3=0x3FC01000
+[Sse42Hv] SVM: CPU0 I/O #1 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #2 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #3 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #4 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #5 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #6 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #7 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #8 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #9 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #10 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #11 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #12 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #13 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #14 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #15 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #16 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #17 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #18 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #19 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #20 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #21 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #22 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #23 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #24 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #25 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #26 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #27 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #28 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #29 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #30 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #31 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #32 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #33 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #34 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #35 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #36 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #37 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #38 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #39 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #40 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #41 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #42 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #43 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #44 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #45 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #46 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #47 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #48 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3AB65 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #49 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #50 OUT port=0x3F8 size=1 value=0x4D len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #51 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #52 OUT port=0x3F8 size=1 value=0x70 len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #53 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #54 OUT port=0x3F8 size=1 value=0x49 len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #55 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #56 OUT port=0x3F8 size=1 value=0x6E len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #57 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #58 OUT port=0x3F8 size=1 value=0x69 len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #59 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #60 OUT port=0x3F8 size=1 value=0x74 len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #61 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #62 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #63 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0F6DB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #64 OUT port=0x3F8 size=1 value=0x68 len=1 rip=0x3F0F6FF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 per-exit I/O logging capped at 64 exits; the handler keeps counting
+[Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=1171 (cpuid=20 io=1142 msr=9 other=0), io bytes=1142, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
