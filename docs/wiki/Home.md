@@ -19,14 +19,24 @@ VMCS, `VMXON`/`VMLAUNCH`, shadow paging with the `CR0.PG` illusion, the deferred
 launch and the whole boot/install chain.  The **AMD-V (SVM)** backend for K8/K10
 is **in progress and not shipping**: `SSE42HV_SVM_BACKEND=0`, so the shipped
 driver detects usable AMD-V, says so, and refuses.  The VMCB/`VMRUN` scaffold,
-the HSAVE page, the exit trampoline, M2/M3a/M3b, the MSR/I/O permission maps and
-the deferred launch are merged and run in Bochs; the launch reaches the payload
-marker on **1 and 2 CPUs** (`launch exits=810`; 2-CPU `=1159` at the branch tip
-and `=1164` after the merge, the +5 being the landed KAT fix's boot-timing
-shift, bisected).  `MpInitChangeApLoopCallback() done!` and `M2: PASS on 2
-CPU(s)` hold.  No OS has booted on it and no AMD board
+the HSAVE page, the exit trampoline, M2/M3a/M3b, the MSR/I/O permission maps,
+the deferred launch and the OS-AP CPU-set pin are merged and run in Bochs; the
+launch reaches the payload marker on **1 and 2 CPUs** (`launch exits=809`; 2-CPU
+`=1171`; the pre-pin tree reproduced 810/1164 on the same rig, I/O only - the
+added pre-`VMRUN` work shifts boot timing, §16.5.1).
+`MpInitChangeApLoopCallback() done!` and `M2: PASS on 2 CPU(s)` hold.  **The
+launch VMCB now intercepts `#UD`:** it used to carry `InterceptExceptions=0`, so
+a `POPCNT` in the OS-facing guest took the firmware's X64 `#UD` dump instead of
+the emulator - until that fix, M3 demonstrated the launch, not emulation on the
+launched CPU.  The guest now sees **one** CPU by design: the MADT and CPUID
+topology are pinned to the one virtualized BSP and the launch refuses if it
+cannot prove it (`guest_visible_cpus <= virtualized_cpus`), which is a
+**soundness property** - every CPU the OS can run is virtualized - not a
+limitation to apologise for.  A production OS honouring `Enabled=0` is
+**inferred**, not measured.  No OS has booted on it and no AMD board
 has run it; NMI/SMI delivery, the VT-x LAPIC-base assumption and any board
-result remain unproven.  The contrast and the
+result remain unproven.  Full AP virtualization is designed and costed but
+**not implemented**.  The contrast and the
 reuse inventory are [Architecture](Architecture) §11 and
 [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md).
 
@@ -67,7 +77,7 @@ decide it; none of them is a hardware result.
 | The driver boots under OVMF/Bochs, KAT `174/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 170 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Repository invariants: 16-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green at `a555ded` | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
-| AMD-V (SVM) | **not shipping** (`SSE42HV_SVM_BACKEND=0`); M2/M3a/M3b and the M3 marker on 1 and 2 CPUs (810; 2-CPU 1159 at the branch tip, 1164 after the merge - KAT timing, bisected) in Bochs, no OS boot, no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
+| AMD-V (SVM) | **not shipping** (`SSE42HV_SVM_BACKEND=0`); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171 - the pre-pin 810/1164 moved, I/O only, §16.5.1) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the guest sees 1 CPU by design; `Enabled=0` honoured by a real OS is inferred; no OS boot, no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs (CI run 48290850820); **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
 | BIOS analyser: four firmware families; 1228/1287 Intel images and 33/34 AMD ROMs answer; Phoenix/TrustedCore recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | verified locally (corpus not committed); the bit has not been compared with a live menu; the TrustedCore token→CMOS map is not decoded | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §15.1, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md) |
 | SPI reader rungs 0-3 | verified in Bochs byte-for-byte; no real flash read | [`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5 |

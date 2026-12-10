@@ -2,11 +2,15 @@
 
 This is the single current answer to **"what does this do today?"**.  It is the
 authoritative summary; the detailed pages own the evidence and are linked, never
-paraphrased.  It was refreshed on 2026-12-10 after the SVM phase-5b merge (the
-general GIF re-arm, the 864 -> 810 harness fingerprint, and the VT-x
-APIC-identity fix); the Phoenix/TrustedCore material remains at analysis version
-5 (`15c523a`) and the date of the last release it names.  Every number below
-names the file or run that measured it.
+paraphrased.  It was refreshed on 2026-12-10 after the SVM OS-AP merge: the
+launch VMCB now intercepts `#UD`, so the emulator is active on the OS-facing
+CPU; the guest-visible CPU set is pinned to the one virtualized BSP; and the
+phase-5b harness fingerprints moved from 810/1164 to 809/1171 (I/O only, boot
+timing - §16.5.1 of the design).  The phase-5b material (the general GIF
+re-arm, the 864 -> 810 fix and the VT-x APIC-identity fix) is unchanged; the
+Phoenix/TrustedCore material remains at analysis version 5 (`15c523a`) and the
+date of the last release it names.  Every number below names the file or run
+that measured it.
 
 Nothing here has run on hardware: **no CMOS write, no `rdmsr` confirmation and
 no real flash read has been performed.**  The target board has never reached an
@@ -28,7 +32,7 @@ Unproven on hardware.  **No row is proven on hardware.**
 | Platform | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | **Intel VT-x** (Core 2, 45/65 nm; NetBurst admitted by the gate) | **Yes.** `prod`/`lin`/`diag`/`x2`/`s3test` profiles build the VMX backend; the release image boots it through DUET on a legacy BIOS and through OVMF on UEFI. | **Yes.** Driver entry, KAT `174/0`, deferred `VMLAUNCH` inside `ExitBootServices`, guest CPUID vendor leaf, Linux 6.10 to `/init`, WinPE 25H2 console (OVMF), GPT/ESP install/repair/uninstall, Merom model with every emulated instruction trapped.  Evidence: [`README.md` §8](../README.md#8-project-status), [`docs/CI.md`](CI.md). | **Yes.** No board has run the driver to an OS.  The furthest board point is DUET's `WELCOME TO EFI WORLD!`; the PCI-VGA thunk fault is a candidate for the black screen, not an observation. |
-| **AMD-V / SVM** (K8 rev F, K10) | **No.** `hw/svm/SvmBuildFlags.h` sets `SSE42HV_SVM_BACKEND=0`; the shipped driver detects usable AMD-V, logs it, and refuses rather than installing an Intel-shaped backend.  The code is merged through phase 5b (`feat/svm-phase5b`, sections 15.12-15.13 of the design) but is not a shipping backend. | **Yes, in Bochs.** Phases 1-5b ran on the K8/K10 models: minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, the 100/100 length decoder, M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps, the deferred launch and the **M3 payload marker on 1 and 2 CPUs** (`launch exits=810 (9/797/4)` and `=1159 (20/1130/9)` at the branch tip, `=1164 (20/1135/9)` after the merge with master's KAT fix, `MpInitChangeApLoopCallback() done!` on 2 CPUs).  The VT-x 2-CPU arm completes too (`why=ebs total=146`, `MpInitChangeApLoopCallback() done!`, marker).  The BSP-GIF gap is closed with the invariant **GIF=1 whenever firmware runs**.  Evidence: [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§15.13, [`docs/logs/svm-k8-*.txt`](logs/). | **Yes.** No K8/K10 board has run it and no OS has booted on it.  Still unproven: NMI/SMI delivery (not directly injectable; only the timer path is measured), the VT-x LAPIC-base assumption (`0xFEE00000`, not relocated), and **any board result**.  M3's OS-AP path (an OS bringing up its own APs under SVM) is unimplemented; the launch virtualizes the BSP only. |
+| **AMD-V / SVM** (K8 rev F, K10) | **No.** `hw/svm/SvmBuildFlags.h` sets `SSE42HV_SVM_BACKEND=0`; the shipped driver detects usable AMD-V, logs it, and refuses rather than installing an Intel-shaped backend.  The code is merged through the OS-AP CPU-set pin (§16 of the design) but is not a shipping backend. | **Yes, in Bochs.** Phases 1-5b and the OS-AP round ran on the K8/K10 models: minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, the 100/100 length decoder, M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps, the deferred launch and the **M3 payload marker on 1 and 2 CPUs** (`launch exits=809 (9/796/4)` and `=1171 (20/1142/9)`; the pre-pin 810/1164 moved, I/O only - §16.5.1), `MpInitChangeApLoopCallback() done!` on 2 CPUs.  The launch VMCB now intercepts `#UD` (`BIT6`), so the M2 emulation path applies to the launch guest: the guest-side proof reads `enabled=1 of 2` MADT entries, sees `CPUID.1H:ECX[20]=0` and still gets `popcnt(0x12345678)=13` / `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` from the emulator, then prints `AP proof PASS`.  **Before that fix the launch VMCB had `InterceptExceptions=0`: M3 demonstrated the launch, not emulation on the launched CPU.**  The VT-x 2-CPU arm completes too (`why=ebs total=155`, `MpInitChangeApLoopCallback() done!`, marker).  The BSP-GIF gap is closed with the invariant **GIF=1 whenever firmware runs**.  Evidence: [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5, [`docs/logs/svm-k8-osap-*.txt`](logs/). | **Yes.** No K8/K10 board has run it and no OS has booted on it.  Still unproven: that a production OS honours `Enabled=0` on type-0/type-9 MADT entries and never starts the APs (the guest-side proof is a synthetic launcher; the OS-honours-`Enabled=0` claim is **inferred** from ACPI semantics, not measured); that the native APs stay parked after EBS; NMI/SMI delivery (not directly injectable; only the timer path is measured); the VT-x LAPIC-base assumption (`0xFEE00000`, not relocated); and **any board result**.  Full AP virtualization (option 2: per-AP VMCB, virtual x2APIC, SIPI trap) is **designed and costed, not implemented**; the launch virtualizes the BSP only. |
 
 ## 2. By component
 
@@ -100,17 +104,37 @@ Unproven on hardware.  **No row is proven on hardware.**
   `RESULT_swap-reverse.json` from the `rig` `bootmenu-gpt` job.  The patch is in
   `hw/bochs/patches/0014`.  At commit `071d015` the deep-rescan step is green
   (`rig` run `48311132498`, step 8).
-* **SVM (phase 5b):** the deferred launch reaches the payload marker on **1 CPU**
-  (`launch exits=810 = 9 cpuid + 797 io + 4 msr`) and on **2 CPUs**
-  (`launch exits=1159 = 20/1130/9` at the branch tip; **1164 = 20/1135/9 after
-  the merge**, the +5 being the landed KAT fix's boot-timing shift, bisected -
-  marker, `MpInitChangeApLoopCallback() done!` and `M2: PASS on 2 CPU(s)` hold
-  at both numbers).  The VT-x control arm
-  completes on 2 CPUs too (`why=ebs total=146 (119/27)`, marker).  The 864 -> 810
-  change is a **harness** property (the same image with and without the BSP
-  GIF re-arm), and 48 of the 54 removed exits are 44 + 4 single-byte LSR polls,
-  not eight six-read iterations.  Source:
-  [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§15.13.
+* **SVM (phase 5b + OS-AP):** the deferred launch reaches the payload marker on
+  **1 CPU** (`launch exits=809 = 9 cpuid + 796 io + 4 msr`) and on **2 CPUs**
+  (`launch exits=1171 = 20/1142/9`).  The pre-pin tree reproduced **810**
+  (`9/797/4`) and **1164** (`20/1135/9`) on the same rig, so the counts **moved**
+  by -1 and +7.  It is I/O only: the CPUID and MSR counts are unchanged and the
+  first 64 I/O exits (the only ones the log prints) are the same ports, guest
+  RIPs and values; the cause is the added pre-`VMRUN` work (the MADT walk and
+  its log lines) and the deliberately changed guest-visible platform, i.e. boot
+  timing, not a changed guest path.  Per §15.12.5 and §16.5.1, a future change
+  that wants 810/1164 back must **bisect the pre-`VMRUN` timing, not revert the
+  pin**.  Marker, `MpInitChangeApLoopCallback() done!` and `M2: PASS on 2 CPU(s)`
+  hold at 809/1171.
+* **The guest now sees one CPU, and that is the fix, not a limitation.**  The
+  launch pins the ACPI MADT to the BSP and reports the same count in the CPUID
+  topology leaves, and it refuses the launch unless it can prove
+  `guest_visible_cpus == 1` with that entry being the BSP.  The invariant is
+  **`guest_visible_cpus <= virtualized_cpus`**: every CPU the OS can run is a CPU
+  this backend virtualizes, so an emulated SSE4.2/POPCNT instruction cannot
+  behave natively on a second, native CPU.  With `BIT6` on the launch VMCB the
+  M2 path now applies to the launched guest, which is what makes the emulation
+  the product exists for actually active on the OS-facing CPU.  Full AP
+  virtualization (option 2) raises the right-hand side; it is designed and
+  costed, **not implemented**.
+* **What is inferred, not proved:** a production OS honouring `Enabled=0` and
+  never starting the parked APs.  The guest-side proof is a synthetic launcher,
+  not an OS; the ACPI behaviour is inferred from the specification.
+* The VT-x control arm completes on 2 CPUs too (`why=ebs total=155 (128/27)`,
+  marker).  The 864 -> 810 change is a **harness** property (the same image with
+  and without the BSP GIF re-arm), and 48 of the 54 removed exits are 44 + 4
+  single-byte LSR polls, not eight six-read iterations.  Source:
+  [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5.
 * **The gates now:** at `a555ded` (2026-12-09) `verify`, `build`, `rig` and
   `release` are green; `release` run `48332428067` published
   `usb-2026.12.09-a555ded` with nine assets.  The earlier Linux-arm failure was

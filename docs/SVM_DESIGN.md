@@ -2842,6 +2842,17 @@ OS `INIT`-`SIPI`-`SIPI` starting an AP under SVM, with that AP's own VMCB - is
 reason it is a separate round.  Every number here is Bochs/OVMF, not a K8/K10
 board.
 
+**The defect this round found, and the sentence that has to survive it.**  The
+launch VMCB carried `InterceptExceptions = 0` while every M2/M3 test guest
+carried `BIT6`.  A `POPCNT` in the OS-facing guest therefore went to the
+firmware's `X64 Exception Type - 06(#UD)` dump instead of the emulator.  Until
+that was fixed, **M3 demonstrated the launch; it did not demonstrate emulation
+on the launched CPU.**  The tests proved the container, not the product - the
+one thing this backend exists for, the emulated SSE4.2 instruction on the CPU
+the OS actually runs on, was inactive.  With `BIT6` set, the launch guest takes
+the same `SvmEmulateAtRip()` path as M2, and the proof in §16.5.2 is the
+regression that keeps it honest.
+
 ### 16.1 What a K8 permits
 
 The round's starting statement was "SVM has no intercept for INIT or SIPI".
@@ -3090,7 +3101,11 @@ shipped `SSE42HV_SVM_LAUNCH=0` **632,096 B**, SHA256
 (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The launch
 image is 68,000 B larger than the shipped one; the pin adds no SVM instruction.
 `SSE42HV_SVM_BACKEND` is still 0 in `SvmBuildFlags.h` and the fail-closed
-refusal path is untouched.
+refusal path is untouched.  The SHA256s embed the build identity
+(`Sse42HvBuildId.h` carries the commit), so they are the fingerprints of
+`07d6204`: a rebuild at another commit has the same sizes and the same
+instruction counts, and a different hash only because that string changed.  The
+guard asserts the size and the instruction count, not the hash.
 
 **16.5.1 The fingerprints moved, all of it I/O, and it is the documented
 fragile class.**  810 -> 809 is `-1` I/O; 1164 -> 1171 is `+7` I/O; CPUID and
@@ -3134,7 +3149,10 @@ The proof also produced the defect it fixes: before the launch VMCB intercepted
 had `InterceptExceptions = 0` while every synthetic test guest had `BIT6`; the
 emulation the product exists for was therefore **not active on the OS-facing
 CPU**.  That is now item 3 of section 16.4 and the proof above is its
-regression.
+regression.  Read it as the round's correction: **`M3` demonstrated the launch;
+it did not demonstrate emulation on the launched CPU**, and the tests as they
+stood proved the container, not the product.  The committed proof is what turns
+that sentence from a caveat into a measured property.
 
 **Proved vs inferred.**
 

@@ -334,18 +334,29 @@ this backend (they stay until the SVM equivalents are proven), and `EFER.SVME`
 switches automatically on entry/exit, so the VT-x MSR load-list machinery
 disappears.
 
-**Status.**  Phases 1-5b are merged (`feat/svm-phase5b`, minimal `VMRUN`, M2
+**Status.**  Phases 1-5b and the OS-AP round are merged (minimal `VMRUN`, M2
 POPCNT/CRC32 on 1 and 2 CPUs, M3a paging, `EVENTINJ`, the 100/100 length decoder,
-M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps and the
-deferred launch).  The launch reaches the M3 payload marker on 1 CPU
-(`launch exits=810 = 9/797/4`) and 2 CPUs (`=1159 = 20/1130/9` at the branch
-tip, `=1164 = 20/1135/9` after the merge because the landed KAT fix shifts boot
-timing, bisected; `MpInitChangeApLoopCallback() done!` holds at both), and the
-VT-x 2-CPU control arm completes
-too (`total=146`, marker).  It is **not shipping**: `SSE42HV_SVM_BACKEND=0`, so
-the release driver detects usable AMD-V and refuses; no OS has booted on the
-backend and no AMD board has run it.  NMI/SMI delivery, the VT-x LAPIC-base
-assumption and any board result remain unproven.  The full parity list is §13.7 of the design document.
+M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps, the
+deferred launch and the CPU-set pin).  The launch reaches the M3 payload marker
+on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; the
+pre-pin tree reproduced 810/1164 on the same rig, so the counts moved, all of it
+I/O - the added pre-`VMRUN` work shifts boot timing, §16.5.1 of the design;
+`MpInitChangeApLoopCallback() done!` holds), and the VT-x 2-CPU control arm
+completes too (`why=ebs total=155`, marker).  **The launch VMCB now intercepts
+`#UD` (`BIT6`)**, so the M2 emulation path applies to the OS-facing guest: a
+`POPCNT` that used to take the firmware's X64 `#UD` dump is emulated, and the
+guest-side proof shows `enabled=1 of 2` MADT entries, `CPUID.1H:ECX[20]=0`,
+`popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS`.  Before that fix M3
+demonstrated the launch; it did not demonstrate emulation on the launched CPU.
+The guest sees **one** CPU by design: the launch pins the MADT and the CPUID
+topology to the one virtualized BSP and refuses if it cannot prove it
+(`guest_visible_cpus <= virtualized_cpus`), which is a soundness property, not a
+limitation.  It is **not shipping**: `SSE42HV_SVM_BACKEND=0`, so the release
+driver detects usable AMD-V and refuses; no OS has booted on the backend and no
+AMD board has run it.  A production OS honouring `Enabled=0` is **inferred**, not
+measured; NMI/SMI delivery, the VT-x LAPIC-base assumption and any board result
+remain unproven.  Full AP virtualization is designed and costed, not
+implemented.  The full parity list is §13.7 of the design document.
 
 ## 12. The panic screen
 
