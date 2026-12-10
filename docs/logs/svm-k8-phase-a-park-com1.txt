@@ -1,0 +1,15 @@
+# Phase A post-EBS AP park: COM1 (CI launcher) excerpt, same run.
+# branch tip 867a446; OVMF-ci-launcher.fd sha256 3E1120FE546620872D8A93D1F97D45B0F4F99DB4771B42AE245AC209DC834759
+# The launcher ran with its test-only CI_LAUNCHER_AP_PROOF=1 (committed default 0).
+
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
+CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
+CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2 instructions it executed on that CPU were emulated
+CI-LAUNCHER: guest workload done - halting

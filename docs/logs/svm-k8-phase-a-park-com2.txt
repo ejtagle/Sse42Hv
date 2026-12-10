@@ -1,0 +1,16 @@
+# Phase A post-EBS AP park: COM2 (driver) excerpt, 2-CPU OVMF rig.
+# branch tip 867a446; OVMF-ci-launcher.fd sha256 3E1120FE546620872D8A93D1F97D45B0F4F99DB4771B42AE245AC209DC834759
+# edk2 556dcfb; SSE42HV_SVM_LAUNCH=1 SSE42HV_SVM_BACKEND=0; bochs 3.1 BX_SUPPORT_SVM=1, cpu: count=2 model=turion64_tyler.
+# Excerpt: the pre-stage, pin, deferred launch and the raw park handshake. Per-exit I/O logging omitted.
+
+[Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+[Sse42Hv] SVM: identity map at 0x3FB60000 (0..4 GiB, 2 MiB pages, 4 tables)
+[Sse42Hv] SVM AP: CPU1 APIC 1 pre-staged - EFER.SVME=1 read back, VMCB=0x3F92C000 HSAVE=0x3F92D000 built, EFER restored so the firmware keeps running this AP natively until EBS
+[Sse42Hv] SVM AP: park stub at 0x9D000 (SIPI vector 0x9D), canary at 0x9E000 (SIPI vector 0x9E), 1 parameter entr(ies); both EfiReservedMemoryType below 1 MiB
+[Sse42Hv] SVM AP: 1 AP(s) pre-staged; park runs after the firmware's ExitBootServices handshake returns
+[Sse42Hv] SVM: deferred launch ARMED (Success) - relocated copy 0x3EB06000, identity PML4 0x3FB60000, ExitBootServices hook Success
+[Sse42Hv] SVM identity map: PASS - host CR3 0x3FC01000 -> 0x3FB60000 (identity PML4), guest installed CR3 0x3F94E000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5, exit-path rip=0x3EC62C17 (in copy=0)
+[Sse42Hv] SVM: guest CPU pin - MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 1 AP entr(ies); the guest will see 1 CPU(s), all virtualized
+[Sse42Hv] SVM: deferred launch - entry rip=0x3EB18DF4 (in copy=1), guest rip=0x0 cr3=0x3FC01000, guest CPUs=1 (MADT-pinned), host identity CR3=0x3FB60000, VMCB=0x3F944000, exit path copy=0x3EB06000..0x3EC24000
+[AP-EBS]
+HP[AP-OK]I[AP-INIT-63-SIPIDROP][AP-PARKED][AP-RET][Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=3905 (cpuid=30 io=3865 msr=10 other=0), io bytes=3865, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
