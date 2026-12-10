@@ -315,8 +315,22 @@ typedef struct {
 // hardware without it raises #GP, which this application cannot catch.
 //
 #define MENU_MSR_FEATURE_CONTROL  0x0000003Au
-#define MENU_DIAG_BLOCK_MAX       8
+//
+// Every EFI_BLOCK_IO handle the firmware publishes is described on the media
+// page, not just the first eight.  The page is line-paged, so the cap that
+// matters is the screen's height, not a hidden array bound; this bound is only
+// the backing store and an exceeded one is reported by name (see the BLOCKS
+// line in DiagBuildLines), never silently truncated.
+//
+#define MENU_DIAG_BLOCK_MAX       32
 #define MENU_DIAG_VOL_MAX         8
+//
+// Int13BlockIoDxe names its block device with this vendor device-path node and
+// one drive-number byte, which is what lets the media page print `Int13(80)`
+// instead of ConvertDevicePathToText()'s `VenHw(...)` for the BIOS view.
+//
+#define MENU_DIAG_INT13_DP_GUID \
+  { 0x6f2a9c14, 0x3b7d, 0x4e58, { 0x9a, 0x61, 0x2c, 0x84, 0x7f, 0x05, 0xd3, 0x11 } }
 //
 // One row per SimpleFileSystem handle OpenVolumes() saw, with the device path
 // text and the OpenVolume() status.  This is the record that answers "did the
@@ -339,18 +353,31 @@ typedef struct {
 } MENU_DIAG_BIT;
 
 typedef struct {
-  UINTN    Handle;
+  UINTN      Handle;
+  EFI_HANDLE EfiHandle;
   BOOLEAN  Present;
   BOOLEAN  HasSfs;
   BOOLEAN  ReadOnly;
+  BOOLEAN  Removable;
   BOOLEAN  LogicalPartition;
-  BOOLEAN  MediaPresent;
+  BOOLEAN  ReadOk;                     // LBA 0 read succeeded
+  BOOLEAN  MbrSignature;               // 0x55AA at offset 510 of sector 0
+  BOOLEAN  IsInt13;                    // producer is Int13BlockIoDxe
+  BOOLEAN  HasDiskIo;                  // DiskIo is on this handle too
+  BOOLEAN  CachedRead;                 // data is the pre-[U] snapshot, not a live read
+  UINT8    Part0Type;                  // first valid MBR entry, type byte
+  UINT8    First4[4];                  // sector 0 bytes 0..3, when ReadOk
   UINT32   BlockSize;
+  UINT32   MediaId;
   UINT64   LastBlock;
+  UINT32   Part0Start;                 // first valid MBR entry, start LBA
+  UINT32   Part0Count;                 // first valid MBR entry, sector count
+  EFI_STATUS ReadStatus;               // ReadBlocks(LBA 0) status
   UINT8    Table;                      // 0 none, 1 MBR, 2 GPT, 3 whole-volume FAT
   UINTN    Partitions;
   UINTN    Volumes;
   UINTN    Loaders;
+  CHAR8    Producer[56];               // Int13(80), or the compact device path
   CHAR8    Note[40];
 } MENU_DIAG_BLOCK;
 
@@ -385,6 +412,7 @@ typedef struct {
 typedef struct {
   UINTN            SfsHandles;
   UINTN            BlockHandles;
+  UINTN            BlockSkipped;
   UINTN            DiskHandles;
   UINTN            PartitionHandles;
   UINTN            PciIoHandles;
@@ -508,6 +536,17 @@ STATIC UINT8        mSelfHead[512];
 //
 STATIC MENU_DIAG_CPU      mDiagCpu;
 STATIC MENU_DIAG_MEDIA    mDiagMedia;
+//
+// The media facts as they were BEFORE [U] claimed the USB controllers.  After
+// the claim the BIOS's INT 13h USB path is dead: a live ReadBlocks() through an
+// Int13 BlockIo can hang the firmware (Bochs' SeaBIOS spins forever) or return
+// an error, which would cost the page the BIOS view it is supposed to compare
+// against.  The pre-claim block records are kept here and re-used for Int13
+// handles after the claim, so both views stay on one page.
+//
+STATIC MENU_DIAG_MEDIA    mDiagPreClaim;
+STATIC BOOLEAN            mDiagPreClaimValid;
+STATIC BOOLEAN            mDiagNativeClaimed;
 STATIC MENU_DIAG_DRIVER   mDiagDriver;
 //
 // The driver's own refusal record, when it published one.  Read-only; the
@@ -1288,6 +1327,193 @@ DiagDevicePathText (
   }
   Text[Index] = '\0';
   FreePool (Wide);
+}
+
+//
+// Int13BlockIoDxe's own device-path node; the drive number is the one byte the
+// vendor node carries after its GUID.  Comparing the GUID is what lets the
+// media page name the BIOS view `Int13(80)` instead of the generic
+// `VenHw(6F2A9C14-...)` ConvertDevicePathToText() produces for it.
+//
+STATIC CONST EFI_GUID  mDiagInt13Guid = MENU_DIAG_INT13_DP_GUID;
+
+/**
+  Append one device-path segment to Out, with a '/' separator when Out already
+  holds one.  A segment that would not fit is dropped rather than truncating a
+  path mid-node, so the printed form is always a prefix of whole segments.
+**/
+STATIC
+VOID
+DiagPathAppend (
+  IN OUT CHAR8        *Out,
+  IN     UINTN        Size,
+  IN     CONST CHAR8  *Text
+  )
+{
+  UINTN  Length;
+  UINTN  Add;
+  UINTN  Index;
+
+  Length = AsciiStrLen (Out);
+  Add    = AsciiStrLen (Text);
+  if (Length + Add + 2 > Size) {
+    return;
+  }
+
+  if (Length != 0) {
+    Out[Length++] = '/';
+  }
+
+  for (Index = 0; Index < Add; Index++) {
+    Out[Length + Index] = Text[Index];
+  }
+
+  Out[Length + Add] = '\0';
+}
+
+/**
+  Name the producer of one EFI_BLOCK_IO handle in the same shape the operator
+  reads in the USB diagnostic: `Int13(80)` for the BIOS's INT 13h path,
+  `PciRoot/Pci(1D,0)/USB(1,0)` for the native mass-storage path, and
+  `PciRoot/Pci(1F,2)/Ata(0)` for the internal ATA path.  The path is walked
+  read-only and only the nodes that identify the chain are kept.
+
+  IsInt13 is the classification the page uses to compare the two views of one
+  physical medium: exactly one side of that comparison is the BIOS's.
+**/
+STATIC
+VOID
+DiagBlockProducer (
+  IN  EFI_HANDLE  Handle,
+  OUT CHAR8       *Out,
+  IN  UINTN       Size,
+  OUT BOOLEAN     *IsInt13
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  VENDOR_DEVICE_PATH        *Vendor;
+  PCI_DEVICE_PATH           *Pci;
+  USB_DEVICE_PATH           *Usb;
+  ATAPI_DEVICE_PATH         *Atapi;
+  SATA_DEVICE_PATH          *Sata;
+  SCSI_DEVICE_PATH          *Scsi;
+  HARDDRIVE_DEVICE_PATH     *Hd;
+  CHAR8                     Piece[48];
+  UINTN                     Guard;
+  UINTN                     Length;
+
+  Out[0]    = '\0';
+  *IsInt13  = FALSE;
+
+  Node = DevicePathFromHandle (Handle);
+  if (Node == NULL) {
+    AsciiSPrint (Out, Size, "(no path)");
+    return;
+  }
+
+  for (Guard = 0; (Guard < 32) && !IsDevicePathEnd (Node); Guard++) {
+    Length = DevicePathNodeLength (Node);
+    if (Length < sizeof (EFI_DEVICE_PATH_PROTOCOL)) {
+      break;
+    }
+
+    if ((DevicePathType (Node) == HARDWARE_DEVICE_PATH) &&
+        (DevicePathSubType (Node) == HW_VENDOR_DP) &&
+        (Length >= sizeof (VENDOR_DEVICE_PATH) + 1))
+    {
+      Vendor = (VENDOR_DEVICE_PATH *) Node;
+      if (CompareGuid (&Vendor->Guid, &mDiagInt13Guid)) {
+        AsciiSPrint (
+          Piece,
+          sizeof (Piece),
+          "Int13(%02x)",
+          (UINT32) *((UINT8 *) Vendor + sizeof (VENDOR_DEVICE_PATH))
+          );
+        AsciiSPrint (Out, Size, "%a", Piece);
+        *IsInt13 = TRUE;
+        return;
+      }
+    } else if (DevicePathType (Node) == ACPI_DEVICE_PATH) {
+      //
+      // The PCI root bridge is the only ACPI node these block paths carry;
+      // print the shape the diagnostics documents use (`PciRoot`).
+      //
+      if ((DevicePathSubType (Node) == ACPI_DP) && (Out[0] == '\0')) {
+        DiagPathAppend (Out, Size, "PciRoot");
+      }
+    } else if ((DevicePathType (Node) == HARDWARE_DEVICE_PATH) &&
+               (DevicePathSubType (Node) == HW_PCI_DP))
+    {
+      Pci = (PCI_DEVICE_PATH *) Node;
+      AsciiSPrint (
+        Piece,
+        sizeof (Piece),
+        "Pci(%x,%x)",
+        (UINT32) Pci->Device,
+        (UINT32) Pci->Function
+        );
+      DiagPathAppend (Out, Size, Piece);
+    } else if (DevicePathType (Node) == MESSAGING_DEVICE_PATH) {
+      switch (DevicePathSubType (Node)) {
+      case MSG_USB_DP:
+        Usb = (USB_DEVICE_PATH *) Node;
+        AsciiSPrint (
+          Piece,
+          sizeof (Piece),
+          "USB(%x,%x)",
+          (UINT32) Usb->ParentPortNumber,
+          (UINT32) Usb->InterfaceNumber
+          );
+        DiagPathAppend (Out, Size, Piece);
+        break;
+
+      case MSG_ATAPI_DP:
+        Atapi = (ATAPI_DEVICE_PATH *) Node;
+        AsciiSPrint (
+          Piece,
+          sizeof (Piece),
+          "Ata(%x,%x)",
+          (UINT32) Atapi->PrimarySecondary,
+          (UINT32) Atapi->SlaveMaster
+          );
+        DiagPathAppend (Out, Size, Piece);
+        break;
+
+      case MSG_SATA_DP:
+        Sata = (SATA_DEVICE_PATH *) Node;
+        AsciiSPrint (Piece, sizeof (Piece), "Sata(%x)", (UINT32) Sata->HBAPortNumber);
+        DiagPathAppend (Out, Size, Piece);
+        break;
+
+      case MSG_SCSI_DP:
+        Scsi = (SCSI_DEVICE_PATH *) Node;
+        AsciiSPrint (
+          Piece,
+          sizeof (Piece),
+          "Scsi(%x,%x)",
+          (UINT32) Scsi->Pun,
+          (UINT32) Scsi->Lun
+          );
+        DiagPathAppend (Out, Size, Piece);
+        break;
+
+      default:
+        break;
+      }
+    } else if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) &&
+               (DevicePathSubType (Node) == MEDIA_HARDDRIVE_DP))
+    {
+      Hd = (HARDDRIVE_DEVICE_PATH *) Node;
+      AsciiSPrint (Piece, sizeof (Piece), "HD(%x)", (UINT32) Hd->PartitionNumber);
+      DiagPathAppend (Out, Size, Piece);
+    }
+
+    Node = NextDevicePathNode (Node);
+  }
+
+  if (Out[0] == '\0') {
+    AsciiSPrint (Out, Size, "(unknown path)");
+  }
 }
 
 /**
@@ -2808,20 +3034,24 @@ DiagNameEquals (
 }
 
 /**
-  Read Count blocks at Lba into the diagnostics buffer.  Read-only, bounded by
-  the buffer and by the device's own block size, so the same code runs on 512 B
-  and 4 KiB media.
+  Read Count blocks at Lba into the diagnostics buffer and return the device's
+  own EFI_STATUS alongside the BOOLEAN.  The status is what separates
+  MediaPresent=FALSE (EFI_NO_MEDIA) from a transport error
+  (EFI_DEVICE_ERROR/EFI_TIMEOUT) in the media page's `read:` line.
 **/
 STATIC
 BOOLEAN
-DiagReadBlocks (
-  IN EFI_BLOCK_IO_PROTOCOL  *Bio,
-  IN UINT64                 Lba,
-  IN UINTN                  Count
+DiagReadBlocksStatus (
+  IN  EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN  UINT64                 Lba,
+  IN  UINTN                  Count,
+  OUT EFI_STATUS             *Status
   )
 {
   UINT32  BlockSize;
   UINTN   Bytes;
+
+  *Status = EFI_INVALID_PARAMETER;
 
   if ((Bio == NULL) || (Bio->Media == NULL)) {
     return FALSE;
@@ -2839,9 +3069,26 @@ DiagReadBlocks (
 
   ZeroMem (mDiagSector, Bytes);
 
-  return (BOOLEAN)!EFI_ERROR (
-                    Bio->ReadBlocks (Bio, Bio->Media->MediaId, Lba, Bytes, mDiagSector)
-                    );
+  *Status = Bio->ReadBlocks (Bio, Bio->Media->MediaId, Lba, Bytes, mDiagSector);
+  return (BOOLEAN)!EFI_ERROR (*Status);
+}
+
+/**
+  Read Count blocks at Lba into the diagnostics buffer.  Read-only, bounded by
+  the buffer and by the device's own block size, so the same code runs on 512 B
+  and 4 KiB media.
+**/
+STATIC
+BOOLEAN
+DiagReadBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN UINT64                 Lba,
+  IN UINTN                  Count
+  )
+{
+  EFI_STATUS  Status;
+
+  return DiagReadBlocksStatus (Bio, Lba, Count, &Status);
 }
 
 /**
@@ -3235,6 +3482,7 @@ STATIC
 VOID
 DiagScanBlock (
   IN UINTN                  HandleIndex,
+  IN EFI_HANDLE             Handle,
   IN EFI_BLOCK_IO_PROTOCOL  *Bio,
   IN BOOLEAN                HasSfs
   )
@@ -3243,6 +3491,7 @@ DiagScanBlock (
   UINT8            Mbr[64];
   UINT32           BlockSize;
   UINTN            Part;
+  UINTN            CacheIndex;
   UINT64           FirstLba;
   UINT64           LastLba;
   UINT64           EntriesLba;
@@ -3262,14 +3511,89 @@ DiagScanBlock (
   ZeroMem (Block, sizeof (*Block));
 
   Block->Handle           = HandleIndex;
+  Block->EfiHandle        = Handle;
   Block->Present          = Bio->Media->MediaPresent;
   Block->HasSfs           = HasSfs;
   Block->ReadOnly         = Bio->Media->ReadOnly;
+  Block->Removable        = Bio->Media->RemovableMedia;
   Block->LogicalPartition = Bio->Media->LogicalPartition;
   Block->BlockSize        = Bio->Media->BlockSize;
+  Block->MediaId          = Bio->Media->MediaId;
   Block->LastBlock        = Bio->Media->LastBlock;
   VolumesBefore           = mDiagMedia.Volumes;
   LoadersBefore           = mDiagMedia.LoaderVolumes;
+
+  //
+  // DiskIo on the same handle is what PartitionDxe/Fat need: a BlockIo
+  // without it cannot grow a partition child, which is a different failure
+  // from a wrong partition table.
+  //
+  {
+    VOID  *DiskIo;
+
+    DiskIo = NULL;
+    if (!EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiDiskIoProtocolGuid, &DiskIo)) &&
+        (DiskIo != NULL))
+    {
+      Block->HasDiskIo = TRUE;
+    }
+  }
+
+  //
+  // The producer name is the fact the page exists for: the same physical stick
+  // appears once as `Int13(80)` (the BIOS view) and once as
+  // `PciRoot/Pci(...)/USB(...)` (the native view), and only the producer tells
+  // them apart.
+  //
+  DiagBlockProducer (Handle, Block->Producer, sizeof (Block->Producer), &Block->IsInt13);
+
+  //
+  // After [U] the BIOS view is dead.  Re-use the pre-claim record rather than
+  // reading through Int13: SeaBIOS spins forever on a transfer to a controller
+  // the native stack now owns (Bochs reproduces that, and the board's own
+  // confirmation says the BIOS USB path stops), and an error return would hide
+  // the very view the page compares against.  The cached sector 0 is what the
+  // BIOS answered before the claim, and it is what `same=` compares.
+  //
+  if (mDiagNativeClaimed && Block->IsInt13) {
+    if (mDiagPreClaimValid) {
+      for (CacheIndex = 0; CacheIndex < mDiagPreClaim.Blocks; CacheIndex++) {
+        if ((mDiagPreClaim.Block[CacheIndex].IsInt13) &&
+            (mDiagPreClaim.Block[CacheIndex].EfiHandle == Handle))
+        {
+          CopyMem (Block, &mDiagPreClaim.Block[CacheIndex], sizeof (*Block));
+          Block->Handle     = HandleIndex;
+          Block->EfiHandle  = Handle;
+          Block->CachedRead = TRUE;
+          AsciiSPrint (Block->Note, sizeof (Block->Note), "cached before [U]");
+          LogLine (
+            "SSE42HV-BOOTMENU: diag blockio %d cached-pre-claim last=%d mbr=%d "
+            "first4=%02x%02x%02x%02x prod=%a",
+            (UINT32)HandleIndex,
+            Block->LastBlock,
+            Block->MbrSignature ? 1 : 0,
+            (UINT32)Block->First4[0],
+            (UINT32)Block->First4[1],
+            (UINT32)Block->First4[2],
+            (UINT32)Block->First4[3],
+            Block->Producer
+            );
+          mDiagMedia.Blocks++;
+          return;
+        }
+      }
+    }
+
+    Block->CachedRead = TRUE;
+    Block->ReadStatus = EFI_NOT_FOUND;
+    AsciiSPrint (Block->Note, sizeof (Block->Note), "not read: no pre-[U] cache");
+    LogLine (
+      "SSE42HV-BOOTMENU: diag blockio %d NOT read after [U] (no pre-claim cache)",
+      (UINT32)HandleIndex
+      );
+    mDiagMedia.Blocks++;
+    return;
+  }
 
   if (!Block->Present) {
     AsciiSPrint (Block->Note, sizeof (Block->Note), "no media");
@@ -3282,10 +3606,26 @@ DiagScanBlock (
     goto Done;
   }
 
-  if (!DiagReadBlocks (Bio, 0, 1)) {
+  LogLine (
+    "SSE42HV-BOOTMENU: diag blockread %d try present=%d size=%d prod=%a",
+    (UINT32)HandleIndex,
+    Block->Present ? 1 : 0,
+    BlockSize,
+    Block->Producer
+    );
+  if (!DiagReadBlocksStatus (Bio, 0, 1, &Block->ReadStatus)) {
     AsciiSPrint (Block->Note, sizeof (Block->Note), "read of LBA 0 failed");
     goto Done;
   }
+
+  //
+  // Capture sector 0 before any later probe can overwrite the shared buffer:
+  // the MBR signature and the first four bytes are what the two views are
+  // compared on.
+  //
+  Block->ReadOk = TRUE;
+  CopyMem (Block->First4, mDiagSector, sizeof (Block->First4));
+  Block->MbrSignature = (BOOLEAN)((mDiagSector[510] == 0x55) && (mDiagSector[511] == 0xAA));
 
   if (Block->LogicalPartition) {
     //
@@ -3396,6 +3736,17 @@ DiagScanBlock (
         continue;
       }
 
+      if (Block->Partitions == 0) {
+        //
+        // The first real entry, kept for the page's `mbr0:` line: it is what
+        // PartitionDxe would act on, so a native view whose MBR entry differs
+        // from the Int13 view's is visible without a debugger.
+        //
+        Block->Part0Type  = Type;
+        Block->Part0Start = Start;
+        Block->Part0Count = Count;
+      }
+
       Block->Partitions++;
       DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), FALSE, (UINT64)Start);
     }
@@ -3413,20 +3764,45 @@ Done:
   Block->Volumes = mDiagMedia.Volumes - VolumesBefore;
   Block->Loaders = mDiagMedia.LoaderVolumes - LoadersBefore;
 
+  {
+    CHAR8  FullPath[128];
+
+    DiagDevicePathText (Handle, FullPath, sizeof (FullPath));
+    LogLine (
+      "SSE42HV-BOOTMENU: diag blockpath %d text=%a prod=%a",
+      (UINT32)HandleIndex,
+      FullPath,
+      Block->Producer
+      );
+  }
+
   LogLine (
     "SSE42HV-BOOTMENU: diag blockio %d blocksize=%d lastblock=%d bytes=%d "
-    "sfs=%d partition=%d table=%a parts=%d fat-volumes=%d loaders=%d note=%a",
+    "sfs=%d partition=%d diskio=%d table=%a parts=%d fat-volumes=%d loaders=%d "
+    "mediaid=%d removable=%d read=%d readstatus=0x%lx mbr=%d "
+    "first4=%02x%02x%02x%02x prod=%a note=%a",
     (UINT32)HandleIndex,
     Block->BlockSize,
     Block->LastBlock,
     MultU64x64 (Block->LastBlock + 1, (UINT64)Block->BlockSize),
     Block->HasSfs ? 1 : 0,
     Block->LogicalPartition ? 1 : 0,
+    Block->HasDiskIo ? 1 : 0,
     (Block->Table == 1) ? "MBR" :
     ((Block->Table == 2) ? "GPT" : ((Block->Table == 3) ? "FAT@LBA0" : "none")),
     (UINT32)Block->Partitions,
     (UINT32)Block->Volumes,
     (UINT32)Block->Loaders,
+    (UINT32)Block->MediaId,
+    Block->Removable ? 1 : 0,
+    Block->ReadOk ? 1 : 0,
+    (UINT64)Block->ReadStatus,
+    Block->MbrSignature ? 1 : 0,
+    (UINT32)Block->First4[0],
+    (UINT32)Block->First4[1],
+    (UINT32)Block->First4[2],
+    (UINT32)Block->First4[3],
+    Block->Producer,
     Block->Note
     );
 
@@ -3606,6 +3982,7 @@ DiagGatherMedia (
   UINTN       Index;
 
   mDiagMedia.BlockHandles  = 0;
+  mDiagMedia.BlockSkipped  = 0;
   mDiagMedia.DiskHandles   = CountHandles (&gEfiDiskIoProtocolGuid);
   mDiagMedia.PartitionHandles = 0;
   mDiagMedia.BlockInt13    = 0;
@@ -3640,6 +4017,22 @@ DiagGatherMedia (
 
   ZeroMem (mDiagMedia.Block, sizeof (mDiagMedia.Block));
   ZeroMem (mDiagMedia.Vol, sizeof (mDiagMedia.Vol));
+
+  //
+  // After [U] the Int13 blocks are shown from the pre-claim snapshot (see
+  // DiagScanBlock).  Their volumes are still real, so the volume list and its
+  // counts start from that snapshot and the live native scan adds to them;
+  // otherwise the page would claim the BIOS volumes disappeared when only
+  // their read path did.
+  //
+  if (mDiagNativeClaimed && mDiagPreClaimValid) {
+    mDiagMedia.Volumes        = mDiagPreClaim.Volumes;
+    mDiagMedia.Fat32          = mDiagPreClaim.Fat32;
+    mDiagMedia.Fat16          = mDiagPreClaim.Fat16;
+    mDiagMedia.LoaderVolumes  = mDiagPreClaim.LoaderVolumes;
+    mDiagMedia.UnboundLoaders = mDiagPreClaim.UnboundLoaders;
+    CopyMem (mDiagMedia.Vol, mDiagPreClaim.Vol, sizeof (mDiagMedia.Vol));
+  }
 
   Handles = NULL;
   Count   = 0;
@@ -3695,6 +4088,11 @@ DiagGatherMedia (
       if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) ||
           (Bio == NULL))
       {
+        //
+        // Named, never silent: a BlockIo handle that cannot be read is counted
+        // so the BLOCKS line can say why fewer rows than handles are listed.
+        //
+        mDiagMedia.BlockSkipped++;
         continue;
       }
 
@@ -3711,9 +4109,15 @@ DiagGatherMedia (
         mDiagMedia.PartitionHandles++;
       }
 
-      DiagScanBlock (Index, Bio, HasSfs);
+      DiagScanBlock (Index, Handles[Index], Bio, HasSfs);
     }
 
+    LogLine (
+      "SSE42HV-BOOTMENU: diag gather loop done count=%d blocks=%d skipped=%d",
+      (UINT32)Count,
+      (UINT32)mDiagMedia.Blocks,
+      (UINT32)mDiagMedia.BlockSkipped
+      );
     FreePool (Handles);
 
     LogLine (
@@ -3724,6 +4128,7 @@ DiagGatherMedia (
       (UINT32) mDiagMedia.BlockOther,
       (UINT32) mDiagMedia.BlockHandles
       );
+    LogLine ("SSE42HV-BOOTMENU: diag gather handle buffer freed");
   }
 
   //
@@ -8772,6 +9177,99 @@ DiagAddInt13Probe (
 }
 
 /**
+  The sector-0 verdict of one block, as the four states the scan can prove:
+
+    55AA    the read succeeded and the MBR signature is there
+    none    the read succeeded and there is no 0x55AA (a superfloppy or a VBR)
+    RDFAIL  media present and the right block size, but the read failed
+    NOMED   MediaPresent is FALSE, so no read was attempted
+    BADSZ   the block size is outside 512..4096, so no read was attempted
+**/
+STATIC
+CONST CHAR8 *
+DiagBlockMbrText (
+  IN CONST MENU_DIAG_BLOCK  *Block
+  )
+{
+  if (!Block->Present) {
+    return "NOMED";
+  }
+
+  if ((Block->BlockSize < 512) || (Block->BlockSize > sizeof (mDiagSector))) {
+    return "BADSZ";
+  }
+
+  if (!Block->ReadOk) {
+    return "RDFAIL";
+  }
+
+  return Block->MbrSignature ? "55AA" : "none";
+}
+
+/**
+  The decision rule's "same", computed instead of left to the eye: the index of
+  the block from the OTHER producer side (Int13 vs native) that agrees on
+  BlockSize, LastBlock and sector 0.  A partition view is compared only with
+  another partition view, because a partition's LBA 0 is its VBR, not the
+  disk's MBR.  MENU_DIAG_BLOCK_MAX means no match and prints `same=none`, which
+  is the "native view wrong or unreadable" branch of the rule.
+**/
+STATIC
+UINTN
+DiagBlockPair (
+  IN UINTN  Index
+  )
+{
+  MENU_DIAG_BLOCK  *A;
+  MENU_DIAG_BLOCK  *B;
+  UINTN            Other;
+
+  A = &mDiagMedia.Block[Index];
+  for (Other = 0; Other < mDiagMedia.Blocks; Other++) {
+    if (Other == Index) {
+      continue;
+    }
+
+    B = &mDiagMedia.Block[Other];
+    if (A->IsInt13 == B->IsInt13) {
+      continue;
+    }
+
+    if (A->LogicalPartition != B->LogicalPartition) {
+      continue;
+    }
+
+    if (!A->Present || !B->Present) {
+      continue;
+    }
+
+    if (!A->ReadOk || !B->ReadOk) {
+      continue;
+    }
+
+    if (A->BlockSize != B->BlockSize) {
+      continue;
+    }
+
+    if (A->LastBlock != B->LastBlock) {
+      continue;
+    }
+
+    if (A->MbrSignature != B->MbrSignature) {
+      continue;
+    }
+
+    if (CompareMem (A->First4, B->First4, sizeof (A->First4)) != 0) {
+      continue;
+    }
+
+    return Other;
+  }
+
+  return MENU_DIAG_BLOCK_MAX;
+}
+
+/**
   Build the diagnostic text: one line per fact, in reading order.  The pager
   below shows 21 of these per page, so nothing is truncated away unread.
 **/
@@ -8784,7 +9282,10 @@ DiagBuildLines (
   CHAR8            EcxBits[64];
   CHAR8            EdxBits[32];
   CHAR8            StatusName[24];
+  CHAR8            Same[16];
+  CHAR8            BlockLine[MENU_DIAG_LINE_MAX];
   UINTN            Index;
+  UINTN            Match;
   MENU_DIAG_BLOCK  *Block;
   MENU_DIAG_VOL    *Vol;
 
@@ -8930,6 +9431,20 @@ DiagBuildLines (
   // Page 2: the media enumeration, one line per device and per volume.
   //
   DiagAddLine (INSTALL_STYLE_HEADER, "MEDIA - EFI_BLOCK_IO versus SimpleFileSystem");
+  //
+  // The rule the block rows below exist to apply.  It is the first thing on
+  // the media page so a photograph of that page explains itself: the two views
+  // are the BIOS's Int13(...) and the native PciRoot/.../USB(...) block device
+  // for the same stick.
+  //
+  DiagAddLine (
+    INSTALL_STYLE_KEY,
+    "DECISION: same geometry AND same sector 0 on both views => Partition/Fat"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_KEY,
+    "          native geometry wrong or s0 unreadable => ScsiDisk/UsbMassStorage"
+    );
   DiagAddLine (INSTALL_STYLE_NORMAL, "  EFI_BLOCK_IO handles=%d  SimpleFileSystem handles=%d",
                (UINT32)mDiagMedia.BlockHandles, (UINT32)mDiagMedia.SfsHandles);
   DiagAddLine (INSTALL_STYLE_NORMAL, "  volumes opened=%d  menu entries=%d  FAT32=%d FAT16=%d",
@@ -8999,26 +9514,161 @@ DiagBuildLines (
   }
   DiagAddLine (INSTALL_STYLE_DIM, "");
 
+  //
+  // Every EFI_BLOCK_IO handle, not the first eight.  The pager is the only
+  // height limit: a row that does not fit continues on the next page, and the
+  // BLOCKS line below plus the n/N in every row make that explicit.  Nothing
+  // here is dropped without a line that says so.
+  //
+  DiagAddLine (
+    INSTALL_STYLE_HEADER,
+    "BLOCKS %d of %d EFI_BLOCK_IO handles - every one, row n/N",
+    (UINT32)mDiagMedia.Blocks,
+    (UINT32)mDiagMedia.BlockHandles
+    );
+  if (mDiagMedia.BlockSkipped != 0) {
+    DiagAddLine (
+      INSTALL_STYLE_WARN,
+      "  %d handle(s) had no readable BlockIo and are NOT listed",
+      (UINT32)mDiagMedia.BlockSkipped
+      );
+  }
+  if ((mDiagMedia.BlockHandles > mDiagMedia.BlockSkipped) &&
+      ((mDiagMedia.BlockHandles - mDiagMedia.BlockSkipped) > MENU_DIAG_BLOCK_MAX))
+  {
+    DiagAddLine (
+      INSTALL_STYLE_WARN,
+      "  capped at MENU_DIAG_BLOCK_MAX=%d: %d handle(s) NOT listed - raise it",
+      (UINT32)MENU_DIAG_BLOCK_MAX,
+      (UINT32)(mDiagMedia.BlockHandles - mDiagMedia.BlockSkipped - MENU_DIAG_BLOCK_MAX)
+      );
+  }
   if (mDiagMedia.Blocks == 0) {
     DiagAddLine (INSTALL_STYLE_WARN, "  no EFI_BLOCK_IO handle to read: nothing to scan");
   }
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  sz=BlockSize last=LastBlock id=MediaId pt=partition entries found"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  mbr=55AA|none|RDFAIL|NOMED|BADSZ  s0=sector 0 bytes 0-3"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  ro=ReadOnly rm=Removable mp=MediaPresent sfs=SimpleFs"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  lp=LogicalPartition dio=DiskIo on the handle (Partition/Fat need both)"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  same=blkN: the other view (Int13 vs native) agrees on sz+last+s0"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  note \"cached before [U]\": BIOS sector 0 from the pre-claim snapshot"
+    );
 
   for (Index = 0; Index < mDiagMedia.Blocks; Index++) {
     Block = &mDiagMedia.Block[Index];
-    DiagAddLine (
-      INSTALL_STYLE_NORMAL,
-      "  blk%d %dB x %ld = %dMiB %a parts=%d fat=%d load=%d sfs=%d",
-      (UINT32)Index,
+    Match = DiagBlockPair (Index);
+    if (Match < MENU_DIAG_BLOCK_MAX) {
+      AsciiSPrint (Same, sizeof (Same), "same=blk%02d", (UINT32)(Match + 1));
+    } else {
+      AsciiSPrint (Same, sizeof (Same), "same=none");
+    }
+
+    //
+    // Row 1: the geometry and the table facts.  Row 2: the media flags,
+    // sector 0 and the producer path.  Two lines per block is what keeps every
+    // required field on one screen-width page instead of truncating the path.
+    //
+    AsciiSPrint (
+      BlockLine,
+      sizeof (BlockLine),
+      "blk%02d/%02d %uB last=%lu id=%u mbr=%a pt=%u %a",
+      (UINT32)(Index + 1),
+      (UINT32)mDiagMedia.Blocks,
       Block->BlockSize,
       Block->LastBlock,
-      MultU64x64 (Block->LastBlock + 1, (UINT64)Block->BlockSize) >> 20,
-      (Block->Table == 1) ? "MBR" :
-      ((Block->Table == 2) ? "GPT" : ((Block->Table == 3) ? "FAT@0" : "-")),
+      (UINT32)Block->MediaId,
+      DiagBlockMbrText (Block),
       (UINT32)Block->Partitions,
-      (UINT32)Block->Volumes,
-      (UINT32)Block->Loaders,
-      Block->HasSfs ? 1 : 0
+      Same
       );
+    DiagAddLine (INSTALL_STYLE_NORMAL, "%a", BlockLine);
+
+    AsciiSPrint (
+      BlockLine,
+      sizeof (BlockLine),
+      "  ro=%u rm=%u mp=%u sfs=%u lp=%u dio=%u s0=%02X%02X%02X%02X %a",
+      Block->ReadOnly ? 1 : 0,
+      Block->Removable ? 1 : 0,
+      Block->Present ? 1 : 0,
+      Block->HasSfs ? 1 : 0,
+      Block->LogicalPartition ? 1 : 0,
+      Block->HasDiskIo ? 1 : 0,
+      (UINT32)Block->First4[0],
+      (UINT32)Block->First4[1],
+      (UINT32)Block->First4[2],
+      (UINT32)Block->First4[3],
+      Block->Producer
+      );
+    if (AsciiStrLen (BlockLine) <= MENU_COLS) {
+      DiagAddLine (INSTALL_STYLE_NORMAL, "%a", BlockLine);
+    } else {
+      //
+      // A device path longer than the page still gets printed in full, on its
+      // own line: the producer is the point of the row, so it is never the
+      // part that is dropped.
+      //
+      AsciiSPrint (
+        BlockLine,
+        sizeof (BlockLine),
+        "  ro=%u rm=%u mp=%u sfs=%u lp=%u dio=%u s0=%02X%02X%02X%02X",
+        Block->ReadOnly ? 1 : 0,
+        Block->Removable ? 1 : 0,
+        Block->Present ? 1 : 0,
+        Block->HasSfs ? 1 : 0,
+        Block->LogicalPartition ? 1 : 0,
+        Block->HasDiskIo ? 1 : 0,
+        (UINT32)Block->First4[0],
+        (UINT32)Block->First4[1],
+        (UINT32)Block->First4[2],
+        (UINT32)Block->First4[3]
+        );
+      DiagAddLine (INSTALL_STYLE_NORMAL, "%a", BlockLine);
+      DiagAddLine (INSTALL_STYLE_DIM, "    %a", Block->Producer);
+    }
+
+    //
+    // An unreadable sector 0 keeps its exact EFI_STATUS: EFI_NO_MEDIA means the
+    // producer has no medium, DEVICE_ERROR/TIMEOUT means the transport failed.
+    // The two point at different code.
+    //
+    if (!Block->ReadOk && Block->Present &&
+        (Block->BlockSize >= 512) && (Block->BlockSize <= sizeof (mDiagSector)))
+    {
+      DiagAddLine (
+        INSTALL_STYLE_WARN,
+        "    read: %r (0x%lx)",
+        Block->ReadStatus,
+        (UINT64)Block->ReadStatus
+        );
+    }
+
+    if ((Block->Table == 1) && (Block->Partitions != 0)) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "    mbr0: start=%u size=%u type=%02X",
+        Block->Part0Start,
+        Block->Part0Count,
+        (UINT32)Block->Part0Type
+        );
+    }
+
     if (Block->Note[0] != '\0') {
       DiagAddLine (INSTALL_STYLE_DIM, "    note: %a", Block->Note);
     }
@@ -9056,6 +9706,45 @@ DiagBuildLines (
   DiagAddInt13Probe ();
   DiagAddUsbProbe ();
 }
+
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+/**
+  Test-only: log the complete [D] line list with a tag, without painting and
+  without halting.  The USB-native autotest uses it before the [U] claim and
+  then ShowDiagnostics() after it, so a single COM1 capture carries the media
+  page under both producers.  Never part of a shipped build.
+**/
+STATIC
+VOID
+DiagLogSnapshot (
+  IN CONST CHAR8  *Tag
+  )
+{
+  UINTN  Index;
+
+  DiagGatherMedia ();
+  DiagBuildLines ();
+  LogLine (
+    "SSE42HV-BOOTMENU: diag-snapshot %a begin lines=%d",
+    Tag,
+    (UINT32)mDiagLineCount
+    );
+  for (Index = 0; Index < mDiagLineCount; Index++) {
+    LogLine ("SSE42HV-BOOTMENU: diag-snapshot %a line=%a", Tag, mDiagLines[Index]);
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: diag-snapshot %a end", Tag);
+  //
+  // Bochs' `com1: mode=file` is libc-buffered: when the guest halts and the
+  // probe kills the emulator, the last partial buffer is lost.  The padding
+  // pushes the lines above past a buffer boundary so the COM1 capture really
+  // contains them before the stop marker is seen.  Test-only, harmless.
+  //
+  for (Index = 0; Index < 96; Index++) {
+    LogLine ("SSE42HV-BOOTMENU: diag-snapshot %a flush-pad=%d", Tag, (UINT32)Index);
+  }
+}
+#endif
 
 /**
   Ask before opening the one-way door.  Nothing is touched until [Y].
@@ -9127,6 +9816,12 @@ UsbNativeClaimAndRescan (
   ZeroMem (&ConnectReport, sizeof (ConnectReport));
 
   DiagGatherMedia ();
+  //
+  // Snapshot the BIOS view while it is still readable.  This is the record the
+  // page uses for the Int13 blocks after the claim has killed that path.
+  //
+  CopyMem (&mDiagPreClaim, &mDiagMedia, sizeof (mDiagPreClaim));
+  mDiagPreClaimValid = TRUE;
   BeforeBlocks  = (UINTN)mDiagMedia.BlockHandles;
   BeforeVolumes = (UINTN)mDiagMedia.OpenedCount;
   //
@@ -9185,6 +9880,14 @@ UsbNativeClaimAndRescan (
 
     return;
   }
+
+  //
+  // The claim succeeded: from here on every Int13 BlockIo read goes through a
+  // BIOS path whose USB owner is gone.  Switch the media gather to the cached
+  // pre-claim record for those handles BEFORE the next gather (the rescan and
+  // EnumerateEntries below both gather).
+  //
+  mDiagNativeClaimed = TRUE;
 
   RescanDevicesAndVolumes ();
   EnumerateEntries ();
@@ -11644,9 +12347,67 @@ UefiMain (
   // arm can assert both the claim and the volume that appears afterwards.
   // Never part of a shipped image.
   //
+  // With DIAG_AUTOTEST also defined, the same build carries the media page
+  // under BOTH producers in one capture: a line snapshot before the claim (the
+  // BIOS's Int13 view only) and the real [D] pages after it (Int13 and native
+  // side by side).  The screen model, the paging and the 79-column fit are
+  // exercised by the real ShowDiagnostics(), not by the snapshot.
+  //
   LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST begin (test-only build)");
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+  DiagLogSnapshot ("before-claim");
+#endif
+#if defined(SSE42HV_BOOTMENU_USB_CLAIM_ONLY_AUTOTEST)
+  //
+  // Test-only variant for the emulator: claim + connect-until-stable, then
+  // snapshot the media page WITHOUT the post-claim deep rescan and
+  // enumeration.  Bochs' BOT model stalls in that rescan, which is a property
+  // of the emulated device; the board completes it.  This variant still runs
+  // the shipped claim path, and it is what proves the native BlockIo geometry
+  // in Bochs.  Never part of a shipped image.
+  //
+  {
+    SSE42HV_USB_CONNECT_REPORT  ClaimReport;
+    UINTN                       Controllers;
+    EFI_STATUS                  ClaimStatus;
+
+    Controllers = 0;
+    ZeroMem (&ClaimReport, sizeof (ClaimReport));
+    //
+    // This variant bypasses UsbNativeClaimAndRescan, so it owns the same
+    // pre-claim snapshot and the same post-claim switch to the cached Int13
+    // view that the production path takes.
+    //
+    DiagGatherMedia ();
+    CopyMem (&mDiagPreClaim, &mDiagMedia, sizeof (mDiagPreClaim));
+    mDiagPreClaimValid = TRUE;
+    ClaimStatus = Sse42HvUsbNativeClaim (&Controllers, &ClaimReport);
+    if (!EFI_ERROR (ClaimStatus)) {
+      mDiagNativeClaimed = TRUE;
+    }
+
+    LogLine (
+      "SSE42HV-BOOTMENU: USB native AUTOTEST claim-only status=%r controllers=%d "
+      "stable=%d passes=%d usbio=%d blockio=%d",
+      ClaimStatus,
+      (UINT32)Controllers,
+      ClaimReport.Stable ? 1 : 0,
+      (UINT32)ClaimReport.Passes,
+      (UINT32)ClaimReport.UsbIoHandles,
+      (UINT32)ClaimReport.BlockIoHandles
+      );
+  }
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+  DiagLogSnapshot ("after-claim");
+#endif
+#else
   UsbNativeClaimAndRescan ();
   LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST end entries=%d", (UINT32)mEntryCount);
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+  LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST post-claim diag screen");
+  ShowDiagnostics ();
+#endif
+#endif
   CpuDeadLoop ();
 #endif
 
