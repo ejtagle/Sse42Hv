@@ -1,0 +1,39 @@
+Bochs model timeline (emulated ns, port-0xE9 stdout in the sibling .txt files).
+Local patched Bochs x64, BX_SUPPORT_SVM=1, turion64_tyler, 2 CPUs, ips=1e9.
+
+The 12.895 ms lines are the BIOS starting CPU1 for the first time (vector 0x9F).
+The 58.973 ms lines are our native start of CPU1 (INIT, SIPI 0x07).  The
+59.009 ms INIT is the "OS" guest's INIT to the AP.  The 59.017 ms STARTUP is
+the guest's ICR write of 0x609; the AP is halted inside its VMCB, not in INIT
+state, so the SIPI is dropped ("not halted at that time") and the AP's host
+launches it with VM_CR.R_INIT -> #SX.  The shutdown port fires on the BSP
+after the verdict.
+
+== chain-pause.bochs.log (fixed-IPI/INTR doorbell, PAUSE only) ==
+
+00001289562i[APIC1 ] Deliver INIT IPI
+00001289562i[APIC1 ] Deliver Start Up IPI
+00589732097i[APIC1 ] Deliver INIT IPI
+00590092086i[APIC1 ] Deliver Start Up IPI
+00590092228i[APIC1 ] Deliver INIT IPI          <- AP INIT -> #VMEXIT 0x63
+00590172818i[APIC1 ] Deliver Start Up IPI      <- guest STARTUP 0x609
+00590172818i[CPU1  ] CPU 1 started up by APIC, but was not halted at that time
+00590173212i[CPU1  ] SVM INIT Redirect to #SX  <- AP launched at VV<<12
+00590191120p[UNMAP ] >>PANIC<< Shutdown port: shutdown requested
+
+The BSP's fixed IPI itself is not printed by the APIC device (Bochs logs the
+delivery of INIT/SIPI/NMI, not a generic fixed IPI); its exit is proven by
+bsp_doorbell_exit=0x60 in the stdout and by doorbell_taken=1 at 0xE9.
+
+== chain-nmi-if0.bochs.log (NMI doorbell, sender IF=0) ==
+
+00589732099i[APIC1 ] Deliver INIT IPI
+00590092088i[APIC1 ] Deliver Start Up IPI
+00590092230i[APIC1 ] Deliver INIT IPI          <- AP INIT -> #VMEXIT 0x63
+00590092233i[APIC0 ] Deliver NMI               <- AP's NMI doorbell, 3 us later
+00590172819i[APIC1 ] Deliver Start Up IPI      <- guest STARTUP 0x609
+00590173605i[CPU1  ] SVM INIT Redirect to #SX  <- AP launched at VV<<12
+00590191505p[UNMAP ] >>PANIC<< Shutdown port: shutdown requested
+
+The entire startup-to-launch window is about 8-10 us of emulated time.  This
+is model time, not a silicon timing measurement.
