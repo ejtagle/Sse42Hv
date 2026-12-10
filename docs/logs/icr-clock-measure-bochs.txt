@@ -1,0 +1,34 @@
+Clock measurements, Bochs turion64_tyler, 2 CPUs, ips=1e9.
+Image clockmeasure.asm; the guest writes STARTUP 0x609, runs delay_tsc for
+WINDOW TSC ticks (= ns), writes a later ICR value 0x45 and HLTs.  The host
+counts every clock exit and reads the ICR.  NOARM is the HLT-only control.
+
+=== control: no clock intercept, 200 us ===
+M mark=0x0000DEAD rdbk=0x00000045 hrip=0x00009041 loops=0x00002810
+ win=0x00030D40 exits=0x00000000 icr=0x00000000 vv=0x00000000 late=0x00000045 rip=0x00000000
+CONTROL-PASS
+
+=== control density: no clock intercept ===
+200 us: loops=0x2810 = 10,256 delay_tsc iterations = 10,256 PAUSE sites
+500 us: loops=0x6429 = 25,641 delay_tsc iterations = 25,641 PAUSE sites
+(one PAUSE per iteration, ~19.5 ns per iteration in the model)
+
+=== RDTSC intercept, 200 us window, 200 us emulated exit cost ===
+M mark=0x0000DEAD rdbk=0x00000045 hrip=0x00009041
+ win=0x00030D40 exits=0x00000002 icr=0x00000609 vv=0x00000009 late=0x00000045 rip=0x00009044
+PASS
+
+=== RDTSC intercept, 500 us window, 200 us emulated exit cost ===
+M mark=0x0000DEAD rdbk=0x00000045 hrip=0x00009041
+ win=0x0007A120 exits=0x00000002 icr=0x00000609 vv=0x00000009 late=0x00000045 rip=0x00009044
+PASS
+
+=== PAUSE intercept ===
+The first PAUSE exit is captured at RIP 0x9038/0x9044 with ICR 0x609 (see
+icr-clock-capture-bochs.txt and icr-clock-chain-bochs.txt).  The armed
+200 us/500 us counting run does not terminate in 2 min in Bochs: every
+PAUSE exits and Bochs's exit path is far cheaper than 200 us, and its
+native guest RDTSC does not see the host handler's emulated time.  With
+the real ~200 us exit cost the first exit consumes the OS stall and the
+loop ends; the unarmed density above is the ceiling on exits per window
+(10,256 / 25,641 PAUSE sites).

@@ -1,0 +1,21 @@
+Full two-VMCB race run: CPU0 is the sender guest (PAUSE+HLT intercept),
+CPU1 is the parked AP (real-mode VMCB, INIT+HLT).  CPU0's host does not
+VMRUN back after the capture; it publishes VV and the AP launches at
+VV<<12.  Image: clockchain.asm, Bochs turion64_tyler, 2 CPUs, ips=1e9.
+
+ICR-CLOCK-CHAIN start
+ap in guest
+dbg rip/cr0/first/len=0x0000A000/00000011/031005C7/00000075
+VHsender host exit
+  exit=0x00000077
+ X icr_capture=0x00000609  vv=0x00000009  exit_rip=0x0000A06F
+  exit1=0x00000063  exit2=0x00000078
+  rax=0x0000BEEF  rip=0x00000003  csbase=0x00009000
+  icr=0x00000609  vv=0x00000009
+PASS - captured VV and launched at VV<<12
+ICR-CLOCK-CHAIN end
+
+Ordering: AP INIT #VMEXIT 0x63 -> sender PAUSE #VMEXIT 0x77 at 0xA06F
+(the delay_tsc loop) -> host ICR=0x609, VV=9 -> AP CS.Base=0x9000,
+R_INIT=1 -> #SX -> guest at 0x9000 executes `mov ax,0xBEEF; hlt` ->
+HLT #VMEXIT 0x78 with RAX=0xBEEF, RIP=3, CS.Base=0x9000.

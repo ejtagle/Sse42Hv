@@ -1,0 +1,13 @@
+Capture-only run: CPU0 is a 32-bit PE=1 SVM guest (VMCB PAUSE|HLT
+intercept), writes STARTUP vector 9 to its ICR, then runs the Linux
+delay_tsc shape.  The first PAUSE #VMEXIT (0x77) is taken inside the loop;
+the host reads 0xFEE00300 and quits.  Image: clockrace.asm, Bochs
+turion64_tyler, 2 CPUs, ips=1e9.
+
+VH exit=0x00000077
+  icr=0x00000609  vv=0x00000009  rip=0x00009038
+PASS
+CLOCK-RACE end
+
+The exit RIP 0x9038 is the `pause` instruction; the STARTUP store is at
+0x900A, so the first clock edge is nine instructions after the store.
