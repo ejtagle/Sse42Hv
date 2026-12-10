@@ -1648,6 +1648,13 @@ display backend, not of the image).
 
 ### The [D] visibility check (added 2026-12-10)
 
+**A black screen here is BDS switching video modes, not a hardware fault and not
+an app crash:** `BdsSetConsoleMode(TRUE)` moves the ConSplitter virtual GOP to
+the 800x600 VBE mode at t=1.405 s, after which `0xB8000` is no longer scanned
+out, so the diagnostic report keeps sampling and reaches `FINAL` on COM1 at
+25 s with no visible surface (the fix also paints the same rows on the active
+GOP, and its final paint runs inside the timer callback before the freeze).
+
 The COM1 markers above prove the screen **model** was built, paged and logged.
 They do not prove the pixels reached the surface an operator is looking at,
 and that gap was a real board defect: `ShowDiagnostics()` ended the graphics
