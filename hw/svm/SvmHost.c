@@ -1,0 +1,1191 @@
+/** @file
+  AMD-V (SVM) backend: the deferred launch - image relocation, the host identity
+  map, and the ExitBootServices capture-and-launch.
+
+  WHY THIS FILE EXISTS
+  ====================
+  Phase 4 ended with the guest owning its paging and the backend still running
+  from the DXE image on the firmware's page tables, before ExitBootServices
+  (docs/SVM_DESIGN.md section 13.3).  A real launch has two requirements that
+  the DXE image cannot meet:
+
+    1. LIFETIME.  The exit path must live in memory the OS will not recycle, so
+       this backend builds its own byte-copy of the PE image in
+       EfiReservedMemoryType and applies the PE/COFF base relocations - the VT-x
+       VmxHostPrepare design, without the VMX arena, VMX MSRs or VMCS host
+       fields (all of which are #GP or dead weight on a K8).
+
+    2. A HOST ADDRESS SPACE.  On VT-x the host CR3 comes from a VMCS field, so
+       the VMM gets to name the page tables that are live during a VM exit by
+       writing the VMCS.  On SVM the host CR3 is *whatever CR3 was*: VMRUN saves
+       it into the HSAVE page and #VMEXIT reloads it.  Before ExitBootServices
+       that is the firmware's identity map, which happens to map the driver.  At
+       ExitBootServices the loader is about to install its own page tables (and
+       the OS will replace them again), and neither maps this driver's linear
+       addresses.  The backend must therefore install its OWN identity page
+       tables as CR3 before the first post-EBS VMRUN.  Those tables are built
+       here, below 4 GiB, in EfiReservedMemoryType.
+
+  THE LAUNCH ITSELF is the VT-x capture-and-launch design expressed as a VMCB:
+  AsmSvmLaunchGuest captures the caller's RIP/RSP/RFLAGS, SvmLaunchGuestPrepare
+  fills the VMCB's save area from the LIVE CPU state (segments, GDTR/IDTR/TR,
+  CR0/CR3/CR4, EFER) with those three captured values as the guest's entry
+  point, and `vmrun` enters it.  On success the caller - the gBS->
+  ExitBootServices wrapper, the firmware's own implementation and the payload
+  that called it - continues in guest mode, exactly as the VT-x path continues
+  in VMX non-root.  The host's state is in the HSAVE page and the exit path runs
+  from the relocated copy on the identity map.
+
+  DIFFERENCES FROM THE VT-X TWIN, both recorded in the design doc:
+    * the identity map is built and INSTALLED here (VT-x names it in the VMCS);
+    * the relocated image is forced below 4 GiB so one 0..4 GiB map covers both
+      the exit path and every guest-physical access the exit path makes.
+
+  Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/PrintLib.h>
+#include <Protocol/LoadedImage.h>
+#include <Protocol/Timer.h>
+
+#include "Svm.h"
+//
+// GUEST_CPU_STATE and gGuest[] live in the emulator's public header (the exit
+// trampoline spills into gGuest[CpuIndex]); this file needs the type for its
+// stack-local pointer, not the emulator's API.
+//
+#include "Emulator.h"
+
+//
+// The PE/COFF relocator and the host-physical translation live in VmxHost.c and
+// are vendor-neutral; declared here rather than including Internal.h so this
+// backend can be read without the VMX type graph (the same choice Svm.c makes).
+//
+extern EFI_STATUS
+PeCoffApplyRelocations (
+  IN VOID   *OldBase,
+  IN VOID   *NewBase,
+  IN UINTN  ImageSize
+  );
+
+extern UINT64
+VmxHostVaToPa (
+  IN VOID  *Va
+  );
+
+#if SSE42HV_SVM_LAUNCH
+
+//
+// The identity map: PML4 (1) + PDPT (1) + one page directory per 1 GiB (4) = 6
+// pages, covering 0..4 GiB with 2 MiB pages.  4 GiB is not arbitrary: the
+// relocated image and every per-CPU block are forced below it (see
+// SvmHostPrepare and SvmVcpuPrepare), so "every address the exit path can touch"
+// is inside this map by construction, not by luck.
+//
+#define SVM_HOST_IDENTITY_PAGES  6
+#define SVM_HOST_IDENTITY_LIMIT  0x100000000ULL
+
+#define SVM_PAGE_PRESENT  BIT0
+#define SVM_PAGE_RW       BIT1
+#define SVM_PAGE_PS       BIT7
+
+STATIC EFI_PHYSICAL_ADDRESS  mSvmOriginalBase = 0;
+STATIC UINTN                 mSvmOriginalSize = 0;
+STATIC EFI_PHYSICAL_ADDRESS  mSvmRelocatedBase = 0;
+STATIC UINTN                 mSvmRelocatedSize = 0;
+STATIC EFI_PHYSICAL_ADDRESS  mSvmPml4Physical = 0;
+STATIC UINT64                mSvmCr3BeforeLaunch = 0;
+STATIC UINT64                mSvmGuestCr3 = 0;
+STATIC BOOLEAN               mSvmDeferredArmed = FALSE;
+
+//
+// Deferred-launch evidence.  The dispatcher (Svm.c) counts exits into
+// mSvmExitStats; these are the launch-specific facts that only this file knows.
+//
+STATIC BOOLEAN  mSvmLaunchEntered = FALSE;
+STATIC UINT64   mSvmLaunchEntryRip = 0;
+STATIC UINT32   mSvmLaunchEntryInCopy = 0;
+STATIC UINT64   mSvmLastExitRip = 0;
+STATIC UINT32   mSvmLastExitInCopy = 0;
+STATIC UINT64   mSvmExitPathCopyHits = 0;
+STATIC UINT64   mSvmExitPathOriginalHits = 0;
+STATIC UINT64   mSvmLaunchGuestRip = 0;
+STATIC UINT64   mSvmLaunchGuestRsp = 0;
+STATIC UINT64   mSvmLaunchGuestCr3 = 0;
+STATIC UINT64   mSvmLaunchHostCr3 = 0;
+STATIC UINT64   mSvmLaunchHsavedCr3 = 0;
+STATIC UINT64   mSvmLaunchHsavedRip = 0;
+STATIC UINT32   mSvmLaunchExitCount = 0;
+
+/**
+  Physical address of the relocated copy, or 0.  The exit path's own addresses
+  can be tested against it, which is how the deferred launch's evidence proves
+  that the exit path ran from the copy rather than from the DXE image.
+**/
+UINT64
+SvmHostImagePhysical (
+  VOID
+  )
+{
+  return (UINT64)mSvmRelocatedBase;
+}
+
+/**
+  Physical address of this backend's identity PML4, or 0.
+**/
+UINT64
+SvmHostPml4Physical (
+  VOID
+  )
+{
+  return (UINT64)mSvmPml4Physical;
+}
+
+/**
+  TRUE when the relocated copy exists.
+**/
+BOOLEAN
+SvmHostReady (
+  VOID
+  )
+{
+  return (BOOLEAN)(mSvmRelocatedBase != 0);
+}
+
+/**
+  The value of RIP at the call site.  This is how "the code that ran is the
+  copy" is decided: the copy has its own absolute addresses, so a function
+  invoked through SvmHostRelocated() reports an address inside
+  [copy, copy + size), and the same function invoked directly reports one inside
+  the DXE image.  (Non-PIC code cannot tell the two apart from a symbol's
+  address; only the running RIP can.)
+**/
+STATIC
+UINT64
+SvmCurrentRip (
+  VOID
+  )
+{
+  UINT64  Rip;
+
+  __asm__ __volatile__ ("lea 0(%%rip), %0" : "=r" (Rip));
+  return Rip;
+}
+
+/**
+  The live task-priority register (CR8).  VMCS has no counterpart: on VT-x the
+  guest's TPR is a guest-state field, while on SVM it is the VMCB Control
+  Area's V_TPR (IntCtl bits 0..7).  A capture launch must inherit it: the
+  caller raises TPL to HIGH around the launch, and a guest started with
+  V_TPR=0 would take the timer interrupt inside that critical section and
+  storm (measured before this fix).
+**/
+STATIC
+UINT8
+SvmReadTpr (
+  VOID
+  )
+{
+  UINT64  Cr8;
+
+  __asm__ __volatile__ ("mov %%cr8, %0" : "=r" (Cr8));
+  return (UINT8)(Cr8 & 0xF);
+}
+
+/**
+  Return the RIP this function is executing at, as a value.  Called through
+  SvmHostRelocated() it answers from the relocated copy; called directly it
+  answers from the DXE image.  No data is touched, so the copy needs no sync.
+**/
+UINT64
+SvmHostCopyProbe (
+  VOID
+  )
+{
+  return SvmCurrentRip ();
+}
+
+/**
+  Map an address in the ORIGINAL image into the relocated copy.
+**/
+UINTN
+SvmHostRelocated (
+  IN UINTN  Address
+  )
+{
+  if ((mSvmRelocatedBase == 0) || (mSvmOriginalBase == 0)) {
+    return Address;
+  }
+  if ((Address < (UINTN)mSvmOriginalBase) ||
+      (Address >= (UINTN)(mSvmOriginalBase + mSvmOriginalSize))) {
+    return Address;
+  }
+  return (UINTN)(mSvmRelocatedBase + (Address - (UINTN)mSvmOriginalBase));
+}
+
+/**
+  Call SvmHostCopyProbe() through the relocated address and report where it ran.
+  This is the arming step's proof that the same call the ExitBootServices
+  wrapper makes - SvmHostRelocated (SvmDeferredLaunch) - lands in the copy, and
+  it is done while a failure can still be reported instead of after boot
+  services are gone.
+
+  @param[out] RanAt     The RIP the probe executed at.
+  @param[out] Expected  SvmHostRelocated (SvmHostCopyProbe).
+  @param[out] Original  SvmHostCopyProbe in the DXE image.
+  @retval EFI_SUCCESS     RanAt is inside the relocated copy.
+  @retval EFI_NOT_READY   No copy, or the probe did not move.
+  @retval EFI_DEVICE_ERROR The call ran outside the copy.
+**/
+EFI_STATUS
+SvmHostCheckRelocatedCall (
+  OUT UINT64  *RanAt,
+  OUT UINT64  *Expected,
+  OUT UINT64  *Original
+  )
+{
+  typedef UINT64 (*SVM_COPY_PROBE_FN) (VOID);
+  SVM_COPY_PROBE_FN  Probe;
+  UINT64             Ran;
+  UINT64             Expect;
+  UINT64             Orig;
+
+  Orig   = (UINT64)(UINTN)SvmHostCopyProbe;
+  Expect = (UINT64)SvmHostRelocated ((UINTN)SvmHostCopyProbe);
+  Probe  = (SVM_COPY_PROBE_FN)(UINTN)Expect;
+  Ran    = Probe ();
+
+  if (RanAt != NULL) {
+    *RanAt = Ran;
+  }
+  if (Expected != NULL) {
+    *Expected = Expect;
+  }
+  if (Original != NULL) {
+    *Original = Orig;
+  }
+
+  if ((mSvmRelocatedBase == 0) || (Expect == Orig)) {
+    return EFI_NOT_READY;
+  }
+  if ((Ran < (UINT64)mSvmRelocatedBase) ||
+      (Ran >= (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize))) {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Publish one scalar into the relocated copy.  The copy has its own data/BSS, so
+  anything the exit path reads that was decided after the copy was made must be
+  copied across; a forgotten publish is what SvmHostCheckCopySync() detects.
+**/
+VOID
+SvmHostSyncScalar (
+  IN VOID   *Variable,
+  IN UINTN  Size
+  )
+{
+  VOID  *Relocated;
+
+  if ((Variable == NULL) || (Size == 0) || (mSvmRelocatedBase == 0)) {
+    return;
+  }
+  Relocated = (VOID *)SvmHostRelocated ((UINTN)Variable);
+  if ((Relocated == NULL) || (Relocated == Variable)) {
+    return;
+  }
+  CopyMem (Relocated, Variable, Size);
+}
+
+/**
+  The copy-sync manifest: every field that is a pointer or a physical address
+  and is decided in the ORIGINAL image after SvmHostPrepare() ran.  The exit
+  path (in the copy) dereferences only these, plus the per-CPU blocks whose
+  physical addresses travel in the published block.
+**/
+typedef struct {
+  CONST CHAR8  *Name;
+  UINTN         Offset;
+  UINTN         Size;
+} SVM_COPY_SYNC_FIELD;
+
+#define SVM_SYNC_FIELD(Field) \
+  { #Field, (UINTN)(UINTN)(&((SVM_VCPU *)0)->Field), sizeof (((SVM_VCPU *)0)->Field) }
+
+STATIC CONST SVM_COPY_SYNC_FIELD  mSvmCopySyncFields[] = {
+  SVM_SYNC_FIELD (Published.VmcbPhysical),
+  SVM_SYNC_FIELD (Published.HsavedPhysical),
+  SVM_SYNC_FIELD (Published.IopmPhysical),
+  SVM_SYNC_FIELD (Published.MsrpmPhysical),
+  SVM_SYNC_FIELD (Published.CodePhysical),
+  SVM_SYNC_FIELD (Published.DataPhysical),
+  SVM_SYNC_FIELD (Published.Active),
+  SVM_SYNC_FIELD (Published.CpuIndex),
+  SVM_SYNC_FIELD (BlockPhysical),
+  SVM_SYNC_FIELD (HsavedRipExpected),
+};
+
+/**
+  How many published fields differ between the original image's gSvmVcpu[] and
+  the copy's.  Zero is the only acceptable answer before a launch.
+**/
+UINTN
+SvmHostCheckCopySync (
+  VOID
+  )
+{
+  SVM_VCPU  *Copy;
+  UINTN      Cpu;
+  UINTN      i;
+  UINTN      Drift;
+
+  if (mSvmRelocatedBase == 0) {
+    return 0;
+  }
+  Copy  = (SVM_VCPU *)SvmHostRelocated ((UINTN)&gSvmVcpu[0]);
+  Drift = 0;
+  for (Cpu = 0; Cpu < SVM_MAX_VCPU; Cpu++) {
+    for (i = 0; i < ARRAY_SIZE (mSvmCopySyncFields); i++) {
+      if (CompareMem ((UINT8 *)&gSvmVcpu[Cpu] + mSvmCopySyncFields[i].Offset,
+                      (UINT8 *)&Copy[Cpu] + mSvmCopySyncFields[i].Offset,
+                      mSvmCopySyncFields[i].Size) != 0) {
+        Drift++;
+        if (Drift == 1) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] SVM: copy-sync drift in CPU%lu.%a\n",
+                  (UINT64)Cpu, mSvmCopySyncFields[i].Name));
+        }
+      }
+    }
+  }
+  return Drift;
+}
+
+/**
+  Build the identity page tables: a 1:1 map of 0..4 GiB with 2 MiB pages.
+  RAM is WB and the top 512 MiB device window is UC, decided per 2 MiB entry
+  (the VT-x identity map's rule, minus the 64 GiB and CPL3 handling this
+  backend has no use for).
+
+  @retval EFI_SUCCESS       mSvmPml4Physical is valid.
+  @retval EFI_OUT_OF_RESOURCES The reserved pages could not be allocated.
+**/
+STATIC
+EFI_STATUS
+SvmHostBuildIdentityPageTables (
+  VOID
+  )
+{
+  EFI_PHYSICAL_ADDRESS  Base;
+  UINT64                *Pml4;
+  UINT64                *Pdpt;
+  UINTN                 Table;
+  UINTN                 i;
+  UINTN                 j;
+
+  Base = 0xFFFFFFFFULL;                    // strictly below 4 GiB
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
+                                     SVM_HOST_IDENTITY_PAGES, &Base))) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  ZeroMem ((VOID *)(UINTN)Base, SVM_HOST_IDENTITY_PAGES * EFI_PAGE_SIZE);
+
+  Pml4 = (UINT64 *)(UINTN)Base;
+  Pdpt = (UINT64 *)(UINTN)(Base + EFI_PAGE_SIZE);
+  Pml4[0] = ((UINT64)(UINTN)Pdpt) | SVM_PAGE_PRESENT | SVM_PAGE_RW;
+
+  for (Table = 0; Table < 4; Table++) {
+    UINT64  *Pd;
+    UINT64  PdBase;
+
+    Pd     = (UINT64 *)(UINTN)(Base + (2 + Table) * EFI_PAGE_SIZE);
+    PdBase = (UINT64)Table * SIZE_1GB;
+    Pdpt[Table] = ((UINT64)(UINTN)Pd) | SVM_PAGE_PRESENT | SVM_PAGE_RW;
+    for (j = 0; j < 512; j++) {
+      UINT64  Addr  = PdBase + (UINT64)j * SIZE_2MB;
+      UINT64  Flags = SVM_PAGE_PRESENT | SVM_PAGE_RW | SVM_PAGE_PS;
+
+      if (Addr >= 0xE0000000ULL) {
+        Flags |= BIT3 | BIT4;              // PWT | PCD: UC for the device window
+      }
+      Pd[j] = Addr | Flags;
+    }
+  }
+
+  mSvmPml4Physical = Base;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: identity map at 0x%Lx (0..4 GiB, 2 MiB pages, "
+          "%u tables)\n", (UINT64)Base, (UINT32)4));
+  (VOID)i;
+  return EFI_SUCCESS;
+}
+
+/**
+  Build the runtime-surviving copy of this image and this backend's identity
+  page tables.  Allocations happen here, at driver entry; the launch itself is
+  allocation-free.
+**/
+EFI_STATUS
+SvmHostPrepare (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
+  EFI_STATUS                 Status;
+  EFI_PHYSICAL_ADDRESS       ImagePhys;
+  UINTN                      ImagePages;
+
+  if (mSvmRelocatedBase != 0) {
+    return EFI_SUCCESS;                    // idempotent
+  }
+
+  Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid,
+                                (VOID **)&LoadedImage);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] SVM: LoadedImage locate failed: %r\n",
+            Status));
+    return Status;
+  }
+
+  mSvmOriginalBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
+  mSvmOriginalSize = (UINTN)LoadedImage->ImageSize;
+  ImagePages       = EFI_SIZE_TO_PAGES (mSvmOriginalSize);
+
+  //
+  // Below 4 GiB on purpose: the identity map covers 0..4 GiB, and the exit path
+  // must be inside it.  A failure here is a refusal, not a fallback to a map
+  // that may not cover the image.
+  //
+  ImagePhys = 0xFFFFFFFFULL;
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
+                               ImagePages, &ImagePhys);
+  if (EFI_ERROR (Status) ||
+      ((ImagePhys + (UINT64)ImagePages * EFI_PAGE_SIZE) > SVM_HOST_IDENTITY_LIMIT)) {
+    if (!EFI_ERROR (Status)) {
+      gBS->FreePages (ImagePhys, ImagePages);
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: cannot allocate %lu reserved pages below 4 GiB for "
+            "the relocated image: %r\n", (UINT64)ImagePages, Status));
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  CopyMem ((VOID *)(UINTN)ImagePhys, (VOID *)(UINTN)mSvmOriginalBase,
+           mSvmOriginalSize);
+  Status = PeCoffApplyRelocations ((VOID *)(UINTN)mSvmOriginalBase,
+                                   (VOID *)(UINTN)ImagePhys,
+                                   mSvmOriginalSize);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: PE/COFF relocation of the launch copy failed: %r\n",
+            Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    return Status;
+  }
+
+  mSvmRelocatedBase = ImagePhys;
+  mSvmRelocatedSize = mSvmOriginalSize;
+
+  Status = SvmHostBuildIdentityPageTables ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: identity page-table build failed: %r\n", Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    mSvmRelocatedBase = 0;
+    mSvmRelocatedSize = 0;
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: launch copy orig=0x%Lx new=0x%Lx size=0x%Lx, "
+          "identity PML4=0x%Lx (both EfiReservedMemoryType, below 4 GiB)\n",
+          (UINT64)mSvmOriginalBase, (UINT64)mSvmRelocatedBase,
+          (UINT64)mSvmRelocatedSize, (UINT64)mSvmPml4Physical));
+
+  //
+  // gSvmVcpu[] is image data: the copy has its own.  The per-CPU blocks are
+  // allocated later (SvmArmDeferredLaunch), which publishes each slot with
+  // SvmPublishVcpu(); nothing else in the backend is pointer state the exit
+  // path reads.
+  //
+  return EFI_SUCCESS;
+}
+
+/**
+  Arm the deferred launch.  Allocations and VMCB construction happen here; the
+  ExitBootServices path may only use what this function produced.
+**/
+EFI_STATUS
+SvmArmDeferredLaunch (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       CpuIndex;
+
+  if (mSvmDeferredArmed) {
+    return EFI_SUCCESS;
+  }
+
+  Status = SvmHostPrepare (ImageHandle);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  //
+  // Prove the relocated-address call before anything depends on it: the same
+  // mechanism the ExitBootServices wrapper uses to enter SvmDeferredLaunch.
+  //
+  {
+    UINT64  RanAt;
+    UINT64  Expected;
+    UINT64  Original;
+    UINT64  EntryRip;
+
+    Status = SvmHostCheckRelocatedCall (&RanAt, &Expected, &Original);
+    EntryRip = (UINT64)(UINTN)SvmDeferredLaunch;
+    DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
+            "[Sse42Hv] SVM: relocated call %a - probe ran at 0x%Lx, copy "
+            "0x%Lx..0x%Lx, original 0x%Lx; SvmDeferredLaunch 0x%Lx relocates to "
+            "0x%Lx\n",
+            EFI_ERROR (Status) ? "FAILED" : "PASS", RanAt,
+            (UINT64)mSvmRelocatedBase,
+            (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize), Original,
+            EntryRip, (UINT64)SvmHostRelocated ((UINTN)EntryRip)));
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+
+  CpuIndex = 0;
+  Status   = SvmVcpuPrepareForLaunch (CpuIndex);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: deferred launch cannot prepare CPU0: %r\n",
+            Status));
+    return Status;
+  }
+  SvmPublishVcpu (CpuIndex);
+  SvmHostSyncScalar (&gSvmVcpu[CpuIndex], sizeof (SVM_VCPU));
+  SvmHostSyncScalar (&gSvmVcpu[CpuIndex].Published,
+                     sizeof (SVM_VCPU_PUBLISHED));
+
+  if (SvmHostCheckCopySync () != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: copy-sync drift after arming - NOT arming the "
+            "deferred launch\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // The launch runs from the RELOCATED copy (that is the whole point: the exit
+  // path's lifetime must outlive ExitBootServices), so this file's own state -
+  // which the copy also owns, as image data - has to be published into it.
+  //
+  SvmHostSyncScalar (&mSvmOriginalBase, sizeof (mSvmOriginalBase));
+  SvmHostSyncScalar (&mSvmOriginalSize, sizeof (mSvmOriginalSize));
+  SvmHostSyncScalar (&mSvmRelocatedBase, sizeof (mSvmRelocatedBase));
+  SvmHostSyncScalar (&mSvmRelocatedSize, sizeof (mSvmRelocatedSize));
+  SvmHostSyncScalar (&mSvmPml4Physical, sizeof (mSvmPml4Physical));
+  SvmHostSyncScalar (&mSvmDeferredArmed, sizeof (mSvmDeferredArmed));
+
+  mSvmDeferredArmed = TRUE;
+  SvmHostSyncScalar (&mSvmDeferredArmed, sizeof (mSvmDeferredArmed));
+  return EFI_SUCCESS;
+}
+
+/**
+  TRUE when the deferred launch is armed.
+**/
+BOOLEAN
+SvmDeferredLaunchArmed (
+  VOID
+  )
+{
+  return mSvmDeferredArmed;
+}
+
+/**
+  Fill the BSP's guest VMCB from the LIVE firmware state.
+
+  This is the heart of the capture-and-launch design: the guest the VMM creates
+  at ExitBootServices is the context that called ExitBootServices.  The three
+  captured values (RIP/RSP/RFLAGS) are the entry point; everything else is read
+  from the CPU with BaseLib's intrinsics and the three descriptor-table helpers.
+
+  The intercept set is deliberately small: I/O (the marker's UART), MSR (the
+  policy's rows), CPUID (so the payload's probe is observable), HLT and
+  SHUTDOWN.  No CR intercepts: SVM runs the guest with the guest's own CR
+  registers natively - the host's CRs are in the HSAVE page - so a firmware
+  context switch is none of the VMM's business, unlike on VT-x where the CR
+  mask has to own the host's paging bits.
+**/
+EFI_STATUS
+SvmLaunchGuestPrepare (
+  IN UINT64  VmcbPhysical,
+  IN UINT64  VmcbVirtual,
+  IN VOID    *GuestState,
+  IN UINTN   CpuIndex,
+  IN UINT64  GuestRip,
+  IN UINT64  GuestRsp,
+  IN UINT64  GuestRflags
+  )
+{
+  SVM_VCPU  *Vcpu;
+  SVM_VMCB  *Vmcb;
+  IA32_DESCRIPTOR  Descriptor;
+  UINT64    TrDescriptor;
+  UINT16    TrSelector;
+  UINT64    LiveEfer;
+
+  if ((VmcbPhysical == 0) || (VmcbVirtual == 0) || (CpuIndex >= SVM_MAX_VCPU)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Vcpu = &gSvmVcpu[CpuIndex];
+  if (Vcpu->Published.VmcbPhysical != VmcbPhysical) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Vmcb = Vcpu->Vmcb;
+  ZeroMem (Vmcb, SVM_VMCB_SIZE);
+
+  Vmcb->Control.Intercept = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
+                            SVM_INTERCEPT_IO | SVM_INTERCEPT_MSR |
+                            SVM_INTERCEPT_CPUID;
+  Vmcb->Control.InterceptExceptions = 0;
+  Vmcb->Control.IopmBasePa  = Vcpu->Published.IopmPhysical;
+  Vmcb->Control.MsrpmBasePa = Vcpu->Published.MsrpmPhysical;
+  Vmcb->Control.GuestAsid   = Vcpu->Published.CpuIndex + 1;
+  Vmcb->Control.TlbControl  = 1;           // the guest's CR3 is its own
+  Vmcb->Control.IntCtl      = SvmReadTpr(); // V_TPR = the caller's CR8
+  Vmcb->Control.ExitCode    = SVM_EXIT_INVALID;
+
+  //
+  // Segments: the guest is the running firmware, so its code is 64-bit.  The
+  // selectors are the firmware's; the attributes are the canonical flat ones
+  // for the mode (L=1 for CS, G=1/D=1 for the data segments).
+  //
+  SvmFillFlatSegment (&Vmcb->Save.Es, AsmReadEs (), SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Cs, AsmReadCs (), SVM_SEG_ATTR_CODE64);
+  SvmFillFlatSegment (&Vmcb->Save.Ss, AsmReadSs (), SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Ds, AsmReadDs (), SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Fs, AsmReadFs (), SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Gs, AsmReadGs (), SVM_SEG_ATTR_DATA32);
+  //
+  // The flat record above sets Base = 0, which is right for the six test
+  // guests but wrong for a capture launch: FS/GS bases are live MSRs the guest
+  // inherits from the caller.  The firmware's ExceptionHandler or CPU-local
+  // state may use a non-zero base, and a guest running with it cleared faults
+  // on an address the host had mapped.
+  //
+  Vmcb->Save.Fs.Base = AsmReadMsr64 (SVM_MSR_FS_BASE);
+  Vmcb->Save.Gs.Base = AsmReadMsr64 (SVM_MSR_GS_BASE);
+
+  //
+  // GDTR/IDTR come from BaseLib's intrinsics.  The TR is different: BaseLib
+  // only returns its selector, and the VMCB needs the TSS's base/limit/access
+  // rights, so the descriptor is decoded from the GDT the guest is running on.
+  // (The VMCB's TR record is required to be a busy TSS; getting it wrong makes
+  // VMRUN reject the guest.)
+  //
+  AsmReadGdtr (&Descriptor);
+  Vmcb->Save.Gdtr.Limit = Descriptor.Limit;
+  Vmcb->Save.Gdtr.Base  = Descriptor.Base;
+  AsmReadIdtr (&Descriptor);
+  Vmcb->Save.Idtr.Limit = Descriptor.Limit;
+  Vmcb->Save.Idtr.Base  = Descriptor.Base;
+
+  TrSelector = AsmReadTr ();
+  {
+    IA32_DESCRIPTOR  Gdt;
+
+    AsmReadGdtr (&Gdt);
+    TrDescriptor = *(volatile UINT64 *)(UINTN)(Gdt.Base + (TrSelector & ~7u));
+  }
+  Vmcb->Save.Tr.Selector = TrSelector;
+  Vmcb->Save.Tr.Base     = ((TrDescriptor >> 16) & 0xFFFFFFULL) |
+                           ((TrDescriptor >> 32) & 0xFF000000ULL);
+  Vmcb->Save.Tr.Limit    = (UINT32)((TrDescriptor & 0xFFFFULL) |
+                                    ((TrDescriptor >> 32) & 0x000F0000ULL));
+  Vmcb->Save.Tr.Attrib   = (UINT16)(((TrDescriptor >> 40) & 0xFFULL) |
+                                    (((TrDescriptor >> 52) & 0xFULL) << 8));
+
+  Vmcb->Save.Cpl = 0;
+
+  //
+  // Control registers and EFER: the live values.  CR3 is the GUEST's page
+  // tables (the firmware's, captured before the host identity map was
+  // installed), which is exactly the point of the split: the host runs on the
+  // identity map, the guest on its own.
+  //
+  LiveEfer = AsmReadMsr64 (SVM_MSR_EFER);
+  Vmcb->Save.Cr0  = AsmReadCr0 ();
+  Vmcb->Save.Cr3  = mSvmGuestCr3;
+  Vmcb->Save.Cr4  = AsmReadCr4 ();
+  Vmcb->Save.Efer = LiveEfer | SVM_EFER_SVME;
+  Vmcb->Save.Pat  = AsmReadMsr64 (SVM_MSR_PAT);
+  Vmcb->Save.Dr6  = AsmReadDr6 ();
+  Vmcb->Save.Dr7  = AsmReadDr7 ();
+  Vmcb->Save.Cr2  = AsmReadCr2 ();
+  Vmcb->Save.Star = AsmReadMsr64 (SVM_MSR_STAR);
+  Vmcb->Save.Lstar = AsmReadMsr64 (SVM_MSR_LSTAR);
+  Vmcb->Save.Cstar = AsmReadMsr64 (SVM_MSR_CSTAR);
+  Vmcb->Save.Fmask = AsmReadMsr64 (SVM_MSR_FMASK);
+  Vmcb->Save.SysenterCs  = AsmReadMsr64 (SVM_MSR_SYSENTER_CS);
+  Vmcb->Save.SysenterEsp = AsmReadMsr64 (SVM_MSR_SYSENTER_ESP);
+  Vmcb->Save.SysenterEip = AsmReadMsr64 (SVM_MSR_SYSENTER_EIP);
+
+  //
+  // The captured entry point.  RAX = 0 so the continuation sees the return value
+  // of the `call` that launched it (EFI_SUCCESS), exactly like the VT-x
+  // trampoline's explicit `xor eax, eax` before VMLAUNCH.
+  //
+  Vmcb->Save.Rip    = GuestRip;
+  Vmcb->Save.Rsp    = GuestRsp;
+  Vmcb->Save.Rflags = GuestRflags;
+  Vmcb->Save.Rax    = 0;
+
+  Vcpu->MsrInterceptsOn = TRUE;
+  Vcpu->IoInterceptsOn  = TRUE;
+  SvmVcpuViewsFromVmcb (Vcpu);
+
+  mSvmLaunchGuestRip = GuestRip;
+  mSvmLaunchGuestRsp = GuestRsp;
+  mSvmLaunchGuestCr3 = mSvmGuestCr3;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: launch prepare - guest rip=0x%Lx rsp=0x%Lx "
+          "rflags=0x%Lx cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx efer=0x%Lx tpr=%u\n",
+          GuestRip, GuestRsp, GuestRflags, Vmcb->Save.Cr0, Vmcb->Save.Cr3,
+          Vmcb->Save.Cr4, Vmcb->Save.Efer,
+          (UINT32)(Vmcb->Control.IntCtl & 0xFF)));
+  return EFI_SUCCESS;
+}
+
+/**
+  Quiesce the firmware's periodic timer and drain its pending notifications
+  before a capture launch.
+
+  This is not optional politeness.  The launch is performed from inside the
+  ExitBootServices wrapper while the TPL is raised to TPL_HIGH_LEVEL, so the
+  FIRST instruction the guest executes after `SvmDeferredLaunch` returns is
+  DxeMain's `gBS->RestoreTPL (OldTpl)`.  Restoring below HIGH_LEVEL re-enables
+  interrupts and runs CoreDispatchEventNotifies(), which is correct firmware
+  behaviour: the terminal driver's periodic TimerEvent is pending and its
+  notification polls the serial ports.  On silicon that poll costs microseconds
+  and the queue drains.  Under an SVM whose I/O intercept path costs more than
+  the terminal timer's 20 ms period, the handler is still running when the next
+  tick signals the event again, so CoreRestoreTpl()'s `while (gEventPending)`
+  loop never empties and the guest never returns to ExitBootServices.  The same
+  loop can then reappear at the event-lock release inside CoreExitBootServices
+  (`CoreNotifySignalList(&gEfiEventExitBootServicesGuid)`).
+
+  Stopping the periodic timer makes the queue finite; draining it HERE runs the
+  terminal notification in root mode (native serial I/O, no VM exits), so the
+  guest's own RestoreTPL finds an empty queue and continues.  The EBS
+  implementation disables the same timer a few instructions later, so this does
+  not change the machine state ExitBootServices is about to establish.
+
+  @param[in] BootServicesIntact  TRUE when the call comes from the
+                                 ExitBootServices wrapper (boot services are
+                                 still usable).  The notification fallback runs
+                                 after the memory map may be gone and must not
+                                 touch them.
+**/
+VOID
+SvmLaunchQuiesceTimer (
+  IN BOOLEAN  BootServicesIntact
+  )
+{
+  EFI_TIMER_ARCH_PROTOCOL  *Timer;
+  EFI_STATUS               Status;
+
+  if (!BootServicesIntact) {
+    return;
+  }
+
+  Timer  = NULL;
+  Status = gBS->LocateProtocol (&gEfiTimerArchProtocolGuid, NULL,
+                                (VOID **)&Timer);
+  if (EFI_ERROR (Status) || (Timer == NULL) || (Timer->SetTimerPeriod == NULL)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: launch quiesce - no TimerArch (%r); the guest's "
+            "first TPL restore may dispatch a pending timer notification\n",
+            Status));
+    return;
+  }
+
+  Status = Timer->SetTimerPeriod (Timer, 0);
+  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
+          "[Sse42Hv] SVM: launch quiesce - firmware timer period=0 (%r), "
+          "draining pending notifications in root mode\n", Status));
+
+  //
+  // Drain the notifications already queued.  The caller is at
+  // TPL_APPLICATION (the EBS wrapper); if it is not, this lowers to it and
+  // DxeMain raises back to HIGH_LEVEL immediately before VMRUN.  Every event
+  // dispatched here runs in root mode, where the serial driver's I/O is native
+  // and the notification finishes well inside the timer period.
+  //
+  gBS->RestoreTPL (TPL_APPLICATION);
+}
+
+/**
+  The deferred launch.  Called from the gBS->ExitBootServices wrapper with boot
+  services still usable, or from the notification fallback after they are not:
+  nothing here allocates, opens a protocol or calls a boot service.
+**/
+EFI_STATUS
+SvmDeferredLaunch (
+  IN BOOLEAN  BootServicesIntact
+  )
+{
+  SVM_VCPU   *Vcpu;
+  SVM_VMCB   *Vmcb;
+  GUEST_CPU_STATE  *Guest;
+  UINTN       CpuIndex;
+  UINT64      SavedEfer;
+  UINT64      HostCr3;
+  EFI_STATUS  Status;
+  UINTN       Result;
+
+  if (!mSvmDeferredArmed) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: deferred launch requested but not armed - "
+            "refusing (boot services intact=%u)\n",
+            BootServicesIntact ? 1 : 0));
+    return EFI_NOT_READY;
+  }
+
+  mSvmLaunchEntryRip = SvmCurrentRip ();
+  mSvmLaunchEntryInCopy = (UINT32)((mSvmRelocatedBase != 0) &&
+                                   (mSvmLaunchEntryRip >= (UINT64)mSvmRelocatedBase) &&
+                                   (mSvmLaunchEntryRip <
+                                    (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize)));
+
+  CpuIndex = 0;
+  Vcpu     = &gSvmVcpu[CpuIndex];
+  Vmcb     = Vcpu->Vmcb;
+  Guest    = &gGuest[CpuIndex];
+
+  //
+  // The host CR3: the OS's page tables are what is live at ExitBootServices,
+  // and they do not map this driver's linear addresses.  Capture the GUEST's
+  // CR3 first (the firmware's own tables - what the guest must keep running on)
+  // and then install this backend's identity map, which maps the relocated exit
+  // path, the per-CPU blocks and every guest-physical page the emulator can
+  // name.  VMRUN saves it into the HSAVE page, so every #VMEXIT reloads exactly
+  // this map.
+  //
+  HostCr3 = AsmReadCr3 ();
+  mSvmCr3BeforeLaunch = HostCr3;
+  mSvmGuestCr3        = HostCr3;
+  mSvmLaunchHostCr3   = (UINT64)mSvmPml4Physical;
+  AsmWriteCr3 ((UINTN)mSvmPml4Physical);
+  mSvmLaunchHsavedCr3 = AsmReadCr3 ();
+
+  Status = SvmEnable (Vcpu->Published.HsavedPhysical, &SavedEfer);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: deferred launch cannot enable SVM: %r "
+            "(VM_CR=0x%Lx)\n", Status, AsmReadMsr64 (SVM_MSR_VM_CR)));
+    AsmWriteCr3 ((UINTN)HostCr3);
+    return Status;
+  }
+
+  mSvmLaunchEntered   = TRUE;
+  mSvmLaunchExitCount = 0;
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: deferred launch - entry rip=0x%Lx (in copy=%u), "
+          "guest rip=0x%Lx cr3=0x%Lx, host identity CR3=0x%Lx, VMCB=0x%Lx, "
+          "exit path copy=0x%Lx..0x%Lx\n",
+          mSvmLaunchEntryRip, mSvmLaunchEntryInCopy,
+          mSvmLaunchGuestRip, (UINT64)mSvmGuestCr3,
+          (UINT64)mSvmPml4Physical, (UINT64)Vcpu->Published.VmcbPhysical,
+          (UINT64)mSvmRelocatedBase,
+          (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize)));
+
+  //
+  // The capture is in the trampoline: it records the caller's RIP/RSP/RFLAGS,
+  // switches to this CPU's dedicated host stack, calls
+  // SvmLaunchGuestPrepare() (which fills the VMCB) and VMRUNs from there.  The
+  // guest's RSP stays the caller's; the resume frame is on the host stack, so
+  // the guest cannot overwrite it.  On success this does NOT return as the
+  // host: the instruction after the call is the guest's first instruction,
+  // with the firmware's register file and the firmware's CR3, so the code below
+  // runs in guest mode and must do nothing.
+  //
+  if (Vcpu->HostStackTop == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: deferred launch has no host stack for CPU0 - "
+            "refusing rather than VMRUN on the guest's stack\n"));
+    SvmDisable (SavedEfer);
+    AsmWriteCr3 ((UINTN)HostCr3);
+    return EFI_NOT_READY;
+  }
+
+  //
+  // The M2/M3a/M3b/M3c runs before this one left their exits in the counters.
+  // The launch's evidence starts at VMRUN: clear them so the first guest I/O
+  // exit is #1 and the M3 summary counts only the launch.
+  //
+  SvmLaunchResetCounters (CpuIndex);
+
+  Result = AsmSvmLaunchGuest (Vcpu->Published.VmcbPhysical,
+                              (UINT64)(UINTN)Vmcb, Guest, CpuIndex,
+                              (UINTN)Vcpu->HostStackTop);
+
+  //
+  // Which mode is this?  The host runs with the identity map installed above;
+  // the guest runs with the firmware's CR3.  They cannot be the same page, so
+  // the value decides whether the cleanup below belongs to us.
+  //
+  if (AsmReadCr3 () != (UINTN)mSvmPml4Physical) {
+    //
+    // GUEST MODE: the launch succeeded and this is the firmware continuing.
+    // Nothing to undo - the host's state is in the HSAVE page and will be
+    // restored at every exit.
+    //
+    return EFI_SUCCESS;
+  }
+
+  //
+  // HOST MODE: the guest stopped (HLT) or an exit could not be handled.  Leave
+  // the machine as it was and let the ExitBootServices path continue natively.
+  //
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: deferred launch guest STOPPED (dispatcher=%lu) after "
+          "%u exit(s); guest rip=0x%Lx cr3=0x%Lx, host CR3=0x%Lx\n",
+          (UINT64)Result, mSvmLaunchExitCount, mSvmLaunchGuestRip,
+          mSvmLaunchGuestCr3, (UINT64)AsmReadCr3 ()));
+  SvmDisable (SavedEfer);
+  AsmWriteCr3 ((UINTN)HostCr3);
+  return (Result == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+/**
+  Record the HSAVE page's RIP at the first post-launch exit and count launches.
+  Called by the C half of the exit path so the evidence lives next to the launch
+  state it describes.
+**/
+VOID
+SvmLaunchNoteExit (
+  IN UINT32  ExitCode
+  )
+{
+  //
+  // Where did the exit path itself run?  This reads RIP, not a symbol, so it
+  // answers for the copy and the DXE image alike; it is evidence for every exit
+  // (the identity-map test uses it too), not only for a launched guest.
+  //
+  mSvmLastExitRip    = SvmCurrentRip ();
+  mSvmLastExitInCopy = (UINT32)((mSvmRelocatedBase != 0) &&
+                                (mSvmLastExitRip >= (UINT64)mSvmRelocatedBase) &&
+                                (mSvmLastExitRip <
+                                 (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize)));
+  if (mSvmLastExitInCopy) {
+    mSvmExitPathCopyHits++;
+  } else {
+    mSvmExitPathOriginalHits++;
+  }
+
+  if (!mSvmLaunchEntered) {
+    return;
+  }
+  mSvmLaunchExitCount++;
+  if (mSvmLaunchExitCount == 1) {
+    SVM_VMCB  *CanonicalVmcb;
+    UINT64    GuestRspAtExit;
+    UINT64    GuestRipAtExit;
+    UINT64    OldFrameBase;
+    UINT64    OldFrameTop;
+    UINT64    OldFrameOverlap;
+    UINT64    HostFrameBase;
+    UINT64    HostFrameTop;
+    UINT64    HostFrameOverlap;
+
+    mSvmLaunchHsavedRip = *(volatile UINT64 *)(gSvmVcpu[0].Hsaved +
+                                              SVM_VMCB_SAVE_RIP);
+
+    //
+    // DIAGNOSTIC (round 5c), and the measurement that justifies the host
+    // stack.  mSvmLaunchGuestRsp is the caller's RSP + 8, captured before the
+    // switch.  Had the frame stayed on the caller's stack it would occupy
+    // [caller RSP - 0x88, caller RSP) = [GuestRsp - 0x90, GuestRsp - 8).  The
+    // canonical VMCB is the page VMRUN was actually given (RAX), so its save
+    // area is the CPU's own record of the guest's RSP/RIP at this exit -
+    // independent of anything the exit path reads from its frame.  The host
+    // stack range is printed beside it; if the guest RSP is below the old
+    // frame and outside the host stack, the guest's own pushes covered the
+    // frame the old trampoline would have used, while the new frame is intact.
+    //
+    CanonicalVmcb  = gSvmVcpu[0].Vmcb;
+    GuestRspAtExit = CanonicalVmcb->Save.Rsp;
+    GuestRipAtExit = CanonicalVmcb->Save.Rip;
+    OldFrameTop    = mSvmLaunchGuestRsp - 8;      // caller RSP at the `call`
+    OldFrameBase   = OldFrameTop - 0x88;
+    OldFrameOverlap = (OldFrameTop > GuestRspAtExit) ?
+                      (OldFrameTop - GuestRspAtExit) : 0;
+    HostFrameTop    = (UINT64)(UINTN)gSvmVcpu[0].HostStackTop;
+    HostFrameBase   = HostFrameTop - 0x88;
+    HostFrameOverlap = ((GuestRspAtExit >= HostFrameBase) &&
+                        (GuestRspAtExit < HostFrameTop)) ?
+                       (HostFrameTop - GuestRspAtExit) : 0;
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x%Lx, guest "
+            "rip at exit=0x%Lx; caller-stack frame would be 0x%Lx..0x%Lx, "
+            "overwritten bytes=0x%Lx; host frame 0x%Lx..0x%Lx, overlap=0x%Lx; "
+            "canonical exitcode=0x%x recorded=0x%x\n",
+            GuestRspAtExit, GuestRipAtExit, OldFrameBase, OldFrameTop,
+            OldFrameOverlap, HostFrameBase, HostFrameTop, HostFrameOverlap,
+            (UINT32)CanonicalVmcb->Control.ExitCode, ExitCode));
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x%x - exit path "
+            "rip=0x%Lx (in copy=%u, copy 0x%Lx..0x%Lx), HSAVE rip=0x%Lx, host "
+            "CR3=0x%Lx, guest CR3=0x%Lx\n",
+            ExitCode, mSvmLastExitRip, mSvmLastExitInCopy,
+            (UINT64)mSvmRelocatedBase,
+            (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize),
+            mSvmLaunchHsavedRip, (UINT64)AsmReadCr3 (), mSvmLaunchGuestCr3));
+  }
+}
+
+/**
+  The exit path's own address evidence: the RIP of the most recent exit-path
+  entry and whether it was inside the relocated copy.  Before a launch the
+  dispatcher runs from the DXE image, so InCopy is 0; after one it must be 1.
+**/
+VOID
+SvmHostExitPathEvidence (
+  OUT UINT64  *Rip,
+  OUT UINT32  *InCopy
+  )
+{
+  if (Rip != NULL) {
+    *Rip = mSvmLastExitRip;
+  }
+  if (InCopy != NULL) {
+    *InCopy = mSvmLastExitInCopy;
+  }
+}
+
+/**
+  The deferred-launch evidence record, for the entry point's log line.
+**/
+VOID
+SvmLaunchEvidence (
+  OUT UINT64  *GuestRip,
+  OUT UINT64  *GuestCr3,
+  OUT UINT64  *HostIdentityCr3,
+  OUT UINT64  *Exits
+  )
+{
+  if (GuestRip != NULL) {
+    *GuestRip = mSvmLaunchGuestRip;
+  }
+  if (GuestCr3 != NULL) {
+    *GuestCr3 = mSvmLaunchGuestCr3;
+  }
+  if (HostIdentityCr3 != NULL) {
+    *HostIdentityCr3 = mSvmLaunchHsavedCr3;
+  }
+  if (Exits != NULL) {
+    *Exits = mSvmLaunchExitCount;
+  }
+}
+
+#else // SSE42HV_SVM_LAUNCH
+
+//
+// A shipped image carries none of this: no relocation, no identity map, no
+// launch.  The functions exist because Svm.c's SvmPublishVcpu() and DxeMain's
+// gate reference them unconditionally, and they answer "no copy".
+//
+UINT64
+SvmHostImagePhysical (VOID) { return 0; }
+
+UINT64
+SvmHostPml4Physical (VOID) { return 0; }
+
+BOOLEAN
+SvmHostReady (VOID) { return FALSE; }
+
+UINTN
+SvmHostRelocated (IN UINTN Address) { return Address; }
+
+VOID
+SvmHostSyncScalar (IN VOID *Variable, IN UINTN Size) { (VOID)Variable; (VOID)Size; }
+
+UINTN
+SvmHostCheckCopySync (VOID) { return 0; }
+
+EFI_STATUS
+SvmHostCheckRelocatedCall (OUT UINT64 *RanAt, OUT UINT64 *Expected,
+                           OUT UINT64 *Original)
+{
+  if (RanAt != NULL) { *RanAt = 0; }
+  if (Expected != NULL) { *Expected = 0; }
+  if (Original != NULL) { *Original = 0; }
+  return EFI_UNSUPPORTED;
+}
+
+VOID
+SvmHostExitPathEvidence (OUT UINT64 *Rip, OUT UINT32 *InCopy)
+{
+  if (Rip != NULL) { *Rip = 0; }
+  if (InCopy != NULL) { *InCopy = 0; }
+}
+
+EFI_STATUS
+SvmHostPrepare (IN EFI_HANDLE ImageHandle)
+{
+  (VOID)ImageHandle;
+  return EFI_UNSUPPORTED;
+}
+
+EFI_STATUS
+SvmArmDeferredLaunch (IN EFI_HANDLE ImageHandle)
+{
+  (VOID)ImageHandle;
+  return EFI_UNSUPPORTED;
+}
+
+BOOLEAN
+SvmDeferredLaunchArmed (VOID) { return FALSE; }
+
+VOID
+SvmLaunchQuiesceTimer (IN BOOLEAN BootServicesIntact)
+{
+  (VOID)BootServicesIntact;
+}
+
+EFI_STATUS
+SvmDeferredLaunch (IN BOOLEAN BootServicesIntact)
+{
+  (VOID)BootServicesIntact;
+  return EFI_UNSUPPORTED;
+}
+
+VOID
+SvmLaunchNoteExit (IN UINT32 ExitCode) { (VOID)ExitCode; }
+
+VOID
+SvmLaunchEvidence (OUT UINT64 *GuestRip, OUT UINT64 *GuestCr3,
+                   OUT UINT64 *HostIdentityCr3, OUT UINT64 *Exits)
+{
+  if (GuestRip != NULL) { *GuestRip = 0; }
+  if (GuestCr3 != NULL) { *GuestCr3 = 0; }
+  if (HostIdentityCr3 != NULL) { *HostIdentityCr3 = 0; }
+  if (Exits != NULL) { *Exits = 0; }
+}
+
+#endif // SSE42HV_SVM_LAUNCH

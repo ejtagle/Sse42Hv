@@ -85,12 +85,12 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a **fifteen-patch series** against
+3.1.devel**.  The source edits are carried as a **sixteen-patch series** against
 a pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
-**35 existing files change and 3 are added (38 files, 3550 insertions, 14
+**36 existing files change and 3 are added (39 files, 4111 insertions, 15
 deletions)**; the series is platform-neutral (the Win32/POSIX choice is made by
 the preprocessor inside the patched source).
 

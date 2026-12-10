@@ -1212,7 +1212,12 @@ VmxHostAtomicOrGuestPhysical64 (
 //   (NewBase + VirtualAddress + Offset) are an absolute address that
 //   must be adjusted by delta.
 // -------------------------------------------------------------------
-STATIC
+//
+// AMD-V (SVM) twin note: this walker is vendor-neutral PE/COFF machinery - it
+// reads this image's own relocation directory and applies one delta - so the
+// SVM backend's SvmHostPrepare() calls it instead of carrying a second copy.
+// It is not static for that reason, and nothing else about it changed.
+//
 EFI_STATUS
 PeCoffApplyRelocations (
   IN VOID  *OldBase,

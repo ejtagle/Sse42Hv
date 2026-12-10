@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the fifteen patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the sixteen patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 15 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 16 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the harness patches (14)
+      - name: Verify and apply the harness patches (16)
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 15 || { echo "expected 15 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 16 || { echo "expected 16 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 15 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 16 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'

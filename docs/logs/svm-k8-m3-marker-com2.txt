@@ -1,0 +1,36 @@
+﻿# SVM deferred launch with the firmware timer quiesced: M3 exit counts
+#
+# Same run and image as svm-k8-m3-marker-com1.txt.  Excerpt: the first I/O
+# exits after the launch are the guest's own DEBUG output on COM2 (LSR polls;
+# the serial library waits for THRE|TEMT before each character), then the COM1
+# marker writes.  The launch counters are reset at VMRUN, so I/O #1 is the
+# launch's first exit.  The full capture has 64 per-exit lines; after that the
+# handler logs only the M3 summary below.
+
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001H[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, calling SvmDeferredLaunch through the relocated address 0x3EB26530 (DXE image 0x3EC41530, copy base 0x3EB14000)
+[Sse42Hv] SVM: launch quiesce - firmware timer period=0 (Success), draining pending notifications in root mode
+[Sse42Hv] SVM: deferred launch - entry rip=0x3EB26551 (in copy=1), guest rip=0x0 cr3=0x3FC01000, host identity CR3=0x3FB66000, VMCB=0x3F946000, exit path copy=0x3EB14000..0x3EC2F000
+[Sse42Hv] SVM: launch prepare - guest rip=0x3EB266A5 rsp=0x3FE925B0 rflags=0x46 cr0=0x80010033 cr3=0x3FC01000 cr4=0x668 efer=0x1500 tpr=0
+[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x3FE91EA0, guest rip at exit=0x3F082005; caller-stack frame would be 0x3FE92520..0x3FE925A8, overwritten bytes=0x708; host frame 0x3F95DE78..0x3F95DF00, overlap=0x0; canonical exitcode=0x72 recorded=0x[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x72 - exit path rip=0x3EB51C43 (in copy=1, copy 0x3EB14000..0x3EC2F000), HSAVE rip=0x3EB15463, host CR3=0x3FB66000, guest CR3=0x3FC01000
+[Sse42Hv] SVM: CPU0 I/O #1 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #2 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #3 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #4 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #5 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #6 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #7 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #8 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC3FB5B exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #53 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EDCC61E exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #54 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3EDCC6C7 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #55 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EDCC61E exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #56 OUT port=0x3F8 size=1 value=0x49 len=1 rip=0x3EDCC6C7 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #57 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EDCC61E exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #58 OUT port=0x3F8 size=1 value=0x2D len=1 rip=0x3EDCC6C7 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #59 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EDCC61E exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #60 OUT port=0x3F8 size=1 value=0x4C len=1 rip=0x3EDCC6C7 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #61 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EDCC61E exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #62 OUT port=0x3F8 size=1 value=0x41 len=1 rip=0x3EDCC6C7 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #63 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EDCC61E exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #64 OUT port=0x3F8 size=1 value=0x55 len=1 rip=0x3EDCC6C7 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 per-exit I/O logging capped at 64 exits; the handler keeps counting
+[Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=864 (cpuid=13 io=845 msr=6 other=0), io bytes=845, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF

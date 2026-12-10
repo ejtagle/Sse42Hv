@@ -1,0 +1,8 @@
+COM1 excerpt - VT-x 2-CPU arm after ApicPublishVirtualPlatform()
+
+The AP wake resolves its own identity (GetApicId=1), RelocateApLoop runs, mNumberToFinish drains, the marker follows.
+
+IRMpInitChangeApLoopCallback() done!
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000040000001 ebx=0x0000000034657353 ecx=0x0000000044764832 edx=0x0000000000006578
+CI-LAUNCHER: guest workload done - halting

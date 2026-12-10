@@ -1,0 +1,8 @@
+COM1 excerpt - 2-CPU SVM arm after the general BSP GIF re-arm
+
+Both CPUs: the firmware EBS AP handshake completes and the payload marker follows.
+
+MpInitChangeApLoopCallback() done!
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest workload done - halting

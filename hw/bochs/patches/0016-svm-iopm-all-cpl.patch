@@ -1,0 +1,205 @@
+diff --git a/bochs/cpu/io.cc b/bochs/cpu/io.cc
+index 21b86a2..73969aa 100644
+--- a/bochs/cpu/io.cc
++++ b/bochs/cpu/io.cc
+@@ -32,6 +32,45 @@
+ #include "iodev/iodev.h"
+ #include "pc_system.h"
+ 
++#if BX_SUPPORT_SVM
++//
++// Harness fidelity (patch 0016): the architectural IOPM timing.
++//
++// Silicon consults the IOPM for EVERY I/O instruction a guest executes, at any
++// CPL, and before the legacy protection checks: a port the map marks is a
++// #VMEXIT, never a #GP.  Bochs made the check inside allow_io(), after the
++// legacy permission path had already been evaluated - and that path returns
++// "denied" before reaching the map, so a VM86 or CPL>IOPL guest whose TSS map
++// denied the port took #GP(0) instead of exiting.
++//
++// BX_SVM_IOPM_ALL_CPL=1 moves the check to the instruction path: every
++// IN/OUT/INS/OUTS handler calls SVM_IO_INTERCEPT() before allow_io(), which
++// then keeps only the legacy permission logic.  Off by default, so every arm
++// that existed before this patch keeps the behaviour it had (the same opt-in
++// rule patches 0009/0010/0012 follow).
++//
++static bool svm_iopm_all_cpl()
++{
++  static int mode = -1;
++  if (mode < 0) {
++    const char *env = getenv("BX_SVM_IOPM_ALL_CPL");
++    mode = ((env != NULL) && (env[0] != '\0') && (env[0] != '0')) ? 1 : 0;
++  }
++  return mode != 0;
++}
++
++#define SVM_IO_INTERCEPT(i, port, len)                                  \
++  do {                                                                  \
++    if (svm_iopm_all_cpl()                                              \
++        && BX_CPU_THIS_PTR in_svm_guest                                 \
++        && SVM_INTERCEPT(SVM_INTERCEPT0_IO)) {                          \
++      SvmInterceptIO(i, port, len);                                     \
++    }                                                                   \
++  } while (0)
++#else
++#define SVM_IO_INTERCEPT(i, port, len) do { } while (0)
++#endif
++
+ //
+ // Repeat Speedups methods
+ //
+@@ -205,6 +244,7 @@ Bit32u BX_CPU_C::FastRepOUTSW(unsigned srcSeg, Bit32u srcOff, Bit16u port, Bit32
+ 
+ void BX_CPP_AttrRegparmN(1) BX_CPU_C::REP_INSB_YbDX(bxInstruction_c *i)
+ {
++  SVM_IO_INTERCEPT(i, DX, 1);
+   if (! allow_io(i, DX, 1)) {
+     BX_DEBUG(("INSB_YbDX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -284,6 +324,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::INSB64_YbDX(bxInstruction_c *i)
+ 
+ void BX_CPP_AttrRegparmN(1) BX_CPU_C::REP_INSW_YwDX(bxInstruction_c *i)
+ {
++  SVM_IO_INTERCEPT(i, DX, 2);
+   if (! allow_io(i, DX, 2)) {
+     BX_DEBUG(("INSW_YwDX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -395,6 +436,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::INSW64_YwDX(bxInstruction_c *i)
+ 
+ void BX_CPP_AttrRegparmN(1) BX_CPU_C::REP_INSD_YdDX(bxInstruction_c *i)
+ {
++  SVM_IO_INTERCEPT(i, DX, 4);
+   if (! allow_io(i, DX, 4)) {
+     BX_DEBUG(("INSD_YdDX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -475,6 +517,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::INSD64_YdDX(bxInstruction_c *i)
+ 
+ void BX_CPP_AttrRegparmN(1) BX_CPU_C::REP_OUTSB_DXXb(bxInstruction_c *i)
+ {
++  SVM_IO_INTERCEPT(i, DX, 1);
+   if (! allow_io(i, DX, 1)) {
+     BX_DEBUG(("OUTSB_DXXb: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -539,6 +582,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUTSB64_DXXb(bxInstruction_c *i)
+ 
+ void BX_CPP_AttrRegparmN(1) BX_CPU_C::REP_OUTSW_DXXw(bxInstruction_c *i)
+ {
++  SVM_IO_INTERCEPT(i, DX, 2);
+   if (! allow_io(i, DX, 2)) {
+     BX_DEBUG(("OUTSW_DXXw: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -630,6 +674,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUTSW64_DXXw(bxInstruction_c *i)
+ 
+ void BX_CPP_AttrRegparmN(1) BX_CPU_C::REP_OUTSD_DXXd(bxInstruction_c *i)
+ {
++  SVM_IO_INTERCEPT(i, DX, 4);
+   if (! allow_io(i, DX, 4)) {
+     BX_DEBUG(("OUTSD_DXXd: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -700,6 +745,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::IN_ALIb(bxInstruction_c *i)
+ {
+   unsigned port = i->Ib();
+ 
++  SVM_IO_INTERCEPT(i, port, 1);
+   if (! allow_io(i, port, 1)) {
+     BX_DEBUG(("IN_ALIb: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -714,6 +760,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::IN_AXIb(bxInstruction_c *i)
+ {
+   unsigned port = i->Ib();
+ 
++  SVM_IO_INTERCEPT(i, port, 2);
+   if (! allow_io(i, port, 2)) {
+     BX_DEBUG(("IN_AXIb: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -728,6 +775,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::IN_EAXIb(bxInstruction_c *i)
+ {
+   unsigned port = i->Ib();
+ 
++  SVM_IO_INTERCEPT(i, port, 4);
+   if (! allow_io(i, port, 4)) {
+     BX_DEBUG(("IN_EAXIb: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -742,6 +790,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUT_IbAL(bxInstruction_c *i)
+ {
+   unsigned port = i->Ib();
+ 
++  SVM_IO_INTERCEPT(i, port, 1);
+   if (! allow_io(i, port, 1)) {
+     BX_DEBUG(("OUT_IbAL: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -756,6 +805,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUT_IbAX(bxInstruction_c *i)
+ {
+   unsigned port = i->Ib();
+ 
++  SVM_IO_INTERCEPT(i, port, 2);
+   if (! allow_io(i, port, 2)) {
+     BX_DEBUG(("OUT_IbAX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -770,6 +820,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUT_IbEAX(bxInstruction_c *i)
+ {
+   unsigned port = i->Ib();
+ 
++  SVM_IO_INTERCEPT(i, port, 4);
+   if (! allow_io(i, port, 4)) {
+     BX_DEBUG(("OUT_IbEAX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -784,6 +835,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::IN_ALDX(bxInstruction_c *i)
+ {
+   unsigned port = DX;
+ 
++  SVM_IO_INTERCEPT(i, port, 1);
+   if (! allow_io(i, port, 1)) {
+     BX_DEBUG(("IN_ALDX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -798,6 +850,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::IN_AXDX(bxInstruction_c *i)
+ {
+   unsigned port = DX;
+ 
++  SVM_IO_INTERCEPT(i, port, 2);
+   if (! allow_io(i, port, 2)) {
+     BX_DEBUG(("IN_AXDX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -812,6 +865,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::IN_EAXDX(bxInstruction_c *i)
+ {
+   unsigned port = DX;
+ 
++  SVM_IO_INTERCEPT(i, port, 4);
+   if (! allow_io(i, port, 4)) {
+     BX_DEBUG(("IN_EAXDX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -826,6 +880,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUT_DXAL(bxInstruction_c *i)
+ {
+   unsigned port = DX;
+ 
++  SVM_IO_INTERCEPT(i, port, 1);
+   if (! allow_io(i, port, 1)) {
+     BX_DEBUG(("OUT_DXAL: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -840,6 +895,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUT_DXAX(bxInstruction_c *i)
+ {
+   unsigned port = DX;
+ 
++  SVM_IO_INTERCEPT(i, port, 2);
+   if (! allow_io(i, port, 2)) {
+     BX_DEBUG(("OUT_DXAX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -854,6 +910,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::OUT_DXEAX(bxInstruction_c *i)
+ {
+   unsigned port = DX;
+ 
++  SVM_IO_INTERCEPT(i, port, 4);
+   if (! allow_io(i, port, 4)) {
+     BX_DEBUG(("OUT_DXEAX: I/O access not allowed !"));
+     exception(BX_GP_EXCEPTION, 0);
+@@ -912,7 +969,9 @@ bool BX_CPP_AttrRegparmN(3) BX_CPU_C::allow_io(bxInstruction_c *i, Bit16u port,
+   }
+ 
+ #if BX_SUPPORT_SVM
+-  if (BX_CPU_THIS_PTR in_svm_guest) {
++  // Patch 0016: in the faithful mode the check already ran at the instruction,
++  // before this permission path - which is where silicon makes it too.
++  if (! svm_iopm_all_cpl() && BX_CPU_THIS_PTR in_svm_guest) {
+     if (SVM_INTERCEPT(SVM_INTERCEPT0_IO)) SvmInterceptIO(i, port, len);
+   }
+ #endif

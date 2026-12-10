@@ -1,0 +1,21 @@
+# SVM 2-CPU M3: the payload marker on COM1, after the AP GIF fix
+#
+# Local run: `BX_SUPPORT_SVM 1` Bochs (local MSVC build), cpu: count=2,
+# model=turion64_tyler, BX_SVM_IOPM_ALL_CPL=1; OVMF rig out/fix2 with the
+# `-SvmLaunch` driver and the CI launcher embedded
+# (sha256 41325788D45476FA7BE7FB9B3654A7D8A2E1C741172F2675D7B385C3E095FFFA).
+#
+# The 2-CPU run stalls in MpLib's WaitApWakeup until hw/svm/Svm.c's
+# SvmDisableAndRearm() executes STGI when the AP leaves SVM (see
+# docs/SVM_DESIGN.md 15.12.5).  `MpInitChangeApLoopCallback() done!` is
+# MpLib.c's own DEBUG line printed after its `while (mNumberToFinish > 0)` loop
+# drained: the firmware's ExitBootServices AP handshake completed.  The three
+# CI-LAUNCHER lines after it are the payload running in the launch guest.
+#
+... boot log elided ...
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+MpInitChangeApLoopCallback() done!
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest workload done - halting

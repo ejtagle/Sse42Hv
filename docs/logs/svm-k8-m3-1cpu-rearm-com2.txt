@@ -1,0 +1,7 @@
+COM2 excerpt - feat/svm-phase5b general BSP GIF re-arm, 1 CPU
+Bochs 3.1 (local MSVC build, BX_SUPPORT_SVM=1), cpu: count=1, model=turion64_tyler, ips=400000000
+OVMF-ci-launcher.fd built from the evidence tree (SHA256 0D763BF1B3ED55E15AA06DB32910A7D7DD4AA6CF3BEC4C049B560760BDD38566)
+1-CPU launch fingerprint after the general re-arm: 810 (cpuid=9 io=797 msr=4), old 864 (13/845/6).
+
+[Sse42Hv] SVM M2: PASS on 1 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+[Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=810 (cpuid=9 io=797 msr=4 other=0), io bytes=797, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF

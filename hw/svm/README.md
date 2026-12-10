@@ -114,3 +114,32 @@ its own tables, with two controls that each remove half of the mechanism), and
 the measured list of what an OS boot still needs.  See `docs/SVM_DESIGN.md`
 §11 (phase 2), §12 (phase 3), §13 (phase 4) and §13.7 (the ordered parity
 plan).
+
+Phase 5 added the OS-facing maps and the launch: the MSRPM (two bits per MSR,
+from a policy table whose rows are Msr.c's decisions), the 12 KiB IOPM (the UART
+blocks intercepted and emulated, every other port native), the MSR and I/O
+handlers with their guest test M3c, and the deferred launch - an
+EfiReservedMemoryType copy of the image below 4 GiB with the PE/COFF
+relocations applied, this backend's own identity page tables installed as the
+host CR3 (the piece VT-x does not need), and a capture-and-launch of the
+caller's context at ExitBootServices.  See docs/SVM_DESIGN.md section 14.
+
+Phase 5b closed the harness question that blocked the I/O half of M3c: Bochs
+consulted the SVM IOPM from inside `allow_io()`, i.e. after the legacy TSS/IOPL
+permission path, where silicon consults it for every I/O instruction at every
+CPL and before the protection checks.  Harness patch `0016-svm-iopm-all-cpl`
+moves the check to the instruction path behind `BX_SUPPORT_SVM`, opt-in with
+`BX_SVM_IOPM_ALL_CPL=1`, so no existing arm changes behaviour by default.  The
+boot below therefore sets it:
+
+```powershell
+# the patched Bochs, with the architectural IOPM timing
+$env:BX_SVM_IOPM_ALL_CPL = "1"
+& <patched-bochs>\obj-release\bochs.exe -q -unlock -f <run>\bochsrc.txt
+```
+
+With it, M3c's CPL-0 guest takes `EXITCODE 0x7B`, the deferred launch arms, the
+host identity map is proved under a guest that installs its own CR3, and the CI
+launcher reaches ExitBootServices as the payload.  Section 15 has the evidence
+and the one open harness question (the first I/O instruction of a guest run is
+not attributed); section 15.7 is the updated parity list.

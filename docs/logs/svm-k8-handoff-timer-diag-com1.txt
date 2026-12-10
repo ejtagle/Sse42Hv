@@ -1,0 +1,14 @@
+# Handoff-timer diagnostic: a 100 ms TPL_CALLBACK heartbeat timer armed in the
+# CI launcher's entry point, to answer one question: does any timer notification
+# run in this rig before/after ReadyToBoot?  It logged ZERO notifications over
+# the whole boot (ticks=0 at ReadyToBoot and none after), which is why a 10 ms
+# relative handoff timer never expires.  Extracted from the COM1 capture; the
+# heartbeat print is every 5th tick.
+
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+[Bds]BdsWait ...Zzzzzzzzzzzz...
+[Bds]Exit the waiting!
+CI-LAUNCHER: ReadyToBoot tpl=8 ticks=0
+CI-LAUNCHER: ReadyToBoot - arming the deferred handoff (one timer tick)
+[Bds] Unable to boot!

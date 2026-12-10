@@ -1,0 +1,15 @@
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+Loading driver 93B80004-9FB3-11D4-9A3A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC8AC0
+Loading driver at 0x0003ED52000 EntryPoint=0x0003ED53178 PciBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC8918
+ProtectUefiImageCommon - 0x3EDC8AC0
+  - 0x000000003ED52000 - 0x0000000000012000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED611B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED61148
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED61160
+
+[No CI-LAUNCHER: ExitBootServices returned and no guest CPUID marker:
+ the guest stops before the launcher regains control (section 15.11).]

@@ -1,7 +1,7 @@
 # The enable-virtualization flow: three branches, one verified NVRAM bit
 
 **Status:** implemented, host-tested, and exercised end to end in Bochs.  The
-full fourteen-patch Bochs build carries the ICH7 SPI controller, the
+full sixteen-patch Bochs build carries the ICH7 SPI controller, the
 `IA32_FEATURE_CONTROL` POST model, the NVRAM persistence model and the
 `usbswap` idle-queue fix; the ICH7
 controller + the unmodified `VtxReadRom()` agree byte-for-byte in the raw and
@@ -282,7 +282,7 @@ and two Award images are a local acceptance run, like the analyser's.
 | decision/plan/text host test | `tools/bios/test_vtx_enable.py` (CI job `vtx-enable-flow`) |
 | the ICH7 controller, byte-for-byte | `hw/bochs/spi_probe.py --mode raw` (`boot-spi`) |
 | the unmodified `VtxReadRom()` over ICH7, byte-for-byte | `hw/bochs/spi_probe.py --mode reader` (`boot-spi`) |
-| the fourteen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
+| the sixteen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
 | the previous round's build and controller/reader arms | `docs/logs/vtx-enable-bochs-12patch.txt` |
 | the earlier menu log (pre-0009 tree) | `docs/logs/vtx-enable-bochs.txt` |
 | the driver's self-enable log lines | `docs/logs/` (Bochs `BX_FEATURE_CONTROL=unlocked`) |

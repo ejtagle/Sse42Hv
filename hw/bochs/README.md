@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-35 files changed, 3550 insertions(+), 14 deletions(-)
+39 files changed, 4111 insertions(+), 15 deletions(-)
 ```
 
-That is 35 existing files plus 3 new ones.  The first five patches account for
+That is 36 existing files plus 3 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -90,7 +90,7 @@ them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
-and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches; patch 0015 (the ACPI PCI window) adds 102/3 in `bios/acpi-dsdt.dsl` and `iodev/acpi_tables.{cc,h}`.  The totals above are the series applied to the pinned baseline and measured on 2026-12-09.
+and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches; patch 0015 (the ACPI 32-bit PCI window) adds 102/3 in `bios/acpi-dsdt.dsl` and `iodev/acpi_tables.{cc,h}`; patch 0016 (the SVM IOPM timing) adds 60/1 in `cpu/io.cc`, which no earlier patch touches.  The totals above are the series applied to the pinned baseline and measured on 2026-12-09.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -123,7 +123,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all fifteen patches is the 3550/14 above.
+ for all sixteen patches is the 4111/15 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -185,7 +185,8 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 12 | `0012-feature-control-post-model.patch` | `cpu/init.cc`, `cpu/msr.cc` | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces any firmware write back to it; `=unlocked` leaves `0x0` so the driver's self-enable executes; the default is unchanged |
 | 13 | `0013-cmos-nvram-persistence.patch` | `iodev/cmos.cc` | `BX_CMOS_SEED=<path>` overlays a 256-byte CMOS image and registers the extended bank (0x72/0x73); `BX_CMOS_SAVE=<path>` rewrites the array after every guest write.  Inert unless set; replaces the `cmosimage` option, which this boot image cannot use |
 | 14 | `0014-usbswap-idle-queue.patch` | `iodev/usb/usb_msd.{cc,h}` | `usbswap` queues the request and leaves the medium unchanged when a bulk transfer is in flight, instead of failing; the caller resumes the guest, waits for the transfer to finish and retries, bounded.  The deferred packet's DMA buffer lives in the SCSI device a swap would destroy |
-| 15 | `0015-acpi-pci32-window-follows-the-aperture.patch` | `iodev/acpi_tables.{cc,h}`, `bios/acpi-dsdt.dsl` | rewrite the DSDT's PCI0 `_CRS` 32-bit window to the PCI aperture OVMF uses for the configured RAM size, so Linux does not re-assign the VGA BAR away from `boot_params.screen_info` |
+| 15 | `0015-acpi-pci32-window-follows-the-aperture.patch` | `bios/acpi-dsdt.dsl`, `iodev/acpi_tables.{cc,h}` | the emulated DSDT's PCI0 `_CRS` 32-bit memory window now follows the aperture the firmware actually used (`acpi_tables.cc` recomputes it from the RAM size) instead of hard-coding the 3 GB case, so the VGA BAR OVMF published stays inside the window when RAM ends elsewhere |
+| 16 | `0016-svm-iopm-all-cpl.patch` | `cpu/io.cc` | `SVM_IO_INTERCEPT()` at the top of all 18 IN/OUT/INS/OUTS handlers, before `allow_io()`: with `BX_SVM_IOPM_ALL_CPL=1` the SVM IOPM is consulted at every CPL, as silicon does, instead of only where the legacy TSS/IOPL path is skipped; the default keeps the pre-patch behaviour |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -195,9 +196,10 @@ relative order is a naming decision, not a dependency.  The model is
 0006 because a CPU definition is the smaller, more reusable half.
 Patch 0008 depends on 0003: it replaces the body of the `BX_VGA_RGB`
 capture that 0003 installs.  Patch 0009 is independent
-of all of them; patch 0015 is independent too - it touches only the ACPI
-table generator - and is last because it was the release blocker the Linux
-2-CPU arm exposed, not because it needs anything from 0001-0014.
+of all of them; patches 0015 and 0016 are independent too - 0015 touches only the
+ACPI table generator and 0016 only `cpu/io.cc`.  0015 is last-but-one because it
+was the release blocker the Linux 2-CPU arm exposed, and 0016 is last because it
+is the newest harness capability; neither needs anything from 0001-0014.
 
 ### 0001 - remote debugger console over a named pipe or Unix socket
 
@@ -939,8 +941,9 @@ harness addition and recorded here so the choice is visible.
 
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
-`git -c core.autocrlf=false apply -p1` and produces **38 files changed,
-3550 insertions(+), 14 deletions(-)** (35 modified + 3 added).  A local MSVC
+`git -c core.autocrlf=false apply -p1` and produces **39 files changed,
+4111 insertions(+), 15 deletions(-)** (36 modified + 3 added), recomputed for
+the sixteen-patch series on 2026-12-09.  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1074,6 +1077,41 @@ The 2-CPU arm's step 11 asserts the after-column (docs/CI.md, "The Linux
 console reaches the adapter"): the final frame must contain the kernel's text
 below the logo and the pre-console firmware frame must not.
 
+### 0016 - the SVM IOPM applies to every I/O instruction, not just the legacy path
+
+**Why it exists.**  Bochs consults the SVM I/O permission map from inside
+`allow_io()`, the legacy permission path, and that path is only entered when
+`CR0.PE && (VM86 || CPL > IOPL)`.  Silicon consults the IOPM for every I/O
+instruction a guest executes, whatever the CPL, and before the protection
+checks: a port the map marks is a `#VMEXIT`, never a `#GP`.  Bochs therefore
+inverts the architectural order in two visible ways: a VM86 or CPL>IOPL guest
+whose TSS map denies the port takes `#GP(0)` and never reaches the map, and the
+CPL-0 case is intercepted only because the permission path is skipped there.
+
+This is the same class as 0011's removal of the non-architectural
+VMRUN-intercept requirement: the model is wrong, not the guest.  It blocked the
+I/O half of the SVM backend's M3c evidence, which is a CPL-0 guest.
+
+**What it does.**  `SVM_IO_INTERCEPT(i, port, len)` is called at the top of all
+18 `IN`/`OUT`/`INS`/`OUTS` handlers, before `allow_io()`; `allow_io()` then
+keeps only the legacy TSS/IOPL logic and its SVM block runs only when the new
+ordering is off.  Everything is behind `BX_SUPPORT_SVM`, and the new ordering is
+**opt-in**: `BX_SVM_IOPM_ALL_CPL=1` selects it; the default keeps the pre-patch
+path, so no arm that existed before this patch changes behaviour (the rule
+0009/0010/0012 follow).
+
+**Measured (2026-12-09, `turion64_tyler`, 2 CPUs, OVMF rig).**  The SVM
+backend's M3c I/O guest runs at CPL 0 with `IOPM[0x3F8..0x3FF]` = 0xFF.  With
+`BX_SVM_IOPM_ALL_CPL=1` the guest's ten `out dx, al` marker bytes took
+`EXITCODE 0x7B`; the handler decoded `EXITINFO1 = 0x3F80110` (port `0x3F8`,
+LEN8, ASIZE32), read the instruction through the guest's own RIP, and wrote the
+byte to the real UART from root mode, so `3C-IO-OK` appears on COM1 from those
+writes and the guest's own counter reaches 10.  With the map cleared the same
+guest takes **zero** I/O exits and the bytes still reach the UART.  The log also
+shows one open harness question: the *first* I/O instruction a guest run
+executes is not attributed (no exit, no state), which is recorded in
+`docs/SVM_DESIGN.md` section 15 rather than papered over.
+
 ### 3.7 - CPU models, and what each one provides
 
 `cpu: model=` selects one of these.  "Native" means the instruction executes
@@ -1154,13 +1192,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All fifteen patches were verified to apply, in order, to a fresh **git
+All sixteen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 38 files (35 modified + 3 added) and the same 3550/14 as
+result is the same 39 files (36 modified + 3 added) and the same 4111/15 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same thirty-five modified files result on both platforms. (A *zip
+the same thirty-six modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
@@ -1342,7 +1380,9 @@ variants are now committed.
   Merom and swap arms, every framebuffer capture, the `boot-spi`/`bootmenu-vtx`
   arms and the `[V]` flow use the source-built binary from CI (`rig.yml`'s
   `bochs` job), never this committed file.  A local MSVC x64 Release build of
-  baseline + all fifteen patches (2026-12-09) accepts every addition; it is not
+  baseline + all sixteen patches (2026-12-09) accepts every addition; an
+  earlier fourteen-patch build of the same tree was 2,646,016 bytes, and 0015
+  and 0016 add no device model.  It is not
   committed because the executable embeds a timestamp and because the CI build
   is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
@@ -1367,12 +1407,12 @@ build inputs on both platforms:
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to fifteen patches: 0006 adds one CPUDB translation unit, 0007 the USB
+  grown to sixteen patches: 0006 adds one CPUDB translation unit, 0007 the USB
   swap command and medium replacement, 0008 the VGA adapter accessors, 0009 the
   ICH7 SPI controller, 0010 the AMD SB and nVidia MCP controllers, 0011 the SVM
   HSAVE/intercept fidelity, 0012 the FEATURE_CONTROL POST model, 0013 the
-  CMOS/NVRAM persistence model, 0014 the `usbswap` idle queue and 0015 the ACPI
-  PCI-window fix.  The current
+  CMOS/NVRAM persistence model, 0014 the `usbswap` idle queue, 0015 the ACPI
+  32-bit PCI window and 0016 the SVM IOPM timing.  The current
   sizes are the ones printed by `rig.yml` on every rebuild (it prints the
   cold-build seconds and the binary size); the 14,710,920-byte figure above is
   the historical five-patch series, not this one.

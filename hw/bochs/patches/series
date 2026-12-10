@@ -18,3 +18,4 @@
 0013-cmos-nvram-persistence.patch
 0014-usbswap-idle-queue.patch
 0015-acpi-pci32-window-follows-the-aperture.patch
+0016-svm-iopm-all-cpl.patch

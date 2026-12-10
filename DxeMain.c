@@ -451,6 +451,20 @@ Sse42HvRequireVmxCapability (
 }
 
 /**
+  Install the gBS->ExitBootServices wrapper without arming the Intel path.
+
+  Defined further down with the ExitBootServices machinery; declared here
+  because the AMD bring-up path (ShouldRunHereAmd) arms the deferred SVM launch
+  through the same wrapper - the trigger must be shared or the two backends
+  would disagree about when "ExitBootServices" happened.
+**/
+STATIC
+EFI_STATUS
+Sse42HvArmExitBootServicesHook (
+  VOID
+  );
+
+/**
   AMD-V (SVM) counterpart of ShouldRunHere().
 
   The scaffold has no installable AMD-V backend yet, so this function always
@@ -1094,6 +1108,149 @@ ShouldRunHereAmd (
         }
 
         //
+        // M3c: the MSRPM and IOPM, exercised by a guest.  Two exits of different
+        // kinds (RDMSR/WRMSR and IN/OUT), one refusal the guest survives
+        // through its own #GP(0) handler, and two controls that each remove one
+        // map so the evidence says which map is load-bearing.
+        //
+        {
+          SVM_M3C_RESULT  *M3c;
+          UINTN            M3cCpus;
+          UINTN            CpuC;
+          UINTN            CpusC;
+          EFI_STATUS       M3cStatus;
+
+          M3c = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_M3C_RESULT));
+          if (M3c == NULL) {
+            Sse42HvRefuse (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM M3c test",
+              EFI_OUT_OF_RESOURCES,
+              "the M3c evidence record could not be allocated"
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          M3cStatus = SvmRunMsrIoGuestTestAllCpus (M3c, &M3cCpus);
+          CpusC     = 0;
+          for (CpuC = 0; CpuC < SVM_MAX_VCPU; CpuC++) {
+            if (!M3c[CpuC].Attempted) {
+              continue;
+            }
+            CpusC++;
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3c: CPU%u (%a) vmcb=0x%Lx hsave=0x%Lx "
+                    "exits=%u (msr=%u io=%u hlt=%u other=%u) "
+                    "msr(r=%u w=%u refused=%u unknown=%u) io(r=%u w=%u bytes=%u "
+                    "exit=0x%x run=%u hlt=%u other=%u/0x%x rip=0x%Lx..0x%Lx) "
+                    "efer(entry=0x%x back=0x%x) pat=0x%x gp=%u continue=0x%x "
+                    "lsr=0x%x sent=%u\n",
+                    CpuC, EFI_ERROR (M3c[CpuC].Status) ? "FAIL" : "PASS",
+                    M3c[CpuC].VmcbPhysical, M3c[CpuC].HsavedPhysical,
+                    M3c[CpuC].Exits, M3c[CpuC].MsrExits, M3c[CpuC].IoExits,
+                    M3c[CpuC].HltExits, M3c[CpuC].OtherExits,
+                    M3c[CpuC].MsrReadExits, M3c[CpuC].MsrWriteExits,
+                    M3c[CpuC].MsrRefusals, M3c[CpuC].MsrUnknown,
+                    M3c[CpuC].IoReadExits, M3c[CpuC].IoWriteExits,
+                    M3c[CpuC].IoBytes, (UINT32)M3c[CpuC].IoExitCode,
+                    M3c[CpuC].IoRunExits, M3c[CpuC].IoRunHlt,
+                    M3c[CpuC].IoRunOther, M3c[CpuC].IoRunOtherCode,
+                    M3c[CpuC].IoFirstRip, M3c[CpuC].IoLastRip,
+                    (UINT32)M3c[CpuC].EferEntry, (UINT32)M3c[CpuC].EferBack,
+                    (UINT32)M3c[CpuC].PatBack, (UINT32)M3c[CpuC].GpCount,
+                    (UINT32)M3c[CpuC].ContinueMarker, (UINT32)M3c[CpuC].Lsr,
+                    (UINT32)M3c[CpuC].IoSent));
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3c: CPU%u controls A(msrExits=%u eferEntry=0x%x "
+                    "gp=%u) B(ioExits=%u sent=%u lsr=0x%x); host PAT 0x%Lx -> "
+                    "0x%Lx "
+                    "(the guest's PAT write never reached it)\n",
+                    CpuC, M3c[CpuC].ControlAMsrExits,
+                    (UINT32)M3c[CpuC].ControlAEferEntry,
+                    (UINT32)M3c[CpuC].ControlAGpCount,
+                    M3c[CpuC].ControlBIoExits, (UINT32)M3c[CpuC].ControlBIoSent,
+                    (UINT32)M3c[CpuC].ControlBLsr,
+                    M3c[CpuC].HostPatAtEntry, M3c[CpuC].HostPatAfter));
+          }
+
+          if (EFI_ERROR (M3cStatus) || (CpusC == 0)) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM M3c: FAILED (%r) cpus=%lu - see the per-CPU "
+                    "lines above\n", M3cStatus, (UINT64)CpusC));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM M3c test",
+              EFI_ERROR (M3cStatus) ? M3cStatus : EFI_DEVICE_ERROR,
+              (CpusC != 0) ? M3c[0].MsrExits : 0,
+              (CpusC != 0) ? M3c[0].IoExits : 0,
+              (CpusC != 0) ? (UINT32)M3c[0].EferBack : 0,
+              (CpusC != 0) ? M3c[0].ControlAMsrExits : 0,
+              (UINT32)CpusC, (UINT32)CpusC, 1,
+              "M3c MSR/IO intercepts failed on %lu CPU(s); the per-CPU lines "
+              "name the MSR exits, the I/O exits and both controls",
+              (UINT64)CpusC
+              );
+            FreePool (M3c);
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3c: PASS on %lu CPU(s) - the guest's RDMSR "
+                  "EFER/PAT and OUT/IN were intercepted (%u MSR, %u I/O exits), "
+                  "it read back exactly what it wrote (efer=0x%x pat=0x%x), "
+                  "RDMSR VM_CR and WRMSR VM_HSAVE_PA were REFUSED with #GP(0) "
+                  "and its own handler continued (%u faults), and both controls "
+                  "removed the mechanism (A: %u MSR exits, EFER entry 0x%x; "
+                  "B: %u I/O exits)\n",
+                  (UINT64)CpusC, M3c[0].MsrExits, M3c[0].IoExits,
+                  (UINT32)M3c[0].EferBack, (UINT32)M3c[0].PatBack,
+                  (UINT32)M3c[0].GpCount,
+                  M3c[0].ControlAMsrExits, (UINT32)M3c[0].ControlAEferEntry,
+                  M3c[0].ControlBIoExits));
+
+          FreePool (M3c);
+        }
+
+        //
+        // The MSR and I/O policy tables, both encoders and every row: pure
+        // functions, so this runs without a VMRUN and pins the decisions the
+        // guest test above exercises (the phase-4 CR-table model).
+        //
+        {
+          SVM_MSR_IO_POLICY_RESULT  Mi;
+
+          SvmRunMsrIoPolicySelfTest (&Mi);
+          if ((Mi.Failed == 0) && Mi.Ran) {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM MSR/IO policy: PASS - %u/%u cases; %u MSR "
+                    "rows (%u intercepted, %u pass-through), %u UART ports "
+                    "intercepted, both MSRPM layouts programmed\n",
+                    Mi.Passed, Mi.Cases, Mi.MsrRows, Mi.MsrIntercepted,
+                    Mi.MsrPassThrough, Mi.IoInterceptedPorts));
+          } else {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM MSR/IO policy: FAIL - %u/%u cases, first "
+                    "failure %a\n", Mi.Passed, Mi.Cases, Mi.FirstFailure));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM MSR/IO policy test",
+              EFI_DEVICE_ERROR,
+              Mi.Cases, Mi.Passed, Mi.Failed,
+              0, 1, 1, 1,
+              "the MSRPM/IOPM policy table failed %u of %u cases (first: %a)",
+              Mi.Failed, Mi.Cases, Mi.FirstFailure
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+        }
+
+        //
         // EVENTINJ: the guest installs its own IDT, executes UD2 (an
         // instruction no emulator owns) and the dispatcher delivers the #UD
         // through VMCB.EVENTINJ.  The marker is written by the guest's own
@@ -1221,6 +1378,100 @@ ShouldRunHereAmd (
         }
 
         FreePool (M3a);
+      }
+
+      //
+      // Phase 5: arm the deferred launch.  This is the bring-up build's
+      // equivalent of VmxInitialize + the EBS hook: the relocated copy and the
+      // identity page tables are built HERE (at driver entry, where allocation
+      // is legal), and gBS->ExitBootServices is wrapped so the launch happens
+      // exactly where the VT-x backend's does.  Nothing is launched yet: all
+      // firmware disk I/O still runs in root mode.
+      //
+      {
+        EFI_STATUS  ArmStatus;
+        EFI_STATUS  HookStatus;
+
+        ArmStatus = SvmArmDeferredLaunch (gImageHandle);
+        if (EFI_ERROR (ArmStatus)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] SVM: deferred launch NOT armed (%r) - the "
+                  "ExitBootServices handoff stays Intel-only\n", ArmStatus));
+        } else {
+          HookStatus = Sse42HvArmExitBootServicesHook ();
+          DEBUG ((EFI_ERROR (HookStatus) ? DEBUG_ERROR : DEBUG_INFO,
+                  "[Sse42Hv] SVM: deferred launch ARMED (%r) - relocated copy "
+                  "0x%Lx, identity PML4 0x%Lx, ExitBootServices hook %r\n",
+                  ArmStatus, SvmHostImagePhysical (), SvmHostPml4Physical (),
+                  HookStatus));
+
+          //
+          // TEST-ONLY (bring-up build only): publish the driver's protocol
+          // marker with a NULL interface so the CI launcher - whose Depex is
+          // this GUID - is dispatched and reaches its own ExitBootServices.
+          // Nothing consumes the interface (the launcher only needs the GUID's
+          // presence), the AMD backend still refuses installation, and a
+          // shipped build never compiles this block.  Without it the launcher
+          // never dispatches on an AMD machine and there is no payload to run
+          // the deferred launch against.
+          //
+          if (!EFI_ERROR (HookStatus)) {
+            EFI_HANDLE  SvmHandle;
+
+            SvmHandle = NULL;
+            HookStatus = gBS->InstallMultipleProtocolInterfaces (
+                                &SvmHandle,
+                                &gSse42HvProtocolGuid,
+                                NULL,
+                                NULL
+                                );
+            DEBUG ((EFI_ERROR (HookStatus) ? DEBUG_ERROR : DEBUG_INFO,
+                    "[Sse42Hv] SVM: TEST marker protocol published (%r) so the "
+                    "CI launcher can reach ExitBootServices on an AMD machine\n",
+                    HookStatus));
+          }
+        }
+      }
+
+      //
+      // Phase 5: the host identity map under a guest that changes CR3.  This is
+      // the piece with no VT-x counterpart (there the host CR3 is a VMCS field)
+      // and the one way the deferred launch can die inside the exit path, so it
+      // is gated: a failure refuses the launch instead of warning about it.  It
+      // needs the PML4 the arming step built, so it runs after the arm.
+      //
+      if (SvmDeferredLaunchArmed ()) {
+        SVM_IDMAP_RESULT  Idmap;
+        EFI_STATUS        IdStatus;
+
+        IdStatus = SvmRunIdentityMapTest (&Idmap);
+        DEBUG ((EFI_ERROR (IdStatus) ? DEBUG_ERROR : DEBUG_INFO,
+                "[Sse42Hv] SVM identity map: %a - host CR3 0x%Lx -> 0x%Lx "
+                "(identity PML4), guest installed CR3 0x%Lx, cpuid=%u hlt=%u "
+                "other=%u, guest marker=0x%x, exit-path rip=0x%Lx (in copy=%u)\n",
+                EFI_ERROR (IdStatus) ? "FAIL" : "PASS",
+                Idmap.HostCr3Before, Idmap.HostCr3After, Idmap.GuestCr3,
+                Idmap.CpuidExits, Idmap.HltExits, Idmap.OtherExits,
+                (UINT32)Idmap.GuestMarker, Idmap.ExitPathRip,
+                Idmap.ExitPathInCopy));
+        if (EFI_ERROR (IdStatus)) {
+          Sse42HvRefuseEx (
+            Sse42HvRefusalStageSvmLaunch,
+            "SVM identity map test",
+            IdStatus,
+            Idmap.HostCr3During, Idmap.GuestCr3,
+            Idmap.CpuidExits, Idmap.HltExits,
+            1, 1, 1,
+            "the host identity map did not survive a guest that installed its "
+            "own CR3: host CR3 0x%lx -> 0x%lx, guest CR3 0x%lx, exits "
+            "cpuid/hlt/other=%lu/%lu/%lu",
+            Idmap.HostCr3During, Idmap.HostCr3After, Idmap.GuestCr3,
+            (UINT64)Idmap.CpuidExits, (UINT64)Idmap.HltExits,
+            (UINT64)Idmap.OtherExits
+            );
+          FreePool (M2);
+          return FALSE;
+        }
       }
 
       //
@@ -3273,6 +3524,48 @@ Sse42HvDeferredLaunch (
   );
 
 STATIC
+EFI_STATUS
+EFIAPI
+Sse42HvExitBootServicesHook (
+  IN EFI_HANDLE  ImageHandle,
+  IN UINTN       MapKey
+  );
+
+/**
+  Install the gBS->ExitBootServices wrapper (idempotent).
+
+  Both backends share this trigger: the VT-x path calls it from the driver entry
+  point, the AMD bring-up path from ShouldRunHereAmd.  Nothing else about the
+  two launches is shared, but "when the OS left boot services" must be one fact.
+**/
+STATIC
+EFI_STATUS
+Sse42HvArmExitBootServicesHook (
+  VOID
+  )
+{
+  if (mOriginalExitBootServices != NULL) {
+    return EFI_SUCCESS;
+  }
+  mOriginalExitBootServices = gBS->ExitBootServices;
+  if (mOriginalExitBootServices == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] gBS->ExitBootServices is NULL - cannot install the "
+            "deferred-launch hook; falling back to the EBS notification\n"));
+    return EFI_NOT_READY;
+  }
+  gBS->ExitBootServices = Sse42HvExitBootServicesHook;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] gBS->ExitBootServices hooked (original 0x%lx) - launch "
+          "point: %a\n",
+          (UINT64)(UINTN)mOriginalExitBootServices,
+          FeaturePcdGet (PcdSse42HvLaunchAtEntry)
+            ? "driver entry (launched already), wrapper records the handoff"
+            : "this ExitBootServices call (deferred)"));
+  return EFI_SUCCESS;
+}
+
+STATIC
 VOID
 Sse42HvExitBootServicesBookkeeping (
   VOID
@@ -3356,6 +3649,15 @@ Sse42HvExitBootServicesHook (
       Sse42HvPanicHalt (0xEF);
     }
   }
+
+#if SSE42HV_SVM_GIF_SELFTEST && SSE42HV_SVM_LAUNCH
+  //
+  // Diagnostic-only: every SVM test has run and the firmware's timer is live.
+  // Prove that a timer interrupt is taken (and that GIF=0 holds it) before the
+  // launch quiesces the timer, instead of inferring it from exit counts.
+  //
+  SvmGifEbsProbe ();
+#endif
 
   if (!mDeferredLaunchAttempted) {
     Status = Sse42HvDeferredLaunch (TRUE);
@@ -4549,6 +4851,26 @@ Sse42HvDxeEntry (
     Sse42HvHwConsole (
       L"Sse42Hv: CPU gate NOT PASSED - driver NOT installed, booting native\r\n");
     Sse42HvHwConsoleHold ();
+#if SSE42HV_SVM_LAUNCH
+    //
+    // AMD-V bring-up build only.  ShouldRunHereAmd() has already built the
+    // relocated copy, allocated the VMCB and installed the gBS->ExitBootServices
+    // wrapper before it returned FALSE, so the image must stay resident:
+    // CoreStartImage() calls CoreUnloadAndCloseImage() when an entry point
+    // returns an error, which frees the code and static state the installed
+    // wrapper (and the relocated call it makes) still point at.  Returning
+    // SUCCESS keeps the image loaded; nothing is installed as a backend, the
+    // refusal record is already published, and the driver is still absent from
+    // the boot path.  A build that refused *before* arming has nothing to keep
+    // alive and unloads exactly as before.
+    //
+    if (SvmDeferredLaunchArmed ()) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM: staying resident - the armed deferred launch and "
+              "its ExitBootServices wrapper live in this image\n"));
+      return EFI_SUCCESS;
+    }
+#endif
     return EFI_UNSUPPORTED;
   }
 
@@ -5307,6 +5629,16 @@ Sse42HvDxeEntry (
   //
   Sse42HvTscPublish ();
 
+  //
+  // Publish the virtual APIC_BASE state for every vCPU into the relocated copy
+  // now that the copy exists and before any guest can run.  The AP-wake path
+  // inside the launch guest resolves its own identity with RDMSR IA32_APIC_BASE;
+  // a lazily seeded slot there reads host state and returned 0, making
+  // GetApicId() answer 0 for the AP and stalling MpInitChangeApLoopCallback.
+  // See ApicPublishVirtualPlatform().
+  //
+  ApicPublishVirtualPlatform ();
+
   DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
 
   //
@@ -5859,21 +6191,7 @@ Sse42HvDxeEntry (
   //
   Sse42HvInstallRuntimeMapCompat ();
 
-  mOriginalExitBootServices = gBS->ExitBootServices;
-  if (mOriginalExitBootServices == NULL) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] gBS->ExitBootServices is NULL - cannot install the "
-            "deferred-launch hook; falling back to the EBS notification\n"));
-  } else {
-    gBS->ExitBootServices = Sse42HvExitBootServicesHook;
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] gBS->ExitBootServices hooked (original 0x%lx) - launch "
-            "point: %a\n",
-            (UINT64)(UINTN)mOriginalExitBootServices,
-            FeaturePcdGet (PcdSse42HvLaunchAtEntry)
-              ? "driver entry (launched already), wrapper records the handoff"
-              : "this ExitBootServices call (deferred)"));
-  }
+  (VOID)Sse42HvArmExitBootServicesHook ();
 
   //
   // Save the boot-services table for the post-ExitBootServices repair Clover
@@ -5938,6 +6256,86 @@ Sse42HvDeferredLaunch (
   UINTN       NumCpus;
   UINTN       NumFwCpus;
   UINTN       Drift;
+
+#if SSE42HV_SVM_LAUNCH
+  //
+  // The AMD bring-up path owns the launch when it armed one.  Everything below
+  // this block is the VT-x machine model (VMCS host fields, MADT truncation,
+  // AP teardown, S3) and none of it applies to a K8: the SVM launch installs its
+  // own identity map and captures the running context instead of building a
+  // VMCS.  The trigger is shared - this function - so "at ExitBootServices"
+  // means the same thing for both backends.
+  //
+  if (SvmDeferredLaunchArmed ()) {
+    SVM_DEFERRED_LAUNCH_FN  LaunchFn;
+
+    Sse42HvRefusalDisarm ();
+    if (mDeferredLaunchAttempted) {
+      return mDeferredLaunchSucceeded ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    }
+    mDeferredLaunchAttempted = TRUE;
+    mDeferredLaunchSucceeded = FALSE;
+
+    //
+    // The copy-sync manifest is checked HERE, at the handoff, and not only when
+    // the launch was armed: the exit path runs from the copy, so a field
+    // published after the copy was made and never synced would make it act on
+    // stale data.  A drift refuses the launch; it is not a warning.
+    //
+    Drift = SvmHostCheckCopySync ();
+    if (Drift != 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: copy-sync drift=%lu at ExitBootServices - the "
+              "deferred launch is NOT attempted\n", (UINT64)Drift));
+      return EFI_DEVICE_ERROR;
+    }
+
+    //
+    // The launch must run from the RELOCATED copy: HSAVE.RIP is the instruction
+    // after `vmrun`, and the exit path's lifetime has to outlive
+    // ExitBootServices.  Calling into the copy is the SVM twin of the VMX
+    // trampoline's relocation (VmxHostGetRelocatedSymbol).
+    //
+    LaunchFn = (SVM_DEFERRED_LAUNCH_FN)(UINTN)
+                 SvmHostRelocated ((UINTN)SvmDeferredLaunch);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, "
+            "calling SvmDeferredLaunch through the relocated address 0x%Lx "
+            "(DXE image 0x%Lx, copy base 0x%Lx)\n",
+            (UINT64)(UINTN)LaunchFn, (UINT64)(UINTN)SvmDeferredLaunch,
+            SvmHostImagePhysical ()));
+    //
+    // The guest's first instruction after SvmDeferredLaunch returns is the
+    // `gBS->RestoreTPL (OldTpl)` below.  Quiesce the firmware's periodic timer
+    // and drain pending notifications in root mode BEFORE raising TPL: the
+    // terminal driver's 20 ms TimerEvent otherwise dispatches as the guest, and
+    // an I/O intercept path slower than that period keeps CoreRestoreTpl()'s
+    // pending-event loop fed forever (section 15.12).  The entry-time launch
+    // profile must not do this: it runs before the firmware is done, not at the
+    // OS handoff.
+    //
+    if (!FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+      SvmLaunchQuiesceTimer (BootServicesIntact);
+    }
+    OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+    Status = LaunchFn (BootServicesIntact);
+    gBS->RestoreTPL (OldTpl);
+
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: deferred launch FAILED: %r - the OS continues "
+              "natively (no AMD-V backend in this build)\n", Status));
+      Sse42HvHwConsole (
+        L"Sse42Hv: AMD-V launch FAILED (%r) - guest NOT launched\r\n", Status);
+      return Status;
+    }
+    mDeferredLaunchSucceeded = TRUE;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: deferred launch returned SUCCESS - the caller is "
+            "now running as the guest (VMRUN succeeded)\n"));
+    return EFI_SUCCESS;
+  }
+#endif
 
   //
   // v60: from here on boot services may already be unusable (this callback is

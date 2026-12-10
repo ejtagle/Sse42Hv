@@ -1,0 +1,15 @@
+COM2 excerpt - the BSP GIF re-arm proved at the interrupt controller
+
+Bochs 3.1 local MSVC build (BX_SUPPORT_SVM=1), cpu: count=1, model=turion64_tyler, ips=400000000.
+OVMF-ci-launcher.fd built with SSE42HV_SVM_GIF_SELFTEST=1 from the evidence tree (SHA256 F36A44F6...07E025).
+The probe runs in the ExitBootServices hook after every SVM test, before SvmLaunchQuiesceTimer.
+It sets EFER.SVME, executes CLGI (the pre-fix GIF=0 state), waits 30 ms, samples LAPIC IRR/ISR and the 8259 IRR,
+then executes STGI, waits 30 ms and samples them again.  Vector 0x40 is the IO-APIC timer.
+
+
+[Sse42Hv] SVM GIF: EBS entry TPL=0x4 RFLAGS=0x206 IF=1 lapic=0xFEE00000
+[Sse42Hv] SVM GIF: EBS CLGI (GIF=0, pre-fix state): lapic-irr=0x00000000/0x00000001 lapic-isr=0x00000000 pic-irr=0x00
+[Sse42Hv] SVM GIF: EBS STGI (GIF=1): lapic-irr=0x00000000/0x00000000 lapic-isr=0x00000000 pic-irr=0x00
+[Sse42Hv] SVM GIF: EBS verdict: held-under-CLGI=1 taken-after-STGI=1 (PASS - the same tick is held, then taken)
+
+The same run reports the clean 810 fingerprint: SVM M3: payload CPUID.40000000H reached - launch exits=810 (cpuid=9 io=797 msr=4 other=0).

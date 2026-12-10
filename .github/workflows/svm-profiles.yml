@@ -1,0 +1,230 @@
+# The AMD-V (SVM) profile gate.
+#
+# Why this workflow exists: phase 5's M3c code sat outside
+# `#if SSE42HV_SVM_LAUNCH` and called launch-only encoders, so the SHIPPED
+# profile (`SSE42HV_SVM_LAUNCH=0`) stopped compiling while the launch profile
+# still did.  The regular build gate never saw it because `build.yml` runs on
+# master and pull requests only, and the branch that carried the defect was
+# neither.  It was found on a rebase, which is one commit too late.
+#
+# This arm builds BOTH profiles for every push or pull request that touches
+# `hw/svm/` (or the files that wire it in), and asserts the property the
+# gating is supposed to provide:
+#
+#   * `SSE42HV_SVM_LAUNCH=0` compiles warning-free and contains ZERO SVM
+#     instructions (`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi`);
+#   * `SSE42HV_SVM_LAUNCH=1` compiles warning-free and contains at least one
+#     `vmrun`, i.e. the exclusion above is a real negative/positive pair and
+#     not a build that silently dropped the backend.
+#
+# A compile error in either profile fails the job; a shipped image with an SVM
+# instruction fails the job.  Nothing is booted here - rig.yml owns emulator
+# evidence.
+
+name: svm-profiles
+
+on:
+  push:
+    paths:
+      - 'hw/svm/**'
+      - 'Sse42HvDxe.inf'
+      - 'Sse42HvDxe.dsc'
+      - 'DxeMain.c'
+      - 'VmxHost.c'
+      - '.github/scripts/build-profiles.ps1'
+      - '.github/workflows/svm-profiles.yml'
+  pull_request:
+    paths:
+      - 'hw/svm/**'
+      - 'Sse42HvDxe.inf'
+      - 'Sse42HvDxe.dsc'
+      - 'DxeMain.c'
+      - 'VmxHost.c'
+      - '.github/scripts/build-profiles.ps1'
+      - '.github/workflows/svm-profiles.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: svm-profiles-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
+  EDK2_TAG: edk2-stable202611
+
+jobs:
+  both-profiles:
+    name: build SSE42HV_SVM_LAUNCH=0 and =1, assert the SVM instructions
+    runs-on: windows-2022
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Set up the MSVC environment for EDK II BaseTools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install GNU make and the pinned NASM 3.02
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install make -y --no-progress
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          Invoke-WebRequest -Uri "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($nasm.DirectoryName);$env:PATH"
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          make --version
+          $version
+
+      # Same cache key as build.yml so the BaseTools build is shared, not
+      # repeated.  A cache hit restores `edk2/` with BaseTools\Bin\Win32\GenFw.
+      - name: Restore the pinned edk2 tree and BaseTools
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v2
+
+      - name: Fetch edk2 ${{ env.EDK2_TAG }} (${{ env.EDK2_SHA }})
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:EDK2_SHA
+          git -C edk2 checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
+
+      - name: Ensure the edk2 submodules the build parses
+        shell: pwsh
+        run: |
+          $subs = @(
+            @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
+            @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
+            @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" }
+          )
+          foreach ($sub in $subs) {
+            if (-not (Test-Path $sub.Probe)) {
+              git -C edk2 submodule update --init --depth 1 $sub.Path
+              if ($LASTEXITCODE -ne 0) { git -C edk2 submodule update --init $sub.Path }
+              if (-not (Test-Path $sub.Probe)) { throw "submodule missing: $($sub.Path)" }
+            }
+          }
+
+      - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: edk2
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
+          $text = [System.IO.File]::ReadAllText($msCommon)
+          if ($text -match '/W4 /WX') { [System.IO.File]::WriteAllText($msCommon, $text.Replace('/W4 /WX', '/W4')) }
+          $vfrMake = "BaseTools\Source\C\VfrCompile\Makefile"
+          $vfr = [System.IO.File]::ReadAllText($vfrMake)
+          if ($vfr -match '/WX') { [System.IO.File]::WriteAllText($vfrMake, $vfr.Replace(' /WX', '')) }
+          cmd /c "edksetup.bat Rebuild"
+          if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {
+            throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
+          }
+
+      # The committed default is the shipped gate; assert it rather than
+      # assuming build-profiles.ps1 picked it up.
+      - name: The committed default is SSE42HV_SVM_LAUNCH 0
+        shell: pwsh
+        run: |
+          $flags = Get-Content hw/svm/SvmBuildFlags.h -Raw
+          if ($flags -notmatch '#define\s+SSE42HV_SVM_LAUNCH\s+0') {
+            throw "SvmBuildFlags.h does not default SSE42HV_SVM_LAUNCH to 0"
+          }
+
+      - name: Build the shipped profile (SSE42HV_SVM_LAUNCH=0)
+        shell: pwsh
+        run: |
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/svm-prod `
+            -Profiles prod
+
+      - name: Build the launch profile (SSE42HV_SVM_LAUNCH=1)
+        shell: pwsh
+        run: |
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/svm-launch `
+            -Profiles prod `
+            -SvmLaunch
+
+      # The whole point of the arm.  A shipped image with an SVM instruction
+      # means the guard moved the wrong way; a launch image without one means
+      # the backend was compiled out of the build that is supposed to carry it.
+      - name: Assert 0 SVM instructions shipped, >=1 in the launch image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $objdump = (Get-Command llvm-objdump.exe -ErrorAction SilentlyContinue).Source
+          if (-not $objdump) { $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe" }
+          if (-not (Test-Path $objdump)) { throw "llvm-objdump not found" }
+
+          function Get-SvmHits([string]$pe) {
+            $dis = & $objdump -d --no-show-raw-insn $pe
+            if ($LASTEXITCODE -ne 0) { throw "llvm-objdump failed on $pe" }
+            return @($dis | Select-String -Pattern '\b(vmrun|vmload|vmsave|vmmcall|stgi|clgi)\b')
+          }
+
+          $prod = "out/svm-prod/Sse42HvDxe_prod.efi"
+          $launch = "out/svm-launch/Sse42HvDxe_prod.efi"
+          foreach ($p in @($prod, $launch)) {
+            if (-not (Test-Path $p)) { throw "missing image: $p" }
+          }
+
+          $prodHits = Get-SvmHits (Resolve-Path $prod).Path
+          $launchHits = Get-SvmHits (Resolve-Path $launch).Path
+          $launchVmrun = @($launchHits | Where-Object { $_.Line -match '\bvmrun\b' })
+
+          Write-Output "shipped: $((Get-Item $prod).Length) B, $($prodHits.Count) SVM instruction(s)"
+          $prodHits | ForEach-Object { Write-Output ("  shipped hit: " + $_.Line.Trim()) }
+          Write-Output "launch:  $((Get-Item $launch).Length) B, $($launchHits.Count) SVM instruction(s), $($launchVmrun.Count) vmrun"
+          $launchHits | ForEach-Object { Write-Output ("  launch hit: " + $_.Line.Trim()) }
+
+          if ($prodHits.Count -ne 0) {
+            throw "shipped profile contains $($prodHits.Count) SVM instruction(s); SSE42HV_SVM_LAUNCH is not guarding them"
+          }
+          if ($launchHits.Count -lt 1 -or $launchVmrun.Count -lt 1) {
+            throw "launch profile has no VMRUN; the launch build is not compiling the backend"
+          }
+          "### SVM profiles" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| profile | bytes | SVM instructions |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "|---|---|---|" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| shipped (SSE42HV_SVM_LAUNCH=0) | $((Get-Item $prod).Length) | $($prodHits.Count) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| launch (SSE42HV_SVM_LAUNCH=1) | $((Get-Item $launch).Length) | $($launchHits.Count) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep cached edk2 free of this commit's build outputs
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path edk2\Build) { Remove-Item -Recurse -Force edk2\Build }
+
+      - name: Upload both profiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sse42HvDxe-svm-profiles
+          path: |
+            out/svm-prod/
+            out/svm-launch/
+          if-no-files-found: error
+          retention-days: 14

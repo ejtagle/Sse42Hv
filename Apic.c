@@ -479,8 +479,6 @@ ApicLockX2ApicPlatform (
   VOID
   )
 {
-  UINTN  Cpu;
-
   //
   // The x2APIC-only virtual platform is an OPT-IN profile
   // (PcdSse42HvForceX2ApicPlatform).  It must stay opt-in: this platform has
@@ -514,18 +512,6 @@ ApicLockX2ApicPlatform (
     return;
   }
   mX2ApicPlatformLocked = TRUE;
-  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
-    if (mApicBaseValid[Cpu]) {
-      //
-      // Only a CPU whose APIC is globally enabled can be in x2APIC mode.
-      // (Every guest CPU here is: APIC_BASE[11] is set by firmware/INIT.)
-      //
-      if ((mApicBaseMsr[Cpu] & APIC_BASE_GLOBAL_ENABLE) != 0) {
-        mApicBaseMsr[Cpu] |= APIC_BASE_X2APIC_ENABLE;
-      }
-    }
-    mX2ApicMode[Cpu] = TRUE;
-  }
   MemoryFence ();
   //
   // The VM-exit path runs from the relocated image copy, whose .data is a
@@ -540,12 +526,11 @@ ApicLockX2ApicPlatform (
   // pre-lock in the copy that actually runs the exits - invisible in the
   // production profile (this function returns early unless the opt-in
   // PcdSse42HvForceX2ApicPlatform is set), live in the x2APIC profile.
-  // Publish the whole arrays: every entry is written above, and an untouched
-  // entry copies an identical value.
   //
-  VmxHostSyncScalar (mApicBaseMsr, sizeof (mApicBaseMsr));
-  VmxHostSyncScalar (mX2ApicMode,  sizeof (mX2ApicMode));
-  VmxHostSyncScalar (&mX2ApicPlatformLocked, sizeof (mX2ApicPlatformLocked));
+  // ApicPublishVirtualPlatform publishes every array including the validity
+  // flags; see its comment for the VT-x AP-wake failure it also closes.
+  //
+  ApicPublishVirtualPlatform ();
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] x2APIC platform locked for the OS: APIC_BASE[10]=1, "
           "ARCH_CAP_XAPIC_DISABLE reported (our own vendor, no KVM interface)\n"));
@@ -563,6 +548,80 @@ ApicX2ApicPlatformLocked (
   )
 {
   return mX2ApicPlatformLocked;
+}
+
+/**
+  Publish the virtual platform's IA32_APIC_BASE state for every vCPU into the
+  relocated image copy, and make sure every slot holds a sane value.
+
+  Why this exists (measured on the VT-x 2-CPU arm, OVMF): the firmware's
+  ExitBootServices notification runs INSIDE the launch guest.  It wakes the AP,
+  and the AP's first job in ApWakeupFunction is GetProcessorNumber() ->
+  GetApicId() -> GetApicMode() -> RDMSR IA32_APIC_BASE.  That RDMSR is
+  intercepted and answered by ApicGetBaseMsr() running from the RELOCATED copy,
+  whose mApicBaseValid[] was still the snapshot from VmxHostPrepare(): false.
+  The lazy seed then read the host's live MSR - host state, not the guest's
+  virtual platform - and got 0.  GetApicId consequently read the xAPIC ID
+  register at physical address 0x20, returned 0, GetProcessorNumber matched the
+  BSP's slot, GetApState() there was not CpuStateReady, RelocateApLoop() was
+  skipped, mNumberToFinish was never decremented, and the BSP spun forever in
+  MpInitChangeApLoopCallback's while loop - the "VT-x VM86 SIPI stall".
+
+  The guest-visible APIC base is a virtualized resource (ApicSetBaseMsr pins it
+  and only lets the guest toggle the two software enables), so it must not be
+  seeded from whatever the host MSR happens to hold.  Every slot is therefore
+  seeded from the platform's architectural base - the BSP's already-seeded base
+  when it is valid, otherwise 0xFEE00000 - and published with its validity flag.
+  The x2APIC lock, when set, adds APIC_BASE[10] exactly as before.
+**/
+VOID
+ApicPublishVirtualPlatform (
+  VOID
+  )
+{
+  UINTN   Cpu;
+  UINT64  PlatformBase;
+
+  //
+  // The architectural local-APIC base every xAPIC platform in this project
+  // uses (the firmware MADT publishes lapic_base=0xFEE00000).  A BSP shadow
+  // that is already valid may carry a different base; keep it, but never the
+  // BSP/x2APIC software bits.
+  //
+  PlatformBase = (UINT64)APIC_MMIO_BASE_DEFAULT | APIC_BASE_GLOBAL_ENABLE;
+  if (mApicBaseValid[0]) {
+    UINT64  BspBase = mApicBaseMsr[0] & 0x00000000FFFFF000ULL;
+
+    if (BspBase != 0) {
+      PlatformBase = BspBase | APIC_BASE_GLOBAL_ENABLE;
+    }
+  }
+
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    UINT64  BaseNow = mApicBaseMsr[Cpu] & 0x00000000FFFFF000ULL;
+
+    if (!mApicBaseValid[Cpu] || (BaseNow == 0)) {
+      mApicBaseMsr[Cpu]  = PlatformBase | ((Cpu == 0) ? APIC_BASE_BSP : 0);
+      mApicBaseValid[Cpu] = TRUE;
+      mX2ApicMode[Cpu]   = FALSE;
+    }
+    if (mX2ApicPlatformLocked &&
+        ((mApicBaseMsr[Cpu] & APIC_BASE_GLOBAL_ENABLE) != 0)) {
+      mApicBaseMsr[Cpu] |= APIC_BASE_X2APIC_ENABLE;
+      mX2ApicMode[Cpu]   = TRUE;
+    }
+  }
+  MemoryFence ();
+  VmxHostSyncScalar (mApicBaseMsr,   sizeof (mApicBaseMsr));
+  VmxHostSyncScalar (mApicBaseValid, sizeof (mApicBaseValid));
+  VmxHostSyncScalar (mX2ApicMode,    sizeof (mX2ApicMode));
+  VmxHostSyncScalar (&mX2ApicPlatformLocked, sizeof (mX2ApicPlatformLocked));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] APIC virtual platform: base[0]=0x%lx valid[0]=%u "
+          "base[1]=0x%lx valid[1]=%u locked=%u\n",
+          mApicBaseMsr[0], (UINT32)(mApicBaseValid[0] ? 1 : 0),
+          mApicBaseMsr[1], (UINT32)(mApicBaseValid[1] ? 1 : 0),
+          (UINT32)(mX2ApicPlatformLocked ? 1 : 0)));
 }
 
 STATIC

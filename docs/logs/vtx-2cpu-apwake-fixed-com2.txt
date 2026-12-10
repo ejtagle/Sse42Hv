@@ -1,0 +1,10 @@
+COM2 excerpt - VT-x 2-CPU arm after ApicPublishVirtualPlatform()
+
+Bochs 3.1, cpu: count=2, model=core2_penryn_t9600, final clean OVMF-ci-launcher.fd SHA256 DECEE070...DE854.
+The why=ebs summary is taken before the AP wake, so it still reads total=146 (0=119 1=27);
+the AP handshake then runs in the launch guest and the marker follows (COM1).
+The AP executes RelocateApLoop's mov cr3 0x3FB6A000 at 0x3FB6B00B (CR3 access exit) after the VM86-to-protected handover.
+
+[Sse42Hv] exit-summary why=ebs total=146 r0=7 r10=82 r12=1 r28=23 r30=2 r31=19 r32=12 cpu-exits 0=119 1=27 fetchcache=on hit=5 miss=4 flush=14
+[Sse42Hv] SIPI/VM86: CPU1 left VM86 at rip=0x35 -> protected mode (cr0.real=0x80000033 view=0x33 shadowPaging=1)
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x3FB6A000 rip=0x3FB6B00B

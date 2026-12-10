@@ -79,6 +79,7 @@
   # to 0, so the shipped profiles contain no SVM instruction.
   #
   Svm.c
+  SvmHost.c
   Svm.h
   SvmDecode.c
   SvmDecode.h
@@ -126,6 +127,8 @@
   gEfiS3SaveStateProtocolGuid                     ## CONSUMES (S3 dispatch)
   gEfiGraphicsOutputProtocolGuid                  ## CONSUMES (panic mode cache)
   gEfiRngProtocolGuid                             ## CONSUMES (C2: DRBG seeding)
+  gEfiTimerArchProtocolGuid                       ## CONSUMES (SVM launch: quiesce the
+                                                 ##          firmware timer before VMRUN)
 
 [Guids]
   gEfiEventExitBootServicesGuid                   ## CONSUMES (event)
