@@ -1,0 +1,26 @@
+# Phase A post-ExitBootServices AP park with the derived stub placement: COM1.
+#
+# OVMF-ci-launcher.fd sha256
+# 425AF37362E742C0F90CBF895ACF44557D0BD6836B1EA047B0717F5CCD98AE97,
+# edk2 556dcfb466e9f05affeaff881d738807f8156d3c, SSE42HV_SVM_LAUNCH=1,
+# SSE42HV_SVM_BACKEND=0, Bochs 3.1 local MSVC build with BX_SUPPORT_SVM=1,
+# cpu: count=2 model=turion64_tyler.
+# The launcher ran with its test-only CI_LAUNCHER_AP_PROOF=1 (committed
+# default 0).  This is the same run as svm-ap-park-placement-com2.txt.
+#
+# The three lines that close the post-park gap are in order in this one
+# capture: the firmware's own EBS AP handshake finishes, the driver parks the
+# APs, and only then does the loader resume.
+
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+MpInitChangeApLoopCallback() done!
+
+[AP-PARKED]
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
+CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
+CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2 instructions it executed on that CPU were emulated
+CI-LAUNCHER: guest workload done - halting

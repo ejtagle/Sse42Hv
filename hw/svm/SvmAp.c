@@ -124,6 +124,35 @@ STATIC_ASSERT (sizeof (SVM_AP_PARK_ENTRY) == 16, "entry size");
 //
 #define SVM_AP_STUB_STACK_TOP  0x800
 
+//
+// Low-memory placement for the park stub and its canary.  Never a hard-coded
+// address: the pages are derived from the firmware's own reservations.
+//
+// The SIPI vector is the page number (`vector = page >> 12`), so the first page
+// must be addressable in real mode and therefore stays below 0xA0000, where the
+// VGA/ROM hole begins.  The usable window is then narrowed by what the firmware
+// itself owns:
+//
+//   * BDA 0x40E names the EBDA base when the firmware keeps an EBDA.  The EBDA
+//     runs from that base to 0xA0000, so the ceiling is the base rounded DOWN
+//     to a page - a page that merely contains the base already overlaps it.
+//   * BDA 0x413 (base memory in KiB) can only lower that ceiling further.
+//   * the first 64 KiB are the IVT/BDA and real-mode scratch: never used.
+//   * the shipped loader's low-memory image and its boot page table at
+//     0x93000..0x99000 occupy [0x73000,0x99000): never used.
+//   * among the pages the UEFI memory map still reports as
+//     EfiConventionalMemory below that ceiling, the HIGHEST pair of consecutive
+//     pages is reserved, so the stub sits as far as the map allows from the
+//     firmware's own low allocations.
+//
+#define SVM_AP_LOW_LIMIT      0x000A0000ULL   // 0xA0000: VGA/ROM begins
+#define SVM_AP_LOW_FIRST      0x00010000ULL   // leave the IVT/BDA/real-mode area
+#define SVM_AP_EBDA_MIN       0x00080000ULL   // a lower BDA 0x40E is not an EBDA
+#define SVM_AP_LOADER_PT_LO   0x00073000ULL   // shipped loader image / page table
+#define SVM_AP_LOADER_PT_HI   0x00099000ULL
+#define SVM_AP_LOW_PAGES      (UINTN)(SVM_AP_LOW_LIMIT / EFI_PAGE_SIZE)
+#define SVM_AP_FIRST_PAGE     (SVM_AP_LOW_FIRST / EFI_PAGE_SIZE)
+
 extern UINT64
 Sse42HvTscMsToTicks (
   IN UINT64  Milliseconds
@@ -175,14 +204,21 @@ SvmApStatus (
 }
 
 /**
-  Write a fixed ASCII marker to COM2 without DebugLib.  In the launched guest
-  each byte is an I/O exit that the existing IOPM handler forwards to the host
-  UART, which is exactly what the park evidence needs: a marker that does not
-  depend on the DEBUG print mask or on the firmware's serial driver state.
+  Write a fixed ASCII marker to one 16550 port without DebugLib.  In the
+  launched guest each byte is an I/O exit that the existing IOPM handler
+  forwards to the host UART, which is exactly what the park evidence needs: a
+  marker that does not depend on the DEBUG print mask or on the firmware's
+  serial driver state.
+
+  COM2 carries the driver's own evidence; COM1 is also written once, after a
+  successful park, so the ordering "firmware AP handshake -> park -> loader's
+  post-ExitBootServices line" is visible in the loader's own capture instead of
+  being an inference across two files.
 **/
 STATIC
 VOID
-SvmApSerial (
+SvmApSerialPort (
+  IN UINT16       Base,
   IN CONST CHAR8  *Text
   )
 {
@@ -196,14 +232,23 @@ SvmApSerial (
     // notification behind a full transmitter).
     //
     for (Spin = 0; Spin < 1000000u; Spin++) {
-      if ((IoRead8 (0x2FD) & 0x20u) != 0) {
+      if ((IoRead8 ((UINT16)(Base + 5)) & 0x20u) != 0) {
         break;
       }
       CpuPause ();
     }
-    IoWrite8 (0x2F8, (UINT8)*Text);
+    IoWrite8 (Base, (UINT8)*Text);
     Text++;
   }
+}
+
+STATIC
+VOID
+SvmApSerial (
+  IN CONST CHAR8  *Text
+  )
+{
+  SvmApSerialPort (0x2F8, Text);
 }
 
 /**
@@ -371,6 +416,166 @@ SvmApStageEntry (
 }
 
 /**
+  Read the firmware's own low-memory reservations and reserve the two pages the
+  park stub and its canary live in.
+
+  The rule is stated where the SVM_AP_LOW_* constants are defined.  Both pages
+  are allocated with AllocateAddress at the derived base, so the address the
+  debug line prints is exactly the address the stub uses, and a page the memory
+  map claims is free but the firmware actually owns cannot be taken silently:
+  the allocation would either fail or the explicit overlap checks below would
+  refuse it.
+
+  @param[out] StubPa      Receives the first of the two reserved pages.
+  @param[out] EbdaBase    Receives the measured EBDA base (0 when there is none).
+  @param[out] Ceiling     Receives the derived page-aligned ceiling.
+
+  @retval EFI_SUCCESS            Two consecutive pages were reserved.
+  @retval EFI_OUT_OF_RESOURCES   No pair of free pages fits the rule.
+**/
+STATIC
+EFI_STATUS
+SvmApSelectStubPages (
+  OUT EFI_PHYSICAL_ADDRESS  *StubPa,
+  OUT UINT64                *EbdaBase,
+  OUT UINT64                *Ceiling
+  )
+{
+  EFI_STATUS             Status;
+  UINTN                  MapSize;
+  UINTN                  MapKey;
+  UINTN                  DescSize;
+  UINT32                 DescVersion;
+  EFI_MEMORY_DESCRIPTOR  *Map;
+  EFI_MEMORY_DESCRIPTOR  *Desc;
+  UINTN                  Count;
+  UINTN                  Index;
+  UINT64                 Ebda;
+  UINT64                 MemBytes;
+  UINT64                 Limit;
+  UINT64                 PagePa;
+  UINTN                  Page;
+  BOOLEAN                Free[SVM_AP_LOW_PAGES];
+  EFI_PHYSICAL_ADDRESS   Address;
+
+  if ((StubPa == NULL) || (EbdaBase == NULL) || (Ceiling == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  *StubPa   = 0;
+  *EbdaBase = 0;
+  *Ceiling  = 0;
+
+  //
+  // The firmware's own low-memory reservations, measured rather than assumed.
+  // A real-mode EBDA base is a segment; BDA 0x40E holds it.  Values below
+  // 0x80000 are not an EBDA (0 is the common "no EBDA" value).
+  //
+  Ebda = ((UINT64)(*(UINT16 *)(UINTN)0x40E)) << 4;
+  *EbdaBase = Ebda;
+
+  Limit = SVM_AP_LOW_LIMIT;
+  if ((Ebda >= SVM_AP_EBDA_MIN) && (Ebda < Limit)) {
+    Limit = Ebda & ~(UINT64)(EFI_PAGE_SIZE - 1);
+  }
+  MemBytes = (UINT64)(*(UINT16 *)(UINTN)0x413) * 1024ULL;
+  if ((MemBytes >= SVM_AP_LOW_FIRST) && (MemBytes < Limit)) {
+    Limit = MemBytes & ~(UINT64)(EFI_PAGE_SIZE - 1);
+  }
+  *Ceiling = Limit;
+
+  ZeroMem (Free, sizeof (Free));
+
+  //
+  // Mark every 4 KiB page the firmware reports as free conventional memory.
+  // GetMemoryMap is a boot service; this runs at driver entry, before the
+  // launch, and the map is read-only here.
+  //
+  MapSize = 0;
+  Status  = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize,
+                               &DescVersion);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+  }
+  MapSize += 8 * DescSize;
+  Map = AllocatePool (MapSize);
+  if (Map == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  Status = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVersion);
+  if (EFI_ERROR (Status)) {
+    FreePool (Map);
+    return Status;
+  }
+
+  Count = MapSize / DescSize;
+  for (Index = 0; Index < Count; Index++) {
+    Desc = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index * DescSize);
+    if (Desc->Type != EfiConventionalMemory) {
+      continue;
+    }
+    for (PagePa = Desc->PhysicalStart;
+         PagePa < Desc->PhysicalStart + Desc->NumberOfPages * EFI_PAGE_SIZE;
+         PagePa += EFI_PAGE_SIZE) {
+      if (PagePa >= Limit) {
+        break;
+      }
+      if (PagePa < SVM_AP_LOW_FIRST) {
+        continue;
+      }
+      if ((PagePa + EFI_PAGE_SIZE > SVM_AP_LOADER_PT_LO) &&
+          (PagePa < SVM_AP_LOADER_PT_HI)) {
+        continue;
+      }
+      Free[PagePa / EFI_PAGE_SIZE] = TRUE;
+    }
+  }
+  FreePool (Map);
+
+  //
+  // Highest pair of consecutive free pages, scanning down from the ceiling.
+  //
+  for (Page = (UINTN)(Limit / EFI_PAGE_SIZE) - 1; Page > SVM_AP_FIRST_PAGE;
+       Page--) {
+    if (Free[Page - 1] && Free[Page]) {
+      break;
+    }
+  }
+  if (Page <= SVM_AP_FIRST_PAGE) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Address = (EFI_PHYSICAL_ADDRESS)(Page - 1) * EFI_PAGE_SIZE;
+  Status  = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 2,
+                                &Address);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  if (Address != (EFI_PHYSICAL_ADDRESS)(Page - 1) * EFI_PAGE_SIZE) {
+    gBS->FreePages (Address, 2);
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // Belt and braces: the derivation above already excludes each of these, so a
+  // failure here means the memory map and the firmware's own conventions
+  // disagree - refuse the arm rather than trust the page.
+  //
+  if (((Address & (EFI_PAGE_SIZE - 1)) != 0) ||
+      (Address < SVM_AP_LOW_FIRST) ||
+      (Address + 2 * EFI_PAGE_SIZE > Limit) ||
+      ((Address + 2 * EFI_PAGE_SIZE > SVM_AP_LOADER_PT_LO) &&
+       (Address < SVM_AP_LOADER_PT_HI)) ||
+      ((Ebda >= SVM_AP_EBDA_MIN) && (Ebda < SVM_AP_LOW_LIMIT) &&
+       (Address + 2 * EFI_PAGE_SIZE > Ebda))) {
+    gBS->FreePages (Address, 2);
+    return EFI_DEVICE_ERROR;
+  }
+
+  *StubPa = Address;
+  return EFI_SUCCESS;
+}
+
+/**
   Reserve two pages below 1 MiB, copy the stub and the canary into them, and
   patch the fields whose values only exist at run time.  Both pages are
   EfiReservedMemoryType: the AP's post-#VMEXIT host RIP lives in the stub page,
@@ -384,27 +589,24 @@ SvmApInstallStub (
 {
   EFI_STATUS            Status;
   EFI_PHYSICAL_ADDRESS  Address;
+  UINT64                EbdaBase;
+  UINT64                Ceiling;
   UINTN                 Cpu;
   SVM_AP_PARK_ENTRY     *Entry;
   SVM_AP_PARK_STATUS    *ParkStatus;
 
-  Address = 0x000000000009F000ULL;
-  Status  = gBS->AllocatePages (
-                   AllocateMaxAddress,
-                   EfiReservedMemoryType,
-                   2,
-                   &Address
-                   );
-  if (EFI_ERROR (Status) || (Address == 0) ||
-      ((Address & 0xFFFu) != 0) ||
-      (Address + 0x2000ULL > 0x00100000ULL)) {
-    if (!EFI_ERROR (Status) && (Address != 0)) {
-      gBS->FreePages (Address, 2);
-    }
+  Address  = 0;
+  EbdaBase = 0;
+  Ceiling  = 0;
+  Status   = SvmApSelectStubPages (&Address, &EbdaBase, &Ceiling);
+  if (EFI_ERROR (Status) || (Address == 0)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM AP: cannot reserve two pages below 1 MiB for the "
-            "park stub (%r at 0x%Lx); the APs cannot be parked - refusing to "
-            "arm\n", Status, Address));
+            "[Sse42Hv] SVM AP: no free pair of pages below 0x%Lx for the park "
+            "stub after excluding the EBDA (BDA 0x40E=0x%04x) and the loader "
+            "page tables (0x%Lx..0x%Lx): %r - refusing to arm\n",
+            Ceiling, (UINT32)(*(UINT16 *)(UINTN)0x40E),
+            (UINT64)SVM_AP_LOADER_PT_LO, (UINT64)SVM_AP_LOADER_PT_HI,
+            Status));
     return EFI_OUT_OF_RESOURCES;
   }
 
@@ -462,9 +664,14 @@ SvmApInstallStub (
   MemoryFence ();
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] SVM AP: park stub at 0x%Lx (SIPI vector 0x%02x), canary "
-          "at 0x%Lx (SIPI vector 0x%02x), %lu parameter entr(ies); both "
-          "EfiReservedMemoryType below 1 MiB\n",
+          "[Sse42Hv] SVM AP: low memory - EBDA base 0x%Lx (BDA 0x40E=0x%04x, "
+          "BDA 0x413=%u KiB), usable ceiling 0x%Lx; loader image/page tables "
+          "0x%Lx..0x%Lx excluded; park stub at 0x%Lx (SIPI vector 0x%02x), "
+          "canary at 0x%Lx (SIPI vector 0x%02x), %lu parameter entr(ies); both "
+          "EfiReservedMemoryType, no EBDA/loader overlap\n",
+          EbdaBase, (UINT32)(*(UINT16 *)(UINTN)0x40E),
+          (UINT32)(*(UINT16 *)(UINTN)0x413), Ceiling,
+          (UINT64)SVM_AP_LOADER_PT_LO, (UINT64)SVM_AP_LOADER_PT_HI,
           (UINT64)mSvmApStubPa, (UINT32)(mSvmApStubPa >> 12),
           (UINT64)mSvmApCanaryPa, (UINT32)(mSvmApCanaryPa >> 12),
           (UINT64)mSvmApTableCount));
@@ -816,6 +1023,13 @@ SvmApParkAfterEbs (
   }
 
   SvmApSerial ("[AP-PARKED]");
+  //
+  // One marker on the loader's own COM1 capture too: the loader prints its
+  // post-ExitBootServices line there, so the capture shows "firmware AP
+  // handshake (MpInitChangeApLoopCallback done!) -> [AP-PARKED] -> loader
+  // continues" in order instead of requiring a cross-file inference.
+  //
+  SvmApSerialPort (0x3F8, "\r\n[AP-PARKED]\r\n");
   mSvmApAllParked = TRUE;
   SvmApSerial ("[AP-RET]");
 }
@@ -827,16 +1041,16 @@ SvmApParkAfterEbs (
   unless exactly one MADT processor entry - the BSP's APIC ID - remains
   enabled.  The additional requirement here is that every other CPU the
   firmware exported through MP services has been pre-staged (SVM enabled and
-  its VMCB built).  The park itself happens after VMRUN, in the EBS
-  notification, because the firmware's own handshake must complete first; if
-  any park fails there, SvmApParkAfterEbs halts the guest instead of returning to
-  the OS.
+  its VMCB built).  The park itself happens after VMRUN, after the firmware's
+  own ExitBootServices returns (the wrapper in DxeMain.c) because the firmware's
+  handshake must complete first; if any park fails there, SvmApParkAfterEbs
+  halts the guest instead of returning to the OS.
 
   The property this enforces is the one the task names:
 
       every CPU is either virtualized-and-parked (the BSP, and every AP by the
-      EBS notification) or excluded from the guest's visible set (every AP,
-      by the MADT pin).
+      post-ExitBootServices park) or excluded from the guest's visible set
+      (every AP, by the MADT pin).
 
   The launch refuses if the visible count is not one, if a machine CPU was not
   pre-staged, or if a staged CPU's EFER.SVME read-back failed.

@@ -135,24 +135,29 @@ caller of the park changed.
 ## 4. Evidence (Bochs/OVMF, turion64_tyler, 2 CPUs)
 
 **Environment.**  OVMF `OVMF-ci-launcher.fd`, 4,194,304 B, SHA256
-`3E1120FE546620872D8A93D1F97D45B0F4F99DB4771B42AE245AC209DC834759`, built from
-this branch tip (`867a446`) with `prepare-ovmf.ps1 -Variant launcher
--SvmLaunch` against edk2 `556dcfb466e9f05affeaff881d738807f8156d3c`.  The
+`425AF37362E742C0F90CBF895ACF44557D0BD6836B1EA047B0717F5CCD98AE97`, built from
+this branch tip (the tree that also carries the derived stub placement) with
+`prepare-ovmf.ps1 -Variant launcher -SvmLaunch` against edk2
+`556dcfb466e9f05affeaff881d738807f8156d3c`.  The
 staged `SvmBuildFlags.h` is `SSE42HV_SVM_LAUNCH=1`,
 `SSE42HV_SVM_BACKEND=0`; the CI launcher was built with its test-only
-`CI_LAUNCHER_AP_PROOF=1` (committed default 0) and its banner names the
-commit: `Version 0.59 build 867a446`.  Bochs 3.1, local MSVC build,
-`BX_SUPPORT_SVM 1`, `cpu: count=2, model=turion64_tyler`.
+`CI_LAUNCHER_AP_PROOF=1` (committed default 0).  Bochs 3.1, local MSVC build,
+`BX_SUPPORT_SVM 1`, `cpu: count=2, model=turion64_tyler`.  The first validated
+post-fix run (`fd` `3E1120FE...834759`, branch tip `867a446`, stub still at
+`0x9D000`) is kept in
+[`docs/logs/svm-k8-phase-a-park-com1.txt`](logs/svm-k8-phase-a-park-com1.txt)
+and [`docs/logs/svm-k8-phase-a-park-com2.txt`](logs/svm-k8-phase-a-park-com2.txt);
+the excerpts below and the new log files are the run with the derived placement.
 
 **The 2-CPU run, in order.**  COM2 (driver, 0x2F8) first proves the emulator on
 both CPUs - `SVM M2: PASS on 2 CPU(s)`, each CPU `exits=3 (ud=2 hlt=1
 other=0)`, `popcnt=13`, `crc32=0x92A950E4`, HSAVE `rip/rsp/rax -> 1/1/1` - and
 M3a/M3b/M3c/CR policy/MSR-IO policy all pass on the BSP.  It then shows the AP
 pre-stage (`CPU1 APIC 1 pre-staged - EFER.SVME=1 read back, VMCB=0x3F92C000
-HSAVE=0x3F92D000`), the stub and canary (`0x9D000`, vector `0x9D`; `0x9E000`,
-vector `0x9E`), the pin (`MADT enabled=1 (BSP APIC ID 0 ...) disabled 1 AP
-entr(ies); the guest will see 1 CPU(s)`), the deferred launch, and then the raw
-park handshake:
+HSAVE=0x3F92D000`), the derived stub and canary (`0x9E000`, vector `0x9E`;
+`0x9F000`, vector `0x9F`), the pin (`MADT enabled=1 (BSP APIC ID 0 ...) disabled
+1 AP entr(ies); the guest will see 1 CPU(s)`), the deferred launch, and then the
+raw park handshake:
 
 ```
 [AP-EBS]
@@ -162,10 +167,15 @@ HP[AP-OK]I[AP-INIT-63-SIPIDROP][AP-PARKED][AP-RET]
 `H` is the stub's first VMRUN / `#VMEXIT(VMMCALL)` handshake; `P` is the second
 VMRUN (HLT intercept clear); `[AP-OK]` is the BSP seeing `Parked=1`; `I` is the
 stub's `#VMEXIT(INIT)`; `[AP-PARKED]` ends the per-AP loop and `[AP-RET]` is
-printed just before `SvmApParkAfterEbs()` returns to the wrapper.  COM1
-(launcher, 0x3F8) then continues, after the wrapper returned:
+printed just before `SvmApParkAfterEbs()` returns to the wrapper.  The
+loader's own COM1 capture then shows the ordering on one stream - the firmware
+handshake's completion line, the park's raw `[AP-PARKED]` marker, and only then
+the loader's first post-EBS line:
 
 ```
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+MpInitChangeApLoopCallback() done!
+[AP-PARKED]
 CI-LAUNCHER: ExitBootServices returned
 CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
 CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
@@ -175,8 +185,8 @@ CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4
 CI-LAUNCHER: guest workload done - halting
 ```
 
-(Full excerpts: [`docs/logs/svm-k8-phase-a-park-com1.txt`](logs/svm-k8-phase-a-park-com1.txt)
-and [`docs/logs/svm-k8-phase-a-park-com2.txt`](logs/svm-k8-phase-a-park-com2.txt).)
+(Full excerpts: [`docs/logs/svm-ap-park-placement-com1.txt`](logs/svm-ap-park-placement-com1.txt)
+and [`docs/logs/svm-ap-park-placement-com2.txt`](logs/svm-ap-park-placement-com2.txt).)
 
 That is the property this exercise exists for, measured on the same run: the
 guest is told it has **one** CPU (`enabled=1 of 2`, APIC ID 1 `D`isabled), the
@@ -184,39 +194,78 @@ guest-visible CPUID hides SSE4.2 (`ECX[20]=0`), and on that CPU the two
 instructions a K8 does not implement return the architectural answers
 (`13`, `0x92A950E4`) - they were intercepted as `#UD` and emulated.  The exit
 fingerprint for the run is `SVM M3: payload CPUID.40000000H reached - launch
-exits=3905 (cpuid=30 io=3865 msr=10 other=0), io bytes=3865, guest
+exits=4377 (cpuid=30 io=4337 msr=10 other=0), io bytes=4337, guest
 eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF`.  The rig stopped on the
 launcher's completion marker (not a timeout, not an exception); COM1 contains
-no `X64 Exception Type`.  The `3905` is a new baseline: it includes the park's
-COM2 marker I/O and the post-EBS path, so it is not comparable with the
-pre-park `1171 (20/1142/9)`.
+no `X64 Exception Type`.  The `4377` is a new baseline: it includes the park's
+COM2 marker I/O and the raw `[AP-PARKED]` COM1 marker written before returning
+to the loader, so it is not comparable with the pre-park `1171 (20/1142/9)`.
+
+**Stub placement: the EBDA measurement, and the rule now used.**  The two pages
+used to be hard-coded at `0x9D000`/`0x9E000` (two pages ending just below
+`0x9F000`).  The task's first hypothesis was that they overlapped the Extended
+BIOS Data Area, so the firmware's own BDA was measured in the run:
+`BDA[0x40E] = 0x0000` and `BDA[0x413] = 0`, i.e. this OVMF publishes **no EBDA**
+at all - and even the conventional `0x9FC00` base would not have overlapped
+`0x9D000..0x9EFFF`.  The shipped loader's low-memory image and its boot page
+table at `0x93000..0x99000` occupy `0x73000..0x99000` and did not overlap
+either; the firmware's own AP wake-up buffers (PEI `0x9F000`, DXE `0x87000`,
+from the COM1 `AP Vector` lines) do not overlap the old or the new pages.  So
+the EBDA was **not** the cause of the post-park stop; the EBS event-queue order
+was (§2).
+
+The placement is nevertheless derived now, never hard-coded:
+
+* the SIPI vector is `page >> 12`, so both pages stay below `0xA0000` (the
+  VGA/ROM hole) and the stub page is real-mode reachable;
+* if `BDA[0x40E]` names a plausible EBDA (`>= 0x80000`), the ceiling is that
+  base rounded **down** to a page, because a page that merely contains the
+  base already overlaps the EBDA; `BDA[0x413]` (base memory in KiB) can only
+  lower it further;
+* the first 64 KiB (IVT/BDA/real-mode scratch) are never used;
+* `0x73000..0x99000` (the shipped loader image and its boot page table) is
+  never used;
+* among the pages the UEFI memory map still calls `EfiConventionalMemory`
+  below that ceiling, the **highest** pair of consecutive pages is reserved
+  with `AllocateAddress`, so the address the log prints is exactly the address
+  the stub uses.
+
+On this rig that rule chose `0x9E000` (stub, SIPI vector 0x9E) and `0x9F000`
+(canary, vector 0x9F).  The log line reports the measured EBDA base, the BDA
+memory size, the ceiling, the excluded loader window and both pages:
+
+```
+[Sse42Hv] SVM AP: low memory - EBDA base 0x0 (BDA 0x40E=0x0000, BDA 0x413=0 KiB),
+usable ceiling 0xA0000; loader image/page tables 0x73000..0x99000 excluded;
+park stub at 0x9E000 (SIPI vector 0x9E), canary at 0x9F000 (SIPI vector 0x9F), ...
+```
 
 **The park disposition, three ways, in the same run.**
 `[AP-INIT-63-SIPIDROP]` is not an unconditional string:
 `SvmApParkAfterEbs()` checks each condition and calls `SvmApFailClosed()`
 (COM2 `[AP-FAIL]`, then `CpuDeadLoop`) if it fails:
 
-1. `Status->ExitCode != SVM_EXIT_INIT` -> fail closed (`SvmAp.c:798`;
+1. `Status->ExitCode != SVM_EXIT_INIT` -> fail closed (`SvmAp.c:1005`;
    `SVM_EXIT_INIT` is `0x063`, `Svm.h:574`), i.e. the last exit really was
    `#VMEXIT(INIT)`;
-2. `Status->EferSvme == 0` -> fail closed (`SvmAp.c:801`), i.e. EFER.SVME was
+2. `Status->EferSvme == 0` -> fail closed (`SvmAp.c:1008`), i.e. EFER.SVME was
    still 1 after the exit (GIF=0, no STGI, no `SvmDisable()` on this path);
-3. the canary counter changed -> fail closed (`SvmAp.c:811`), i.e. the SIPI to
+3. the canary counter changed -> fail closed (`SvmAp.c:1018`), i.e. the SIPI to
    the canary vector did not run native code.
 
-The marker at `SvmAp.c:815` is printed only after all three; reaching
+The marker at `SvmAp.c:1025` is printed only after all three; reaching
 `[AP-PARKED]`/`[AP-RET]` and the launcher's COM1 lines therefore proves all
 three in this run.  Bochs corroborates the disposition at the model level in
 `bochs.log`:
 
 ```
-04618924936  Deliver INIT IPI        firmware EBS handshake (native AP: "Halting until SIPI")
-04622945649  Deliver Start Up IPI    firmware SIPI 8700:00000000
-04683989870  Deliver INIT IPI        our park INIT to the AP (native: "Halting until SIPI")
-04740997535  Deliver Start Up IPI    stub vector 9D00:00000000
-04746705135  Deliver Start Up IPI    second SIPI: "not halted at that time"
-04746892678  Deliver INIT IPI        synthetic INIT - NO "Halting until SIPI" after it
-04760395472  Deliver Start Up IPI    canary SIPI: "not halted at that time" (dropped)
+04622763520  Deliver INIT IPI        firmware EBS handshake (native AP: "Halting until SIPI")
+04626784301  Deliver Start Up IPI    firmware SIPI 8700:00000000
+04687828579  Deliver INIT IPI        our park INIT to the AP (native: "Halting until SIPI")
+04744836196  Deliver Start Up IPI    stub vector 9E00:00000000
+04750543748  Deliver Start Up IPI    second SIPI: "not halted at that time"
+04750731309  Deliver INIT IPI        synthetic INIT - NO "Halting until SIPI" after it
+04764234099  Deliver Start Up IPI    canary SIPI: "not halted at that time" (dropped)
 ```
 
 The synthetic INIT is delivered by the APIC but the CPU never enters the
@@ -228,17 +277,15 @@ canary counter stayed unchanged.  The INIT stayed pending with GIF=0 and the
 stub never executed STGI, so it was not taken later either.
 
 **Profiles (rebuilt from this tree, `build-profiles.ps1`, RELEASE).**  Shipped
-`prod`: **632,000 B**, 80,595 disassembled instructions, **0** SVM
-instructions, 0 `vmrun`.  Launch `prod` (`-SvmLaunch`): **710,880 B**, 93,197
-instructions, **exactly 8** SVM instructions (3 `vmrun`, plus `vmmcall`,
-`vmload`, `vmsave`, `stgi`, `clgi`), 3 `vmrun` - a **+78,880 B** growth over
-the shipped image for the AP park path.  The previous revision recorded
-710,976 B for the launch image; this build embeds a generated build id
-(`867a446`), so the byte count is not a stable fingerprint while the
-SVM-instruction count is.  `SSE42HV_SVM_BACKEND` is 0 in both
-(the CPU gate line in the run says so).  The blob is `const` data, so
-`llvm-objdump -d` does not count its embedded VMRUN bytes; the 8 are the
-assembled wrappers.
+`prod`: **632,000 B**, **0** SVM instructions, 0 `vmrun`.  Launch `prod`
+(`-SvmLaunch`): **711,744 B**, **exactly 8** SVM instructions (3 `vmrun`, plus
+`vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`), 3 `vmrun` - a **+79,744 B**
+growth over the shipped image for the AP park path and the derived placement.
+The previous revision recorded 710,880 B for the launch image; the build embeds
+a generated build id, so the byte count is not a stable fingerprint while the
+SVM-instruction count is.  `SSE42HV_SVM_BACKEND` is 0 in both (the CPU gate
+line in the run says so).  The blob is `const` data, so `llvm-objdump -d` does
+not count its embedded VMRUN bytes; the 8 are the assembled wrappers.
 
 ## 5. Proved vs inferred, model vs silicon
 
@@ -247,7 +294,10 @@ assembled wrappers.
 inside that call; the AP parks in the VMCB; a later synthetic INIT becomes
 `#VMEXIT(INIT 0x63)` without resetting the AP; EFER.SVME is still 1 and the
 canary SIPI is dropped; the BSP returns from the wrapper, the launcher runs the
-guest, sees one CPU, and POPCNT/CRC32 are emulated on it.
+guest, sees one CPU, and POPCNT/CRC32 are emulated on it.  The stub and canary
+pages were also derived from the measured BDA and the firmware memory map with
+no EBDA and no loader-window overlap (the old hard-coded pages were already
+clear of both).
 
 **Inferred, not silicon.**  The APM says a pending INIT is taken at the next
 STGI and clears EFER, and Bochs models the intercept; no K8 has executed this
@@ -266,6 +316,10 @@ path here.  The LIFO event-queue order is a property of the pinned EDK2 tree
   `ExitBootServices`; a firmware that defers it to a later notification or a
   timer would park too early.  The first board symptom would be the firmware
   waiting after the park (or `[AP-OK]` never printing).
+* `BDA[0x40E]` really names that board's EBDA (or is 0), and the pages the
+  UEFI memory map calls free below it are free on that board too; the derived
+  placement rule replaces the hard-coded `0x9D000`/`0x9E000` and assumes no
+  other low-memory owner outside the map.
 * The board firmware is not EDK2 here (it is a legacy BIOS on the K8 target):
   the LIFO correction explains the EDK2 rig, not the board's boot path.
 
