@@ -21,10 +21,12 @@
   swallow the firmware's INIT and the firmware would wait forever (the exact
   failure docs/SVM_DESIGN.md section 15.12.5 records).  So the APs are
   pre-staged at driver init - SVM is enabled and the VMCB/HSAVE are built and
-  verified on every AP - and then actually parked from an
-  EVT_SIGNAL_EXIT_BOOT_SERVICES notification registered after CpuDxe's.  edk2
-  queues same-TPL calls FIFO, so CpuDxe's handshake completes first; our
-  notification runs next, still inside ExitBootServices and before any OS code.
+  verified on every AP - and then actually parked from the driver's own
+  gBS->ExitBootServices wrapper, immediately after the ORIGINAL
+  ExitBootServices returns.  That point is after the firmware's own EBS
+  notification has completed its AP handshake (the notification queue is LIFO,
+  so an EBS event cannot be ordered after CpuDxe's), and still before the OS
+  loader regains control.
 
   THE PARK MECHANISM, AND WHY THERE IS NO APIC TRAP
   =================================================
@@ -137,12 +139,9 @@ VmxGetCurrentCpuIndex (
   VOID
   );
 
-STATIC
 VOID
-EFIAPI
-SvmApEbsNotify (
-  IN EFI_EVENT  Event,
-  IN VOID       *Context
+SvmApParkAfterEbs (
+  VOID
   );
 
 STATIC UINTN       mSvmApMachineCpus;      // MP services logical CPU count
@@ -150,7 +149,6 @@ STATIC UINTN       mSvmApStagedMask;       // bit per CPU index, staged at init
 STATIC UINTN       mSvmApParkedMask;       // bit per CPU index, parked at EBS
 STATIC BOOLEAN     mSvmApPrepared;
 STATIC BOOLEAN     mSvmApAllParked;
-STATIC EFI_EVENT   mSvmApEbsEvent;
 STATIC UINT32      mSvmApApicId[SVM_MAX_VCPU];
 STATIC UINTN       mSvmApTableCount;
 STATIC EFI_PHYSICAL_ADDRESS  mSvmApStubPa;
@@ -603,23 +601,9 @@ SvmApPrepareLaunch (
       return Status;
     }
 
-    Status = gBS->CreateEvent (
-                    EVT_SIGNAL_EXIT_BOOT_SERVICES,
-                    TPL_CALLBACK,
-                    SvmApEbsNotify,
-                    NULL,
-                    &mSvmApEbsEvent
-                    );
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM AP: cannot register the EBS park notification: "
-              "%r - refusing to arm\n", Status));
-      return Status;
-    }
-
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] SVM AP: %lu AP(s) pre-staged; EBS park notification "
-            "registered at TPL_CALLBACK after the firmware's own MP handshake\n",
+            "[Sse42Hv] SVM AP: %lu AP(s) pre-staged; park runs after the "
+            "firmware's ExitBootServices handshake returns\n",
             (UINT64)mSvmApTableCount));
   }
 
@@ -699,25 +683,24 @@ SvmApFailClosed (
 }
 
 /**
-  EVT_SIGNAL_EXIT_BOOT_SERVICES notification, TPL_CALLBACK.
+  Park every AP.  Called from the gBS->ExitBootServices wrapper *after* the
+  original ExitBootServices has returned, i.e. after the firmware's own EBS
+  notification (CpuDxe's MpInitChangeApLoopCallback) has completed its
+  INIT-SIPI handshake with the native APs.  That ordering is what makes this
+  path safe: parking earlier would swallow the firmware's INIT and the
+  handshake would wait forever.
 
-  It runs on the BSP *as the launch guest*, after CpuDxe's own EBS callback
-  has completed the firmware's AP handshake (same-TPL events are queued FIFO
-  and this one is registered later).  From here the BSP sends every AP its own
-  INIT-SIPI-SIPI to the stub, verifies the park handshake, then sends a
-  synthetic INIT and a canary SIPI to prove the pending-INIT disposition and
-  the dropped SIPI.
+  From here the BSP sends every AP its own INIT-SIPI-SIPI to the stub,
+  verifies the park handshake, then sends a synthetic INIT and a canary SIPI
+  to prove the pending-INIT disposition and the dropped SIPI.
 
   All evidence is written with SvmApSerial, not DEBUG: inside the launch guest
   a DEBUG line goes through the serial library's readiness poll, which is an
   I/O exit per poll and was measured to stall this notification.
 **/
-STATIC
 VOID
-EFIAPI
-SvmApEbsNotify (
-  IN EFI_EVENT  Event,
-  IN VOID       *Context
+SvmApParkAfterEbs (
+  VOID
   )
 {
   UINTN                Cpu;
@@ -730,10 +713,7 @@ SvmApEbsNotify (
   UINT8                StubVector;
   UINT8                CanaryVector;
 
-  (VOID)Event;
-  (VOID)Context;
-
-  if (!mSvmApPrepared || (mSvmApMachineCpus <= 1)) {
+  if (mSvmApAllParked || !mSvmApPrepared || (mSvmApMachineCpus <= 1)) {
     return;
   }
 
@@ -837,6 +817,7 @@ SvmApEbsNotify (
 
   SvmApSerial ("[AP-PARKED]");
   mSvmApAllParked = TRUE;
+  SvmApSerial ("[AP-RET]");
 }
 
 /**
@@ -848,7 +829,7 @@ SvmApEbsNotify (
   firmware exported through MP services has been pre-staged (SVM enabled and
   its VMCB built).  The park itself happens after VMRUN, in the EBS
   notification, because the firmware's own handshake must complete first; if
-  any park fails there, SvmApEbsNotify halts the guest instead of returning to
+  any park fails there, SvmApParkAfterEbs halts the guest instead of returning to
   the OS.
 
   The property this enforces is the one the task names:
@@ -904,7 +885,7 @@ SvmApVerifyLaunchInvariant (
 
 /**
   TRUE once every AP reached guest HLT with the INIT intercept armed.  Used by
-  the evidence line only; the enforcement is the halt in SvmApEbsNotify.
+  the evidence line only; the enforcement is the halt in SvmApParkAfterEbs.
 **/
 BOOLEAN
 SvmApAllParked (

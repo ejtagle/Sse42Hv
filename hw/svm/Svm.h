@@ -1872,6 +1872,17 @@ SvmApPrepareLaunch (
   VOID
   );
 
+/**
+  Park every pre-staged AP.  Called by the gBS->ExitBootServices wrapper after
+  the original ExitBootServices has returned, so the firmware's own EBS AP
+  handshake has already run.  Runs as the launch guest; never returns to boot
+  services and never executes STGI.
+**/
+VOID
+SvmApParkAfterEbs (
+  VOID
+  );
+
 EFI_STATUS
 SvmApVerifyLaunchInvariant (
   IN UINT32  GuestVisibleCpus
