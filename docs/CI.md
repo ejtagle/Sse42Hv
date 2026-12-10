@@ -27,22 +27,23 @@ The short version:
 > x2APIC and S3 arms remain experimental.  See "The Linux guest booted" and
 > "The Linux console reaches the adapter" below.
 
-## Current status (2026-12-09): the unified DUET volume and one BlockIo per medium
+## Current status (2026-12-10): the unified DUET volume and one BlockIo per medium
 
-The DUET patch series is now **one contiguous twelve-patch series**: master's
+The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
 ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
-`B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6`
-(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,510 B of FFS files and 37,584 B
+`C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`
+(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,510 B of FFS files and 14,994 B
 free) and the committed `Efildr20` is
-`B5D1A90FC0DACD745ED456398981B3C71063CB84522DEF70285D8EAF44110D08`
+`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`
 (495,616 B).  The five native USB drivers (86,364 B) and the six ATA/SCSI/NVMe
 drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the set is
 27,674 B over - and **no driver was dropped**: GenFds emitted the next whole
-block.  The extra 4 KiB of loader is the boot page table, moved from `0x70000`
-to `0x71000` by patch 0011 (`GenPage.c` and the one immediate pair in each of
-`St16_64.com`, `St32_64.com`, `Start64.com`), because `Efildr20Pure` is
-469,136 B and must fit under the offset; the table still ends at `0x76000`.
+block.  The loader is 495,616 B (12 KiB larger than the 483,328 B nine-patch one):
+the boot page table moved from `0x70000` to `0x73000` (`GenPage.c` and the one
+immediate pair in each of `St16_64.com`, `St32_64.com`, `Start64.com`) when
+OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,227 B,
+1,813 B under that offset, and the table at `0x93000` still ends at `0x99000`.
 
 **The dedup rule is enforced in the firmware, not in the menu.**
 `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and from
@@ -400,9 +401,9 @@ boot result.
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
-| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 16-patch and DUET 12-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
+| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 16-patch and DUET 13-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | the shipped (`SSE42HV_SVM_LAUNCH=0`) and launch (`=1`) profiles both compile warning-free; the shipped image contains **0** SVM instructions and the launch image contains a `VMRUN` | nothing is booted; the emulator evidence is `rig.yml` |
-| `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the twelve-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
+| `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the thirteen-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the sixteen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
@@ -514,7 +515,7 @@ remains the COM1/COM2 text.
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly thirty-six existing files and add three, as
    `hw/bochs/README.md` section 2 documents (thirty-nine files, 4111/15).
-2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the twelve patches from
+2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the thirteen patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
    and every entry that *is* present in the checkout is SHA256-verified.  The
@@ -654,20 +655,21 @@ machine image:
   the modules and runs GenFds + PostBuild.
 
 The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
-to the committed blob.  After the twelve-patch unification (master 0001-0009 +
-native USB 0010 + ATA/SCSI/NVMe and the dedup rule 0011) the pinned volume is
-`B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6`
+to the committed blob.  After the thirteen-patch unification (master 0001-0009 +
+native USB 0010 + ATA/SCSI/NVMe and the dedup rule 0011 + OHCI 0012 + the
+PCI function-0 scan 0013) the pinned volume is
+`C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`
 (**1,048,576 B, 16 x 64 KiB blocks**), with `Efildr20`
-`B5D1A90FC0DACD745ED456398981B3C71063CB84522DEF70285D8EAF44110D08`
+`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`
 (495,616 B) and `Efildr20Pure`
-`B402BBFFEF373F9D13CCEA5FA8647F3A3FA2E15E5FEE1A9C4FCD6C96A6C0AD77`
-(469,136 B).  The unified set does **not** fit the old 15-block envelope: the
+`405595151351F4169CA74A50219611D7D8315E15B926539DCC32411164B865AD`
+(469,227 B).  The unified set does **not** fit the old 15-block envelope: the
 FFS files total 1,033,510 B, so 983,040 B is 27,674 B short, and no driver was
-dropped to close that gap.  The loader is 4 KiB larger because the extra
-compressed payload needs the boot page table moved from `0x70000` to
-`0x71000` (patch 0011 changes `GenPage` and the three `St*_64.com` boot stubs
-by that one 4 KiB immediate each; the loader stays inside its 1 MiB window and
-the page table still ends at `0x76000`).  That is the property the release
+dropped to close that gap.  The loader is 12 KiB larger than the
+nine-patch one because the extra compressed payload needed the boot page table
+moved from `0x70000` to `0x73000` (patch 0011 carries that offset in `GenPage`
+and in the three `St*_64.com` boot stubs; the loader stays inside its 1 MiB
+window and the table at `0x93000` still ends at `0x99000`).  That is the property the release
 needs: the shipped loader `Efildr20` is a PostBuild wrapper around that
 volume, and the wrapper is not byte-stable because PostBuild LZMA-compresses
 the standalone `DxeCore.efi`/`DxeIpl.efi`, whose PE headers carry build-time
@@ -678,7 +680,7 @@ It is a **gating** job.  Hosted run **47943729662** (commit `cf838a2`,
 2026-12-07) passed every step and reproduced the volume on `windows-2022`
 (`DUETEFIMAINFV.Fv` sha256 `E64FBF2E...`), so `continue-on-error` was removed
 after that run.  Patch 0008 changed the volume (`585DFC37...` at the time); the
-unified twelve-patch series re-pins it to `B9189E9A...`.  The same script
+unified thirteen-patch series re-pins it to `C9AC7280...`.  The same script
 reproduced the unified volume byte-for-byte on the development host (VS2019
 14.29, two clean trees; the second build is the reproducibility proof in
 `hw/duet/README.md`), and the hosted job must confirm the new pin on its next
@@ -2464,7 +2466,7 @@ back to `label-only` and the arm goes red saying so.
   **Fix and shipped bytes.**  DUET patch
   `hw/duet/patches/0007-duetpkg-biosvideo-thunk-eflags.patch` writes `0x0202`
   (bit 1 + `IF`; `TF=0`, `NT=0`) to that word before every `AsmThunk16`.  The
-  twelve-patch series still applies to the pinned `edk2-stable201808`
+  thirteen-patch series still applies to the pinned `edk2-stable201808`
   (`cb5f4f45`); the FV was rebuilt with Python 2.7 + GenFds + VS2019 (the
   documented local path) and for the patch-0007 build `Efildr20` was
   `D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`

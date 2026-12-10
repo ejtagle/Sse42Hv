@@ -7,8 +7,8 @@ describes the `[D]` page that ends the guessing.
 ## 1. The driver is in the released firmware volume - proved
 
 The release built from this tree publishes its DUET loader hash:
-`B5D1A90FC0DACD745ED456398981B3C71063CB84522DEF70285D8EAF44110D08`.
-That is exactly the committed `hw/blobs/duet/fv/Efildr20` after the twelve-patch landing (495,616 B; the 0008-era file was 483,328 B and hash `B34861E1...`).
+`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`.
+That is exactly the committed `hw/blobs/duet/fv/Efildr20` after the thirteen-patch landing (495,616 B; the 0008-era file was 483,328 B and hash `B34861E1...`).
 
 `Efildr20` is not a firmware volume in the clear: `DuetPkg/PostBuild.bat`
 builds it as `St32_64.com + Efi64.com2 + EfiLdrImage(EfiLoader + DxeIpl.z +
@@ -18,8 +18,8 @@ produces a byte-exact `DUETEFIMAINFV.Fv`:
 
 | object | SHA256 |
 |---|---|
-| FV embedded in the released `Efildr20` | `B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6` |
-| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `B9189E9A3A67931426911D31E9BEA733F86D943F867CEFACCA78C43C446025A6` |
+| FV embedded in the released `Efildr20` | `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2` |
+| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2` |
 
 That volume contains FFS file `8A4C3D92-6F1E-4B70-9C55-2D18E0A7B643` at
 `0x000EDF68` (18,004 B) - the `FILE_GUID` of

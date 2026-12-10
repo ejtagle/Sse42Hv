@@ -221,7 +221,7 @@ it.  No board was available for this round.
 ## Build it yourself
 
 The diagnostic volume is derived from a patched `edk2-stable201808` tree with
-the full twelve-patch series (patches 0009/0010 are required for the native-USB path; 0011 adds the internal-disk stack and the dedup rule), then assembled into the
+the full thirteen-patch series (patches 0009/0010 are required for the native-USB path; 0011 adds the internal-disk stack and the dedup rule), then assembled into the
 image with the same builder as the release image:
 
 ```powershell

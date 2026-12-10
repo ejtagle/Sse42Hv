@@ -130,7 +130,7 @@ non-USB variant's are in `hw/bochs/README.md` §7.
 ## 3. The DUET patch series
 
 `\EFILDR20` is `edk2-stable201808` at
-`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus **twelve** patches, applied in
+`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus **thirteen** patches, applied in
 `series` order
 ([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
 Each one fixes a concrete failure:
@@ -162,7 +162,7 @@ Two details are worth knowing before rebuilding:
 
 CI now rebuilds the firmware volume from source (`build.yml` `duet-fv`, gating):
 Python 2.7, NASM 3.02 and the runner's v142 toolset, and the job fails unless the
-rebuilt `DUETEFIMAINFV.Fv` equals the committed blob (1,048,576 B, 16 x 64 KiB blocks for the unified series; `Efildr20` 495,616 B after the page table moved to `0x71000`).  The `Efildr20` wrapper
+rebuilt `DUETEFIMAINFV.Fv` equals the committed blob (1,048,576 B, 16 x 64 KiB blocks for the unified series; `Efildr20` 495,616 B after the page table moved to `0x73000`).  The `Efildr20` wrapper
 around it is not byte-stable, because PostBuild LZMA-compresses two PE images
 whose headers carry build-time state; the loader that ships is the pinned blob.
 See [Verification](Verification).

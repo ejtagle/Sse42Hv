@@ -42,7 +42,7 @@ a legacy-BIOS rig, and no UEFI firmware has been pointed at an installed disk
 | BIOS POST | the board's firmware, loading LBA 0 | the board |
 | stage 1 | 446 bytes of 16-bit real mode in the protective MBR's code area; reads only | [`hw/install/gptstage1.asm`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/gptstage1.asm), assembled by `mk_gptstage1.py` |
 | ESP VBR | DUET's pinned FAT32 boot sector (`bs32-vbr-fix.com`) with **this ESP's own BPB**, `BPB_HiddSec` forced to the ESP's start LBA | [`hw/install/mk_gptvbr.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/mk_gptvbr.py), written by `WriteEspVbr()` |
-| `\EFILDR20` | the DUET firmware volume, `edk2-stable201808` plus twelve patches | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/patches), [`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md) |
+| `\EFILDR20` | the DUET firmware volume, `edk2-stable201808` plus thirteen patches | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/patches), [`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md) |
 | boot manager | `\EFI\BOOT\BOOTX64.EFI`; not a driver, does not touch VMX, MSRs, ACPI or the memory map | [`hw/release/bootmenu/Sse42HvBootMenu.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/bootmenu/Sse42HvBootMenu.c) |
 | driver | `\Sse42HvDxe.efi`; CPU gate, KAT, VMX bring-up, S3 policy, the `gBS->ExitBootServices` wrapper | [`Sse42HvDxe.inf`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvDxe.inf), [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c) |
 | the loader | whatever the operator selects (Windows Boot Manager, a Linux shim/grub, a UEFI shell) | the OS |
@@ -119,11 +119,11 @@ refusal was proved, see
 ## 4. `\EFILDR20` and DUET
 
 `\EFILDR20` is the patched DUET firmware volume: `edk2-stable201808` at
-`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus twelve patches
+`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus thirteen patches
 ([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
 It is the UEFI environment that a legacy BIOS does not have: it brings up DXE,
 publishes the console, enumerates block devices and runs BDS, which starts
-`\EFI\BOOT\BOOTX64.EFI`.  Three of the twelve patches are on the critical path to
+`\EFI\BOOT\BOOTX64.EFI`.  Three of the thirteen patches are on the critical path to
 reaching the menu:
 
 * **0008**, `Int13BlockIoDxe`: every drive the firmware reports is exposed as a

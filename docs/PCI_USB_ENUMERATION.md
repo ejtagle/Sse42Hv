@@ -113,23 +113,24 @@ It applies after 0012 (`git -c core.autocrlf=false apply --check` passes on a
 baseline + 0001-0008 worktree and in reverse in the built tree) and is the
 only change to the PCI drivers in the series.
 
-**Integration state: the patch is applied in the diagnostic build, not yet in
-the shipped volume.**  `hw/duet/patches/series` still lists twelve patches and
-`.github/workflows/build.yml` asserts exactly twelve, so adding 0013 to the
-series must be one change with:
+**Integration state (landed 2026-12-10).**  `hw/duet/patches/series` lists
+thirteen patches and `.github/workflows/build.yml` asserts thirteen.  The
+shipped volume was rebuilt with 0013 in the same push as the series change, so
+the `duet-fv` gate compares the rebuilt volume with the new committed blob:
 
-1. rebuilding the shipped volume with `hw/duet/build_fv_ci.ps1` (the binary
-   changes, so the committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv`,
-   `Efildr20` and `hw/blobs/SHA256SUMS` change);
-2. updating the pinned FV/Efildr hashes and the FFS byte counts in
-   `hw/duet/build_fv_ci.ps1`, `hw/duet/README.md`, `hw/blobs/README.md`,
-   `.github/workflows/build.yml` and the `docs/CI.md` status section;
-3. `expected 12` -> `expected 13` in `build.yml` and in the verify workflow's
-   series count.
+| artifact | SHA256 | bytes |
+|---|---|---|
+| `DUETEFIMAINFV.Fv` | `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2` | 1,048,576 (16 x 64 KiB) |
+| `Efildr20` | `C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE` | 495,616 |
+| `Efildr20Pure` | `405595151351F4169CA74A50219611D7D8315E15B926539DCC32411164B865AD` | 469,227 |
 
-The diagnostic volume built from the patched tree (the one this round booted
-in Bochs) already contains the fix, so the board can confirm the enumeration
-with `Sse42Hv_UsbDiag.img` before the shipped blob is regenerated.
+The FFS-file total is unchanged at 1,033,510 B (14,994 B free): the only two FV
+files whose contents changed are `PcatPciRootBridge` and
+`PciBusNoEnumerationDxe`.  The pure loader grew by 91 B to 469,227 B, still
+1,813 B under the `0x73000` page-table offset, so no loader-envelope move was
+needed.  The diagnostic volume built from the patched tree already contained
+the fix in this round; the board can still confirm the enumeration with
+`Sse42Hv_UsbDiag.img`.
 
 ## What the instrument now prints (and what settles the board)
 

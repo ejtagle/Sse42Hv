@@ -712,7 +712,7 @@ container and its Bochs bring-up tests are described in §6 and
   checks) with the SVM harness patch 0011; those arms run only the backend's
   bring-up tests, not an OS.
 * **Firmware:** legacy BIOS needs a UEFI environment on top of it — CloverEFI
-  (boot0af/boot1f32/boot7) or DUET (`edk2-stable201808` plus the twelve patches in
+  (boot0af/boot1f32/boot7) or DUET (`edk2-stable201808` plus the thirteen patches in
   `hw/duet/patches`).  UEFI firmware works directly.  A 32-bit UEFI firmware
   cannot load the driver regardless of the CPU.
 * **Boot media:** a raw disk image written to a USB stick in DD/image mode (not
@@ -804,7 +804,7 @@ installed.  Nehalem has SSE4.2 and is skipped even though its model is in range.
 | Component | Version / role |
 |---|---|
 | EDK II | the driver builds in an EDK II tree with `MdePkg`, `MdeModulePkg`, `UefiCpuPkg`; the tree used for the published builds is `edkenv/edk2` and its exact revision is **not pinned in this repository** |
-| EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the twelve patches in `hw/duet/patches` (applied in `series` order) |
+| EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the thirteen patches in `hw/duet/patches` (applied in `series` order) |
 | Driver toolchain | **CLANGPDB** (clang + `lld-link` + `llvm-lib`) or the GCC family (`GCCNOLTO` in the pinned edk2; the System V assembly variant is selected automatically). MSVC cannot build the driver: the assembly is GNU-as syntax, 24 sites use GNU inline asm, and 11 use GCC attributes (`hw/docs/project/BUILD.md`) |
 | MSVC | only to build EDK II BaseTools/`GenFw` for the driver link step; for DUET, Visual Studio 2019 BuildTools with the v142 toolset (`vcvarsall.bat x86_amd64`) |
 | NASM | 3.02 (EDK II assembly and DUET) |
