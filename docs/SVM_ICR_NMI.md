@@ -43,8 +43,8 @@ AMD APM Vol. 2 (24593 Rev. 3.46):
   (intercept vector 3), **bit 1 = "Intercept NMI"** (bit 0 is INTR, bit 3 INIT,
   bit 14 RDTSC, bit 23 PAUSE).
 * **Table C-1, "SVM Intercept Codes", p. 801**: **`61h` `VMEXIT_NMI` "Physical
-  NMI"**.  The table's preamble (p. 801/801A) says the exit code is the bit
-  position in the intercept vector, so bit 1 gives `61h` by construction.
+  NMI"**.  The table's preamble says the exit code is the bit position in the
+  intercept vector, so bit 1 gives `61h` by construction.
 * **Section 15.13.2 "NMI Intercept", p. 544**: the intercept affects
   non-maskable interrupts.
 * **Table 15-13 "NMI Handling in Different Operating Modes", p. 559**:
@@ -326,7 +326,7 @@ EBS launch, park, AP INIT -> doorbell -> capture -> start, launcher marker)
 completed in **47.6 s** (`markerSeen=True`; the armed-capture round was
 55.8 s).  It did not regress: the launcher's 10 ms RDTSC/PAUSE pre-SIPI stall
 was replaced by a clock-free spin, which removed the I/O/clock exits that the
-old arming marker produced.  The standalone tests take ~35-42 s of wall time,
+old arming marker produced.  The standalone tests take ~30-42 s of wall time,
 dominated by the emulator's fixed test delays; they are not a cost measure.
 
 **Model instruction cost.**  The project's measured exit cost remains
