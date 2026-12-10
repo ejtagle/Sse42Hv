@@ -25,7 +25,7 @@ and the boot manager into one redistributable USB image:
 LBA 0                 Mbr.com (DuetPkg) + one ACTIVE partition entry, type 0x0C
 LBA 2048              FAT32 VBR = bs32-vbr-fix.com with this volume's BPB grafted in
                       (BPB_HiddSec = 2048, the partition's real start LBA)
-  \EFILDR20           the patched DUET firmware volume (Efildr20)     487,424 B
+  \EFILDR20           the patched DUET firmware volume (Efildr20)     495,616 B
   \EFIVAR.BIN         DUET's NV variable store, preallocated contiguous 16,384 B
   \Sse42HvDxe.efi     the hypervisor (prod profile)
   \EFI\BOOT\BOOTX64.EFI   the boot manager

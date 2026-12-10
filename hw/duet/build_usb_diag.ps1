@@ -140,6 +140,27 @@ $usbInfs = @(
     "MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf",
     "MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf"
 )
+
+#
+# Patch 0009 (the native on-request port) keeps these five drivers in the
+# shipped platform behind [Depex] gSse42HvUsbNativePolicyProtocolGuid, which
+# the boot menu installs only on [U].  The diagnostic needs them dispatched at
+# boot, so strip that Depex in the scratch tree only.  The shipped firmware
+# volume is untouched: this script writes into the copy passed as -EdkRoot.
+#
+$depexGuid = "gSse42HvUsbNativePolicyProtocolGuid"
+foreach ($inf in $usbInfs) {
+    $path = Join-Path $edk $inf
+    $text = Get-Content $path -Raw
+    if ($text -match [regex]::Escape($depexGuid)) {
+        $text = [regex]::Replace($text, '(?ms)\r?\n#\r?\n# Gated:.*?\[Depex\]\r?\n\s*gSse42HvUsbNativePolicyProtocolGuid\s*$', "`r`n")
+        Set-Content -Path $path -Value $text -Encoding ascii -NoNewline
+        if ((Get-Content $path -Raw) -match [regex]::Escape($depexGuid)) {
+            throw "could not strip the native-USB Depex from $inf"
+        }
+        Write-Log "Depex: stripped the native-USB gate from $inf (diagnostic tree only)"
+    }
+}
 $usbBlock = @"
   #
   # DIAGNOSTIC VARIANT ONLY - native USB, added by hw/duet/build_usb_diag.ps1.
@@ -151,13 +172,23 @@ $usbBlock = @"
   # keyboard alive once the EHCI legacy-support bit is cleared.
   #
 "@
-foreach ($inf in $usbInfs) { $usbBlock += "`r`nINF  $inf" }
-$usbBlock += "`r`n"
-
 # --- FDF variant: USB + the diagnostic, INT13 untouched ---------------------
 $fdfSrc = Join-Path $edk "DuetPkg\DuetPkg.fdf"
 $fdfDst = Join-Path $edk "DuetPkg\DuetPkgUsbDiag.fdf"
 $fdf = Get-Content $fdfSrc -Raw
+#
+# The shipped platform already lists the five drivers (patch 0009), so only
+# add the ones that are missing.  Master's diagnostic was written against a
+# platform without them; the merged tree has them, and a duplicate INF line
+# would put the same FFS file in the volume twice.
+#
+$missing = @($usbInfs | Where-Object { $fdf -notmatch [regex]::Escape("INF  $_") })
+if ($missing.Count -gt 0) {
+    foreach ($inf in $missing) { $usbBlock += "`r`nINF  $inf" }
+    $usbBlock += "`r`n"
+} else {
+    $usbBlock = ""
+}
 $anchor = "INF  FatPkg/EnhancedFatDxe/Fat.inf"
 if ($fdf -notmatch [regex]::Escape($anchor)) { throw "FDF anchor not found: $anchor" }
 $insert = "INF  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf`r`n`r`n" + $usbBlock
@@ -233,6 +264,8 @@ if ($diagFlags.Count -gt 0) {
 } else {
     $compLines += "  DuetPkg/UsbDiagDxe/UsbDiagDxe.inf"
 }
+# Only add the component lines the merged platform does not already carry.
+$compLines = @($compLines | Where-Object { $dsc -notmatch [regex]::Escape($_.Trim()) })
 $compBlock = ($compLines -join "`r`n") + "`r`n"
 $dsc = $dsc.Replace($compAnchor, $compBlock + $compAnchor)
 Set-Content -Path $dscDst -Value $dsc -Encoding ascii -NoNewline

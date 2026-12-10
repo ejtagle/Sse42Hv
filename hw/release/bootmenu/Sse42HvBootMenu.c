@@ -62,6 +62,7 @@
 
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
+#include <Protocol/DiskIo.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SimpleTextIn.h>
@@ -74,7 +75,9 @@
 #include "Sse42HvBootGfx.h"
 #include "Sse42HvBootText.h"
 #include "Sse42HvInstall.h"
+#include "Sse42HvInt13Probe.h"
 #include "Sse42HvRefusal.h"
+#include "Sse42HvUsbProbe.h"
 #include "Sse42HvVersion.h"
 
 //
@@ -312,7 +315,20 @@ typedef struct {
 #define MENU_MSR_FEATURE_CONTROL  0x0000003Au
 #define MENU_DIAG_BLOCK_MAX       8
 #define MENU_DIAG_VOL_MAX         8
-#define MENU_DIAG_LINE_MAX        48
+//
+// One row per SimpleFileSystem handle OpenVolumes() saw, with the device path
+// text and the OpenVolume() status.  This is the record that answers "did the
+// firmware publish a file system and our own code reject it?".
+//
+#define MENU_DIAG_SFS_MAX         8
+
+typedef struct {
+  BOOLEAN     Present;
+  CHAR8       Path[96];
+  EFI_STATUS  OpenStatus;
+  BOOLEAN     Opened;
+} MENU_DIAG_SFS;
+#define MENU_DIAG_LINE_MAX        128
 #define MENU_DIAG_PAGE_ROWS       21
 
 typedef struct {
@@ -367,7 +383,10 @@ typedef struct {
 typedef struct {
   UINTN            SfsHandles;
   UINTN            BlockHandles;
+  UINTN            DiskHandles;
+  UINTN            PartitionHandles;
   UINTN            OpenedCount;
+  UINTN            SfsRejected;
   UINTN            Entries;
   UINTN            Blocks;
   UINTN            Volumes;
@@ -377,6 +396,7 @@ typedef struct {
   UINTN            UnboundLoaders;
   MENU_DIAG_BLOCK  Block[MENU_DIAG_BLOCK_MAX];
   MENU_DIAG_VOL    Vol[MENU_DIAG_VOL_MAX];
+  MENU_DIAG_SFS    Sfs[MENU_DIAG_SFS_MAX];
   CHAR8            Verdict[32];
   CHAR8            EmptyStatus[MENU_COLS + 1];
 } MENU_DIAG_MEDIA;
@@ -1201,6 +1221,83 @@ VolumeInfo (
   }
 }
 
+/**
+  Count the handles that publish Guid.  Returns 0 when the handle database
+  cannot be listed - the caller logs the individual counts, and "0" here means
+  "none found" for a count, never a crash.
+**/
+STATIC
+UINTN
+CountHandles (
+  IN EFI_GUID  *Guid
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+
+  Handles = NULL;
+  Count   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, Guid, NULL, &Count, &Handles))) {
+    return 0;
+  }
+
+  FreePool (Handles);
+  return Count;
+}
+
+/**
+  Copy a device path to printable ASCII for the VOLDIAG lines.  A path that
+  does not convert is reported as "(no device path)" instead of an empty string,
+  so a rejected volume can never look like a handle with no path.
+**/
+STATIC
+VOID
+DiagDevicePathText (
+  IN  EFI_HANDLE  Handle,
+  OUT CHAR8       *Text,
+  IN  UINTN       Size
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  CHAR16                    *Wide;
+  UINTN                     Index;
+
+  Node = DevicePathFromHandle (Handle);
+  if (Node == NULL) {
+    AsciiSPrint (Text, Size, "(no device path)");
+    return;
+  }
+
+  Wide = ConvertDevicePathToText (Node, FALSE, FALSE);
+  if (Wide == NULL) {
+    AsciiSPrint (Text, Size, "(unprintable device path)");
+    return;
+  }
+
+  for (Index = 0; (Index + 1 < Size) && (Wide[Index] != L'\0'); Index++) {
+    Text[Index] = (Wide[Index] < 0x80) ? (CHAR8) Wide[Index] : '?';
+  }
+  Text[Index] = '\0';
+  FreePool (Wide);
+}
+
+/**
+  Enumerate the firmware's volumes for the menu.
+
+  This is the function whose silence produced the "No media found" round: when
+  every OpenVolume() failed it simply returned with mVolumeCount == 0 and no
+  reason.  It now records and logs, in one place, the four handle counts that
+  separate the possible failures:
+
+    block producer absent        BlockIo=0
+    partition/fat never bound    BlockIo>0, Partition=0 or SimpleFs=0
+    file system published but    SimpleFs>0, opened=0 (the OpenVolume status
+    OUR code could not open it   and device path are named per handle)
+    opened but no bootable file  opened>0, entries=0 (the self-only case)
+
+  The VOLDIAG lines go to COM1 unconditionally; the [D] media page and the
+  empty-list sentence show the same counts on screen.
+**/
 STATIC
 VOID
 OpenVolumes (
@@ -1210,11 +1307,67 @@ OpenVolumes (
   EFI_HANDLE  *Handles;
   UINTN       Count;
   UINTN       Index;
+  UINTN       BlockIndex;
 
   Handles      = NULL;
   Count        = 0;
   mVolumeCount = 0;
+  ZeroMem (mDiagMedia.Sfs, sizeof (mDiagMedia.Sfs));
+  mDiagMedia.SfsRejected = 0;
+  mDiagMedia.PartitionHandles = 0;
 
+  //
+  // The handle counts have to be taken before the SFS walk, because they
+  // describe the firmware's state, not the menu's result.
+  //
+  mDiagMedia.BlockHandles = CountHandles (&gEfiBlockIoProtocolGuid);
+  mDiagMedia.DiskHandles  = CountHandles (&gEfiDiskIoProtocolGuid);
+  mDiagMedia.SfsHandles   = CountHandles (&gEfiSimpleFileSystemProtocolGuid);
+
+  //
+  // A partition is a BlockIo handle with Media->LogicalPartition.  Counting it
+  // here, without PartitionDxe's private protocol, distinguishes "the whole
+  // disk was published" from "the partition driver ran".
+  //
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiBlockIoProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    for (BlockIndex = 0; BlockIndex < Count; BlockIndex++) {
+      EFI_BLOCK_IO_PROTOCOL  *Bio;
+
+      Bio = NULL;
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[BlockIndex], &gEfiBlockIoProtocolGuid, (VOID **) &Bio)) &&
+          (Bio != NULL) && (Bio->Media != NULL) && Bio->Media->LogicalPartition)
+      {
+        mDiagMedia.PartitionHandles++;
+      }
+    }
+    FreePool (Handles);
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: VOLDIAG handles: BlockIo=%d DiskIo=%d SimpleFs=%d Partition=%d",
+    (UINT32) mDiagMedia.BlockHandles,
+    (UINT32) mDiagMedia.DiskHandles,
+    (UINT32) mDiagMedia.SfsHandles,
+    (UINT32) mDiagMedia.PartitionHandles
+    );
+
+  if (mDiagMedia.SfsHandles == 0) {
+    LogLine ("SSE42HV-BOOTMENU: VOLDIAG no SimpleFileSystem handle was published");
+    mDiagMedia.OpenedCount = 0;
+    return;
+  }
+
+  Handles = NULL;
+  Count   = 0;
   if (EFI_ERROR (gBS->LocateHandleBuffer (
                         ByProtocol,
                         &gEfiSimpleFileSystemProtocolGuid,
@@ -1223,31 +1376,69 @@ OpenVolumes (
                         &Handles
                         )))
   {
-    mDiagMedia.SfsHandles  = 0;
+    LogLine ("SSE42HV-BOOTMENU: VOLDIAG SimpleFileSystem handle list failed");
     mDiagMedia.OpenedCount = 0;
     return;
   }
 
-  //
-  // The diagnostics compare these two numbers with the EFI_BLOCK_IO handle
-  // count: "the firmware has block devices but published no file system" is a
-  // different answer from "it published file systems and the list is empty".
-  //
   mDiagMedia.SfsHandles  = Count;
   mDiagMedia.OpenedCount = 0;
 
-  for (Index = 0; (Index < Count) && (mVolumeCount < MENU_MAX_VOLUMES); Index++) {
+  for (Index = 0; Index < Count; Index++) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
     EFI_FILE_PROTOCOL                *Root;
+    EFI_STATUS                       Status;
+    MENU_DIAG_SFS                    *Record;
 
     SimpleFs = NULL;
     Root     = NULL;
+    Record   = (Index < MENU_DIAG_SFS_MAX) ? &mDiagMedia.Sfs[Index] : NULL;
 
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs))) {
+    if (Record != NULL) {
+      Record->Present = TRUE;
+      DiagDevicePathText (Handles[Index], Record->Path, sizeof (Record->Path));
+    }
+
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **) &SimpleFs)) ||
+        (SimpleFs == NULL))
+    {
+      if (Record != NULL) {
+        Record->OpenStatus = EFI_DEVICE_ERROR;
+      }
+      mDiagMedia.SfsRejected++;
+      LogLine (
+        "SSE42HV-BOOTMENU: VOLDIAG sfs%d rejected: no protocol instance path=%a",
+        (UINT32) Index,
+        (Record != NULL) ? Record->Path : "(index out of range)"
+        );
       continue;
     }
 
-    if (EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) || (Root == NULL)) {
+    Status = SimpleFs->OpenVolume (SimpleFs, &Root);
+    if (Record != NULL) {
+      Record->OpenStatus = Status;
+    }
+    if (EFI_ERROR (Status) || (Root == NULL)) {
+      mDiagMedia.SfsRejected++;
+      LogLine (
+        "SSE42HV-BOOTMENU: VOLDIAG sfs%d rejected: OpenVolume=%r path=%a",
+        (UINT32) Index,
+        Status,
+        (Record != NULL) ? Record->Path : "(index out of range)"
+        );
+      continue;
+    }
+
+    if (Record != NULL) {
+      Record->Opened = TRUE;
+    }
+
+    if (mVolumeCount >= MENU_MAX_VOLUMES) {
+      Root->Close (Root);
+      LogLine (
+        "SSE42HV-BOOTMENU: VOLDIAG sfs%d opened but the menu volume table is full",
+        (UINT32) Index
+        );
       continue;
     }
 
@@ -1256,7 +1447,7 @@ OpenVolumes (
     VolumeInfo (Handles[Index], mVolumeCount, mVolumes[mVolumeCount].Label, &mVolumes[mVolumeCount].Bytes);
     LogLine (
       "SSE42HV-BOOTMENU: volume %d label=%s bytes=%d",
-      (UINT32)mVolumeCount,
+      (UINT32) mVolumeCount,
       mVolumes[mVolumeCount].Label,
       mVolumes[mVolumeCount].Bytes
       );
@@ -1264,6 +1455,12 @@ OpenVolumes (
   }
 
   mDiagMedia.OpenedCount = mVolumeCount;
+
+  LogLine (
+    "SSE42HV-BOOTMENU: VOLDIAG volumes opened=%d rejected=%d",
+    (UINT32) mDiagMedia.OpenedCount,
+    (UINT32) mDiagMedia.SfsRejected
+    );
 
   FreePool (Handles);
 }
@@ -3244,6 +3441,8 @@ DiagGatherMedia (
   UINTN       Index;
 
   mDiagMedia.BlockHandles  = 0;
+  mDiagMedia.DiskHandles   = CountHandles (&gEfiDiskIoProtocolGuid);
+  mDiagMedia.PartitionHandles = 0;
   mDiagMedia.Blocks        = 0;
   mDiagMedia.Volumes       = 0;
   mDiagMedia.Fat32         = 0;
@@ -3305,6 +3504,10 @@ DiagGatherMedia (
         HasSfs = TRUE;
       }
 
+      if ((Bio->Media != NULL) && Bio->Media->LogicalPartition) {
+        mDiagMedia.PartitionHandles++;
+      }
+
       DiagScanBlock (Index, Bio, HasSfs);
     }
 
@@ -3323,35 +3526,55 @@ DiagGatherMedia (
     AsciiSPrint (
       mDiagMedia.EmptyStatus,
       sizeof (mDiagMedia.EmptyStatus),
-      "No storage device enumerated by the firmware - press [D] for details"
+      "No storage: blk=%d disk=%d sfs=%d part=%d - press [D]",
+      (UINT32) mDiagMedia.BlockHandles,
+      (UINT32) mDiagMedia.DiskHandles,
+      (UINT32) mDiagMedia.SfsHandles,
+      (UINT32) mDiagMedia.PartitionHandles
       );
   } else if (mDiagMedia.UnboundLoaders != 0) {
     AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "unbound-loader");
     AsciiSPrint (
       mDiagMedia.EmptyStatus,
       sizeof (mDiagMedia.EmptyStatus),
-      "Bootable FAT32 volume found but unbound - press [D] for details"
+      "FAT32 volume unbound: blk=%d disk=%d sfs=%d part=%d - press [D]",
+      (UINT32) mDiagMedia.BlockHandles,
+      (UINT32) mDiagMedia.DiskHandles,
+      (UINT32) mDiagMedia.SfsHandles,
+      (UINT32) mDiagMedia.PartitionHandles
       );
   } else if (mDiagMedia.LoaderVolumes == 0) {
     AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "no-loader");
     AsciiSPrint (
       mDiagMedia.EmptyStatus,
       sizeof (mDiagMedia.EmptyStatus),
-      "Volumes found but none carries a bootable loader - press [D] for details"
+      "No bootable loader: blk=%d disk=%d sfs=%d part=%d - press [D]",
+      (UINT32) mDiagMedia.BlockHandles,
+      (UINT32) mDiagMedia.DiskHandles,
+      (UINT32) mDiagMedia.SfsHandles,
+      (UINT32) mDiagMedia.PartitionHandles
       );
   } else if (mDiagMedia.Entries == 0) {
     AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "self-only");
     AsciiSPrint (
       mDiagMedia.EmptyStatus,
       sizeof (mDiagMedia.EmptyStatus),
-      "Only this menu's own loader is present - plug in another medium"
+      "Only this menu's own loader - blk=%d disk=%d sfs=%d opened=%d; reboot for new",
+      (UINT32) mDiagMedia.BlockHandles,
+      (UINT32) mDiagMedia.DiskHandles,
+      (UINT32) mDiagMedia.SfsHandles,
+      (UINT32) mDiagMedia.OpenedCount
       );
   } else {
     AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "media");
     AsciiSPrint (
       mDiagMedia.EmptyStatus,
       sizeof (mDiagMedia.EmptyStatus),
-      "No bootable media - plug one in and press R to rescan"
+      "No bootable entry: blk=%d disk=%d sfs=%d opened=%d - press [D]",
+      (UINT32) mDiagMedia.BlockHandles,
+      (UINT32) mDiagMedia.DiskHandles,
+      (UINT32) mDiagMedia.SfsHandles,
+      (UINT32) mDiagMedia.OpenedCount
       );
   }
 
@@ -3381,7 +3604,7 @@ DiagEmptyStatus (
   )
 {
   if (mDiagMedia.EmptyStatus[0] == '\0') {
-    return "No bootable media - plug one in and press R to rescan";
+    return "No bootable entry - reboot with the medium inserted (R re-walks only)";
   }
 
   return mDiagMedia.EmptyStatus;
@@ -4250,7 +4473,7 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { "[D]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Diag  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
-  { " Rescan",       GFX_MENU_HINT_FG, GFX_MENU_BG    }
+  { " Re-walk",      GFX_MENU_HINT_FG, GFX_MENU_BG    }
 };
 
 //
@@ -4282,7 +4505,7 @@ STATIC CONST MENU_TEXT_RUN  mTextKeysRuns2[] = {
   { "[D]",            MENU_KEY_ATTR    },
   { " Diag  ",        MENU_TEXT_ATTR   },
   { "[R/Esc]",        MENU_KEY_ATTR    },
-  { " Rescan",        MENU_TEXT_ATTR   }
+  { " Re-walk",       MENU_TEXT_ATTR   }
 };
 
 /**
@@ -7036,7 +7259,7 @@ InstallBuildScreen (
   }
 
   InstallLine (22, INSTALL_STYLE_KEY,
-               "  [Up/Down] select   [V] verify only   [I] install/repair   [U] uninstall   [R] rescan   [Esc] back");
+               "  [Up/Down] select   [V] verify only   [I] install/repair   [U] uninstall   [R] re-walk   [Esc] back");
   InstallLine (23, INSTALL_STYLE_DIM,
                "  Reading a disk is safe. Installing writes 446 B at LBA 0, the ESP boot sector and the four files.");
   InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
@@ -8022,6 +8245,89 @@ DiagFallbackVerdict (
 }
 
 /**
+  Page 4 of [D]: the USB host controllers and their legacy-ownership state.
+
+  Read-only.  Reading USBLEGSUP (EHCI config space, offset from HCCPARAMS.EECP)
+  and USB_LEGKEY (UHCI config 0xC0) does not take ownership, so this page can
+  answer "is the BIOS's SMM currently driving these controllers?" without
+  touching the INT 13h path the menu booted through.  It is the pre-flight the
+  [U] screen is based on.
+**/
+STATIC
+VOID
+DiagAddUsbProbe (
+  VOID
+  )
+{
+  SSE42HV_USB_CONTROLLER  List[SSE42HV_USB_MAX_CONTROLLERS];
+  UINTN                   Count;
+  UINTN                   Index;
+  CONST CHAR8             *Kind;
+
+  Count = Sse42HvUsbProbeCollect (List, SSE42HV_USB_MAX_CONTROLLERS);
+
+  DiagAddLine (INSTALL_STYLE_HEADER, "USB CONTROLLERS - PCI config reads only, nothing bound");
+  if (Count == 0) {
+    DiagAddLine (INSTALL_STYLE_WARN, "  no USB host controller (class 0C03xx) found on PCI");
+    return;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    switch (List[Index].ProgInterface) {
+      case 0x00: Kind = "UHCI"; break;
+      case 0x10: Kind = "OHCI"; break;
+      case 0x20: Kind = "EHCI"; break;
+      case 0x30: Kind = "XHCI"; break;
+      default:   Kind = "USB "; break;
+    }
+
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  %d %04x:%04x %a %02x:%02x.%x bar=0x%08x",
+      (UINT32)Index,
+      (UINT32)List[Index].VendorId,
+      (UINT32)List[Index].DeviceId,
+      Kind,
+      (UINT32)List[Index].Bus,
+      (UINT32)List[Index].Device,
+      (UINT32)List[Index].Function,
+      (UINT32)List[Index].Bar
+      );
+
+    if ((List[Index].ProgInterface == 0x20) && List[Index].HasEhciLegSup) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "      USBLEGSUP@%02x=0x%08x BIOS-owned=%d OS-owned=%d",
+        (UINT32)List[Index].EhciLegSupOffset,
+        (UINT32)List[Index].EhciLegSup,
+        (UINT32)((List[Index].EhciLegSup >> 16) & 1),
+        (UINT32)((List[Index].EhciLegSup >> 24) & 1)
+        );
+      DiagAddLine (
+        INSTALL_STYLE_DIM,
+        "      USBLEGCTLSTS=0x%08x SMI-enables=0x%04x",
+        (UINT32)List[Index].EhciLegCtl,
+        (UINT32)(List[Index].EhciLegCtl & 0xFFFF)
+        );
+    }
+
+    if ((List[Index].ProgInterface == 0x00) && List[Index].HasUhciLegKey) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "      USBLEGKEY@0xC0=0x%04x legacy-support=%d",
+        (UINT32)List[Index].UhciLegKey,
+        (UINT32)((List[Index].UhciLegKey >> 15) & 1)
+        );
+    }
+  }
+
+  DiagAddLine (
+    INSTALL_STYLE_DIM,
+    "  [U] claims these for the native stack; that stops INT13 USB until reboot"
+    );
+}
+
+/**
   Add Text as up to four wrapped lines, each prefixed with Indent.  Used for
   the driver's verbatim refusal sentence, which is longer than one row and too
   important to truncate (the [D] screen is the only channel on this board).
@@ -8081,6 +8387,155 @@ DiagAddWrapped (
   if (*Text != '\0') {
     DiagAddLine (Style, "%a...", Indent);
   }
+}
+
+/**
+  Append the live BIOS INT 13h probe: one row per drive number a PC BIOS may
+  use.  This page is the board-side answer "is the medium reachable through
+  INT13 at all, and with which drive number / EDD support?", independent of
+  whether Int13BlockIoDxe was dispatched.
+
+  Nothing here writes: the probe's own below-1MB buffer, the BIOS's stack and
+  INT 13h reads of LBA 0 only.
+**/
+STATIC
+VOID
+DiagAddInt13Probe (
+  VOID
+  )
+{
+  CONST INT13_PROBE_DRIVE  *Drive;
+  CHAR8                    Edd[16];
+  CHAR8                    Geom[24];
+  CHAR8                    Read[24];
+  CHAR8                    Before[64];
+  CHAR8                    After[64];
+  CHAR8                    Line[MENU_COLS + 1];
+  UINTN                    Index;
+
+  DiagAddLine (
+    INSTALL_STYLE_HEADER,
+    "BIOS INT13 - live per-drive probe (read-only: LBA 0 reads, no writes)"
+    );
+
+  if (!Int13ProbeDone () || (Int13ProbeCount () == 0)) {
+    DiagAddLine (INSTALL_STYLE_WARN, "  probe did not run: %a", Int13ProbeStatus ());
+    return;
+  }
+
+  Int13ProbeReadableText (FALSE, Before, sizeof (Before));
+  Int13ProbeReadableText (TRUE, After, sizeof (After));
+
+  for (Index = 0; Index < Int13ProbeCount (); Index++) {
+    Drive = Int13ProbeAt (Index);
+    if (Drive == NULL) {
+      break;
+    }
+
+    if (Drive->EddSignature) {
+      AsciiSPrint (
+        Edd,
+        sizeof (Edd),
+        "e%x.%x%a",
+        (UINT32) (Drive->EddVersion >> 4),
+        (UINT32) (Drive->EddVersion & 0xF),
+        Drive->Extended ? "x" : "-"
+        );
+    } else {
+      AsciiSPrint (Edd, sizeof (Edd), "%a", Drive->EddAnswered ? "e?bx" : "e--");
+    }
+
+    if (Drive->GeomOk) {
+      AsciiSPrint (
+        Geom,
+        sizeof (Geom),
+        "g%u/%u/%u",
+        (UINT32) Drive->Cylinders,
+        (UINT32) Drive->Heads,
+        (UINT32) Drive->Sectors
+        );
+    } else {
+      AsciiSPrint (Geom, sizeof (Geom), "g---");
+    }
+
+    //
+    // "r=<first pass>/<after reset>": 42 EDD read, 02 CHS read, -- none.
+    // A non-zero INT 13h AH is shown when both passes failed with a status.
+    //
+    if ((Drive->ReadKind == 0) && (Drive->AfterKind == 0) &&
+        ((Drive->ReadStatus != 0) || (Drive->AfterStatus != 0)))
+    {
+      AsciiSPrint (
+        Read,
+        sizeof (Read),
+        "r=%02x/%02x",
+        (UINT32) Drive->ReadStatus,
+        (UINT32) Drive->AfterStatus
+        );
+    } else {
+      AsciiSPrint (
+        Read,
+        sizeof (Read),
+        "r=%a/%a",
+        (Drive->ReadKind == 0) ? "--" : ((Drive->ReadKind == 0x42) ? "42" : "02"),
+        (Drive->AfterKind == 0) ? "--" : ((Drive->AfterKind == 0x42) ? "42" : "02")
+        );
+    }
+
+    if (Drive->ParamsOk) {
+      AsciiSPrint (
+        Line,
+        sizeof (Line),
+        "  d%02x t%02x %a n=%lu b=%u %a %a %02x%02x%02x%02x",
+        (UINT32) Drive->Drive,
+        (UINT32) Drive->Type,
+        Edd,
+        Drive->SectorCount,
+        (UINT32) Drive->SectorSize,
+        Geom,
+        Read,
+        (UINT32) Drive->FirstBytes[0],
+        (UINT32) Drive->FirstBytes[1],
+        (UINT32) Drive->FirstBytes[2],
+        (UINT32) Drive->FirstBytes[3]
+        );
+    } else {
+      AsciiSPrint (
+        Line,
+        sizeof (Line),
+        "  d%02x t%02x %a n=- b=- %a %a %02x%02x%02x%02x",
+        (UINT32) Drive->Drive,
+        (UINT32) Drive->Type,
+        Edd,
+        Geom,
+        Read,
+        (UINT32) Drive->FirstBytes[0],
+        (UINT32) Drive->FirstBytes[1],
+        (UINT32) Drive->FirstBytes[2],
+        (UINT32) Drive->FirstBytes[3]
+        );
+    }
+
+    DiagAddLine (INSTALL_STYLE_NORMAL, "%a", Line);
+    LogLine ("SSE42HV-BOOTMENU: int13 %a", Line);
+  }
+
+  //
+  // The re-enumeration answer, as two drive-number sets.  Only drives that
+  // were NOT readable were reset/recalibrated, so if the BIOS re-scans on a
+  // reset the after set gains a number; if it does not (the normal legacy-USB
+  // behaviour) the sets are identical and a newly plugged medium can only be
+  // found by a reboot.
+  //
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  readable before reset: %a", Before);
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  readable after reset:  %a (%a)",
+    After,
+    Int13ProbeResetChanged () ? "RE-ENUMERATED" : "unchanged"
+    );
+  LogLine ("SSE42HV-BOOTMENU: int13 readable before=%a after=%a changed=%d",
+           Before, After, Int13ProbeResetChanged () ? 1 : 0);
 }
 
 /**
@@ -8247,6 +8702,37 @@ DiagBuildLines (
   DiagAddLine (INSTALL_STYLE_NORMAL, "  volumes opened=%d  menu entries=%d  FAT32=%d FAT16=%d",
                (UINT32)mDiagMedia.OpenedCount, (UINT32)mDiagMedia.Entries,
                (UINT32)mDiagMedia.Fat32, (UINT32)mDiagMedia.Fat16);
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  VOLDIAG: BlockIo=%d DiskIo=%d SimpleFs=%d Partition=%d opened=%d rejected=%d",
+    (UINT32) mDiagMedia.BlockHandles,
+    (UINT32) mDiagMedia.DiskHandles,
+    (UINT32) mDiagMedia.SfsHandles,
+    (UINT32) mDiagMedia.PartitionHandles,
+    (UINT32) mDiagMedia.OpenedCount,
+    (UINT32) mDiagMedia.SfsRejected
+    );
+  for (Index = 0; Index < MENU_DIAG_SFS_MAX; Index++) {
+    CHAR8  PathLine[128];
+
+    if (!mDiagMedia.Sfs[Index].Present) {
+      continue;
+    }
+
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  sfs%d opened=%d OpenVolume=%r",
+      (UINT32) Index,
+      mDiagMedia.Sfs[Index].Opened ? 1 : 0,
+      mDiagMedia.Sfs[Index].OpenStatus
+      );
+    //
+    // A device path can exceed the 79-column page on any real firmware; wrap
+    // it instead of feeding DiagAddLine a line it must report as too long.
+    //
+    AsciiSPrint (PathLine, sizeof (PathLine), "path: %a", mDiagMedia.Sfs[Index].Path);
+    DiagAddWrapped (INSTALL_STYLE_DIM, "    ", PathLine);
+  }
   DiagAddLine (INSTALL_STYLE_DIM, "");
 
   if (mDiagMedia.Blocks == 0) {
@@ -8297,6 +8783,180 @@ DiagBuildLines (
   DiagAddLine (INSTALL_STYLE_NORMAL, "  verdict: %a", DiagFallbackVerdict ());
   DiagAddLine (INSTALL_STYLE_DIM,
                "  the fallback only READS: no write, no CMOS, no flash");
+
+  //
+  // Page 3: the BIOS INT 13h facts behind the block devices above.  This is
+  // the page that tells "the firmware enumerated no volume" apart from "the
+  // BIOS does not serve this drive through INT13 at all".
+  //
+  DiagAddInt13Probe ();
+  DiagAddUsbProbe ();
+}
+
+/**
+  Ask before opening the one-way door.  Nothing is touched until [Y].
+**/
+STATIC
+BOOLEAN
+ConfirmUsbNative (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Yes;
+
+  InstallScreenReset ();
+  InstallLine (0, INSTALL_STYLE_HEADER, "NATIVE USB - one-way door for this boot");
+  InstallLine (2, INSTALL_STYLE_WARN,
+               "This takes the USB controllers from the BIOS and stops its USB emulation.");
+  InstallLine (3, INSTALL_STYLE_WARN,
+               "INT 13h USB reads stop at that moment; that is how the emulation works.");
+  InstallLine (5, INSTALL_STYLE_NORMAL,
+               "Use it to enumerate a volume the BIOS did not expose (e.g. an ICH7 UHCI stick).");
+  InstallLine (6, INSTALL_STYLE_NORMAL,
+               "Recovery is a REBOOT: POST restores the BIOS emulation. There is no runtime undo.");
+  InstallLine (8, INSTALL_STYLE_KEY,
+               "Press [Y] to claim the controllers, any other key cancels.");
+  InstallPaint ();
+
+  Yes = FALSE;
+  if (WaitForKey (30000, &Key) &&
+      ((Key.UnicodeChar == L'y') || (Key.UnicodeChar == L'Y')))
+  {
+    Yes = TRUE;
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: USB native confirmation %a", Yes ? "accepted" : "cancelled");
+  return Yes;
+}
+
+/**
+  The native attempt itself.  Everything the operator needs to know is logged
+  before the first write, because after the EHCI ownership handoff the BIOS's
+  INT 13h USB path is dead: if no volume appears the only recovery is a reboot,
+  and the message says exactly that.
+**/
+STATIC
+VOID
+UsbNativeClaimAndRescan (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Controllers;
+  UINTN       BeforeBlocks;
+  UINTN       BeforeVolumes;
+  UINTN       AfterBlocks;
+  UINTN       AfterVolumes;
+  UINTN       NewBlocks;
+  EFI_HANDLE  BeforeBlockIo[32];
+  UINTN       BeforeBlockCount;
+  SSE42HV_USB_CONNECT_REPORT  ConnectReport;
+
+  Controllers      = 0;
+  BeforeBlocks     = 0;
+  BeforeVolumes    = 0;
+  AfterBlocks      = 0;
+  AfterVolumes     = 0;
+  NewBlocks        = 0;
+  BeforeBlockCount = 0;
+  ZeroMem (&ConnectReport, sizeof (ConnectReport));
+
+  DiagGatherMedia ();
+  BeforeBlocks  = (UINTN)mDiagMedia.BlockHandles;
+  BeforeVolumes = (UINTN)mDiagMedia.OpenedCount;
+  //
+  // The INT 13h block driver's handles are not removed when the BIOS
+  // emulation stops, so a plain "is there a block device" test after the
+  // claim would pass on the stale handle.  Snapshot them and count the ones
+  // that appear afterwards: only those are the native stack's.
+  //
+  BeforeBlockCount = Sse42HvUsbSnapshotBlockIo (BeforeBlockIo, ARRAY_SIZE (BeforeBlockIo));
+
+  LogLine (
+    "SSE42HV-BOOTMENU: USB native begin - claiming the controllers; the BIOS USB emulation (and INT13 USB) stops now"
+    );
+
+  Status = Sse42HvUsbNativeClaim (&Controllers, &ConnectReport);
+  LogLine (
+    "SSE42HV-BOOTMENU: USB native claim status=%r controllers=%d",
+    Status,
+    (UINT32)Controllers
+    );
+
+  if (!EFI_ERROR (Status)) {
+    //
+    // The connect-until-stable loop is the part that offers the UsbIo
+    // children the host-controller bind created to UsbMassStorageDxe, and
+    // then the BlockIo/partition/file-system children to their drivers.  A
+    // bound hit is a named failure: it says the loop stopped making progress
+    // and how much it had found, instead of leaving the menu to spin.
+    //
+    if (ConnectReport.Stable) {
+      LogLine (
+        "SSE42HV-BOOTMENU: USB connect-until-stable ok passes=%d usbio=%d blockio=%d",
+        (UINT32)ConnectReport.Passes,
+        (UINT32)ConnectReport.UsbIoHandles,
+        (UINT32)ConnectReport.BlockIoHandles
+        );
+    } else {
+      LogLine (
+        "SSE42HV-BOOTMENU: USB connect-until-stable FAILED (EFI_TIMEOUT) after %d passes "
+        "usbio=%d blockio=%d - the handle set never stopped growing",
+        (UINT32)ConnectReport.Passes,
+        (UINT32)ConnectReport.UsbIoHandles,
+        (UINT32)ConnectReport.BlockIoHandles
+        );
+    }
+  }
+
+  if (EFI_ERROR (Status)) {
+    if (Status == EFI_NOT_FOUND) {
+      LogLine ("SSE42HV-BOOTMENU: USB native FAILED - no USB host controller on PCI");
+      SetMessage ("Native USB: no USB host controller on PCI - nothing to claim.");
+    } else {
+      LogLine ("SSE42HV-BOOTMENU: USB native FAILED - policy install returned %r", Status);
+      SetMessage ("Native USB: policy install failed (%r). Nothing was changed.", Status);
+    }
+
+    return;
+  }
+
+  RescanDevicesAndVolumes ();
+  EnumerateEntries ();
+  DiagGatherMedia ();
+
+  AfterBlocks  = (UINTN)mDiagMedia.BlockHandles;
+  AfterVolumes = (UINTN)mDiagMedia.OpenedCount;
+  NewBlocks    = Sse42HvUsbCountNewBlockIo (BeforeBlockIo, BeforeBlockCount);
+
+  LogLine (
+    "SSE42HV-BOOTMENU: USB native result blocks %d->%d new_blocks=%d volumes %d->%d entries=%d",
+    (UINT32)BeforeBlocks,
+    (UINT32)AfterBlocks,
+    (UINT32)NewBlocks,
+    (UINT32)BeforeVolumes,
+    (UINT32)AfterVolumes,
+    (UINT32)mEntryCount
+    );
+
+  if ((NewBlocks == 0) || (AfterVolumes == 0)) {
+    LogLine (
+      "SSE42HV-BOOTMENU: USB native FAILED - the native stack published no volume; "
+      "the BIOS USB emulation is gone for this boot - REBOOT to restore it"
+      );
+    SetMessage ("Native USB found no volume. REBOOT to restore the BIOS USB emulation.");
+  } else {
+    LogLine (
+      "SSE42HV-BOOTMENU: USB native OK - native mass storage published %d block(s), %d volume(s)",
+      (UINT32)AfterBlocks,
+      (UINT32)AfterVolumes
+      );
+    SetMessage (
+      "Native USB active: %d volume(s); BIOS USB emulation OFF for this boot.",
+      (UINT32)AfterVolumes
+      );
+  }
 }
 
 /**
@@ -9042,11 +9702,32 @@ RunMenu (
         // marker a headless arm asserts on: it is printed exactly where the
         // halt used to be, so a regression to a halt cannot pass.
         //
-        LogLine (
-          "SSE42HV-BOOTMENU: no bootable media - the timeout expired with nothing found; "
-          "the menu stays up and waits for a key (R rescans, S/A/D still work)"
-          );
-        SetMessage ("No media found - plug one in and press R (the menu stays up)");
+        if ((mDiagMedia.OpenedCount != 0) || (mDiagMedia.Volumes != 0) ||
+            (mDiagMedia.SfsHandles != 0))
+        {
+          //
+          // A volume WAS enumerated, it simply has no bootable entry other
+          // than this menu itself.  The old line said "No media found", which
+          // reads as "INT13 enumeration failed" and sent a real-hardware
+          // investigation after the block driver when the driver had in fact
+          // worked.  Name the volume count and use the specific sentence.
+          //
+          LogLine (
+            "SSE42HV-BOOTMENU: no bootable media - the timeout expired with nothing bootable; "
+            "volumes_opened=%d fat_volumes=%d sfs_handles=%d entries=0; "
+            "the menu stays up and waits for a key (R re-walks, S/A/D still work)",
+            (UINT32) mDiagMedia.OpenedCount,
+            (UINT32) mDiagMedia.Volumes,
+            (UINT32) mDiagMedia.SfsHandles
+            );
+          SetMessage ("%a", DiagEmptyStatus ());
+        } else {
+          LogLine (
+            "SSE42HV-BOOTMENU: no bootable media - the timeout expired with no storage volume; "
+            "the menu stays up and waits for a key (R re-walks, S/A/D still work)"
+            );
+          SetMessage ("No media found - reboot with the medium inserted (R re-walks only)");
+        }
         mCountdown = 0;
         Repaint    = TRUE;
         continue;
@@ -9062,7 +9743,7 @@ RunMenu (
         GateLogRefusal ("timeout", mSelected);
         LogLine (
           "SSE42HV-BOOTMENU: GATE: the timer will not boot a guest natively; "
-          "the menu stays up (R rescans, D shows the facts, O then Y overrides)"
+          "the menu stays up (R re-walks, D shows the facts, O then Y overrides)"
           );
         mGateOverrideArmed = FALSE;
         mCountdown         = 0;
@@ -9192,6 +9873,22 @@ RunMenu (
       LogLine ("SSE42HV-BOOTMENU: diagnostics requested");
       ShowDiagnostics ();
       LogLine ("SSE42HV-BOOTMENU: diagnostics closed");
+      mCountdown = mConfigTimeout;
+      Repaint    = TRUE;
+      continue;
+    }
+
+    //
+    // [U] opens the one-way door: claim the USB controllers for the native
+    // stack.  Separate from [R] on purpose - [R] only re-walks what the BIOS
+    // already exposes, [U] changes who owns the hardware (and stops INT13 USB).
+    //
+    if ((Key.UnicodeChar == L'u') || (Key.UnicodeChar == L'U')) {
+      LogLine ("SSE42HV-BOOTMENU: USB native requested");
+      if (ConfirmUsbNative ()) {
+        UsbNativeClaimAndRescan ();
+      }
+
       mCountdown = mConfigTimeout;
       Repaint    = TRUE;
       continue;
@@ -10558,6 +11255,30 @@ UefiMain (
   }
 
   //
+  // 0c. The live BIOS INT 13h first pass MUST run before StartHypervisor():
+  //     the driver's entry point executes VMXON, and while the CPU is in VMX
+  //     operation CR0.PE must stay set, so AsmThunk16 (which enters real mode
+  //     by clearing CR0.PE) cannot be used afterwards.  This pass only asks
+  //     AH=15h/41h/48h/08h and reads LBA 0 from a drive the BIOS claims; the
+  //     re-enumeration resets are run from [D] and only while the hypervisor
+  //     is not active.
+  //
+  Int13ProbeRun ();
+#if defined(SSE42HV_BOOTMENU_INT13_PROBE)
+  //
+  // TEST BUILD ONLY: the reset/re-enumeration half.  It is safe here (before
+  // VMXON) and is what the board photograph needs; the shipped build leaves
+  // it out so no diagnostic can slow or disturb a production boot.
+  //
+  Int13ProbeReenumerate ();
+#endif
+  LogLine ("SSE42HV-BOOTMENU: int13 probe done=%d rows=%d reenum=%d %a",
+           Int13ProbeDone () ? 1 : 0,
+           (UINT32) Int13ProbeCount (),
+           Int13ProbeReenumerated () ? 1 : 0,
+           Int13ProbeStatus ());
+
+  //
   // 1. Hypervisor first, exactly like the launcher this replaces.  A driver
   //    that is absent, cannot be loaded, or whose entry point returns an
   //    error does NOT stop the boot any more (v60, first real-hardware boot):
@@ -10647,12 +11368,24 @@ UefiMain (
     //
     LogLine (
       "SSE42HV-BOOTMENU: no bootable media - nothing was started; the menu stays "
-      "interactive (plug one in and press R); [D] shows what enumeration produced"
+      "interactive (reboot with the medium inserted; R only re-walks); [D] shows what enumeration produced"
       );
   }
 
   ConfigResolveDefault ();
   ScanForBypass ();
+
+#if defined(SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST)
+  //
+  // Test-only build: run the [U] path with no keyboard and halt, so a Bochs
+  // arm can assert both the claim and the volume that appears afterwards.
+  // Never part of a shipped image.
+  //
+  LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST begin (test-only build)");
+  UsbNativeClaimAndRescan ();
+  LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST end entries=%d", (UINT32)mEntryCount);
+  CpuDeadLoop ();
+#endif
 
 #if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
   //
