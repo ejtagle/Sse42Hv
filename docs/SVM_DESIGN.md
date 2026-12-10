@@ -2401,18 +2401,21 @@ not the product's vendor overlay (still the open item of section 13.7 item 3);
 the marker is the evidence that the payload ran after `ExitBootServices`, which
 is what M3 requires.
 
-**The 2-CPU run does not reach the marker, and the next gate is not the UART.**
+**The 2-CPU run does not reach the marker; the next gate is the AP wakeup.**
 After the timer fix it gets through `ExitBootServices`, sends an INIT-SIPI to
 AP1 (`bochs.log`: `Deliver INIT IPI`, `Deliver Start Up IPI`, then no further
-I/O), and stops.  The matching firmware path is `MpInitGlobalData`'s EBS
-callback `MpInitChangeApLoopCallback` (`UefiCpuPkg/Library/MpInitLib/
-DxeMpLib.c`): it wakes every AP into `RelocateApLoop` and then spins in
-`while (mNumberToFinish > 0) CpuPause ();`.  This is **inferred** from the
-source plus the AP1 SIPI and the absence of any further exit; the 1-CPU run is
-**proved**.  The next gate is the rig's AP lifecycle: the firmware expects the
-APs it woke to complete the MP callback, and neither backend's 2-CPU arm gets
-past it (the VT-x 2-CPU run stalls at the same callback).  A 2-CPU M3 needs
-that AP launch/park parity, or a single-CPU rig contract.
+I/O), and stops.  A diagnostic-only PAUSE intercept (temporary, not committed)
+logged 64 pauses: the last 35, including #62 and #63, at guest RIP
+`0x3F0FC8B2`.  COM1 loads `CpuDxe.efi` at `0x3F0F1000`, so the offset is
+`0xB8B2`; `CpuDxe.map` places `WaitApWakeup` at `0xB89C..0xB8B8` and the
+disassembly has `pause` at `0xB8B2`.  `MpLib.c`'s `WaitApWakeup` spins in
+`InterlockedCompareExchange32(StartupApSignal) != 0` / `CpuPause()` until the
+AP clears the startup signal.  The INIT-SIPI is delivered, but the AP never
+clears it, so `MpInitChangeApLoopCallback` never reaches its
+`while (mNumberToFinish > 0)` loop.  This is **proved** by the RIP; the 1-CPU
+M3 is also proved.  The next gate is the AP wakeup / `StartupApSignal`
+handshake; the VT-x 2-CPU arm stalls at the same callback, so it is common to
+both backends.  Evidence: `docs/logs/svm-k8-m3-2cpu-pause-com2.txt`.
 
 ### 15.12.4 VT-x and the shipped profile
 
@@ -2506,7 +2509,7 @@ rows; every number is from a run of the image named beside it.
 | **The loop (this round, pre-fix)** | 3,169 I/O exits = 9 M3c + 3,160 launch = 526 six-read iterations + 4.  Each iteration is `TerminalDxe`'s 20 ms `TimerEvent` handler (`SerialIo->GetControl`: MSR, MCR, then `SerialReceiveTransmit`: LSR) for COM1 and COM2.  The guest's first instruction after VMRUN is `gBS->RestoreTPL(OldTpl)`; `CoreRestoreTpl`'s `while (gEventPending)` re-dispatches the event because the handler takes longer than 20 ms with the synchronous per-exit COM2 log. |
 | **The fix (this round)** | `SvmLaunchQuiesceTimer()` stops the firmware timer through `EFI_TIMER_ARCH_PROTOCOL.SetTimerPeriod(0)` and drains pending notifications in root mode before `RaiseTPL`; `SVM_IO_LOG_LIMIT` caps the per-exit DEBUG at 64 while counters keep counting.  No gate or KAT changed; `Emulator.c` untouched. |
 | **M3 (this round)** | **reached on 1 CPU**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary: `SVM M3: payload CPUID.40000000H reached - launch exits=864 (cpuid=13 io=845 msr=6 other=0), io bytes=845`. |
-| **2-CPU next gate (this round)** | **inferred**: after the timer fix the guest sends INIT-SIPI to AP1 and then stops with no further exits; `UefiCpuPkg/Library/MpInitLib/DxeMpLib.c`'s `MpInitChangeApLoopCallback` waits in `while (mNumberToFinish > 0) CpuPause ();`.  The VT-x 2-CPU arm stalls at the same callback, so the next gate is the rig's AP launch/park lifecycle (not an SVM-only defect); 1 CPU is proved. |
+| **2-CPU next gate (this round)** | **proved** by a diagnostic PAUSE intercept: 35 of the last 64 pauses, including #62/#63, are at `0x3F0FC8B2`; `CpuDxe.efi` is loaded at `0x3F0F1000`, offset `0xB8B2` is the `pause` in `CpuDxe.map`'s `WaitApWakeup` (`0xB89C..0xB8B8`), and `MpLib.c`'s `WaitApWakeup` spins until the AP clears `StartupApSignal`.  The INIT-SIPI is delivered but the AP never clears it, so `MpInitChangeApLoopCallback` never reaches `while (mNumberToFinish > 0)`.  The VT-x 2-CPU arm stalls at the same callback, so it is not SVM-only.  Log: `docs/logs/svm-k8-m3-2cpu-pause-com2.txt`. |
 | **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`. |
 | **Phase-5d log** | `docs/logs/svm-k8-m3-marker-com1.txt` and `svm-k8-m3-marker-com2.txt` (the 1-CPU M3 run above). |
 | **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free: **631,104 B**, SHA256 `F88FAA0FD3FC01949E6C2F956C615F4110000B68AE2035639AF8813CEC2C7527`, **0** SVM instructions; the same build with `-SvmLaunch`: **696,800 B**, SHA256 `BA10BDAB64693C65BAF7CC5C474005270C0003603508FB0B26E50420D422623E`, exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`). |

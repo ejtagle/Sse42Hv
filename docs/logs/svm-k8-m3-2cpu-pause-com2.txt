@@ -1,0 +1,30 @@
+﻿# SVM 2-CPU deferred launch: where the AP-park wait spins (diagnostic)
+#
+# Same 2-CPU rig as the final tree, plus a DIAGNOSTIC-ONLY SVM PAUSE
+# intercept (SVM_INTERCEPT_PAUSE) that was not committed.  The handler logs
+# the guest RIP of each PAUSE and clears the intercept after 64 exits.  COM2:
+# the first 6, the first 4 at the firmware wait and the last 4 before the
+# intercept was cleared.  The COM1 load line names the image:
+#   Loading driver at 0x0003F0F1000 EntryPoint=0x0003F0F3E1C CpuDxe.efi
+# 0x3F0FC8B2 - 0x3F0F1000 = 0xB8B2; the CpuDxe.map places WaitApWakeup at
+# 0xB89C..0xB8B8 and the disassembly has `pause` at 0xB8B2.  MpLib.c:
+# WaitApWakeup spins on InterlockedCompareExchange32(StartupApSignal) != 0
+# and CpuPause(); the AP never clears StartupApSignal after the INIT-SIPI.
+#
+
+[Sse42Hv] SVM DIAG: PAUSE #0 rip=0x3EC2C8A0 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #1 rip=0x3EC2C8A0 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #2 rip=0x3EC2C8A0 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #3 rip=0x3EC2C8A0 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #4 rip=0x3EC2C8A0 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #5 rip=0x3EC2C8A0 cs=0x0 len=2
+...
+[Sse42Hv] SVM DIAG: PAUSE #29 rip=0x3F0FC8B2 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #30 rip=0x3F0FC8B2 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #31 rip=0x3F0FC8B2 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #32 rip=0x3F0FC8B2 cs=0x0 len=2
+...
+[Sse42Hv] SVM DIAG: PAUSE #61 rip=0x3F0FC8B2 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #62 rip=0x3F0FC8B2 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE #63 rip=0x3F0FC8B2 cs=0x0 len=2
+[Sse42Hv] SVM DIAG: PAUSE intercept cleared after 64 exits
