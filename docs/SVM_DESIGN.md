@@ -1,4 +1,4 @@
-﻿# AMD-V (SVM): the second backend
+# AMD-V (SVM): the second backend
 
 Status: **branch started, scaffold landed, and the minimal VMRUN test runs
 in Bochs on both a K8-class (no NPT) and a K10-class model.  Phase 2 is in:
@@ -2509,6 +2509,7 @@ rows; every number is from a run of the image named beside it.
 | **2-CPU next gate (this round)** | **inferred**: after the timer fix the guest sends INIT-SIPI to AP1 and then stops with no further exits; `UefiCpuPkg/Library/MpInitLib/DxeMpLib.c`'s `MpInitChangeApLoopCallback` waits in `while (mNumberToFinish > 0) CpuPause ();`.  The 2-CPU run needs the SVM AP launch/park lifecycle; 1 CPU is proved. |
 | **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`. |
 | **Phase-5d log** | `docs/logs/svm-k8-m3-marker-com1.txt` and `svm-k8-m3-marker-com2.txt` (the 1-CPU M3 run above). |
+| **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free: **631,104 B**, SHA256 `F88FAA0FD3FC01949E6C2F956C615F4110000B68AE2035639AF8813CEC2C7527`, **0** SVM instructions; the same build with `-SvmLaunch`: **696,800 B**, SHA256 `BA10BDAB64693C65BAF7CC5C474005270C0003603508FB0B26E50420D422623E`, exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`). |
 
 ## Appendix B: references
 
