@@ -286,10 +286,26 @@ returns `EFI_STATUS`; `EhciDxe` fails the binding closed (no reset, no
 `CONFIGFLAG`) if the BIOS will not release the controller, so a refused native
 claim leaves INT 13h working instead of breaking it without gaining a volume.
 UHCI keeps the stock `UhciTurnOffUsbEmulation()` (write 0 to `0xC0`), the
-OpenDuetPkg UoL path.  The patch changes 11 files and adds the header;
+OpenDuetPkg UoL path.  The patch changes 13 files and adds the header;
 `PcdTurnOffUsbLegacySupport|TRUE` comes from patch 0009, so 0010 does not
 duplicate it.  The default boot path is unchanged: the BIOS keeps the
 controllers and serves INT 13h until someone asks for `[U]`.
+
+**No-media LUN and FAT sector-size fixes (this round).**  `UsbMassInitMedia()`
+used to start every LUN at `MediaId = 1`; on `EFI_NO_MEDIA` it now leaves
+`MediaPresent = FALSE`, `LastBlock = 0` and `MediaId = 0`, and
+`UsbMassInitMultiLun()` logs the empty LUN it still publishes.  `MediaId = 0`
+is the UEFI no-media value, so the first successful `UsbBootDetectMedia()`
+changes it to 1; with the old value the first insert was invisible to a
+consumer that cached the handle, and the empty LUN looked like a present
+zero-capacity disk.  Failing `Start` was rejected: a multi-slot reader may
+legitimately have one empty slot, and skipping the LUN would remove the only
+handle through which an insertion could ever be noticed.  `FatOpenDevice()`
+now refuses a BPB whose `SectorSize` is below the parent
+`BlockIo->Media->BlockSize` (Linux's "logical sector size too small for
+device") and DEBUG-logs both values; it previously accepted a 512-byte BPB on
+a 2048-byte-block device and read every cluster at the wrong offset.  The
+patch now changes 13 files (adds `UsbMassImpl.c` and `EnhancedFatDxe/Init.c`).
 
 **Reachability in this series.**  This is the patch side only: nothing here
 installs `gSse42HvUsbNativePolicyProtocolGuid`, so the five drivers stay
@@ -392,25 +408,25 @@ The full reasoning, the Clover diff and the Bochs control are in
 | | nine-patch | + block drivers only | **unified 0001-0013** |
 |---|---:|---:|---:|
 | `DUETEFIMAINFV.Fv` | 851,968 (13 x 64 KiB) | 983,040 (15) | **1,048,576 (16)** |
-| FFS bytes / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,510 / 14,994** |
+| FFS bytes / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,824 / 14,752** |
 | `Efildr20` | 483,328 | 483,328 | **495,616** |
-| `Efildr20Pure` | 398,794 | 432,701 | **469,227** |
+| `Efildr20Pure` | 398,794 | 432,701 | **469,166** |
 | `DUETEFIMAINFV.z` | 302,454 | 336,421 | **372,893** |
-| FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`C9AC7280...E766A2`** |
+| FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`11CDFA19...99B042`** |
 
-The 16th block is arithmetic, not waste: 1,033,510 FFS bytes exceed 983,040
+The 16th block is arithmetic, not waste: 1,033,824 FFS bytes exceed 983,040
 by 50,470, and **six** USB drivers (109,128 B: UHCI 16,652, EHCI 19,852, OHCI
 22,764, UsbBus 20,236, UsbKb 15,436, UsbMassStorage 14,188), six storage
 producers (110,984 B) and the INT 13h driver with its dedup object (18,004 B)
 are all in the volume.  GenFds emits the smallest whole number of blocks;
-14,994 B of the 1,048,576 are free.  The loader's page table sits at
+14,752 B of the 1,048,576 are free.  The loader's page table sits at
 `0x73000` because OHCI pushed `Efildr20Pure` from 461,805 B to 469,136 B, past
 the `0x71000` offset the earlier build had chosen; patch 0011 carries
 `EFI_PAGE_BASE_OFFSET_IN_LDR = 0x73000` (`GenPage.c` plus the
 `0x93000`/`0x73000` immediate pair in each of `St16_64.com`, `St32_64.com` and
 `Start64.com`), so the table sits at `0x93000` and ends at `0x99000` - still
 `0x7000` below the `0xA0000` VGA/EBDA hole.  0013 grows the pure loader only to
-469,227 B, leaving 1,813 B of headroom under the offset.  `Efildr20` is not
+469,166 B, leaving 1,813 B of headroom under the offset.  `Efildr20` is not
 byte-reproducible across build roots (its PE debug records carry the absolute
 edk2 source path); the **FV is**, and two clean builds at different paths
 produced the same FV and `DUETEFIMAINFV.z`.  The measurements and what the
@@ -426,7 +442,7 @@ therefore moves the diagnostic loader to `-PageTableOffset 0x78000`
 passes the matching `-f`/`-b` pair to GenPage.  The diagnostic table runs
 `0x98000..0x9E000` (still 0x2000 below the VGA/EBDA hole) and the diagnostic
 `Efildr20` is 516,096 B (0x7E000).  The shipped volume
-(`C9AC7280...E766A2`) and its `C27A16BF...` loader blob are untouched: patch
+(`11CDFA19...99B042`) and its `88B19BA0...` loader blob are untouched: patch
 0011 and `hw/blobs/duet/fv` keep the shipped `0x73000` envelope.  A clean build
 from a deleted `Build/` tree and a GenFds/PostBuild rerun both produced the
 same diagnostic FV (`CF8B726B...2E607174`) and the same loader
@@ -449,7 +465,7 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
 * **`DUETEFIMAINFV.Fv` is path-independent and reproducible.**  Two clean
   `edk2-stable201808` trees at different absolute paths, with the same
   thirteen patches and toolchain, build the same
-  `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`
+  `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
   volume and the same `DUETEFIMAINFV.z`.
 * **`Efildr20` is path-dependent.**  `PostBuild` LZMA-compresses the
   standalone `DxeCore.efi` / `DxeIpl.efi`, and their PE debug records embed
@@ -466,7 +482,7 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
   (`Efildr20Pure`
   `6CC5AA0C217D775FA1F39F4501A7B8D6C3174C25DA46B6F805900D9C21941648`,
   469,232 B) from `edk2-b`.  Earlier rounds recorded `995343BC...` and
-  `7A2E3AA3...` for other scratch roots.  The shipped `C27A16BF...` blob is
+  `7A2E3AA3...` for other scratch roots.  The shipped `88B19BA0...` blob is
   the `edk2-a` build; that path is the only reason its loader hash is
   meaningful.
 * **The assembler is part of the FV contract too.**  The same `IoFifo.iii`
@@ -505,7 +521,7 @@ until it runs on the board, "NVMe works" is not claimed.
 ### The Bochs proof of the unified volume
 
 The release image assembled from this FV (the committed `Efildr20`
-`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`,
+`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`,
 495,616 B, with the menu and driver built from source) was booted in Bochs 3.1
 + SeaBIOS 1.16.0 (`core2_penryn_t9600`, 1 GiB, `ips=200000000`, the pinned
 `tmp/roms/bios.bin-1.16.0` and `VGABIOS-lgpl-latest.bin`) through the committed
@@ -630,7 +646,7 @@ work's ATA control still passes with the dedup rule active.  The loader's 4 KiB
 page-table move (`0x70000 -> 0x73000`) is exercised by every one of these
 boots: the 1,048,576-byte FV is decompressed after `GenPage` placed the table at
 `0x91000`, and BDS reaches the menu; the loader hash tested is the committed
-`C27A16BF...` blob.
+`88B19BA0...` blob.
 
 **What Bochs cannot exercise**: the board's AMI SMM-assisted legacy USB
 handler; a drive that really has **no EDD** (SeaBIOS always offers EDD, so the
@@ -797,15 +813,15 @@ recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02): `build_duet_rel.cmd`
 compiled the modules and exited 1 at its own GenFds step as documented, then
 `build_fv.cmd`/`build_fv_ci.ps1` produced
 `Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
-`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`
+`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
 (`DUETEFIMAINFV.Fv`
-`C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`,
+`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`,
 **1,048,576 bytes, 16 x 64 KiB blocks**; `Efildr20Pure`
-`405595151351F4169CA74A50219611D7D8315E15B926539DCC32411164B865AD`,
-469,227 bytes).  The volume needs the 16th block: the FFS files total
-1,033,510 B, 27,674 B more than the 15-block 983,040 B envelope, and all thirteen
+`8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46`,
+469,166 bytes).  The volume needs the 16th block: the FFS files total
+1,033,824 B, 27,674 B more than the 15-block 983,040 B envelope, and all thirteen
 drivers are present.  The loader is 495,616 B (not 483,328): the boot page
-table moved from `0x70000` to `0x73000` so the 469,227-byte pure loader fits
+table moved from `0x70000` to `0x73000` so the 469,166-byte pure loader fits
 under it, with the table still ending at `0x99000`.  That loader is what is
 committed in `hw/blobs/duet/fv`; the release image is assembled from it by the
 release gate, and this host booted the assembled image through SeaBIOS as an
@@ -826,7 +842,7 @@ The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
 run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
 `edk2-stable201808` at `cb5f4f45`, applies the thirteen patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
-`C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`**.  The same
+`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
 14.29, NASM 3.02) from two clean trees at different paths.  `Efildr20` is
 uploaded with the FV, but its hash is not the reproducibility contract:
@@ -834,7 +850,7 @@ PostBuild LZMA-compresses the standalone `DxeCore.efi`/`DxeIpl.efi`, whose PE
 debug records embed the absolute edk2 source path, so the wrapper differs when
 the tree is built from a different root even though the volume is identical
 (measurements in "Reproducibility" above).  The shipped loader remains the
-locally built `C27A16BF...` blob; the CI job proves the FV inside it.
+locally built `88B19BA0...` blob; the CI job proves the FV inside it.
 
 Before the FV hash is even checked, the script validates the loader envelope
 (see "Reproducibility" above): `X64\DxeCore.efi` must exist, `Efildr20Pure`
@@ -903,7 +919,7 @@ needed for the build themselves. They are not build inputs.
 [`../blobs/duet`](../blobs/duet) contains the irreplaceable small outputs:
 
 * `fv/DUETEFIMAINFV.Fv` (1,048,576 B), `fv/Efildr20` (495,616 B),
-  `fv/Efildr20Pure` (469,227 B);
+  `fv/Efildr20Pure` (469,166 B);
 * `launcher/Sse42HvLauncher.efi` (9,152 B) and `launcher/NvTest_pad.efi`
   (9,152 B);
 * `bootsector/` - `Mbr.com`, upstream `bs32.com`, the patched

@@ -315,7 +315,7 @@ typedef struct {
 // hardware without it raises #GP, which this application cannot catch.
 //
 #define MENU_MSR_FEATURE_CONTROL  0x0000003Au
-#define MENU_DIAG_BLOCK_MAX       8
+#define MENU_DIAG_BLOCK_MAX       64
 #define MENU_DIAG_VOL_MAX         8
 //
 // One row per SimpleFileSystem handle OpenVolumes() saw, with the device path
@@ -330,7 +330,7 @@ typedef struct {
   EFI_STATUS  OpenStatus;
   BOOLEAN     Opened;
 } MENU_DIAG_SFS;
-#define MENU_DIAG_LINE_MAX        128
+#define MENU_DIAG_LINE_MAX        384
 #define MENU_DIAG_PAGE_ROWS       21
 
 typedef struct {
@@ -339,19 +339,33 @@ typedef struct {
 } MENU_DIAG_BIT;
 
 typedef struct {
-  UINTN    Handle;
-  BOOLEAN  Present;
-  BOOLEAN  HasSfs;
-  BOOLEAN  ReadOnly;
-  BOOLEAN  LogicalPartition;
-  BOOLEAN  MediaPresent;
-  UINT32   BlockSize;
-  UINT64   LastBlock;
-  UINT8    Table;                      // 0 none, 1 MBR, 2 GPT, 3 whole-volume FAT
-  UINTN    Partitions;
-  UINTN    Volumes;
-  UINTN    Loaders;
-  CHAR8    Note[40];
+  UINTN        Handle;                 // handle-database index, not the EFI_HANDLE
+  BOOLEAN      Present;
+  BOOLEAN      HasSfs;
+  BOOLEAN      ReadOnly;
+  BOOLEAN      LogicalPartition;
+  BOOLEAN      RemovableMedia;
+  BOOLEAN      MediaPresent;
+  BOOLEAN      HasDiskIo;
+  UINT32       BlockSize;
+  UINT64       LastBlock;
+  UINT32       MediaId;
+  BOOLEAN      ReadAttempted;
+  EFI_STATUS   ReadStatus;
+  BOOLEAN      HaveSector0;
+  UINT8        Sig510;
+  UINT8        Sig511;
+  UINT8        MbrBoot;
+  UINT8        MbrType;
+  UINT32       MbrStart;
+  UINT32       MbrCount;
+  UINT8        Table;                  // 0 none, 1 MBR, 2 GPT, 3 whole-volume FAT
+  UINTN        Partitions;
+  UINTN        Volumes;
+  UINTN        Loaders;
+  BOOLEAN      PathTruncated;
+  CHAR8        Path[64];               // device-path tail
+  CHAR8        Note[48];
 } MENU_DIAG_BLOCK;
 
 typedef struct {
@@ -1285,6 +1299,53 @@ DiagDevicePathText (
 
   for (Index = 0; (Index + 1 < Size) && (Wide[Index] != L'\0'); Index++) {
     Text[Index] = (Wide[Index] < 0x80) ? (CHAR8) Wide[Index] : '?';
+  }
+  Text[Index] = '\0';
+  FreePool (Wide);
+}
+
+/**
+  Copy the TAIL of a handle's device path to printable ASCII.  This is the
+  part that says which LUN/partition a blk row is; the front of a USB path
+  is identical for every LUN of the same reader and only eats the row.
+**/
+STATIC
+VOID
+DiagDevicePathTail (
+  IN  EFI_HANDLE  Handle,
+  OUT CHAR8       *Text,
+  IN  UINTN       Size,
+  OUT BOOLEAN     *Truncated
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  CHAR16                    *Wide;
+  UINTN                     Length;
+  UINTN                     Start;
+  UINTN                     Index;
+
+  *Truncated = FALSE;
+  Node = DevicePathFromHandle (Handle);
+  if (Node == NULL) {
+    AsciiSPrint (Text, Size, "(no device path)");
+    return;
+  }
+
+  Wide = ConvertDevicePathToText (Node, FALSE, FALSE);
+  if (Wide == NULL) {
+    AsciiSPrint (Text, Size, "(unprintable device path)");
+    return;
+  }
+
+  Length = StrLen (Wide);
+  Start  = 0;
+  if (Length + 1 > Size) {
+    Start      = Length - (Size - 1);
+    *Truncated = TRUE;
+  }
+
+  for (Index = 0; (Index + 1 < Size) && (Start + Index < Length); Index++) {
+    Text[Index] = (Wide[Start + Index] < 0x80) ? (CHAR8) Wide[Start + Index] : '?';
   }
   Text[Index] = '\0';
   FreePool (Wide);
@@ -3223,9 +3284,12 @@ DiagProbeAt (
 }
 
 /**
-  Scan one EFI_BLOCK_IO handle the way the fallback needs it: is it a partition
-  or a whole disk, does it carry an MBR, a GPT or a FAT boot sector, and which
-  FAT32 volumes (and loaders) are on it.
+  Scan one BlockIo handle.  The row is built for the failure this page exists to
+  separate: a producer that published a zero-capacity device, a consumer that
+  never bound DiskIo, a partition table the validator refused, and an optical
+  slot with no disc.  The LBA-0 read is attempted even when MediaPresent is
+  FALSE, because the status of that read is itself the evidence (EFI_NO_MEDIA
+  is the empty slot, EFI_DEVICE_ERROR is the transport).
 
   Every read is read-only and bounded; the note field names whatever made the
   scan stop, so "no volume" and "the device could not be read" cannot be
@@ -3235,24 +3299,27 @@ STATIC
 VOID
 DiagScanBlock (
   IN UINTN                  HandleIndex,
+  IN EFI_HANDLE             Handle,
   IN EFI_BLOCK_IO_PROTOCOL  *Bio,
   IN BOOLEAN                HasSfs
   )
 {
-  MENU_DIAG_BLOCK  *Block;
-  UINT8            Mbr[64];
-  UINT32           BlockSize;
-  UINTN            Part;
-  UINT64           FirstLba;
-  UINT64           LastLba;
-  UINT64           EntriesLba;
-  UINT64           EntryLba;
-  UINT32           EntrySize;
-  UINT32           EntryCount;
-  UINTN            InBlock;
-  BOOLEAN          Gpt;
-  UINTN            VolumesBefore;
-  UINTN            LoadersBefore;
+  MENU_DIAG_BLOCK       *Block;
+  EFI_DISK_IO_PROTOCOL  *DiskIo;
+  UINT8                 Mbr[64];
+  UINT32                BlockSize;
+  EFI_STATUS            Status;
+  UINTN                 Part;
+  UINT64                FirstLba;
+  UINT64                LastLba;
+  UINT64                EntriesLba;
+  UINT64                EntryLba;
+  UINT32                EntrySize;
+  UINT32                EntryCount;
+  UINTN                 InBlock;
+  BOOLEAN               Gpt;
+  UINTN                 VolumesBefore;
+  UINTN                 LoadersBefore;
 
   if (mDiagMedia.Blocks >= MENU_DIAG_BLOCK_MAX) {
     return;
@@ -3266,23 +3333,57 @@ DiagScanBlock (
   Block->HasSfs           = HasSfs;
   Block->ReadOnly         = Bio->Media->ReadOnly;
   Block->LogicalPartition = Bio->Media->LogicalPartition;
+  Block->RemovableMedia   = Bio->Media->RemovableMedia;
+  Block->MediaPresent     = Bio->Media->MediaPresent;
   Block->BlockSize        = Bio->Media->BlockSize;
   Block->LastBlock        = Bio->Media->LastBlock;
+  Block->MediaId          = Bio->Media->MediaId;
   VolumesBefore           = mDiagMedia.Volumes;
   LoadersBefore           = mDiagMedia.LoaderVolumes;
+
+  DiagDevicePathTail (Handle, Block->Path, sizeof (Block->Path), &Block->PathTruncated);
+
+  DiskIo = NULL;
+  Block->HasDiskIo = !EFI_ERROR (gBS->HandleProtocol (
+                                   Handle,
+                                   &gEfiDiskIoProtocolGuid,
+                                   (VOID **) &DiskIo
+                                   ));
+
+  //
+  // Attempt LBA 0 for every handle, media or not.  A 0 or out-of-range
+  // BlockSize cannot be handed to ReadBlocks (and DiskIo itself divides by the
+  // block size), so it is reported as an invalid-parameter read instead.
+  //
+  BlockSize = Block->BlockSize;
+  if ((BlockSize >= 512) && (BlockSize <= sizeof (mDiagSector))) {
+    Block->ReadAttempted = TRUE;
+    Status = Bio->ReadBlocks (Bio, Bio->Media->MediaId, 0, BlockSize, mDiagSector);
+    Block->ReadStatus = Status;
+    if (!EFI_ERROR (Status)) {
+      Block->HaveSector0 = TRUE;
+      Block->Sig510      = mDiagSector[510];
+      Block->Sig511      = mDiagSector[511];
+      Block->MbrBoot     = mDiagSector[446];
+      Block->MbrType     = mDiagSector[450];
+      Block->MbrStart    = DiagLe32 (&mDiagSector[454]);
+      Block->MbrCount    = DiagLe32 (&mDiagSector[458]);
+    }
+  } else {
+    Block->ReadStatus = EFI_INVALID_PARAMETER;
+  }
 
   if (!Block->Present) {
     AsciiSPrint (Block->Note, sizeof (Block->Note), "no media");
     goto Done;
   }
 
-  BlockSize = Block->BlockSize;
   if ((BlockSize < 512) || (BlockSize > sizeof (mDiagSector))) {
     AsciiSPrint (Block->Note, sizeof (Block->Note), "block size %d unsupported", BlockSize);
     goto Done;
   }
 
-  if (!DiagReadBlocks (Bio, 0, 1)) {
+  if (EFI_ERROR (Block->ReadStatus)) {
     AsciiSPrint (Block->Note, sizeof (Block->Note), "read of LBA 0 failed");
     goto Done;
   }
@@ -3428,6 +3529,25 @@ Done:
     (UINT32)Block->Volumes,
     (UINT32)Block->Loaders,
     Block->Note
+    );
+  LogLine (
+    "SSE42HV-BOOTMENU: diag blockio-state %d present=%d readonly=%d removable=%d "
+    "logical=%d mediaid=%d diskio=%d read=%r sig=%02x%02x e0=%02x/%02x/%d/%d path=%a",
+    (UINT32)HandleIndex,
+    Block->MediaPresent ? 1 : 0,
+    Block->ReadOnly ? 1 : 0,
+    Block->RemovableMedia ? 1 : 0,
+    Block->LogicalPartition ? 1 : 0,
+    Block->MediaId,
+    Block->HasDiskIo ? 1 : 0,
+    Block->ReadStatus,
+    (UINT32)Block->Sig510,
+    (UINT32)Block->Sig511,
+    (UINT32)Block->MbrBoot,
+    (UINT32)Block->MbrType,
+    Block->MbrStart,
+    Block->MbrCount,
+    Block->Path
     );
 
   mDiagMedia.Blocks++;
@@ -3711,7 +3831,7 @@ DiagGatherMedia (
         mDiagMedia.PartitionHandles++;
       }
 
-      DiagScanBlock (Index, Bio, HasSfs);
+      DiagScanBlock (Index, Handles[Index], Bio, HasSfs);
     }
 
     FreePool (Handles);
@@ -9003,15 +9123,58 @@ DiagBuildLines (
     DiagAddLine (INSTALL_STYLE_WARN, "  no EFI_BLOCK_IO handle to read: nothing to scan");
   }
 
+  if (mDiagMedia.BlockHandles > mDiagMedia.Blocks) {
+    DiagAddLine (
+      INSTALL_STYLE_WARN,
+      "  %d more BlockIo handle(s) exist, not listed (cap %d)",
+      (UINT32)(mDiagMedia.BlockHandles - mDiagMedia.Blocks),
+      (UINT32)MENU_DIAG_BLOCK_MAX
+      );
+  }
+
   for (Index = 0; Index < mDiagMedia.Blocks; Index++) {
     Block = &mDiagMedia.Block[Index];
+    if (Block->PathTruncated) {
+      DiagAddLine (INSTALL_STYLE_NORMAL, "  blk%d ...%a", (UINT32)Index, Block->Path);
+    } else {
+      DiagAddLine (INSTALL_STYLE_NORMAL, "  blk%d %a", (UINT32)Index, Block->Path);
+    }
     DiagAddLine (
       INSTALL_STYLE_NORMAL,
-      "  blk%d %dB x %ld = %dMiB %a parts=%d fat=%d load=%d sfs=%d",
-      (UINT32)Index,
+      "    bs=%d last=%ld id=%d ro=%d rm=%d lp=%d mp=%d dio=%d",
       Block->BlockSize,
       Block->LastBlock,
-      MultU64x64 (Block->LastBlock + 1, (UINT64)Block->BlockSize) >> 20,
+      Block->MediaId,
+      Block->ReadOnly ? 1 : 0,
+      Block->RemovableMedia ? 1 : 0,
+      Block->LogicalPartition ? 1 : 0,
+      Block->MediaPresent ? 1 : 0,
+      Block->HasDiskIo ? 1 : 0
+      );
+    if (Block->ReadAttempted) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "    rd=%r sig=%02x%02x",
+        Block->ReadStatus,
+        (UINT32)Block->Sig510,
+        (UINT32)Block->Sig511
+        );
+    } else {
+      DiagAddLine (INSTALL_STYLE_NORMAL, "    rd=%r sig=--", Block->ReadStatus);
+    }
+    if (Block->HaveSector0) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "    e0 boot=%02x type=%02x start=%d count=%d",
+        (UINT32)Block->MbrBoot,
+        (UINT32)Block->MbrType,
+        Block->MbrStart,
+        Block->MbrCount
+        );
+    }
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "    %a parts=%d fat=%d load=%d sfs=%d",
       (Block->Table == 1) ? "MBR" :
       ((Block->Table == 2) ? "GPT" : ((Block->Table == 3) ? "FAT@0" : "-")),
       (UINT32)Block->Partitions,
@@ -11647,6 +11810,14 @@ UefiMain (
   LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST begin (test-only build)");
   UsbNativeClaimAndRescan ();
   LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST end entries=%d", (UINT32)mEntryCount);
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+  //
+  // The combined test build: claim the controllers, then dump the [D] screen
+  // with the handles the claim produced.  ShowDiagnostics() halts itself in
+  // the DIAG_AUTOTEST build, so the CpuDeadLoop below is only the USB-only end.
+  //
+  ShowDiagnostics ();
+#endif
   CpuDeadLoop ();
 #endif
 

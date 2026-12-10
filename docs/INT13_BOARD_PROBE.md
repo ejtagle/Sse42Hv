@@ -7,7 +7,7 @@ describes the `[D]` page that ends the guessing.
 ## 1. The driver is in the released firmware volume - proved
 
 The release built from this tree publishes its DUET loader hash:
-`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`.
+`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`.
 That is exactly the committed `hw/blobs/duet/fv/Efildr20` after the thirteen-patch landing (495,616 B; the 0008-era file was 483,328 B and hash `B34861E1...`).
 
 `Efildr20` is not a firmware volume in the clear: `DuetPkg/PostBuild.bat`
@@ -18,8 +18,8 @@ produces a byte-exact `DUETEFIMAINFV.Fv`:
 
 | object | SHA256 |
 |---|---|
-| FV embedded in the released `Efildr20` | `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2` |
-| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2` |
+| FV embedded in the released `Efildr20` | `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042` |
+| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042` |
 
 That volume contains FFS file `8A4C3D92-6F1E-4B70-9C55-2D18E0A7B643` at
 `0x000EDF68` (18,004 B) - the `FILE_GUID` of
