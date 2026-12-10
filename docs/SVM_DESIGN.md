@@ -2414,8 +2414,10 @@ AP clears the startup signal.  The INIT-SIPI is delivered, but the AP never
 clears it, so `MpInitChangeApLoopCallback` never reaches its
 `while (mNumberToFinish > 0)` loop.  This is **proved** by the RIP; the 1-CPU
 M3 is also proved.  The next gate is the AP wakeup / `StartupApSignal`
-handshake; the VT-x 2-CPU arm stalls at the same callback, so it is common to
-both backends.  Evidence: `docs/logs/svm-k8-m3-2cpu-pause-com2.txt`.
+handshake, settled in section 15.12.5: it is the driver's own GIF handling, not
+the emulator and not EDK II, and it is **not** common to both backends - the
+VT-x arm stalls at the same callback for a different reason.  Evidence:
+`docs/logs/svm-k8-m3-2cpu-pause-com2.txt`.
 
 ### 15.12.4 VT-x and the shipped profile
 
@@ -2434,22 +2436,125 @@ without `-SvmLaunch` does not compile them into the launch path.  The deferred
   ecx=0x44764832 edx=0x6578`, then `guest workload done - halting`.
 
 So the 2-CPU COM1 gap is not a serial-driver defect and not the deferred
-`VMLAUNCH`: it is the same firmware AP-parking wait as the SVM run.  The two
-bytes `IR` immediately precede the launcher string on the 1-CPU run (their
-origin is not identified; they do not break the marker line).  The hosted
-`boot` arm's string check is therefore satisfied by a single-CPU arm; a 2-CPU
-arm needs the AP lifecycle parity named in 15.12.3.
+`VMLAUNCH`: it is the same firmware AP-parking wait as the SVM run, but
+section 15.12.5 shows it is not the same mechanism - on VT-x the INIT and the
+SIPI are emulated by the driver, and the AP guest faults on the firmware's
+real-mode-to-protected-mode transition.  The two bytes `IR` immediately precede
+the launcher string on the 1-CPU run (their origin is not identified; they do
+not break the marker line).  The hosted `boot` arm's string check is therefore
+satisfied by a single-CPU arm; a 2-CPU arm needs the AP lifecycle parity named
+in 15.12.3.
 
 The shipped profile still defaults `SSE42HV_SVM_LAUNCH` and
 `SSE42HV_SVM_BACKEND` to 0; `build-profiles.ps1` and the CI `svm-profiles`
 arm remain the authority for the 0-instruction shipped image and the launch
 image's SVM instructions.  Re-measured from this round's tree (both builds
 warning-free): the shipped image is **631,104 B**, SHA256
-`F88FAA0FD3FC01949E6C2F956C615F4110000B68AE2035639AF8813CEC2C7527`, with
-**0** SVM instructions; the launch image is **696,800 B**, SHA256
-`BA10BDAB64693C65BAF7CC5C474005270C0003603508FB0B26E50420D422623E`, with
+`3F426C0A9BC7EB458A758BA33FBEC8E5D7F48A87AB48C6BD860CE7B452178030`, with
+**0** SVM instructions; the launch image is **697,056 B**, SHA256
+`C0219A03C590E3B0D0EEA877587D33D9048E91BBE3454D220849C549FA112508`, with
 exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`,
-`clgi`).
+`clgi`).  The launch image is 256 bytes larger than the previous round's
+696,800 because section 15.12.5 adds `SvmDisableAndRearm()`; the shipped image
+is the same size and does not contain the new code.
+
+### 15.12.5 The 2-CPU gate: `#VMEXIT` clears GIF, and the AP kept it clear
+
+**Where the AP stops (proved).**  The SIPI is not lost on the way out: on the
+2-CPU SVM arm the firmware's ExitBootServices callback sends the INIT and the
+SIPI, and the AP's state at each delivery was read with a diagnostic build of
+Bochs (local, not committed) that prints the activity state, the event mask,
+the pending-event word and GIF:
+
+```
+[DIAG] INIT cpu=1 state=1 mask=0x00000f40 pend=0x00000000 async=0x00000001 rip=0x3f0f2001 cs=0x0038
+[DIAG]   gif=0 svm_guest=0
+[DIAG] SIPI cpu=1 state=1 mask=0x00000f40 pend=0x00000004 async=0x00000001 vec=0x87 rip=0x3f0f2001 cs=0x0038
+[DIAG]   gif=0 svm_guest=0
+[CPU1 ] CPU 1 started up by APIC, but was not halted at that time
+```
+
+`state=1` is HLT - the firmware's own `PlaceAPInHltLoop` (`MpLib.c`) - so the AP
+is parked exactly where the firmware put it, and the startup signal is the only
+thing missing.  `pend=0x4` is the INIT, latched but not taken; `gif=0` is the
+global interrupt flag.  A SIPI only starts a processor in the wait-for-SIPI
+state, so the single SIPI this firmware sends on AuthenticAMD
+(`BaseXApicX2ApicLib`, `SendInitSipiSipiAllExcludingSelf`, skips the second one
+for AMD) is dropped.  The AP stays halted, never enters `ApWakeupFunction`,
+never clears `StartupApSignal`, and the BSP spins in `WaitApWakeup` - the RIP
+the PAUSE intercept proved in 15.12.3.
+
+**Why GIF was clear (proved).**  `#VMEXIT` clears GIF (AMD64 APM Vol. 2 section
+15.6: "Disables interrupts by clearing the GIF, so that after the #VMEXIT, VMM
+software can complete the state switch atomically"), and while GIF is clear the
+processor holds every event pending (section 15.17; section 15.13.4 for INIT).
+The AP's M2 test ends in `#VMEXIT`; `SvmDisable()` then restored `EFER`, and the
+AP went back to the firmware's HLT park with GIF=0.  Nothing in the driver ever
+executed `STGI`: the wrappers were assembled, but no call site used them.  So
+this is the driver's layer, not EDK II's and not the emulator's - Bochs models
+15.6 faithfully, and the same sequence on silicon latches the firmware's INIT
+the same way.  (The 1-CPU run never noticed: it has no AP to wake.)
+
+**The fix.**  `SvmDisableAndRearm()` executes `STGI` before clearing
+`EFER.SVME` (`STGI` is #UD once SVME=0), and the AP's M2 procedure
+(`SvmM2ApEntry`) uses it: that CPU is about to return to the firmware's wake
+path, so it must leave SVM with event delivery re-armed.  The BSP keeps plain
+`SvmDisable()`: its next SVM entry is the deferred launch's `VMRUN`, which sets
+GIF itself.  The BSP-side `STGI`/`CLGI` sequencing stays the documented next
+OS-facing gap (15.13 item 1).  Applying the same re-arm to the BSP was also
+measured: it is correct but changes the 1-CPU launch fingerprint from 864 to
+810 exits, because a timer interrupt that used to be latched until the launch
+guest's `RestoreTPL` is then serviced during boot (48 of the 54 exits are eight
+more TerminalDxe six-read iterations).  That variant is not shipped, so the
+pinned 1-CPU result is untouched.
+
+**The 2-CPU result (proved).**  The same rig now shows the AP reset and started
+by the firmware's own INIT-SIPI:
+
+```
+[DIAG] INIT cpu=1 state=1 ... gif=1 svm_guest=0
+[CPU1 ] cpu software reset
+[CPU1 ] CPU[1] is an application processor. Halting until SIPI.
+[DIAG] SIPI cpu=1 state=3 ... vec=0x87
+[DIAG]   gif=1 svm_guest=0
+[CPU1 ] CPU 1 started up at 8700:00000000 by APIC
+```
+
+and the payload completes on COM1:
+
+```
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: guest workload done - halting
+```
+
+with the VMM summary `SVM M3: payload CPUID.40000000H reached - launch
+exits=1224 (cpuid=24 io=1189 msr=11 other=0), io bytes=1189`.  The extra exits
+over the 1-CPU launch are the firmware's EBS AP handshake running inside the
+launch guest: `MpInitChangeApLoopCallback`, the AP's INIT-SIPI, `RelocateApLoop`
+and the terminal work it unblocks.  Both CPUs ran the M2 guest earlier in the
+same boot (`SVM M2: PASS on 2 CPU(s)`); the launch itself runs only on the BSP
+because the AP is not virtualized in this design - it is the CPU the firmware
+hands to the OS.
+
+**The 1-CPU result is unchanged:** `launch exits=864 (cpuid=13 io=845 msr=6
+other=0)` and the same marker, on the same image.  The delivered line is
+`docs/logs/svm-k8-m3-2cpu-fixed-com1.txt` / `-com2.txt`.
+
+**The VT-x arm: same callback, different cause (proved).**  With the fixed
+image on `core2_penryn_t9600` the 2-CPU gate still passes (`ExitBootServices
+callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`) and
+the marker is still not reached, but this is not the GIF bug: VT-x has no GIF,
+and the diagnostic build shows `gif=1 vmx=1 vmx_guest=1` at the EBS SIPI.  The
+AP is a VMX guest parked in wait-for-SIPI; the driver suppresses the physical
+INIT and SIPI and emulates the firmware's real-mode wakeup inside the guest
+(COM2: `INIT: physical delivery suppressed`, `AP 1: SIPI 0x87 claimed`,
+`SIPI/VM86: CPU1 left VM86 at rip=0x35 -> protected mode`).  The guest then
+runs the firmware's AP entry while the physical CPU is still in VM86/CPL3, and
+Bochs reports `LGDT: CPL != 0 causes #GP`, `MOV_RdCR0: CPL!=0 not in real mode`,
+`MOV_CR0Rd: CPL!=0 not in real mode`.  `ApWakeupFunction` is never reached, so
+`StartupApSignal` stays set: the VT-x stall is in the driver's VM86 SIPI
+emulation and needs its own fix.
 
 ## Appendix A: evidence collected in this round
 
@@ -2509,10 +2614,16 @@ rows; every number is from a run of the image named beside it.
 | **The loop (this round, pre-fix)** | 3,169 I/O exits = 9 M3c + 3,160 launch = 526 six-read iterations + 4.  Each iteration is `TerminalDxe`'s 20 ms `TimerEvent` handler (`SerialIo->GetControl`: MSR, MCR, then `SerialReceiveTransmit`: LSR) for COM1 and COM2.  The guest's first instruction after VMRUN is `gBS->RestoreTPL(OldTpl)`; `CoreRestoreTpl`'s `while (gEventPending)` re-dispatches the event because the handler takes longer than 20 ms with the synchronous per-exit COM2 log. |
 | **The fix (this round)** | `SvmLaunchQuiesceTimer()` stops the firmware timer through `EFI_TIMER_ARCH_PROTOCOL.SetTimerPeriod(0)` and drains pending notifications in root mode before `RaiseTPL`; `SVM_IO_LOG_LIMIT` caps the per-exit DEBUG at 64 while counters keep counting.  No gate or KAT changed; `Emulator.c` untouched. |
 | **M3 (this round)** | **reached on 1 CPU**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary: `SVM M3: payload CPUID.40000000H reached - launch exits=864 (cpuid=13 io=845 msr=6 other=0), io bytes=845`. |
-| **2-CPU next gate (this round)** | **proved** by a diagnostic PAUSE intercept: 35 of the last 64 pauses, including #62/#63, are at `0x3F0FC8B2`; `CpuDxe.efi` is loaded at `0x3F0F1000`, offset `0xB8B2` is the `pause` in `CpuDxe.map`'s `WaitApWakeup` (`0xB89C..0xB8B8`), and `MpLib.c`'s `WaitApWakeup` spins until the AP clears `StartupApSignal`.  The INIT-SIPI is delivered but the AP never clears it, so `MpInitChangeApLoopCallback` never reaches `while (mNumberToFinish > 0)`.  The VT-x 2-CPU arm stalls at the same callback, so it is not SVM-only.  Log: `docs/logs/svm-k8-m3-2cpu-pause-com2.txt`. |
-| **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`. |
+| **2-CPU next gate (this round)** | **proved** by a diagnostic PAUSE intercept: 35 of the last 64 pauses, including #62/#63, are at `0x3F0FC8B2`; `CpuDxe.efi` is loaded at `0x3F0F1000`, offset `0xB8B2` is the `pause` in `CpuDxe.map`'s `WaitApWakeup` (`0xB89C..0xB8B8`), and `MpLib.c`'s `WaitApWakeup` spins until the AP clears `StartupApSignal`.  The INIT-SIPI is delivered but the AP never clears it, so `MpInitChangeApLoopCallback` never reaches `while (mNumberToFinish > 0)`.  The VT-x 2-CPU arm stalls at the same callback, so it is not SVM-only.  Log: `docs/logs/svm-k8-m3-2cpu-pause-com2.txt`.  Root cause and fix: section 15.12.5. |
+| **VT-x regression (this round)** | **passes**: 2 CPUs - `launching BSP guest (VMLAUNCH, deferred)`, `guest cpuid(1)`, `ExitBootServices callback FIRED`, `exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`; COM1 still only `IR`.  1 CPU - the full `IRCI-LAUNCHER: ExitBootServices returned` + `guest CPUID.40000000H` + `guest workload done`; the 2-CPU COM1 gap is the same AP-park wait, not `VMLAUNCH`, but section 15.12.5 shows a different mechanism on VT-x (the VM86 SIPI emulation, not GIF). |
 | **Phase-5d log** | `docs/logs/svm-k8-m3-marker-com1.txt` and `svm-k8-m3-marker-com2.txt` (the 1-CPU M3 run above). |
-| **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free: **631,104 B**, SHA256 `F88FAA0FD3FC01949E6C2F956C615F4110000B68AE2035639AF8813CEC2C7527`, **0** SVM instructions; the same build with `-SvmLaunch`: **696,800 B**, SHA256 `BA10BDAB64693C65BAF7CC5C474005270C0003603508FB0B26E50420D422623E`, exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`). |
+| **2-CPU AP-wakeup root cause** | **proved**: the AP is halted (`state=1` HLT) with `gif=0` when the firmware's EBS INIT is delivered; the INIT is latched (`pend=0x4`) and the single AMD SIPI is dropped (`state=1`, not wait-for-SIPI), so `ApWakeupFunction` never runs and `StartupApSignal` is never cleared.  `#VMEXIT` clears GIF (APM Vol. 2 section 15.6) and nothing in the driver executed `STGI`.  State read with a local, uncommitted `BX_SUPPORT_SVM=1` Bochs build that prints activity state, event mask, pending events and GIF at `deliver_INIT`/`deliver_SIPI`. |
+| **2-CPU AP-wakeup fix** | `SvmDisableAndRearm()` (`STGI`, then restore `EFER`; `STGI` is #UD once `SVME=0`) used by the AP's M2 procedure (`SvmM2ApEntry`) before it returns to the firmware wake path; the BSP keeps plain `SvmDisable()` because its next SVM entry is the deferred launch's `VMRUN`, which sets GIF.  The BSP-side sequencing remains the open item of 15.13. |
+| **M3 on 2 CPUs (this round)** | **reached**: `CI-LAUNCHER: ExitBootServices returned`; `CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF`; `CI-LAUNCHER: guest workload done - halting`.  VMM summary `SVM M3: payload CPUID.40000000H reached - launch exits=1224 (cpuid=24 io=1189 msr=11 other=0), io bytes=1189`; `SVM M2: PASS on 2 CPU(s)` earlier in the same boot.  The launch guest runs on the BSP only (the AP is native by design). |
+| **M3 on 1 CPU (unchanged)** | `launch exits=864 (cpuid=13 io=845 msr=6 other=0)`, same marker, same image. |
+| **VT-x 2 CPUs (this round)** | gate still passes (`exit-summary why=ebs total=146 ... cpu-exits 0=119 1=27`), marker still not reached, **but not the GIF bug**: `gif=1 vmx=1 vmx_guest=1` at the EBS SIPI; the driver's VM86 SIPI emulation runs the firmware's real-mode wakeup in the guest, then Bochs reports `LGDT: CPL != 0 causes #GP` / `MOV_RdCR0: CPL!=0 not in real mode` / `MOV_CR0Rd: CPL!=0 not in real mode`, so `ApWakeupFunction` is never reached.  A separate fix. |
+| **Profiles (this round)** | `build-profiles.ps1 -Profiles prod` warning-free: **631,104 B**, SHA256 `3F426C0A9BC7EB458A758BA33FBEC8E5D7F48A87AB48C6BD860CE7B452178030`, **0** SVM instructions; the same build with `-SvmLaunch`: **697,056 B**, SHA256 `C0219A03C590E3B0D0EEA877587D33D9048E91BBE3454D220849C549FA112508`, exactly **8** (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The launch image is 256 bytes larger than the previous round's 696,800 for `SvmDisableAndRearm()`; the shipped image is the same size and contains no new code. |
+| **2-CPU evidence log** | `docs/logs/svm-k8-m3-2cpu-fixed-com1.txt` (COM1 marker) and `svm-k8-m3-2cpu-fixed-com2.txt` (COM2 summary and the firmware EBS handshake). |
 
 ## Appendix B: references
 

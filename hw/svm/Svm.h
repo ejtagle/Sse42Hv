@@ -1999,11 +1999,18 @@ SvmPublishVcpu (
   instruction bytes to the existing EmulatorEmulateStream(), write the result
   back into the guest's saved state and VMRUN again.
 
-  @param[out] Result  Filled on return (Attempted is set even on failure).
+  @param[out] Result          Filled on return (Attempted is set even on failure).
+  @param[in]  ReturnToFirmware TRUE when this CPU is about to return to the
+                              firmware's wake path (an AP woken by
+                              StartupThisAP): leaving SVM must re-arm GIF, or
+                              the firmware's next INIT stays pending and never
+                              resets this CPU.  FALSE for a CPU that runs more
+                              driver code and a later VMRUN.
 **/
 EFI_STATUS
 SvmRunEmulationTest (
-  OUT SVM_M2_RESULT  *Result
+  OUT SVM_M2_RESULT  *Result,
+  IN  BOOLEAN         ReturnToFirmware
   );
 
 /**
@@ -2236,6 +2243,21 @@ SvmDisable (
   );
 
 #if SSE42HV_SVM_LAUNCH
+/**
+  As SvmDisable, but also execute STGI before EFER.SVME is cleared, for a CPU
+  that is about to return to firmware code.
+
+  #VMEXIT clears GIF (APM Vol. 2 section 15.6) and every event - INIT included -
+  stays pending while it is clear (section 15.17).  The firmware's ExitBootServices
+  AP wakeup is an INIT followed by one SIPI (the AMD path skips the second), so
+  an AP left with GIF=0 stays halted and is never woken: the 2-CPU handshake
+  deadlocks in MpLib's WaitApWakeup.  STGI is #UD with SVME=0, hence the order.
+**/
+EFI_STATUS
+SvmDisableAndRearm (
+  IN UINT64  SavedEfer
+  );
+
 /**
   Minimal bring-up test: build a VMCB whose guest is a flat 32-bit protected
   mode context that executes `mov eax, imm32; cpuid; hlt`, intercept CPUID and

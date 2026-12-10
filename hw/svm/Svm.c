@@ -486,6 +486,43 @@ SvmDisable (
 }
 
 #if SSE42HV_SVM_LAUNCH
+/**
+  Restore the EFER the caller saved before SvmEnable and re-arm event delivery
+  for the firmware this CPU is about to re-enter.  Runs on the same CPU.
+
+  #VMEXIT clears GIF (AMD64 APM Vol. 2, section 15.6: "Disables interrupts by
+  clearing the GIF, so that after the #VMEXIT, VMM software can complete the
+  state switch atomically").  While GIF is clear every event - INIT, NMI, SMI
+  and maskable interrupts - is held pending (section 15.17; section 15.13.4 for
+  an intercepted INIT), so a CPU handed back to firmware with GIF=0 latches the
+  firmware's own wakeups.
+
+  That is exactly how the two-CPU ExitBootServices handshake deadlocked.  The
+  AP's M2 test ends in #VMEXIT, the AP returned to the firmware's HLT park with
+  GIF=0, the firmware's EBS INIT was held pending, and the single SIPI this
+  firmware sends on AuthenticAMD (BaseXApicX2ApicLib skips the second one for
+  AMD) found the AP halted: a SIPI only starts a processor in wait-for-SIPI.
+  The AP never reached ApWakeupFunction, so it never cleared StartupApSignal
+  and the BSP spun in WaitApWakeup.
+
+  STGI must run while EFER.SVME is still 1: with SVME=0 the instruction is #UD.
+  Only the AP path calls this.  The BSP goes on to its own next VMRUN (the
+  deferred launch), which sets GIF itself, so its EFER restore keeps the old
+  shape; the BSP-side STGI/CLGI sequencing is the documented next OS-facing gap
+  (section 15.13 item 1).
+**/
+EFI_STATUS
+SvmDisableAndRearm (
+  IN UINT64  SavedEfer
+  )
+{
+  AsmSvmStgi ();
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
+  return EFI_SUCCESS;
+}
+#endif
+
+#if SSE42HV_SVM_LAUNCH
 
 /**
   Fill one flat segment record.  Base 0, limit 4 GiB, attribute from the
@@ -3736,10 +3773,17 @@ SvmExitDispatch (
 
 /**
   Run the M2 guest on the calling CPU.
+
+  @param[out] Result          Filled on return (Attempted is set even on failure).
+  @param[in]  ReturnToFirmware TRUE when this CPU is about to hand control back
+                              to the firmware (the AP that StartupThisAP woke),
+                              so leaving SVM must re-arm GIF; FALSE when it goes
+                              on to more driver code and a later VMRUN.
 **/
 EFI_STATUS
 SvmRunEmulationTest (
-  OUT SVM_M2_RESULT  *Result
+  OUT SVM_M2_RESULT  *Result,
+  IN  BOOLEAN         ReturnToFirmware
   )
 {
   SVM_VCPU         *Vcpu;
@@ -3795,7 +3839,11 @@ SvmRunEmulationTest (
 
   (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
 
-  SvmDisable (SavedEfer);
+  if (ReturnToFirmware) {
+    SvmDisableAndRearm (SavedEfer);
+  } else {
+    SvmDisable (SavedEfer);
+  }
 
   //
   // What the guest itself read back from its own memory: the architectural
@@ -3876,7 +3924,12 @@ SvmM2ApEntry (
   UINTN          CpuIndex;
 
   (VOID)Buffer;
-  (VOID)SvmRunEmulationTest (&Result);
+  //
+  // This is the AP procedure StartupThisAP wakes: when it returns, the
+  // firmware's wake path parks the CPU in PlaceAPInHltLoop, so leave SVM with
+  // event delivery re-armed (see SvmDisableAndRearm).
+  //
+  (VOID)SvmRunEmulationTest (&Result, TRUE);
   CpuIndex = Result.CpuIndex;
   if (CpuIndex < SVM_MAX_VCPU) {
     CopyMem (&mSvmAllResults[CpuIndex], &Result, sizeof (Result));
@@ -3935,7 +3988,7 @@ SvmRunEmulationTestAllCpus (
 
   FirstStatus = EFI_SUCCESS;
 
-  Status = SvmRunEmulationTest (&Result);
+  Status = SvmRunEmulationTest (&Result, FALSE);
   if (EFI_ERROR (Status)) {
     FirstStatus = Status;
   }
