@@ -87,10 +87,40 @@ virtualized BSP.  The same notification verifies the final state
 
 ## 4. Evidence (Bochs/OVMF, turion64_tyler, 2 CPUs)
 
-To be filled by the run: per-CPU staging lines, park handshake lines, the
-synthetic INIT result, the canary result, the one-CPU guest MADT, the M3
-marker and the M2 two-CPU pass, plus profile sizes and the four regression
-numbers.
+**What the 2-CPU run proves.**  The driver log (`docs/logs`-style COM2 capture)
+has, in order: `SVM AP: CPU1 APIC 1 pre-staged - EFER.SVME=1 read back`, the stub
+and canary pages at `0x9D000`/`0x9E000`, the pin line `MADT enabled=1 (BSP APIC
+ID 0 ...) disabled 1 AP entr(ies); the guest will see 1 CPU(s)`, and then the raw
+AP markers
+
+```
+HP[AP-OK]I[AP-INIT-63-SIPIDROP][AP-PARKED]
+```
+
+`H` is the stub's first VMRUN / `#VMEXIT(VMMCALL)` handshake; `P` is the second
+VMRUN (HLT intercept clear); `[AP-OK]` is the BSP seeing `Parked=1`; `I` is the
+stub's `#VMEXIT(INIT)`; `[AP-INIT-63-SIPIDROP]` is printed only after the BSP
+checked `ExitCode == 0x63`, `EFER.SVME != 0`, and the canary counter unchanged,
+so the synthetic INIT was intercepted, the INIT stayed pending with GIF=0, and
+the canary SIPI was dropped; `[AP-PARKED]` is the end of the notification.
+
+M2 passes on **both** CPUs before the park (2 `#UD` exits per CPU, guest read
+POPCNT=13 / CRC32=0x92A950E4), so every CPU this backend virtualizes has run the
+emulator.  M3a/M3b/M3c/EVENTINJ/decode/identity-map also pass on the BSP.
+
+**Gap in this round.**  After `[AP-PARKED]` the BSP did not reach the CI
+launcher's COM1 marker; the Bochs process exited after the canary SIPI.  The
+park and the synthetic-INIT disposition are proved, but the guest's post-park
+handoff to the OS (and therefore the guest-side one-CPU / `#UD` proof in the
+same run) was **not** re-established.  The pre-launch M2/M3 and pin results are
+unchanged.  A 1-CPU run refuses at the CPU gate (the backend is still
+`SSE42HV_SVM_BACKEND=0`), so it does not exercise the launch either.
+
+**Profiles.**  Shipped `prod`: 632,000 B, **0** SVM instructions, 0 `vmrun`.
+Launch `prod` (`-SvmLaunch`): 710,976 B, **exactly 8** SVM instructions, 3
+`vmrun` - a **+78,976 B** growth over the shipped image for the AP park path.
+The blob is `const` data, so `llvm-objdump -d` does not count its embedded
+VMRUN bytes.
 
 ## 5. Proved vs inferred, model vs silicon
 
