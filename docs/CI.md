@@ -33,17 +33,17 @@ The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
 ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
 `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
-(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,824 B of FFS files and 14,752 B
-free) and the committed `Efildr20` is
+(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,824 B used by the 54 FFS files
+plus the volume header, 14,752 B free) and the committed `Efildr20` is
 `88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
 (495,616 B).  The five native USB drivers (86,364 B) and the six ATA/SCSI/NVMe
-drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the set is
-27,674 B over - and **no driver was dropped**: GenFds emitted the next whole
+drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the used
+prefix is 50,784 B over - and **no driver was dropped**: GenFds emitted the next whole
 block.  The loader is 495,616 B (12 KiB larger than the 483,328 B nine-patch one):
 the boot page table moved from `0x70000` to `0x73000` (`GenPage.c` and the one
 immediate pair in each of `St16_64.com`, `St32_64.com`, `Start64.com`) when
 OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,166 B,
-1,813 B under that offset, and the table at `0x93000` still ends at `0x99000`.
+1,874 B under that offset, and the table at `0x93000` still ends at `0x99000`.
 
 **The dedup rule is enforced in the firmware, not in the menu.**
 `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and from
@@ -664,8 +664,8 @@ PCI function-0 scan 0013) the pinned volume is
 (495,616 B) and `Efildr20Pure`
 `8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46`
 (469,166 B).  The unified set does **not** fit the old 15-block envelope: the
-FFS files total 1,033,824 B, so 983,040 B is 27,674 B short, and no driver was
-dropped to close that gap.  The loader is 12 KiB larger than the
+used prefix is 1,033,824 B, 50,784 B over the 983,040 B of blocks, and no driver
+was dropped to close that gap.  The loader is 12 KiB larger than the
 nine-patch one because the extra compressed payload needed the boot page table
 moved from `0x70000` to `0x73000` (patch 0011 carries that offset in `GenPage`
 and in the three `St*_64.com` boot stubs; the loader stays inside its 1 MiB
@@ -1668,14 +1668,18 @@ row filter that skipped every line whose first character was a space, i.e.
 almost every indented `[D]` line; it now skips only rows that are entirely
 blank.
 
-The block table itself now lists every `EFI_BLOCK_IO` handle
-(`MENU_DIAG_BLOCK_MAX` 64, paged by the same 21-row pager): device-path
-tail; `BlockSize`/`LastBlock`/`MediaId`; `ReadOnly`/`RemovableMedia`/
-`LogicalPartition`/`MediaPresent`; whether `DiskIo` is installed; and the
-status of `ReadBlocks(LBA 0)` plus bytes 510/511 and MBR entry 0.  That is
-how an empty optical (`2048 B x 0`, `rd=No Media`) is told apart from a
-512-byte stick, and how a producer that published a zero-capacity device is
-named instead of silently dropped at row 8.
+The block table itself now lists every `EFI_BLOCK_IO` handle (`MENU_DIAG_BLOCK_MAX`
+32, two rows per handle, paged by the same 21-row pager, with an overflow
+reported by name instead of silently dropped at row 8): the geometry
+(`BlockSize`, `LastBlock`, `MediaId`), the sector-0 verdict
+(`mbr=55AA|none|RDFAIL|NOMED|BADSZ`), the partition count and the `same=blkN`
+cross-check between the INT 13h view and the native view, then the media
+flags (`ReadOnly`/`Removable`/`MediaPresent`/`SimpleFs`/`LogicalPartition`/
+`DiskIo`), sector 0's first four bytes and the producer.  A handle with **no
+medium is read anyway**, so an empty slot (`read: No Media`) is told apart
+from a transport error instead of being assumed, and MBR entry 0 is printed
+(`mbr0: start= size= type= boot=`) for a whole disk only - a partition
+handle's LBA 0 is its own boot record, not an entry.
 
 The check is a framebuffer read, not a log read:
 

@@ -56,8 +56,8 @@ drivers do not fit the old 15-block envelope; no driver was dropped) and
 The loader is 495,616 B because the page table sits at `0x73000` (absolute
 `0x93000`, ending at `0x99000`) instead of the nine-patch `0x70000`; patch 0011
 carries that offset in `GenPage` and in the three `St*_64.com` boot stubs.
-`Efildr20Pure` is 469,166 B, 1,813 B under the offset, so 0013 did not need
-another move.
+`Efildr20Pure` is 469,166 B, 1,874 B under the offset, so this round did not
+need another move.
 The release gate assembles the boot image from this `Efildr20` plus the
 driver/menu built by the same commit and records the image hash in the release;
 it is no longer pinned here because it is not a DUET artifact.  The previous

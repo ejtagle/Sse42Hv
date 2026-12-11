@@ -124,11 +124,13 @@ the `duet-fv` gate compares the rebuilt volume with the new committed blob:
 | `Efildr20` | `88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5` | 495,616 |
 | `Efildr20Pure` | `8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46` | 469,166 |
 
-The FFS-file total is unchanged at 1,033,824 B (14,752 B free): the only two FV
-files whose contents changed are `PcatPciRootBridge` and
-`PciBusNoEnumerationDxe`.  The pure loader grew by 91 B to 469,166 B, still
-1,813 B under the `0x73000` page-table offset, so no loader-envelope move was
-needed.  The diagnostic volume built from the patched tree already contained
+The volume's used prefix is 1,033,824 B (54 FFS files, 1,033,542 B of file
+bytes; the last file ends at `0xFC660`) with 14,752 B free.  On top of 0013's
+PCI fix, this round changes exactly two FV files, `UsbMassStorageDxe` and
+`EnhancedFatDxe`; 0013's `PcatPciRootBridge` and `PciBusNoEnumerationDxe` are
+unchanged by it.  The pure loader is 469,166 B - 61 B smaller than the 0013
+build's 469,227 B - still 1,874 B under the `0x73000` page-table offset, so no
+loader-envelope move was needed.  The diagnostic volume built from the patched tree already contained
 the fix in this round; the board can still confirm the enumeration with
 `Sse42Hv_UsbDiag.img`.
 

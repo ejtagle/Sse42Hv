@@ -408,7 +408,7 @@ The full reasoning, the Clover diff and the Bochs control are in
 | | nine-patch | + block drivers only | **unified 0001-0013** |
 |---|---:|---:|---:|
 | `DUETEFIMAINFV.Fv` | 851,968 (13 x 64 KiB) | 983,040 (15) | **1,048,576 (16)** |
-| FFS bytes / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,824 / 14,752** |
+| used / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,824 / 14,752** |
 | `Efildr20` | 483,328 | 483,328 | **495,616** |
 | `Efildr20Pure` | 398,794 | 432,701 | **469,166** |
 | `DUETEFIMAINFV.z` | 302,454 | 336,421 | **372,893** |
@@ -425,8 +425,9 @@ the `0x71000` offset the earlier build had chosen; patch 0011 carries
 `EFI_PAGE_BASE_OFFSET_IN_LDR = 0x73000` (`GenPage.c` plus the
 `0x93000`/`0x73000` immediate pair in each of `St16_64.com`, `St32_64.com` and
 `Start64.com`), so the table sits at `0x93000` and ends at `0x99000` - still
-`0x7000` below the `0xA0000` VGA/EBDA hole.  0013 grows the pure loader only to
-469,166 B, leaving 1,813 B of headroom under the offset.  `Efildr20` is not
+`0x7000` below the `0xA0000` VGA/EBDA hole.  The 0013 round grew the pure loader
+to 469,227 B; this round rebuilds it at 469,166 B (61 B smaller), leaving 1,874 B
+of headroom under the offset.  `Efildr20` is not
 byte-reproducible across build roots (its PE debug records carry the absolute
 edk2 source path); the **FV is**, and two clean builds at different paths
 produced the same FV and `DUETEFIMAINFV.z`.  The measurements and what the
@@ -819,7 +820,7 @@ compiled the modules and exited 1 at its own GenFds step as documented, then
 **1,048,576 bytes, 16 x 64 KiB blocks**; `Efildr20Pure`
 `8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46`,
 469,166 bytes).  The volume needs the 16th block: the FFS files total
-1,033,824 B, 27,674 B more than the 15-block 983,040 B envelope, and all thirteen
+1,033,824 B used, 50,784 B more than the 15-block 983,040 B envelope, and all thirteen
 drivers are present.  The loader is 495,616 B (not 483,328): the boot page
 table moved from `0x70000` to `0x73000` so the 469,166-byte pure loader fits
 under it, with the table still ending at `0x99000`.  That loader is what is

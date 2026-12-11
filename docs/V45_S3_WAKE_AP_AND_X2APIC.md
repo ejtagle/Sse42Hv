@@ -114,7 +114,10 @@ not a wake vector and not a stack return address.**  The bytes are
 i.e. `0xFF65` = `07 00 ...` (a firmware/OS handoff data structure).  The
 guest reaches it because the 64-bit entry is mis-executed:
 
-* `0x900F0` is the Linux trampoline's 64-bit entry: `FF 25 0A 2F 00 00` =
+* `0x900F0` is the 64-bit entry **inside the trampoline code page** - the
+  `startup_64` copy Linux's `trampoline_64.S` places there and reaches through
+  the page's own jump table, not the `trampoline_start64` field of the
+  boot_params trampoline header at `P+0x2100`: `FF 25 0A 2F 00 00` =
   `jmp qword ptr [rip+0x2F0A]` -> `[0x93000]` = `0xFFFFFFFFA742D840`
   (`startup_64`; verified in the same dump: `mem 0x93000: 40 D8 42 A7 FF FF
   FF FF`).  That instruction only has that meaning in 64-bit mode.
