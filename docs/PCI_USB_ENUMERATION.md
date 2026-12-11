@@ -120,13 +120,13 @@ the `duet-fv` gate compares the rebuilt volume with the new committed blob:
 
 | artifact | SHA256 | bytes |
 |---|---|---|
-| `DUETEFIMAINFV.Fv` | `C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2` | 1,048,576 (16 x 64 KiB) |
-| `Efildr20` | `C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE` | 495,616 |
-| `Efildr20Pure` | `405595151351F4169CA74A50219611D7D8315E15B926539DCC32411164B865AD` | 469,227 |
+| `DUETEFIMAINFV.Fv` | `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042` | 1,048,576 (16 x 64 KiB) |
+| `Efildr20` | `88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5` | 495,616 |
+| `Efildr20Pure` | `8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46` | 469,166 |
 
-The FFS-file total is unchanged at 1,033,510 B (14,994 B free): the only two FV
+The FFS-file total is unchanged at 1,033,824 B (14,752 B free): the only two FV
 files whose contents changed are `PcatPciRootBridge` and
-`PciBusNoEnumerationDxe`.  The pure loader grew by 91 B to 469,227 B, still
+`PciBusNoEnumerationDxe`.  The pure loader grew by 91 B to 469,166 B, still
 1,813 B under the `0x73000` page-table offset, so no loader-envelope move was
 needed.  The diagnostic volume built from the patched tree already contained
 the fix in this round; the board can still confirm the enumeration with

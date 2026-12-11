@@ -366,6 +366,7 @@ typedef struct {
   BOOLEAN  HasDiskIo;                  // DiskIo is on this handle too
   BOOLEAN  CachedRead;                 // data is the pre-[U] snapshot, not a live read
   UINT8    Part0Type;                  // first valid MBR entry, type byte
+  UINT8    Part0Boot;                  // first valid MBR entry, boot-flag byte
   UINT8    First4[4];                  // sector 0 bytes 0..3, when ReadOk
   UINT32   BlockSize;
   UINT32   MediaId;
@@ -3596,6 +3597,16 @@ DiagScanBlock (
   }
 
   if (!Block->Present) {
+    //
+    // Attempt the LBA 0 read anyway.  With no medium there is nothing to
+    // describe, so the bytes are never taken as sector 0 (ReadOk stays FALSE),
+    // but the status is evidence the page shows: EFI_NO_MEDIA is an empty
+    // slot, DEVICE_ERROR/EFI_TIMEOUT is a transport that answered wrongly.
+    //
+    if ((Block->BlockSize >= 512) && (Block->BlockSize <= sizeof (mDiagSector))) {
+      DiagReadBlocksStatus (Bio, 0, 1, &Block->ReadStatus);
+    }
+
     AsciiSPrint (Block->Note, sizeof (Block->Note), "no media");
     goto Done;
   }
@@ -3742,6 +3753,7 @@ DiagScanBlock (
         // PartitionDxe would act on, so a native view whose MBR entry differs
         // from the Int13 view's is visible without a debugger.
         //
+        Block->Part0Boot  = Mbr[Part * 16];
         Block->Part0Type  = Type;
         Block->Part0Start = Start;
         Block->Part0Count = Count;
@@ -9646,9 +9658,11 @@ DiagBuildLines (
     //
     // An unreadable sector 0 keeps its exact EFI_STATUS: EFI_NO_MEDIA means the
     // producer has no medium, DEVICE_ERROR/TIMEOUT means the transport failed.
-    // The two point at different code.
+    // The two point at different code.  A handle with no medium is included:
+    // the scan attempts that read precisely so this line can tell an empty
+    // slot from a transport that answered wrongly.
     //
-    if (!Block->ReadOk && Block->Present &&
+    if (!Block->ReadOk &&
         (Block->BlockSize >= 512) && (Block->BlockSize <= sizeof (mDiagSector)))
     {
       DiagAddLine (
@@ -9660,12 +9674,19 @@ DiagBuildLines (
     }
 
     if ((Block->Table == 1) && (Block->Partitions != 0)) {
+      //
+      // Entry 0 of a whole disk's MBR - never a partition handle's LBA 0: a
+      // partition's sector 0 is its own boot record, so bytes 446..461 there
+      // are cluster data and printing them as an entry would be worse than
+      // printing nothing.  A partition handle never reaches here (Table = 3).
+      //
       DiagAddLine (
         INSTALL_STYLE_NORMAL,
-        "    mbr0: start=%u size=%u type=%02X",
+        "    mbr0: start=%u size=%u type=%02X boot=%02X",
         Block->Part0Start,
         Block->Part0Count,
-        (UINT32)Block->Part0Type
+        (UINT32)Block->Part0Type,
+        (UINT32)Block->Part0Boot
         );
     }
 

@@ -449,3 +449,77 @@ index 1fdd4344..69d40912 100644
 +#
 +[Depex]
 +  gSse42HvUsbNativePolicyProtocolGuid
+diff --git a/FatPkg/EnhancedFatDxe/Init.c b/FatPkg/EnhancedFatDxe/Init.c
+index 6febffcd..830a6de1 100644
+--- a/FatPkg/EnhancedFatDxe/Init.c
++++ b/FatPkg/EnhancedFatDxe/Init.c
+@@ -261,6 +261,23 @@ FatOpenDevice (
+     return EFI_UNSUPPORTED;
+   }
+ 
++  //
++  // A BPB whose logical sector is smaller than the media's block size cannot
++  // be addressed correctly: DiskIo transfers in media blocks, so a 512-byte FAT
++  // sector on a 2048-byte-block device would be parsed at 4x the offsets.  Linux
++  // refuses this too ("logical sector size too small for device"); refuse it here
++  // instead of mounting a volume every cluster of which reads the wrong bytes.
++  //
++  if (FatBs.FatBsb.SectorSize < Volume->BlockIo->Media->BlockSize) {
++    DEBUG ((
++      EFI_D_ERROR,
++      "FatOpenDevice: logical sector size too small for device: BPB %d < media %d\n",
++      FatBs.FatBsb.SectorSize,
++      Volume->BlockIo->Media->BlockSize
++      ));
++    return EFI_UNSUPPORTED;
++  }
++
+   if ((FatBs.FatBsb.SectorsPerCluster & (FatBs.FatBsb.SectorsPerCluster - 1)) != 0) {
+     return EFI_UNSUPPORTED;
+   }
+diff --git a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c
+index 62bf3c58..064c5209 100644
+--- a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c
++++ b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c
+@@ -358,7 +358,12 @@ UsbMassInitMedia (
+   Media->ReadOnly         = FALSE;
+   Media->WriteCaching     = FALSE;
+   Media->IoAlign          = 0;
+-  Media->MediaId          = 1;
++  //
++  // MediaId starts at 0 (no medium).  UsbBootDetectMedia() moves it to 1
++  // when media is first seen, so a consumer that cached this handle sees
++  // EFI_MEDIA_CHANGED on insertion instead of a stale zero-capacity disk.
++  //
++  Media->MediaId          = 0;
+ 
+   Status = UsbBootGetParams (UsbMass);
+   DEBUG ((DEBUG_INFO, "UsbMassInitMedia: UsbBootGetParams (%r)\n", Status));
+@@ -368,6 +373,17 @@ UsbMassInitMedia (
+     // Treat it as SUCCESS
+     //
+     Status = EFI_SUCCESS;
++  } else if (Status == EFI_NO_MEDIA) {
++    //
++    // A no-media LUN is still published: a removable slot must stay visible
++    // so the next read can detect the inserted medium.  It must not look like
++    // a mountable zero-capacity disk, though: no capacity and MediaId 0 (the
++    // next successful detect sets it to 1, which changes it).
++    //
++    Media->MediaPresent = FALSE;
++    Media->LastBlock    = 0;
++    Media->MediaId      = 0;
++    DEBUG ((DEBUG_INFO, "UsbMassInitMedia: no media, published empty (MediaId=0)\n"));
+   }
+   return Status;
+ }
+@@ -524,6 +540,9 @@ UsbMassInitMultiLun (
+       FreePool (UsbMass);
+       continue;
+     }
++    if (Status == EFI_NO_MEDIA) {
++      DEBUG ((DEBUG_INFO, "UsbMassInitMultiLun: LUN %d is empty, publishing an empty BlockIo (MediaId=0)\n", Index));
++    }
+ 
+     //
+     // Create a device path node for device logic unit, and append it.

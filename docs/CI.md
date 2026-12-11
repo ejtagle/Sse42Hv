@@ -32,17 +32,17 @@ The short version:
 The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
 ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
-`C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`
-(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,510 B of FFS files and 14,994 B
+`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
+(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,824 B of FFS files and 14,752 B
 free) and the committed `Efildr20` is
-`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`
+`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
 (495,616 B).  The five native USB drivers (86,364 B) and the six ATA/SCSI/NVMe
 drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the set is
 27,674 B over - and **no driver was dropped**: GenFds emitted the next whole
 block.  The loader is 495,616 B (12 KiB larger than the 483,328 B nine-patch one):
 the boot page table moved from `0x70000` to `0x73000` (`GenPage.c` and the one
 immediate pair in each of `St16_64.com`, `St32_64.com`, `Start64.com`) when
-OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,227 B,
+OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,166 B,
 1,813 B under that offset, and the table at `0x93000` still ends at `0x99000`.
 
 **The dedup rule is enforced in the firmware, not in the menu.**
@@ -658,13 +658,13 @@ The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
 to the committed blob.  After the thirteen-patch unification (master 0001-0009 +
 native USB 0010 + ATA/SCSI/NVMe and the dedup rule 0011 + OHCI 0012 + the
 PCI function-0 scan 0013) the pinned volume is
-`C9AC7280BD2E0BE4C825646A6C16DDE051AAA4DE7674E8AEEBE5C8DE5AE766A2`
+`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
 (**1,048,576 B, 16 x 64 KiB blocks**), with `Efildr20`
-`C27A16BF01DE53D169450EB0D0226DD73902339E676FD98EEF523754C0AE7DEE`
+`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
 (495,616 B) and `Efildr20Pure`
-`405595151351F4169CA74A50219611D7D8315E15B926539DCC32411164B865AD`
-(469,227 B).  The unified set does **not** fit the old 15-block envelope: the
-FFS files total 1,033,510 B, so 983,040 B is 27,674 B short, and no driver was
+`8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46`
+(469,166 B).  The unified set does **not** fit the old 15-block envelope: the
+FFS files total 1,033,824 B, so 983,040 B is 27,674 B short, and no driver was
 dropped to close that gap.  The loader is 12 KiB larger than the
 nine-patch one because the extra compressed payload needed the boot page table
 moved from `0x70000` to `0x73000` (patch 0011 carries that offset in `GenPage`
@@ -1667,6 +1667,15 @@ mode, `InstallPaintText()` for the console).  The graphics painter also had a
 row filter that skipped every line whose first character was a space, i.e.
 almost every indented `[D]` line; it now skips only rows that are entirely
 blank.
+
+The block table itself now lists every `EFI_BLOCK_IO` handle
+(`MENU_DIAG_BLOCK_MAX` 64, paged by the same 21-row pager): device-path
+tail; `BlockSize`/`LastBlock`/`MediaId`; `ReadOnly`/`RemovableMedia`/
+`LogicalPartition`/`MediaPresent`; whether `DiskIo` is installed; and the
+status of `ReadBlocks(LBA 0)` plus bytes 510/511 and MBR entry 0.  That is
+how an empty optical (`2048 B x 0`, `rd=No Media`) is told apart from a
+512-byte stick, and how a producer that published a zero-capacity device is
+named instead of silently dropped at row 8.
 
 The check is a framebuffer read, not a log read:
 
