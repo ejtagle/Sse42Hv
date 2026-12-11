@@ -528,6 +528,22 @@ CiApProof (
 // A miss (no capture) leaves the AP parked: the marker stays zero, this test
 // prints FAIL, and the guest's visible CPU count is still one (the pin).
 // ===========================================================================
+//
+// TEST-ONLY, OFF IN THE COMMITTED IMAGE: the VV resolution cascade proofs
+// (docs/SVM_AP_CASCADE.md).  0 = off (the firmware is byte-identical to the
+// pre-cascade launcher); 1 = scan tier; 2 = decoy refusal + capture + cache;
+// 3 = pin tier; 4 = Linux scan predicate.  The rig build flips the staged
+// copy only; the committed value stays 0.
+//
+#ifndef CI_LAUNCHER_VV_CASCADE
+#define CI_LAUNCHER_VV_CASCADE  0
+#endif
+
+#if CI_LAUNCHER_VV_CASCADE
+#undef CI_LAUNCHER_AP_START
+#define CI_LAUNCHER_AP_START  0
+#endif
+
 #ifndef CI_LAUNCHER_AP_START
 #define CI_LAUNCHER_AP_START  1
 #endif
@@ -768,6 +784,782 @@ CiApStartTest (
   }
 }
 #endif // CI_LAUNCHER_AP_START
+
+// ===========================================================================
+// TEST-ONLY, RIG ONLY: the VV resolution cascade proofs (docs/SVM_AP_CASCADE.md).
+//
+// The driver publishes VV to a parked AP and the AP's low-memory stub starts a
+// real-mode guest at VV << 12.  This block plants the low-memory pages the
+// cascade's scan tier looks for, plants a KUSER_SHARED_DATA page so the
+// Windows build gate can identify the guest, and plays the OS's AP sequence:
+//
+//   mode 1 (scan):    a Windows-shaped page at 0x9C000 + KUSER; INIT AP1 and
+//                     NO STARTUP.  The driver's scan must answer VV=0x9C with
+//                     no ICR read; AP1 writes the marker.  Then AP2, again
+//                     with no STARTUP, must be served from the cache.
+//   mode 2 (decoy):   the same page COPIED to 0x9D000 and the original zeroed,
+//                     so the only candidate is a decoy whose self-PA fields
+//                     still point at 0x9C000 and fail the predicate.  The scan
+//                     must refuse; the capture (a real STARTUP 0x8F) answers
+//                     AP1; AP2 comes from the cache with no second ICR read
+//                     and no second scan; the decoy's marker stays zero.
+//   mode 3 (pin):     the decoy only, and no STARTUP ever.  The scan refuses,
+//                     nothing is captured, AP1 stays parked, the decoy never
+//                     runs, and the guest-visible MADT still shows one CPU.
+//                     A bounded PAUSE burst drives the armed capture to its
+//                     documented poll-limit refusal.
+//   mode 4 (linux):   a Linux real-mode blob (header page at 0x9C000, code at
+//                     0x9D000) and NO KUSER page: the Windows gate refuses,
+//                     the Linux self-referential prologue identifies T, and
+//                     the AP must start at T>>12 = 0x9D, not P>>12.
+//
+// The KUSER page is placed at physical 0x9A000 and mapped where Windows maps
+// it (kernel VA 0xFFFFF78000000000) by a private 4-level identity table: the
+// product reads it through the guest's own page tables, exactly as it would
+// read a real Windows page.  The rig is a synthetic stand-in for Windows, not
+// a real Windows boot - see the "proved vs inferred" table in the doc.
+// ===========================================================================
+#if CI_LAUNCHER_VV_CASCADE && CI_LAUNCHER_AP_PROOF
+
+#define CI_VV_KUSER_PA       0x0009A000u
+#define CI_VV_KUSER_KVA      0xFFFFF78000000000ULL
+#define CI_VV_WIN_PAGE       0x0009C000u
+#define CI_VV_DECOY_PAGE     0x0009D000u
+#define CI_VV_MARKER_OFF     0x000000800u
+#define CI_VV_TEST_PAGE      0x0008F000u
+#define CI_VV_TEST_VECTOR    0x8Fu
+#define CI_VV_ICR_LO         0xFEE00300u
+#define CI_VV_ICR_HI         0xFEE00310u
+#define CI_VV_MARKER_VALUE   0xA5u
+
+//
+// The private page tables: PML4, the low PDPT, four PDs (identity 0..4 GiB at
+// 2 MiB), and the KUSER VA's PDPT/PD/PT.  Ten pages, 4 KiB aligned.
+//
+#define CI_VV_PT_PAGES       10
+STATIC UINT8  mCiVvPt[CI_VV_PT_PAGES * 0x1000] __attribute__ ((aligned (0x1000)));
+
+STATIC CONST UINT8  mCiVvWinStub[8] = {
+  0xFA, 0x66, 0x2B, 0xC0, 0x8C, 0xC8, 0x8E, 0xD8
+};
+
+STATIC BOOLEAN
+CiVvIsAmd (
+  VOID
+  )
+{
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+
+  AsmCpuid (0, &Eax, &Ebx, &Ecx, &Edx);
+  if ((Ebx != 0x68747541u) || (Edx != 0x69746E65u)) {
+    return FALSE;
+  }
+  return (BOOLEAN)(Ecx == 0x444D4163u);
+}
+
+STATIC VOID
+CiVvDelay (
+  IN UINT32  Iterations
+  )
+{
+  volatile UINT32  Sink;
+
+  Sink = 0;
+  while (Sink < Iterations) {
+    Sink++;
+  }
+}
+
+STATIC VOID
+CiVvWrite16 (
+  IN UINT32  Pa,
+  IN UINT16  Value
+  )
+{
+  *(volatile UINT16 *)(UINTN)Pa = Value;
+}
+
+STATIC VOID
+CiVvWrite32 (
+  IN UINT32  Pa,
+  IN UINT32  Value
+  )
+{
+  *(volatile UINT32 *)(UINTN)Pa = Value;
+}
+
+STATIC VOID
+CiVvWrite64 (
+  IN UINT32  Pa,
+  IN UINT64  Value
+  )
+{
+  *(volatile UINT64 *)(UINTN)Pa = Value;
+}
+
+STATIC VOID
+CiVvZeroPage (
+  IN UINT32  Pa
+  )
+{
+  volatile UINT8  *P;
+  UINTN           Index;
+
+  P = (volatile UINT8 *)(UINTN)Pa;
+  for (Index = 0; Index < 0x1000; Index++) {
+    P[Index] = 0;
+  }
+}
+
+STATIC UINT32
+CiVvRead32 (
+  IN UINT32  Pa
+  )
+{
+  return *(volatile UINT32 *)(UINTN)Pa;
+}
+
+/**
+  The Windows x64 low stub, page-relative fields exactly as the product's scan
+  checks them, with a real-mode payload at +0x650: `mov byte [0x800],0xA5; hlt`
+  after the eight entry bytes.  P is the page's PA; every self-PA field is
+  derived from it, so a byte copy at another address stops matching.
+**/
+STATIC VOID
+CiVvPlantWindowsPage (
+  IN UINT32  Pa
+  )
+{
+  UINT8  *P;
+
+  CiVvZeroPage (Pa);
+  P = (UINT8 *)(UINTN)Pa;
+  P[0] = 0xE9;                          // 3-byte real-mode jmp rel16 ...
+  P[1] = 0x4D;                          // ... to +0x650
+  P[2] = 0x06;
+  CiVvWrite32 (Pa + 0x0E, Pa + 0x18);   // LGDT base = P + 0x18
+  CiVvWrite32 (Pa + 0x60, Pa + 0x67C);  // block 1 PA
+  CiVvWrite16 (Pa + 0x64, 0x0030);      // block 1 length
+  CiVvWrite32 (Pa + 0x66, Pa + 0x67C + 0x5E);
+  CiVvWrite16 (Pa + 0x6A, 0x0010);      // far-jump ABI constant
+  CiVvWrite64 (Pa + 0x70, 0xFFFFF80000001000ULL);   // HalpLMStub (kernel VA)
+  CiVvWrite64 (Pa + 0x78, 0xFFFFF80000002000ULL);   // the page's kernel VA
+  CopyMem ((UINT8 *)(UINTN)(Pa + 0x650), (VOID *)mCiVvWinStub,
+           sizeof (mCiVvWinStub));
+  P = (UINT8 *)(UINTN)(Pa + 0x650 + 8);
+  P[0] = 0xC6;                          // mov byte [0x800],0xA5
+  P[1] = 0x06;
+  P[2] = 0x00;
+  P[3] = 0x08;
+  P[4] = 0xA5;
+  P[5] = 0xF4;                          // hlt
+}
+
+/**
+  The Linux x86-64 real-mode blob: header page at P, code at T = P + 0x1000.
+  The code bytes are `cli; wbinvd; ljmpw P:(0x1008)` - the self-referential
+  relocation the predicate checks - followed by the marker payload.
+**/
+STATIC VOID
+CiVvPlantLinuxPage (
+  IN UINT32  Pa
+  )
+{
+  UINT32  T;
+  UINT8   *P;
+
+  CiVvZeroPage (Pa);
+  T = Pa + 0x1000;
+  CiVvWrite32 (Pa + 0, T);              // text_start
+  CiVvWrite32 (Pa + 4, T + 0x100);      // ro_end
+  CiVvWrite32 (Pa + 8, T);              // trampoline_start
+  P = (UINT8 *)(UINTN)T;
+  P[0] = 0xFA;                          // cli
+  P[1] = 0x0F;                          // wbinvd
+  P[2] = 0x09;
+  P[3] = 0xEA;                          // ljmpw
+  CiVvWrite16 (T + 4, (UINT16)(0x1008));  // (T - P) + 8
+  CiVvWrite16 (T + 6, (UINT16)(Pa >> 4)); // P >> 4
+  P = (UINT8 *)(UINTN)(T + 8);
+  P[0] = 0xB8;                          // mov ax, T >> 4
+  P[1] = (UINT8)((T >> 4) & 0xFFu);
+  P[2] = (UINT8)((T >> 12) & 0xFFu);
+  P[3] = 0x8E;                          // mov ds, ax
+  P[4] = 0xD8;
+  P[5] = 0xC6;                          // mov byte [0x800],0xA5
+  P[6] = 0x06;
+  P[7] = 0x00;
+  P[8] = 0x08;
+  P[9] = 0xA5;
+  P[10] = 0xF4;                         // hlt
+}
+
+/**
+  Plant the KUSER_SHARED_DATA page a Windows 10 21H1-class x64 desktop would
+  expose: build 19041, workstation product type, AMD64, root C:\WINDOWS.
+**/
+STATIC BOOLEAN
+CiVvPlantKuser (
+  VOID
+  )
+{
+  STATIC CONST CHAR8  Root[] = "C:\\WINDOWS";
+  UINT32              Pa;
+  UINT8               *P;
+  UINTN               Index;
+
+  Pa = CI_VV_KUSER_PA;
+  CiVvZeroPage (Pa);
+  P = (UINT8 *)(UINTN)Pa;
+  CiVvWrite32 (Pa + 0x260, 19041);      // NtBuildNumber
+  CiVvWrite32 (Pa + 0x264, 1);          // NtProductType = VER_NT_WORKSTATION
+  P[0x268] = 1;                         // ProductTypeIsValid
+  CiVvWrite16 (Pa + 0x26A, 9);          // NativeProcessorArchitecture = AMD64
+  CiVvWrite32 (Pa + 0x26C, 10);         // NtMajorVersion
+  CiVvWrite32 (Pa + 0x270, 0);          // NtMinorVersion
+  for (Index = 0; Index < 10; Index++) {
+    P[0x30 + Index * 2]     = (UINT8)Root[Index];
+    P[0x30 + Index * 2 + 1] = 0;
+  }
+  return (BOOLEAN)(CiVvRead32 (Pa + 0x260) == 19041u);
+}
+
+/**
+  Build the private 4-level tables: identity 0..4 GiB with 2 MiB pages, plus
+  the single 4 KiB mapping that puts the KUSER page at its kernel VA.  All
+  addresses are their own physical addresses because the guest runs the
+  firmware's identity map (and this table keeps it).
+**/
+STATIC VOID
+CiVvMapKuser (
+  IN UINT32  KuserPa
+  )
+{
+  UINT64  Base;
+  UINT64  *Pml4;
+  UINT64  *Pdpt;
+  UINT64  *KernelPdpt;
+  UINT64  *KernelPd;
+  UINT64  *KernelPt;
+  UINT64  Kva;
+  UINTN   Index;
+  UINTN   KvaPml4;
+  UINTN   KvaPdpt;
+  UINTN   KvaPd;
+  UINTN   KvaPt;
+
+  ZeroMem (mCiVvPt, sizeof (mCiVvPt));
+  Base       = (UINT64)(UINTN)mCiVvPt;
+  Pml4       = (UINT64 *)(UINTN)(Base + 0x0000);
+  Pdpt       = (UINT64 *)(UINTN)(Base + 0x1000);
+  KernelPdpt = (UINT64 *)(UINTN)(Base + 0x6000);
+  KernelPd   = (UINT64 *)(UINTN)(Base + 0x7000);
+  KernelPt   = (UINT64 *)(UINTN)(Base + 0x8000);
+
+  Pml4[0] = (Base + 0x1000) | 3;        // low PDPT
+  for (Index = 0; Index < 4; Index++) {
+    Pdpt[Index] = (Base + 0x2000 + Index * 0x1000) | 3;
+    {
+      UINT64  *Pd = (UINT64 *)(UINTN)(Base + 0x2000 + Index * 0x1000);
+      UINTN   Entry;
+
+      for (Entry = 0; Entry < 512; Entry++) {
+        Pd[Entry] = ((UINT64)Index * 0x40000000ULL +
+                     (UINT64)Entry * 0x200000ULL) | 0x83;
+      }
+    }
+  }
+
+  Kva     = CI_VV_KUSER_KVA;
+  KvaPml4 = (UINTN)((Kva >> 39) & 0x1FF);
+  KvaPdpt = (UINTN)((Kva >> 30) & 0x1FF);
+  KvaPd   = (UINTN)((Kva >> 21) & 0x1FF);
+  KvaPt   = (UINTN)((Kva >> 12) & 0x1FF);
+  Pml4[KvaPml4]         = (Base + 0x6000) | 3;
+  KernelPdpt[KvaPdpt]   = (Base + 0x7000) | 3;
+  KernelPd[KvaPd]       = (Base + 0x8000) | 3;
+  KernelPt[KvaPt]       = ((UINT64)KuserPa) | 3;
+}
+
+STATIC VOID
+CiVvSetCr3 (
+  IN UINT64  Cr3
+  )
+{
+  __asm__ __volatile__ ("mov %0, %%cr3" :: "r" (Cr3) : "memory");
+}
+
+/**
+  Plant KUSER, map it at the Windows kernel VA and switch CR3.  Returns TRUE
+  only if the page reads back through the new mapping - which is the same
+  translation the product's scan will use.
+**/
+STATIC BOOLEAN
+CiVvInstallKuser (
+  VOID
+  )
+{
+  if (!CiVvPlantKuser ()) {
+    return FALSE;
+  }
+  CiVvMapKuser (CI_VV_KUSER_PA);
+  CiVvSetCr3 ((UINT64)(UINTN)mCiVvPt);
+  return (BOOLEAN)(
+    *(volatile UINT32 *)(UINTN)(CI_VV_KUSER_KVA + 0x260) == 19041u
+    );
+}
+
+/**
+  The capture tier's target page and payload, byte-identical to the pre-cascade
+  AP-start test: real mode, DS=0x8F00, marker at 0x800, HLT.
+**/
+STATIC VOID
+CiVvPlantCapturePage (
+  VOID
+  )
+{
+  UINT8  *Payload;
+
+  Payload = (UINT8 *)(UINTN)CI_VV_TEST_PAGE;
+  CiVvZeroPage (CI_VV_TEST_PAGE);
+  Payload[0]  = 0xB8; Payload[1]  = 0x00; Payload[2]  = 0x8F;
+  Payload[3]  = 0x8E; Payload[4]  = 0xD8;
+  Payload[5]  = 0xC6; Payload[6]  = 0x06; Payload[7]  = 0x00;
+  Payload[8]  = 0x08; Payload[9]  = 0xA5;
+  Payload[10] = 0xB8; Payload[11] = 0xEF; Payload[12] = 0xBE;
+  Payload[13] = 0xF4;
+}
+
+STATIC VOID
+CiVvIpiInit (
+  IN UINT32  ApicId
+  )
+{
+  *(volatile UINT32 *)(UINTN)CI_VV_ICR_HI = ApicId << 24;
+  *(volatile UINT32 *)(UINTN)CI_VV_ICR_LO = 0x0000C500u;   // INIT assert
+}
+
+STATIC VOID
+CiVvIpiInitDeassert (
+  VOID
+  )
+{
+  *(volatile UINT32 *)(UINTN)CI_VV_ICR_LO = 0x00008500u;   // INIT deassert
+}
+
+STATIC VOID
+CiVvIpiStartup (
+  IN UINT32  ApicId,
+  IN UINT32  Vector
+  )
+{
+  *(volatile UINT32 *)(UINTN)CI_VV_ICR_HI = ApicId << 24;
+  *(volatile UINT32 *)(UINTN)CI_VV_ICR_LO =
+    0x00000600u | (Vector & 0xFFu);
+}
+
+/**
+  INIT one parked AP and wait out the architectural INIT deassert.  No STARTUP
+  is sent: whatever answers is the cascade.
+**/
+STATIC VOID
+CiVvInitAp (
+  IN UINT32  ApicId
+  )
+{
+  //
+  // Settle in GUEST mode before the INIT.  The AP's doorbell NMI is taken as
+  // a #VMEXIT(0x61) only while the sender is in the guest; this Bochs model
+  // defers an NMI that arrives during a host-mode exit (GIF=0) until the next
+  // event, which would hide the doorbell behind the harness's own COM1
+  // output.  A plain spin (no I/O, no PAUSE/RDTSC) makes the sender enter the
+  // guest before the AP can ring.  Silicon takes the NMI at the next guest
+  // boundary regardless; this only removes a model artifact from the rig.
+  //
+  CiVvDelay (4000000u);
+  CiVvIpiInit (ApicId);
+  CiVvDelay (2000000u);
+  CiVvIpiInitDeassert ();
+  CiVvDelay (100000u);
+}
+
+/**
+  Wait, bounded, for a started AP's marker.
+
+  Every million iterations executes a CPUID, which is a real #VMEXIT of the
+  sender.  That is deliberate and matches what an OS does: the cache tier is
+  resolved on the sender's next exit after the AP reports its INIT (the rig's
+  dedicated NMI doorbell is one such exit, but this Bochs model can defer an
+  NMI that lands in a host-mode window, so the rig also offers an ordinary
+  exit).  The wait itself stays free of PAUSE/RDTSC, which belong to the
+  capture.
+**/
+STATIC BOOLEAN
+CiVvWaitMarker (
+  IN UINT32  MarkerPa,
+  IN UINT32  Iterations
+  )
+{
+  UINT32  Index;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+
+  for (Index = 0; Index < Iterations; Index++) {
+    if (CiVvRead32 (MarkerPa) == CI_VV_MARKER_VALUE) {
+      return TRUE;
+    }
+    if ((Index % 1000000u) == 0u) {
+      AsmCpuid (0x40000000u, &Eax, &Ebx, &Ecx, &Edx);
+    }
+  }
+  return (BOOLEAN)(CiVvRead32 (MarkerPa) == CI_VV_MARKER_VALUE);
+}
+
+STATIC UINT32
+CiVvParkedAp (
+  IN  UINTN    Index,
+  OUT BOOLEAN  *Found
+  )
+{
+  UINT8   *Madt;
+  UINT32  Len;
+  UINT32  Src;
+  UINT32  Bsp;
+  UINTN   Seen;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+
+  *Found = FALSE;
+  AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+  Bsp = (Ebx >> 24) & 0xFFu;
+  Madt = CiFindAcpiTable ("APIC");
+  if (Madt == NULL) {
+    return 0;
+  }
+  Len = CiPeek32 (Madt + 4);
+  if ((Len < 44) || (Len > 0x10000)) {
+    return 0;
+  }
+  Seen = 0;
+  Src  = 44;
+  while (Src + 2 <= Len) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  Id;
+    UINT32  Flags;
+
+    if ((E < 2) || (Src + E > Len)) {
+      break;
+    }
+    if ((Type == 0u) && (E >= 8u)) {
+      Id    = Madt[Src + 3];
+      Flags = CiPeek32 (Madt + Src + 4);
+    } else if ((Type == 9u) && (E >= 16u)) {
+      Id    = CiPeek32 (Madt + Src + 4);
+      Flags = CiPeek32 (Madt + Src + 8);
+    } else {
+      Src += E;
+      continue;
+    }
+    if (((Flags & 1u) == 0) && (Id != Bsp)) {
+      if (Seen == Index) {
+        *Found = TRUE;
+        return Id;
+      }
+      Seen++;
+    }
+    Src += E;
+  }
+  return 0;
+}
+
+STATIC UINTN
+CiVvEnabledCpus (
+  VOID
+  )
+{
+  UINT8   *Madt;
+  UINT32  Len;
+  UINT32  Src;
+  UINTN   Enabled;
+
+  Madt = CiFindAcpiTable ("APIC");
+  if (Madt == NULL) {
+    return 0;
+  }
+  Len = CiPeek32 (Madt + 4);
+  if ((Len < 44) || (Len > 0x10000)) {
+    return 0;
+  }
+  Enabled = 0;
+  Src     = 44;
+  while (Src + 2 <= Len) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  Flags;
+
+    if ((E < 2) || (Src + E > Len)) {
+      break;
+    }
+    if ((Type == 0u) && (E >= 8u)) {
+      Flags = CiPeek32 (Madt + Src + 4);
+    } else if ((Type == 9u) && (E >= 16u)) {
+      Flags = CiPeek32 (Madt + Src + 8);
+    } else {
+      Src += E;
+      continue;
+    }
+    if ((Flags & 1u) != 0) {
+      Enabled++;
+    }
+    Src += E;
+  }
+  return Enabled;
+}
+
+STATIC VOID
+CiVvReport (
+  IN CONST CHAR8  *What,
+  IN BOOLEAN       Pass
+  )
+{
+  CiPuts ("CI-LAUNCHER: ");
+  CiPuts (What);
+  CiPuts (Pass ? " PASS\n" : " FAIL\n");
+}
+
+/**
+  The cascade proof sequence.  Mode is the compile-time macro; every helper
+  above is referenced by at least one branch, so -Werror stays quiet in every
+  mode build.
+**/
+STATIC VOID
+CiVvTest (
+  VOID
+  )
+{
+  BOOLEAN  Found1;
+  BOOLEAN  Found2;
+  UINT32   Ap1;
+  UINT32   Ap2;
+  UINT32   Marker;
+  BOOLEAN  Ok;
+
+  if (!CiVvIsAmd ()) {
+    CiMark ("VV cascade SKIP - not an AMD CPU");
+    return;
+  }
+
+  CiPuts ("CI-LAUNCHER: VV cascade mode ");
+  CiPutDec (CI_LAUNCHER_VV_CASCADE);
+  CiPuts ("\n");
+
+  Ap1 = CiVvParkedAp (0, &Found1);
+  Ap2 = CiVvParkedAp (1, &Found2);
+  if (!Found1) {
+    CiMark ("VV cascade SKIP - the MADT has no disabled AP entry");
+    return;
+  }
+
+  switch (CI_LAUNCHER_VV_CASCADE) {
+  case 1:
+    //
+    // Scan tier, then cache.  Both APs are INITed with NO STARTUP: if a
+    // marker appears, only the scan (AP1) or the cache (AP2) can have
+    // answered, and no ICR read can have happened.
+    //
+    if (!CiVvInstallKuser ()) {
+      CiMark ("VV cascade 1 FAIL - KUSER page could not be installed");
+      return;
+    }
+    CiPuts ("CI-LAUNCHER: kuser at 0x9A000 -> kernel VA, build=");
+    CiPutHex32 (*(volatile UINT32 *)(UINTN)(CI_VV_KUSER_KVA + 0x260));
+    CiPuts ("\n");
+    CiVvPlantWindowsPage (CI_VV_WIN_PAGE);
+
+    Marker = CI_VV_WIN_PAGE + CI_VV_MARKER_OFF;
+    CiVvWrite32 (Marker, 0);
+    CiPuts ("CI-LAUNCHER: scan tier: INIT AP ");
+    CiPutDec (Ap1);
+    CiPuts (" with no STARTUP\n");
+    CiVvInitAp (Ap1);
+    Ok = CiVvWaitMarker (Marker, 200000000u);
+    CiVvReport ("scan tier - AP1 started at the scanned VV with no ICR read",
+                Ok);
+
+    if (Found2) {
+      CiVvWrite32 (Marker, 0);
+      CiPuts ("CI-LAUNCHER: cache tier: INIT AP ");
+      CiPutDec (Ap2);
+      CiPuts (" with no STARTUP\n");
+      CiVvInitAp (Ap2);
+      Ok = CiVvWaitMarker (Marker, 200000000u);
+      CiVvReport ("cache tier - AP2 started from the cached VV, no second "
+                  "scan and no ICR read", Ok);
+    }
+    break;
+
+  case 2:
+    //
+    // Decoy refusal, then capture and cache.  The decoy is a byte copy of the
+    // valid page at a different address: its self-PA fields still point at
+    // 0x9C000, so the predicate must reject it and the scan must find ZERO
+    // candidates.  The capture answers AP1; the cache answers AP2.
+    //
+    if (!CiVvInstallKuser ()) {
+      CiMark ("VV cascade 2 FAIL - KUSER page could not be installed");
+      return;
+    }
+    CiVvPlantWindowsPage (CI_VV_WIN_PAGE);
+    CopyMem ((VOID *)(UINTN)CI_VV_DECOY_PAGE,
+             (VOID *)(UINTN)CI_VV_WIN_PAGE, 0x1000);
+    CiVvZeroPage (CI_VV_WIN_PAGE);
+    CiVvPlantCapturePage ();
+    CiVvWrite32 (CI_VV_TEST_PAGE + CI_VV_MARKER_OFF, 0);
+    CiVvWrite32 (CI_VV_DECOY_PAGE + CI_VV_MARKER_OFF, 0);
+
+    CiPuts ("CI-LAUNCHER: decoy at 0x9D000 (copy of 0x9C000); INIT AP ");
+    CiPutDec (Ap1);
+    CiPuts ("\n");
+    CiVvInitAp (Ap1);
+    //
+    // The AP's INIT handler has rung the sender; the doorbell exit ran the
+    // scan and it refused.  A COM1 marker gives a second sender exit (also a
+    // refusal, by the once-per-boot rule) before the STARTUP.
+    //
+    CiMark ("decoy: scan must refuse; falling through to the capture");
+    CiVvIpiStartup (Ap1, CI_VV_TEST_VECTOR);
+    MemoryFence ();
+
+    {
+      UINT64  Start;
+      UINT64  Bound;
+      UINT32  Round;
+
+      Start = AsmReadTsc ();
+      Bound = 500000000ull;
+      for (Round = 0; ((AsmReadTsc () - Start) < Bound); Round++) {
+        if (CiVvRead32 (CI_VV_TEST_PAGE + CI_VV_MARKER_OFF) ==
+            CI_VV_MARKER_VALUE) {
+          break;
+        }
+        if ((Round % 22u) == 0u) {
+          CpuPause ();
+        }
+      }
+    }
+    Ok = (BOOLEAN)(CiVvRead32 (CI_VV_TEST_PAGE + CI_VV_MARKER_OFF) ==
+                   CI_VV_MARKER_VALUE);
+    CiVvReport ("decoy refusal + capture fallback - AP1 started at the "
+                "captured VV", Ok);
+    CiVvReport ("decoy was not chosen - its marker stays zero",
+                (BOOLEAN)(CiVvRead32 (CI_VV_DECOY_PAGE +
+                                      CI_VV_MARKER_OFF) == 0));
+
+    if (Found2) {
+      CiVvWrite32 (CI_VV_TEST_PAGE + CI_VV_MARKER_OFF, 0);
+      CiPuts ("CI-LAUNCHER: cache tier: INIT AP ");
+      CiPutDec (Ap2);
+      CiPuts (" with no STARTUP\n");
+      CiVvInitAp (Ap2);
+      Ok = CiVvWaitMarker (CI_VV_TEST_PAGE + CI_VV_MARKER_OFF,
+                           200000000u);
+      CiVvReport ("cache tier - AP2 started from the captured VV with no "
+                  "second ICR read and no second scan", Ok);
+      CiVvReport ("decoy was not chosen for AP2 - its marker stays zero",
+                  (BOOLEAN)(CiVvRead32 (CI_VV_DECOY_PAGE +
+                                        CI_VV_MARKER_OFF) == 0));
+    }
+    break;
+
+  case 3:
+    //
+    // Pin tier: the decoy only, no STARTUP, so nothing can resolve.  The AP
+    // must stay parked, the decoy must never run, and the guest-visible CPU
+    // set must still be one.
+    //
+    if (!CiVvInstallKuser ()) {
+      CiMark ("VV cascade 3 FAIL - KUSER page could not be installed");
+      return;
+    }
+    CiVvPlantWindowsPage (CI_VV_WIN_PAGE);
+    CopyMem ((VOID *)(UINTN)CI_VV_DECOY_PAGE,
+             (VOID *)(UINTN)CI_VV_WIN_PAGE, 0x1000);
+    CiVvZeroPage (CI_VV_WIN_PAGE);
+    CiVvPlantCapturePage ();
+    CiVvWrite32 (CI_VV_TEST_PAGE + CI_VV_MARKER_OFF, 0);
+    CiVvWrite32 (CI_VV_DECOY_PAGE + CI_VV_MARKER_OFF, 0);
+
+    CiPuts ("CI-LAUNCHER: pin tier: INIT AP ");
+    CiPutDec (Ap1);
+    CiPuts (" with no STARTUP and no resolvable page\n");
+    CiVvInitAp (Ap1);
+    CiVvDelay (2000000u);
+    //
+    // Drive the armed capture to its documented bound: every PAUSE is one
+    // polled exit, and SVM_AP_ICR_MAX_POLLS is 64.  A hint instruction, so
+    // this changes nothing architecturally.
+    //
+    {
+      UINTN  Index;
+
+      for (Index = 0; Index < 80; Index++) {
+        CpuPause ();
+      }
+    }
+    CiVvReport ("pin tier - no VV resolved, the AP stays parked and no "
+                "wrong start happened",
+                (BOOLEAN)((CiVvRead32 (CI_VV_TEST_PAGE +
+                                       CI_VV_MARKER_OFF) == 0) &&
+                          (CiVvRead32 (CI_VV_DECOY_PAGE +
+                                       CI_VV_MARKER_OFF) == 0)));
+    CiPuts ("CI-LAUNCHER: guest-visible enabled CPUs=");
+    CiPutDec (CiVvEnabledCpus ());
+    CiPuts ("\n");
+    CiVvReport ("pin tier - the guest still sees one CPU",
+                (BOOLEAN)(CiVvEnabledCpus () == 1));
+    break;
+
+  case 4:
+    //
+    // Linux predicate: no KUSER page, so the Windows gate refuses; the
+    // self-referential prologue must identify T = 0x9D000 and the AP must
+    // start at T >> 12 = 0x9D, not at P >> 12 = 0x9C.
+    //
+    CiVvPlantLinuxPage (CI_VV_WIN_PAGE);
+    Marker = CI_VV_DECOY_PAGE + CI_VV_MARKER_OFF;
+    CiVvWrite32 (Marker, 0);
+    CiPuts ("CI-LAUNCHER: linux scan: INIT AP ");
+    CiPutDec (Ap1);
+    CiPuts (" with no STARTUP\n");
+    CiVvInitAp (Ap1);
+    Ok = CiVvWaitMarker (Marker, 200000000u);
+    CiVvReport ("linux scan tier - AP1 started at T>>12 (the code page)",
+                Ok);
+
+    if (Found2) {
+      CiVvWrite32 (Marker, 0);
+      CiVvInitAp (Ap2);
+      Ok = CiVvWaitMarker (Marker, 200000000u);
+      CiVvReport ("linux cache tier - AP2 started from the cached T>>12",
+                  Ok);
+    }
+    break;
+
+  default:
+    CiMark ("VV cascade - unknown mode");
+    break;
+  }
+}
+
+#endif // CI_LAUNCHER_VV_CASCADE && CI_LAUNCHER_AP_PROOF
 
 //
 // TEST-ONLY, OFF IN THE COMMITTED IMAGE: the resumable-guest-HLT proof
@@ -1158,7 +1950,9 @@ CiHandoff (
   CiApProof ();
 #endif
 
-#if CI_LAUNCHER_AP_START && CI_LAUNCHER_AP_PROOF
+#if CI_LAUNCHER_VV_CASCADE && CI_LAUNCHER_AP_PROOF
+  CiVvTest ();
+#elif CI_LAUNCHER_AP_START && CI_LAUNCHER_AP_PROOF
   CiApStartTest ();
 #endif
 

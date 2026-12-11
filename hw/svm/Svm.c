@@ -1731,6 +1731,46 @@ SvmReadGuestLinear (
   return Status;
 }
 
+/**
+  Read guest *linear* memory through the guest's own page tables, for the VV
+  scan's OS-identification probe (SvmAp.c).
+
+  The VV scan is host code that runs at a #VMEXIT of the sender CPU.  It can
+  read low physical memory directly (the host is identity mapped), but it must
+  not read a kernel virtual address directly: the Windows shared-user-data page
+  (KUSER_SHARED_DATA, at 0xFFFFF78000000000 and at the user alias 0x7FFE0000)
+  lives at whatever physical page the OS allocated.  This wrapper exposes the
+  same translation path the decoder uses, so the probe sees exactly what the
+  guest's next instruction fetch would see.  A fault is returned, never
+  guessed: the caller treats it as "the OS was not positively identified",
+  which makes the scan refuse.
+
+  @param[in]  Vmcb          The sender CPU's VMCB (its save area holds CR0/CR3/
+                            CR4/EFER and the CS attributes at this exit).
+  @param[in]  LinearAddress The guest linear address to read.
+  @param[out] Buffer        Destination for the bytes.
+  @param[in]  Length        Byte count.
+
+  @retval EFI_SUCCESS      The bytes were read through the guest's tables.
+  @retval EFI_NO_MAPPING   The guest's tables do not map the range (the caller
+                           must refuse the scan).
+  @retval other            A translation or parameter error.
+**/
+EFI_STATUS
+SvmReadGuestLinearForAp (
+  IN  SVM_VMCB  *Vmcb,
+  IN  UINT64     LinearAddress,
+  OUT VOID      *Buffer,
+  IN  UINTN      Length
+  )
+{
+  UINT32  PfError;
+  UINT64  FaultLinear;
+
+  return SvmReadGuestLinear (Vmcb, LinearAddress, Buffer, Length, FALSE,
+                             &PfError, &FaultLinear);
+}
+
 //
 // The decoder fetches one byte at a time through the guest's page tables.
 // Deliberately *not* a 4 KiB page cache: this runs on APs whose stack is the

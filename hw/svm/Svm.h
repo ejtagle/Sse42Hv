@@ -2027,6 +2027,51 @@ SvmApIcrCaptured (
   );
 
 /**
+  The VV resolution cascade: scan -> cache -> capture -> pin.
+
+  At the first exit of the sender CPU after a parked AP reports `InitSeen` -
+  i.e. at the point where that AP's stub is waiting for a VV - the resolver
+  answers in this order:
+
+    1. SCAN (preferred, gated): read low physical memory below the VGA/ROM hole
+       and identify the OS's real-mode trampoline by structural identity.  The
+       scan runs at most once per boot.  It is gated on a positively identified
+       OS: Windows 10/11 x64 desktop build 19041..26100, identified through the
+       guest's own KUSER_SHARED_DATA page (build/product/architecture/system
+       root), or Linux x86-64, identified by the page's self-referential
+       prologue.  It must return EXACTLY ONE candidate; zero or two-or-more is
+       a refusal.  A hit is published to the parked AP and cached.
+    2. CACHE: an earlier scan or ICR capture in this boot already produced VV.
+       Reusing it does not read the ICR and does not scan again.
+    3. CAPTURE: arm PAUSE+RDTSC and sample the sender's ICR (the pre-existing
+       mechanism), bounded exactly as before.  A captured VV joins the cache.
+    4. PIN: nothing resolved.  The AP stays parked and the one-CPU pin stands,
+       unchanged and fail-closed.
+
+  `SvmApVvInvalidate()` clears both the cache and the "scan already ran" flag at
+  a boot/resume boundary, so a new OS trampoline is never served from an old
+  answer.  Every resolution writes one `[AP-VV] source=Scan|Cache` line (the
+  capture keeps its `[AP-ICR-CAPTURE] source=Icr` line), so a log names the
+  tier that answered.
+**/
+VOID
+SvmApVvInvalidate (
+  IN CONST CHAR8  *Why
+  );
+
+/**
+  Read guest linear memory through the guest's page tables (the scan's OS
+  identification probe).  See Svm.c: a fault is refused, never guessed.
+**/
+EFI_STATUS
+SvmReadGuestLinearForAp (
+  IN  SVM_VMCB  *Vmcb,
+  IN  UINT64     LinearAddress,
+  OUT VOID      *Buffer,
+  IN  UINTN      Length
+  );
+
+/**
   The NMI doorbell (Phase B follow-up).
 
   The window proves the VMRUN control-area latch: a write to the sender's VMCB

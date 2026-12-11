@@ -1,0 +1,40 @@
+# VV cascade proof 1 - scan tier: AP1 started by the scan with no ICR read, AP2 from the cache
+#
+# Run 2026-12-11.  Bochs 3.1 local MSVC build, BX_SUPPORT_SVM=1 (16 patches),
+# cpu: count=3, model=turion64_tyler, ips=400000000, megs: 1024,
+# OVMF-ci-launcher.fd (prepare-ovmf.ps1 -Variant launcher -SvmLaunch)
+# sha256 131C05C87853FFEB5EC31909519ABC81D4A6DB22C1F0C4D4280866DA1C8C4E1F
+# wall 39.7 s, stopped on the launcher's completion marker.
+# Excerpts: the launcher's COM1 lines, and the driver's COM2 stream from the
+# park onward (the single raw bytes are the AP stubs' own markers H/P/I/S/X/T).
+
+=== COM1 (launcher, 0x3F8) ===
+
+CI-LAUNCHER: guest MADT: enabled=1 of 3 processor entr(ies), bsp_id=0 ids=0E,1D,2D
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2 instructions it executed on that CPU were emulated
+CI-LAUNCHER: VV cascade mode 1
+CI-LAUNCHER: kuser at 0x9A000 -> kernel VA, build=0x00004A61
+CI-LAUNCHER: scan tier: INIT AP 1 with no STARTUP
+CI-LAUNCHER: scan tier - AP1 started at the scanned VV with no ICR read PASS
+CI-LAUNCHER: cache tier: INIT AP 2 with no STARTUP
+CI-LAUNCHER: cache tier - AP2 started from the cached VV, no second scan and no ICR read PASS
+
+=== COM2 (driver, 0x2F8) ===
+
+[AP-VV-INVALIDATE] boot
+[AP-EBS]
+HP[AP-OK]HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET][Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2011 (cpuid=35 io=1966 msr=10 other=0), io bytes=1966, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
+I
+[AP-VV] source=Scan os=windows pa=0x0009C000 vv=0x0000009C scans=0x00000001 icr_reads=0x00000000
+SX
+[AP-VV] source=Scan origin=Scan vv=0x0000009C ap=0x00000001 scans=0x00000001 icr_reads=0x00000000
+[AP-VV-DB] keep resolved=0x00000002 cpus=0x00000003
+[AP-ICR-NMI] doorbell takes=0x00000001
+ doorbell=0x00000001
+ real=0x00000000
+ISX
+[AP-VV] source=Cache origin=Scan vv=0x0000009C ap=0x00000002 scans=0x00000001 icr_reads=0x00000000
+[AP-VV-DB] drop resolved=0x00000006 cpus=0x00000003
+ takes=0x00000001
+ doorbell=0x00000001
+ real=0x00000000

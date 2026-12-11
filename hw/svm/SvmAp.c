@@ -282,6 +282,93 @@ STATIC UINT64   mSvmApIcrExitRip;
 STATIC UINT32   mSvmApIcrVv;
 STATIC BOOLEAN  mSvmApIcrReported;
 
+// ===========================================================================
+// The VV resolution cascade: scan -> cache -> capture -> pin.
+//
+// The parked AP's stub waits for `VvValid` in its status page.  Whoever
+// publishes VV first starts that AP, so the tiers below are mutually
+// exclusive for one AP and are tried in a fixed order.
+//
+//   Tier 1 SCAN    Read low *physical* memory (the driver is identity mapped,
+//                  so no translation is involved) and identify the OS's own
+//                  real-mode trampoline by structural identity.  This is a
+//                  latency optimisation, not the primary mechanism: it is
+//                  gated on a positively identified OS/build and must produce
+//                  EXACTLY ONE candidate.
+//   Tier 2 CACHE   A VV produced earlier in this boot by the scan or by the
+//                  ICR capture.  Reuse neither reads the ICR nor scans.
+//   Tier 3 CAPTURE The pre-existing bounded PAUSE/RDTSC sample of the ICR.
+//   Tier 4 PIN     Nothing resolved: the AP stays parked, the one-CPU pin.
+//
+// The scan runs AT MOST ONCE per boot, at the first parked AP's `InitSeen`.
+// The result is cached in the same slot the ICR capture publishes to (the
+// AP's SVM_AP_PARK_STATUS), and `SvmApVvInvalidate()` clears both the cache
+// and the "scan already ran" flag at a boot/resume boundary.
+//
+// A wrong scan result is the worst failure this file can produce - an AP
+// executing arbitrary low memory - so the rule is: one match or refuse.
+// ===========================================================================
+
+//
+// The scanned window: the RAM part below 1 MiB.  0xA0000..0xFFFFF is the
+// VGA/ROM hole, not RAM, and neither OS places a real-mode trampoline there.
+//
+#define SVM_AP_SCAN_BASE       0x00000000ULL
+#define SVM_AP_SCAN_LIMIT      0x000A0000ULL
+#define SVM_AP_SCAN_STRIDE     0x00001000ULL
+
+//
+// The Windows low stub's page-relative fields (docs/SVM_AP_TRAMPOLINE.md
+// section 4.4/4.5).  Only page-relative offsets are named; the block offsets
+// drift between builds (22000.556 shifts them by -3), so the predicate checks
+// the in-page pointers and their gap, never an absolute block address.
+//
+#define SVM_AP_WIN_LGDT_OFF    0x0EULL   // u32: P + 0x18
+#define SVM_AP_WIN_BLOCK1_OFF  0x60ULL   // u32: a PA inside (P, P+0x1000)
+#define SVM_AP_WIN_BLOCK1_LEN  0x64ULL   // u16: 0x30
+#define SVM_AP_WIN_BLOCK2_OFF  0x66ULL   // u32: a PA inside (P, P+0x1000)
+#define SVM_AP_WIN_BLOCK2_LEN  0x6AULL   // u16: 0x10
+#define SVM_AP_WIN_LMSTUB_OFF  0x70ULL   // u64: HalpLMStub, a kernel VA
+#define SVM_AP_WIN_VA_OFF      0x78ULL   // u64: the page's kernel VA (NOT P)
+#define SVM_AP_WIN_STUB_OFF    0x650ULL  // the real-mode stub entry
+#define SVM_AP_WIN_BLOCK_GAP   0x5EULL   // block2 - block1, in every build
+
+//
+// The Windows identification page: KUSER_SHARED_DATA.  It is mapped at the
+// fixed kernel VA in every kernel address space and at the fixed user VA in
+// every user address space; the probe tries both because a KVA-shadow (KPTI)
+// kernel may drop the user alias.  Offsets from the ntddk/_KUSER_SHARED_DATA
+// layout (verified against virtusproject's x64 20H2/2004/21H1 dumps).
+//
+#define SVM_AP_KUSER_KERNEL_VA   0xFFFFF78000000000ULL
+#define SVM_AP_KUSER_USER_VA     0x000000007FFE0000ULL
+#define SVM_AP_KUSER_VERSION_OFF 0x260ULL  // NtBuildNumber .. NtMinorVersion
+#define SVM_AP_KUSER_VERSION_LEN 0x14ULL
+#define SVM_AP_KUSER_ROOT_OFF    0x030ULL  // NtSystemRoot[260]
+#define SVM_AP_KUSER_ROOT_LEN    20ULL     // 10 WCHARs: "C:\WINDOWS" + NUL
+
+#define SVM_AP_VV_SRC_NONE     0u
+#define SVM_AP_VV_SRC_SCAN     1u
+#define SVM_AP_VV_SRC_ICR      2u
+#define SVM_AP_VV_SRC_CACHE    3u
+
+#define SVM_AP_VV_OS_NONE      0u
+#define SVM_AP_VV_OS_WINDOWS   1u
+#define SVM_AP_VV_OS_LINUX     2u
+
+#define SVM_AP_VV_MIN_BUILD    19041u
+#define SVM_AP_VV_MAX_BUILD    26100u
+#define SVM_AP_VV_ARCH_AMD64   9u        // PROCESSOR_ARCHITECTURE_AMD64
+#define SVM_AP_VV_PRODUCT_NT   1u        // VER_NT_WORKSTATION
+
+STATIC BOOLEAN  mSvmApVvScanDone;      // the once-per-boot scan was attempted
+STATIC BOOLEAN  mSvmApVvCacheValid;    // a VV for this boot is known
+STATIC UINT32   mSvmApVvCacheVv;       // that VV
+STATIC UINT32   mSvmApVvCacheSrc;      // SVM_AP_VV_SRC_SCAN or _ICR
+STATIC UINT32   mSvmApVvScans;         // scan attempts (evidence)
+STATIC UINT32   mSvmApVvIcrReads;      // ICR reads performed (evidence)
+STATIC UINT32   mSvmApVvPublishes;     // VV publications (evidence)
+
 //
 // NMI doorbell state.  The AP writes DoorbellSeq in its status page before it
 // writes its LAPIC ICR; the sender's host consumes exactly one #VMEXIT(0x61)
@@ -814,6 +901,14 @@ SvmApPrepareLaunch (
     return EFI_SUCCESS;
   }
 
+  //
+  // A new boot/resume boundary: no cached VV and no "the scan already ran"
+  // flag may survive from a previous trampoline.  On S3 the firmware re-runs
+  // this driver after the reset, so this call is the invalidation the OS's
+  // re-run AP bring-up needs; a future SVM S3 re-arm path must call it too.
+  //
+  SvmApVvInvalidate ("boot");
+
   mSvmApMachineCpus = 1;
   mSvmApStagedMask  = 0;
   mSvmApParkedMask  = 0;
@@ -1229,6 +1324,18 @@ SvmApParkAfterEbs (
   SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));
   SvmHostSyncScalar (&mSvmApPrepared, sizeof (mSvmApPrepared));
   SvmHostSyncScalar (&mSvmApAllParked, sizeof (mSvmApAllParked));
+  //
+  // The VV cascade's boot state: the resolver runs in the exit path (the
+  // relocated copy), so the invalidation SvmApPrepareLaunch performed must be
+  // visible there, not just in the original image.
+  //
+  SvmHostSyncScalar (&mSvmApVvScanDone, sizeof (mSvmApVvScanDone));
+  SvmHostSyncScalar (&mSvmApVvCacheValid, sizeof (mSvmApVvCacheValid));
+  SvmHostSyncScalar (&mSvmApVvCacheVv, sizeof (mSvmApVvCacheVv));
+  SvmHostSyncScalar (&mSvmApVvCacheSrc, sizeof (mSvmApVvCacheSrc));
+  SvmHostSyncScalar (&mSvmApVvScans, sizeof (mSvmApVvScans));
+  SvmHostSyncScalar (&mSvmApVvIcrReads, sizeof (mSvmApVvIcrReads));
+  SvmHostSyncScalar (&mSvmApVvPublishes, sizeof (mSvmApVvPublishes));
 
   SvmApSerial ("[AP-RET]");
 }
@@ -1425,11 +1532,718 @@ SvmApIcrFirstPending (
 }
 
 /**
-  Disarm the clock intercepts and the NMI doorbell in this VMCB.  The bits take
-  effect at the next VMRUN, which is the one the dispatcher performs after this
-  exit returns.  The NMI intercept is part of the same window: leaving it armed
-  after the capture/miss would turn every later real NMI into a host exit for
-  no reason (and the doorbell has already been consumed).
+  One-word names for the VV markers.  A log line that says `source=Scan`,
+  `source=Cache` or `source=Icr` names the tier that answered.
+**/
+STATIC
+CONST CHAR8 *
+SvmApVvSourceName (
+  IN UINT32  Source
+  )
+{
+  switch (Source) {
+    case SVM_AP_VV_SRC_SCAN:  return "Scan";
+    case SVM_AP_VV_SRC_ICR:   return "Icr";
+    case SVM_AP_VV_SRC_CACHE: return "Cache";
+    default:                  return "None";
+  }
+}
+
+STATIC
+CONST CHAR8 *
+SvmApVvOsName (
+  IN UINT32  Os
+  )
+{
+  switch (Os) {
+    case SVM_AP_VV_OS_WINDOWS: return "windows";
+    case SVM_AP_VV_OS_LINUX:   return "linux";
+    default:                   return "none";
+  }
+}
+
+/**
+  Write "label=0x........" to COM2 without the trailing CRLF `SvmApSerialHex`
+  adds, so several fields can share one marker line.  Runs in host mode, where
+  the port write is direct.
+**/
+STATIC
+VOID
+SvmApSerialField (
+  IN CONST CHAR8  *Label,
+  IN UINT32        Value
+  )
+{
+  CHAR8  Line[48];
+  CHAR8  *Cursor;
+
+  Cursor = Line;
+  while ((*Label != '\0') && (Cursor < &Line[sizeof (Line) - 12])) {
+    *Cursor++ = *Label++;
+  }
+  Cursor = SvmApHex32 (Cursor, Value);
+  *Cursor = '\0';
+  SvmApSerial (Line);
+}
+
+//
+// Physical-memory reads for the scan.  Byte-sized loads assembled by hand: the
+// fields are unaligned by design (+0x0E, +0x60, +0x66, +0x6A) and a byte
+// helper cannot be miscompiled into an aligned access.  This runs in host mode
+// with the driver's identity mapping, so a low "physical address" is simply
+// that address.
+//
+STATIC
+UINT8
+SvmApPeek8 (
+  IN UINT64  Pa
+  )
+{
+  return *(volatile UINT8 *)(UINTN)Pa;
+}
+
+STATIC
+UINT16
+SvmApPeek16 (
+  IN UINT64  Pa
+  )
+{
+  return (UINT16)((UINT16)SvmApPeek8 (Pa) |
+                  ((UINT16)SvmApPeek8 (Pa + 1) << 8));
+}
+
+STATIC
+UINT32
+SvmApPeek32 (
+  IN UINT64  Pa
+  )
+{
+  return (UINT32)SvmApPeek8 (Pa) |
+         ((UINT32)SvmApPeek8 (Pa + 1) << 8) |
+         ((UINT32)SvmApPeek8 (Pa + 2) << 16) |
+         ((UINT32)SvmApPeek8 (Pa + 3) << 24);
+}
+
+STATIC
+UINT64
+SvmApPeek64 (
+  IN UINT64  Pa
+  )
+{
+  return (UINT64)SvmApPeek32 (Pa) |
+         ((UINT64)SvmApPeek32 (Pa + 4) << 32);
+}
+
+/**
+  TRUE for a canonical kernel virtual address (top sixteen bits all ones, in
+  the kernel half).  Used only as corroboration on the two kernel pointers a
+  Windows low stub stores at +0x70/+0x78; `+0x78` is the page's kernel VA, not
+  its physical address, in all five surveyed builds.
+**/
+STATIC
+BOOLEAN
+SvmApIsKernelVa (
+  IN UINT64  Va
+  )
+{
+  return (BOOLEAN)(((Va >> 48) & 0xFFFFULL) == 0xFFFFULL &&
+                   (Va >= 0xFFFF800000000000ULL));
+}
+
+/**
+  The Windows x64 low-stub structural identity (docs/SVM_AP_TRAMPOLINE.md
+  section 4.5), checked on a page-aligned physical address P below the
+  VGA/ROM hole:
+
+    * +0x0E holds P + 0x18 (the LGDT base: the only exact self-PA derivative);
+    * offset 0 is the 3-byte real-mode `jmp rel16` E9 4D 06 to P + 0x650 -
+      NOT a 5-byte `jmp rel32` to +0x652 (the SIPI context is 16-bit);
+    * +0x60/+0x66 are two PAs inside the page, exactly 0x5E apart (the block
+      offsets themselves drift: 22000.556 shifts both by -3);
+    * +0x64 is 0x30 and +0x6A is 0x10 (the far-jump ABI constants);
+    * the stub entry at +0x650 starts FA 66 2B C0 8C C8 8E D8;
+    * +0x70 (HalpLMStub) and +0x78 (the page's kernel VA) are canonical kernel
+      VAs.
+
+  Nothing here compares a field to an absolute block offset or to P itself;
+  those checks fail real builds (0/5) and are forbidden.
+**/
+STATIC
+BOOLEAN
+SvmApIsWindowsTrampoline (
+  IN UINT64  Pa
+  )
+{
+  STATIC CONST UINT8  StubEntry[8] = {
+    0xFA, 0x66, 0x2B, 0xC0, 0x8C, 0xC8, 0x8E, 0xD8
+  };
+  UINT32  Block1;
+  UINT32  Block2;
+  UINTN   Index;
+
+  if (SvmApPeek8 (Pa) != 0xE9) {
+    return FALSE;
+  }
+  if (SvmApPeek16 (Pa + 1) != 0x064D) {
+    return FALSE;
+  }
+  if (SvmApPeek32 (Pa + SVM_AP_WIN_LGDT_OFF) != (UINT32)(Pa + 0x18)) {
+    return FALSE;
+  }
+  Block1 = SvmApPeek32 (Pa + SVM_AP_WIN_BLOCK1_OFF);
+  Block2 = SvmApPeek32 (Pa + SVM_AP_WIN_BLOCK2_OFF);
+  if ((Block1 <= Pa) || (Block1 >= (Pa + 0x1000))) {
+    return FALSE;
+  }
+  if ((Block2 <= Pa) || (Block2 >= (Pa + 0x1000))) {
+    return FALSE;
+  }
+  if ((Block1 + SVM_AP_WIN_BLOCK_GAP) != Block2) {
+    return FALSE;
+  }
+  if (SvmApPeek16 (Pa + SVM_AP_WIN_BLOCK1_LEN) != 0x30) {
+    return FALSE;
+  }
+  if (SvmApPeek16 (Pa + SVM_AP_WIN_BLOCK2_LEN) != 0x10) {
+    return FALSE;
+  }
+  for (Index = 0; Index < sizeof (StubEntry); Index++) {
+    if (SvmApPeek8 (Pa + SVM_AP_WIN_STUB_OFF + Index) != StubEntry[Index]) {
+      return FALSE;
+    }
+  }
+  if (!SvmApIsKernelVa (SvmApPeek64 (Pa + SVM_AP_WIN_LMSTUB_OFF))) {
+    return FALSE;
+  }
+  if (!SvmApIsKernelVa (SvmApPeek64 (Pa + SVM_AP_WIN_VA_OFF))) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
+/**
+  The Linux x86-64 real-mode blob's structural identity (docs/SVM_AP_TRAMPOLINE.md
+  section 3.1), checked on a page-aligned physical address P:
+
+    * u32[P+0] == u32[P+8] == T, T page-aligned inside [P+0x1000, P+0x8000);
+    * u32[P+4] (ro_end) lies inside [T, P+64 KiB);
+    * at T: FA 0F 09 EA (`cli; wbinvd; ljmpw`);
+    * the ljmpw operand is SELF-REFERENTIAL: u16[T+4] == (T-P)+8 and
+      u16[T+6] == P>>4.  This is the strongest Linux invariant known - the
+      boot relocation rewrites exactly that one 16-bit relocation - and it is
+      why a byte-copy of the page at a different address cannot pass.
+
+  The SIPI vector is T >> 12 = (P >> 12) + 1 - the code page, NOT the header
+  page.  That is the trap this predicate exists to encode.
+**/
+STATIC
+BOOLEAN
+SvmApIsLinuxTrampoline (
+  IN  UINT64  Pa,
+  OUT UINT32  *Vv
+  )
+{
+  UINT64  T;
+  UINT32  RoEnd;
+
+  T = SvmApPeek32 (Pa);
+  if ((T & 0xFFFULL) != 0) {
+    return FALSE;
+  }
+  if ((T < (Pa + 0x1000)) || (T >= (Pa + 0x8000))) {
+    return FALSE;
+  }
+  if (SvmApPeek32 (Pa + 8) != (UINT32)T) {
+    return FALSE;
+  }
+  RoEnd = SvmApPeek32 (Pa + 4);
+  if ((RoEnd < T) || (RoEnd > (Pa + 0x10000))) {
+    return FALSE;
+  }
+  if ((SvmApPeek8 (T) != 0xFA) || (SvmApPeek8 (T + 1) != 0x0F) ||
+      (SvmApPeek8 (T + 2) != 0x09) || (SvmApPeek8 (T + 3) != 0xEA)) {
+    return FALSE;
+  }
+  if (SvmApPeek16 (T + 4) != (UINT16)((T - Pa) + 8)) {
+    return FALSE;
+  }
+  if (SvmApPeek16 (T + 6) != (UINT16)(Pa >> 4)) {
+    return FALSE;
+  }
+  if (Vv != NULL) {
+    *Vv = (UINT32)(T >> 12);
+  }
+  return TRUE;
+}
+
+/**
+  TRUE when the 9-character system root in KUSER_SHARED_DATA.NtSystemRoot is
+  `<drive>:\WINDOWS` or `<drive>:\WINNT` (ASCII, case-insensitive).  Any drive
+  letter is accepted; an unrecognised root refuses, which only costs the fast
+  path.
+**/
+STATIC
+BOOLEAN
+SvmApRootIsWindows (
+  IN CONST UINT8  *Root
+  )
+{
+  CHAR8  Ascii[10];
+  UINTN  Index;
+
+  for (Index = 0; Index < 10; Index++) {
+    if (Root[Index * 2 + 1] != 0) {
+      return FALSE;
+    }
+    Ascii[Index] = (CHAR8)Root[Index * 2];
+    if ((Ascii[Index] >= 'a') && (Ascii[Index] <= 'z')) {
+      Ascii[Index] = (CHAR8)(Ascii[Index] - 'a' + 'A');
+    }
+  }
+  if ((Ascii[0] < 'A') || (Ascii[0] > 'Z') ||
+      (Ascii[1] != ':') || (Ascii[2] != '\\') ||
+      (Ascii[3] != 'W') || (Ascii[4] != 'I') || (Ascii[5] != 'N')) {
+    return FALSE;
+  }
+  if ((Ascii[6] == 'D') && (Ascii[7] == 'O') &&
+      (Ascii[8] == 'W') && (Ascii[9] == 'S')) {
+    return TRUE;
+  }
+  //
+  // "C:\WINNT" (a pre-10 root, kept because the build gate, not the root,
+  // decides the version).
+  //
+  if ((Ascii[6] == 'N') && (Ascii[7] == 'T') && (Ascii[8] == 0)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Read KUSER_SHARED_DATA at one of its two fixed VAs and decide whether it
+  identifies a Windows 10/11 x64 desktop build in the validated range.
+
+  Positive identification, all of it required:
+    * NtMajorVersion == 10, NtMinorVersion == 0;
+    * 19041 <= NtBuildNumber <= 26100 (pre-19041 has no low-stub code in
+      ntoskrnl; post-26100 is unvalidated);
+    * NtProductType == VER_NT_WORKSTATION (a Server build such as 20348 refuses
+      even though its number is inside the range);
+    * ProductTypeIsValid != 0;
+    * NativeProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64;
+    * NtSystemRoot is a Windows root (corroboration against a random page).
+
+  The read goes through the guest's OWN page tables: the shared page lives at
+  a physical address the OS chose, and the kernel VA is what the guest's
+  mappings describe.  A fault refuses - never guessed.
+**/
+STATIC
+BOOLEAN
+SvmApWindowsBuildAt (
+  IN SVM_VMCB  *Vmcb,
+  IN UINT64     KuserVa
+  )
+{
+  UINT8   Version[SVM_AP_KUSER_VERSION_LEN];
+  UINT8   Root[SVM_AP_KUSER_ROOT_LEN];
+  UINT32  Build;
+  UINT32  Product;
+  UINT32  Major;
+  UINT32  Minor;
+  UINT16  Arch;
+
+  if (EFI_ERROR (SvmReadGuestLinearForAp (
+                   Vmcb,
+                   KuserVa + SVM_AP_KUSER_VERSION_OFF,
+                   Version,
+                   sizeof (Version)
+                   ))) {
+    return FALSE;
+  }
+  if (EFI_ERROR (SvmReadGuestLinearForAp (
+                   Vmcb,
+                   KuserVa + SVM_AP_KUSER_ROOT_OFF,
+                   Root,
+                   sizeof (Root)
+                   ))) {
+    return FALSE;
+  }
+
+  Build   = (UINT32)Version[0] | ((UINT32)Version[1] << 8) |
+            ((UINT32)Version[2] << 16) | ((UINT32)Version[3] << 24);
+  Product = (UINT32)Version[4] | ((UINT32)Version[5] << 8) |
+            ((UINT32)Version[6] << 16) | ((UINT32)Version[7] << 24);
+  Arch    = (UINT16)((UINT16)Version[10] | ((UINT16)Version[11] << 8));
+  Major   = (UINT32)Version[12] | ((UINT32)Version[13] << 8) |
+            ((UINT32)Version[14] << 16) | ((UINT32)Version[15] << 24);
+  Minor   = (UINT32)Version[16] | ((UINT32)Version[17] << 8) |
+            ((UINT32)Version[18] << 16) | ((UINT32)Version[19] << 24);
+
+  if ((Major != 10) || (Minor != 0)) {
+    return FALSE;
+  }
+  if ((Build < SVM_AP_VV_MIN_BUILD) || (Build > SVM_AP_VV_MAX_BUILD)) {
+    return FALSE;
+  }
+  if (Product != SVM_AP_VV_PRODUCT_NT) {
+    return FALSE;
+  }
+  if (Version[8] == 0) {           // ProductTypeIsValid
+    return FALSE;
+  }
+  if (Arch != SVM_AP_VV_ARCH_AMD64) {
+    return FALSE;
+  }
+  return SvmApRootIsWindows (Root);
+}
+
+/**
+  The Windows half of the scan gate.  Both fixed aliases of KUSER_SHARED_DATA
+  are tried because a KVA-shadow kernel may drop the user alias; the kernel VA
+  is the one every kernel address space carries.
+**/
+STATIC
+BOOLEAN
+SvmApWindowsIdentified (
+  IN SVM_VMCB  *Vmcb
+  )
+{
+  if ((Vmcb == NULL) || ((Vmcb->Save.Cr0 & BIT31) == 0) ||
+      ((Vmcb->Save.Cs.Attrib & 0x0200u) == 0)) {
+    return FALSE;
+  }
+  if (SvmApWindowsBuildAt (Vmcb, SVM_AP_KUSER_KERNEL_VA)) {
+    return TRUE;
+  }
+  return SvmApWindowsBuildAt (Vmcb, SVM_AP_KUSER_USER_VA);
+}
+
+/**
+  Tier 1: the once-per-boot scan.  Walk the RAM below the VGA/ROM hole in page
+  steps, evaluate the Windows predicate only when the Windows build gate
+  admitted the guest, and the Linux predicate only in a 64-bit guest.  Accept
+  EXACTLY ONE total match; anything else (zero, two, or a hit outside the
+  8-bit SIPI vector range) is a named refusal and the cache/capture tiers
+  follow.
+
+  A hit fills the cache (the same VV a capture would publish) and is published
+  to the waiting AP by SvmApVvResolve().  The scan does NOT read the ICR.
+**/
+STATIC
+VOID
+SvmApVvScan (
+  IN OUT SVM_VMCB  *Vmcb
+  )
+{
+  UINT64   Pa;
+  UINTN    Matches;
+  UINT32   WinMatches;
+  UINT32   LinMatches;
+  UINT32   HitPa;
+  UINT32   HitVv;
+  UINT32   HitOs;
+  UINT32   LinVv;
+  BOOLEAN  WindowsId;
+  BOOLEAN  LongMode;
+
+  WindowsId = SvmApWindowsIdentified (Vmcb);
+  LongMode  = (BOOLEAN)((Vmcb != NULL) &&
+                        ((Vmcb->Save.Cs.Attrib & 0x0200u) != 0));
+  Matches    = 0;
+  WinMatches = 0;
+  LinMatches = 0;
+  HitPa      = 0;
+  HitVv      = 0;
+  HitOs      = SVM_AP_VV_OS_NONE;
+
+  mSvmApVvScans++;
+
+  for (Pa = SVM_AP_SCAN_BASE; Pa < SVM_AP_SCAN_LIMIT; Pa += SVM_AP_SCAN_STRIDE) {
+    if (WindowsId && SvmApIsWindowsTrampoline (Pa)) {
+      WinMatches++;
+      Matches++;
+      if (Matches == 1) {
+        HitPa = (UINT32)Pa;
+        HitVv = (UINT32)(Pa >> 12);
+        HitOs = SVM_AP_VV_OS_WINDOWS;
+      }
+    }
+    if (LongMode && SvmApIsLinuxTrampoline (Pa, &LinVv)) {
+      LinMatches++;
+      Matches++;
+      if (Matches == 1) {
+        HitPa = (UINT32)Pa;
+        HitVv = LinVv;
+        HitOs = SVM_AP_VV_OS_LINUX;
+      }
+    }
+  }
+
+  mSvmApVvScanDone = TRUE;
+
+  if ((Matches == 1) && (HitVv != 0) && (HitVv <= 0xFF)) {
+    mSvmApVvCacheVv    = HitVv;
+    mSvmApVvCacheSrc   = SVM_AP_VV_SRC_SCAN;
+    mSvmApVvCacheValid = TRUE;
+    SvmApSerial ("\r\n[AP-VV] source=Scan os=");
+    SvmApSerial (SvmApVvOsName (HitOs));
+    SvmApSerialField (" pa=", HitPa);
+    SvmApSerialField (" vv=", HitVv);
+    SvmApSerialField (" scans=", mSvmApVvScans);
+    SvmApSerialField (" icr_reads=", mSvmApVvIcrReads);
+    SvmApSerial ("\r\n");
+  } else {
+    SvmApSerial ("\r\n[AP-VV] source=Scan-Refused why=");
+    SvmApSerial ((Matches == 0) ? "no-match" : "ambiguous");
+    SvmApSerialField (" count=", (UINT32)Matches);
+    SvmApSerialField (" win=", WinMatches);
+    SvmApSerialField (" lin=", LinMatches);
+    SvmApSerialField (" gate=", WindowsId ? 1u : 0u);
+    SvmApSerialField (" scans=", mSvmApVvScans);
+    SvmApSerial ("\r\n");
+  }
+}
+
+/**
+  TRUE when every parked AP already carries a VV (or has no status page).  The
+  NMI doorbell must stay armed while this is FALSE: a later AP's INIT is the
+  only deterministic exit that lets its resolution run before its stub's
+  bound.  Once the last AP is resolved the doorbell is switched off again, so
+  a real NMI stops paying for a host exit.
+**/
+STATIC
+BOOLEAN
+SvmApVvAllResolved (
+  VOID
+  )
+{
+  UINTN                Cpu;
+  SVM_AP_PARK_STATUS   *Status;
+
+  if ((mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return TRUE;
+  }
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    if (mSvmApStatusPa[Cpu] == 0) {
+      continue;
+    }
+    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
+    if (Status->VvValid == 0) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/**
+  Drop the NMI intercept once the doorbell has no work left.
+**/
+STATIC
+VOID
+SvmApVvDoorbellDisarm (
+  IN OUT SVM_VMCB  *Vmcb
+  )
+{
+  BOOLEAN  All;
+  UINTN    Cpu;
+  UINT32   Mask;
+
+  if (Vmcb == NULL) {
+    return;
+  }
+  All  = SvmApVvAllResolved ();
+  Mask = 0;
+  for (Cpu = 1; (Cpu < mSvmApMachineCpus) && (Cpu < 32); Cpu++) {
+    if ((mSvmApStatusPa[Cpu] != 0) &&
+        (((SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu])->VvValid != 0)) {
+      Mask |= (UINT32)1 << Cpu;
+    }
+  }
+  SvmApSerial ("\r\n[AP-VV-DB] ");
+  SvmApSerial (All ? "drop" : "keep");
+  SvmApSerialField (" resolved=", Mask);
+  SvmApSerialField (" cpus=", (UINT32)mSvmApMachineCpus);
+  SvmApSerial ("\r\n");
+  if (All) {
+    Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_NMI;
+  }
+}
+
+/**
+  Publish VV into one parked AP's status page - the exact slot the ICR capture
+  publishes to - and say which tier answered.  `Origin` names where the value
+  first came from (Scan or Icr); `Source` names why this AP got it (Scan on the
+  boot's first resolution, Cache on every later AP).
+**/
+STATIC
+BOOLEAN
+SvmApVvPublish (
+  IN OUT SVM_AP_PARK_STATUS  *Status,
+  IN     UINT32               Vv,
+  IN     UINT32               Source,
+  IN     UINT32               Origin
+  )
+{
+  if ((Status == NULL) || (Vv == 0) || (Vv > 0xFF)) {
+    return FALSE;
+  }
+  Status->Vv      = Vv;
+  Status->VvValid = 1;
+  MemoryFence ();
+  mSvmApVvPublishes++;
+  SvmApSerial ("\r\n[AP-VV] source=");
+  SvmApSerial (SvmApVvSourceName (Source));
+  SvmApSerial (" origin=");
+  SvmApSerial (SvmApVvSourceName (Origin));
+  SvmApSerialField (" vv=", Vv);
+  SvmApSerialField (" ap=", Status->ApicId);
+  SvmApSerialField (" scans=", mSvmApVvScans);
+  SvmApSerialField (" icr_reads=", mSvmApVvIcrReads);
+  SvmApSerial ("\r\n");
+  return TRUE;
+}
+
+/**
+  The first parked AP whose INIT is pending and which has NOT been given a VV
+  yet.  The extra `VvValid == 0` test is what keeps one AP from being published
+  twice: an AP whose stub has not yet set `Starting` is still `InitSeen == 1`.
+**/
+STATIC
+SVM_AP_PARK_STATUS *
+SvmApVvFirstUnresolved (
+  VOID
+  )
+{
+  UINTN                Cpu;
+  SVM_AP_PARK_STATUS   *Status;
+
+  if ((mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return NULL;
+  }
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    if (mSvmApStatusPa[Cpu] == 0) {
+      continue;
+    }
+    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
+    if ((Status->InitSeen == 1) &&
+        (Status->Starting == 0) &&
+        (Status->StartExitCode == 0) &&
+        (Status->StartTimeout == 0) &&
+        (Status->VvValid == 0)) {
+      return Status;
+    }
+  }
+  return NULL;
+}
+
+/**
+  Tiers 1 and 2: resolve the waiting AP's VV without touching the ICR.
+
+  Returns TRUE when a VV was published (the AP may start now), FALSE when the
+  scan refused and no cached VV exists - the caller then falls to the capture
+  tier.  The scan is attempted at most once per boot; every later resolution
+  is served from the cache, and the cache never re-reads the ICR and never
+  re-scans.
+**/
+STATIC
+BOOLEAN
+SvmApVvResolve (
+  IN OUT SVM_VMCB  *Vmcb
+  )
+{
+  SVM_AP_PARK_STATUS  *Status;
+  BOOLEAN             Ok;
+
+  if (!mSvmApPrepared || (mSvmApMachineCpus <= 1) ||
+      (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return FALSE;
+  }
+
+  Status = SvmApVvFirstUnresolved ();
+  if (Status == NULL) {
+    return FALSE;
+  }
+
+  if (!mSvmApVvScanDone) {
+    SvmApVvScan (Vmcb);
+    if (mSvmApVvCacheValid) {
+      Ok = SvmApVvPublish (
+             Status,
+             mSvmApVvCacheVv,
+             SVM_AP_VV_SRC_SCAN,
+             mSvmApVvCacheSrc
+             );
+      SvmApVvDoorbellDisarm (Vmcb);
+      return Ok;
+    }
+    return FALSE;
+  }
+
+  if (mSvmApVvCacheValid) {
+    Ok = SvmApVvPublish (
+           Status,
+           mSvmApVvCacheVv,
+           SVM_AP_VV_SRC_CACHE,
+           mSvmApVvCacheSrc
+           );
+    SvmApVvDoorbellDisarm (Vmcb);
+    return Ok;
+  }
+  return FALSE;
+}
+
+/**
+  Clear the cache and the "scan already ran" flag at a boot/resume boundary.
+
+  S3/resume is the case the cache cannot survive: every CPU is reset, the APs
+  are no longer parked in their VMCBs, and the OS re-runs AP bring-up with a
+  possibly different trampoline.  The SVM backend has no S3 re-arm path yet
+  (docs/SVM_DESIGN.md section 13.7 item 7), so in this product the boundary is
+  reached at driver init / launch preparation (the post-reset firmware re-runs
+  the driver, and this is called there), and any future S3 entry must call it
+  before AP bring-up.  The capture state is reset with the cache: an old
+  window must not silence a new boot's capture.
+**/
+VOID
+SvmApVvInvalidate (
+  IN CONST CHAR8  *Why
+  )
+{
+  mSvmApVvScanDone   = FALSE;
+  mSvmApVvCacheValid = FALSE;
+  mSvmApVvCacheVv    = 0;
+  mSvmApVvCacheSrc   = SVM_AP_VV_SRC_NONE;
+  mSvmApVvScans      = 0;
+  mSvmApVvIcrReads   = 0;
+  mSvmApVvPublishes  = 0;
+
+  mSvmApIcrDone       = FALSE;
+  mSvmApIcrSuccess    = FALSE;
+  mSvmApIcrArmedMask  = 0;
+  mSvmApIcrPolls      = 0;
+  mSvmApIcrNarrowed   = 0;
+  mSvmApIcrLastIcrLo  = 0;
+  mSvmApIcrLastIcrHi  = 0;
+  mSvmApIcrExitCode   = 0;
+  mSvmApIcrExitRip    = 0;
+  mSvmApIcrVv         = 0;
+  mSvmApIcrReported   = FALSE;
+
+  SvmApSerial ("\r\n[AP-VV-INVALIDATE] ");
+  SvmApSerial ((Why == NULL) ? "boot" : Why);
+  SvmApSerial ("\r\n");
+}
+
+/**
+  Disarm the clock intercepts of the capture window in this VMCB.  The bits
+  take effect at the next VMRUN, which is the one the dispatcher performs
+  after this exit returns.
+
+  The NMI doorbell is NOT part of this: with the VV cascade, a later parked
+  AP's INIT must still ring the sender so its cache resolution can run before
+  the stub's bound.  The doorbell is dropped separately, by
+  SvmApVvDoorbellDisarm(), once every parked AP carries a VV - and by the
+  capture's named refusal, after which no later AP can be resolved.
 **/
 STATIC
 VOID
@@ -1438,8 +2252,7 @@ SvmApIcrDisarm (
   )
 {
   Vmcb->Control.Intercept &= ~((UINT64)SVM_INTERCEPT_PAUSE |
-                               (UINT64)SVM_INTERCEPT_RDTSC |
-                               (UINT64)SVM_INTERCEPT_NMI);
+                               (UINT64)SVM_INTERCEPT_RDTSC);
 }
 
 /**
@@ -1488,6 +2301,12 @@ SvmApIcrMiss (
   )
 {
   SvmApIcrDisarm (Vmcb);
+  //
+  // A miss decides the pin for every AP still unresolved: no cached VV exists,
+  // so a later AP's doorbell would have nothing to answer.  Drop it with the
+  // capture window.
+  //
+  Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_NMI;
   mSvmApIcrDone = TRUE;
   SvmApSerial ("\r\n[AP-ICR-MISS] ");
   SvmApSerial (Why);
@@ -1603,7 +2422,30 @@ SvmApIcrMaybeArm (
   SvmApIcrSweep (Vmcb);
 
   if (!mSvmApPrepared || (mSvmApMachineCpus <= 1) ||
-      mSvmApIcrDone || (mSvmApIcrArmedMask != 0)) {
+      (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return FALSE;
+  }
+
+  //
+  // Tiers 1 and 2 first: the scan (once per boot) and then the cache.  A
+  // resolution publishes VV and the AP starts without any ICR read; while a
+  // VV is cached the capture is not armed at all.
+  //
+  if (SvmApVvResolve (Vmcb)) {
+    return TRUE;
+  }
+  if (mSvmApVvCacheValid) {
+    //
+    // The VV is known but the AP it belongs to is already resolved (or no AP
+    // is waiting): never arm a capture that would only re-read the ICR.
+    //
+    return FALSE;
+  }
+
+  //
+  // Tier 3: the capture.  One arm attempt per boot, as before.
+  //
+  if (mSvmApIcrDone || (mSvmApIcrArmedMask != 0)) {
     return FALSE;
   }
 
@@ -1672,6 +2514,7 @@ SvmApIcrHandleIntercept (
   //
   IcrLo = *(volatile UINT32 *)(UINTN)SVM_AP_ICR_ICR_LO;
   IcrHi = *(volatile UINT32 *)(UINTN)SVM_AP_ICR_ICR_HI;
+  mSvmApVvIcrReads++;
   mSvmApIcrLastIcrLo = IcrLo;
   mSvmApIcrLastIcrHi = IcrHi;
 
@@ -1706,13 +2549,26 @@ SvmApIcrHandleIntercept (
       mSvmApIcrSuccess   = TRUE;
       mSvmApIcrDone      = TRUE;
       mSvmApIcrVv        = Vector;
+      //
+      // Tier 3 produced the boot's VV: join the cache so every later AP is
+      // served from tier 2 with no second ICR read and no scan.
+      //
+      mSvmApVvCacheVv    = Vector;
+      mSvmApVvCacheSrc   = SVM_AP_VV_SRC_ICR;
+      mSvmApVvCacheValid = TRUE;
+      mSvmApVvPublishes++;
       SvmApIcrDisarm (Vmcb);
-      SvmApSerial ("\r\n[AP-ICR-CAPTURE]");
+      SvmApVvDoorbellDisarm (Vmcb);
+      SvmApSerial ("\r\n[AP-ICR-CAPTURE] source=Icr");
       SvmApSerialHex (" icr=", IcrLo | (IcrHi & 0xFF000000u));
       SvmApSerialHex (" vv=", Vector);
       SvmApSerialHex (" exit=", (UINT32)ExitCode);
       SvmApSerialHex (" rip=", (UINT32)GuestRip);
       SvmApSerialHex (" tsc=", (UINT32)AsmReadTsc ());
+      SvmApSerialHex (" scans=", mSvmApVvScans);
+      SvmApSerialHex (" icr_reads=", mSvmApVvIcrReads);
+      SvmApSerialHex (" nmi=", (UINT32)((Vmcb->Control.Intercept &
+                                        SVM_INTERCEPT_NMI) != 0));
       SvmApSerial ("\r\n");
       return TRUE;
     }
@@ -1811,6 +2667,16 @@ SvmApSyncDoorbellState (
   SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));
   SvmHostSyncScalar (&mSvmApAllParked, sizeof (mSvmApAllParked));
   //
+  // The VV cascade's state starts clean on every new boot epoch.
+  //
+  SvmHostSyncScalar (&mSvmApVvScanDone, sizeof (mSvmApVvScanDone));
+  SvmHostSyncScalar (&mSvmApVvCacheValid, sizeof (mSvmApVvCacheValid));
+  SvmHostSyncScalar (&mSvmApVvCacheVv, sizeof (mSvmApVvCacheVv));
+  SvmHostSyncScalar (&mSvmApVvCacheSrc, sizeof (mSvmApVvCacheSrc));
+  SvmHostSyncScalar (&mSvmApVvScans, sizeof (mSvmApVvScans));
+  SvmHostSyncScalar (&mSvmApVvIcrReads, sizeof (mSvmApVvIcrReads));
+  SvmHostSyncScalar (&mSvmApVvPublishes, sizeof (mSvmApVvPublishes));
+  //
   // The invariant also asks each staged CPU's status record through
   // SvmApStatus(), i.e. gSvmVcpu[Cpu].Data, which the copy has for CPU0 only
   // until the whole array is published.  Publishing the array also gives the
@@ -1902,7 +2768,19 @@ SvmApHandleNmi (
     Status->DoorbellAck   = Seq;
     Status->DoorbellTakes = Takes;
     if (!mSvmApIcrDone) {
-      SvmApIcrArmNow (Vmcb, TRUE);
+      //
+      // The doorbell is the deterministic exit after this AP's INIT, so it is
+      // also the resolver's first chance to answer without a capture: try the
+      // scan (once) and the cache before arming PAUSE+RDTSC.  A resolution
+      // here is what makes the scan tier observable with no ICR read at all.
+      //
+      // The resolver runs even when a VV is already cached: that is exactly the
+      // case of a SECOND AP, whose doorbell must be answered from the cache.
+      // Only an unresolved AP with no cached VV may arm the capture.
+      //
+      if (!SvmApVvResolve (Vmcb) && !mSvmApVvCacheValid) {
+        SvmApIcrArmNow (Vmcb, TRUE);
+      }
     }
     if (Takes > 1) {
       *Forward = TRUE;

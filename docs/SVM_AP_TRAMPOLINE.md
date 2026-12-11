@@ -43,6 +43,18 @@ disagreement, and never guess.  The Bochs proof below is that cache design
 (three CPUs, one ICR read and one capture in the whole run; AP1 and AP2 both
 start at `VV<<12`, AP2 from the cache).
 
+**Status 2026-12-11.**  Both mechanisms are now in the product:
+[`docs/SVM_AP_CASCADE.md`](SVM_AP_CASCADE.md) implements the cascade
+**scan -> cache -> capture -> pin** (the scan is the gated fast path described
+here, the cache is the version-independent tier it falls back to), the OS
+build gate, the S3/resume invalidation, the `[AP-VV] source=Scan|Cache` /
+`[AP-ICR-CAPTURE] source=Icr` markers, and the four Bochs proofs.  The product
+change is `hw/svm/` only; `SSE42HV_SVM_BACKEND` remains 0, the shipped profile
+still assembles 0 SVM instructions and the launch profile 8, and `hw/blobs`
+is untouched.  This document's surveys and caveats remain the evidence behind
+the predicates; the residual "layout drift / forged page" risk of §4.6 is
+unchanged and is why the scan refuses on anything but exactly one match.
+
 ---
 
 ## 1. Linux: the variable, where it is written, and why it is constant
