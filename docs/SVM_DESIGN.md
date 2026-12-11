@@ -3560,6 +3560,70 @@ virtualization.
 
 ---
 
+## 18. Guest `HLT` is an idle, not a stop (the frozen-logo fix)
+
+**Status.** Implemented in `hw/svm/Svm.c` (`SvmExitDispatch`, the `0x78` case),
+`hw/svm/Svm.h` (`SVM_VCPU.HltResumable`) and `hw/svm/SvmHost.c`
+(`SvmLaunchGuestPrepare`); proved in Bochs/OVMF with a CI-launcher payload that
+idles six times and wakes six times.  Full detail, including the alternative
+mechanisms and the board checklist, is in
+[`SVM_HLT_RESUME.md`](SVM_HLT_RESUME.md).  No board result; the shipped profile
+is still 0 SVM instructions and `SSE42HV_SVM_BACKEND` is still 0.
+
+**The defect.**  The `0x78` case wrote the guest back, returned 1 and so *ended
+the launch*.  The guest did not fault and did not print: the trampoline's
+launch unwind returned to `SvmDeferredLaunch()`, which saw host mode, disabled
+SVM, restored the host CR3 and returned `EFI_DEVICE_ERROR`; the
+`ExitBootServices` hook then reported "the OS continues natively" and re-ran
+the original `ExitBootServices` from the host, on a world the guest had already
+completed that call in and then booted a kernel on.  A Windows guest executes
+`HLT` within milliseconds of getting its idle thread, so the board showed the
+last frame the guest had drawn - its logo - forever.
+
+The VT-x backend already does the right thing (`HandleHlt()` in `VmxExit.c`:
+advance RIP, park in `GUEST_ACTIVITY_STATE = HLT`; its comment says in as many
+words why it must not resume immediately).  SVM has no activity-state field, so
+its twin is to let the guest execute the instruction for real.
+
+**The mechanism.**  `HltResumable` is set by the launch VMCB builder and left
+FALSE by every synthetic test VMCB (whose HLT is the run's completion signal).
+For a resumable vCPU the dispatcher leaves RIP **on** the `HLT`, clears
+`SVM_INTERCEPT_HLT` for one re-entry, counts the idle and returns 0, so the next
+`VMRUN` executes the `HLT` natively: the CPU stops until an interrupt is pending
+and resumes at `HLT+1` with the guest's own IDT, APIC and TPR.  The top of the
+dispatcher re-arms the intercept on the next exit, so each idle episode costs
+exactly one exit and there is no `VMRUN` loop while the guest is halted.  No
+`EVENTINJ`, no `V_IRQ`, no `STGI`: nothing is injected, so nothing can be lost.
+
+**Evidence (Bochs/OVMF, `turion64_tyler`, 2 CPUs).**  The launcher's test-only
+`CI_LAUNCHER_HLT_IDLE` block runs as the launched guest after
+`ExitBootServices`, installs one gate for vector `0x40`, runs a periodic LAPIC
+timer on it, and executes `CPUID` + `HLT` six times.  The guest prints a line
+after each `HLT` (six `HLT idle/wake` lines) and then finishes its normal
+workload, AP proof and AP-start test included; the driver prints one bounded
+`HLT idle N` line per resumed exit, all six at the same guest RIP
+(`0x3ED6A774`) and with the exit counter advancing by a constant +942 between
+them (the COM1 output plus the interleaved CPUID), and never prints
+`deferred launch guest STOPPED`.  Firmware
+`out/rig/OVMF-ci-launcher-hlt.fd` (4,194,304 B, SHA256
+`F0F04741C7362328BAA2628279A71CB6632C1D811066ACF709BB69BF075B9B5E`), wall
+51.7 s to the completion marker.  Run: `tools/hlt-resume/run.ps1`; logs
+`docs/logs/svm-hlt-resume-com1.txt` / `-com2.txt`.  The same payload built
+against the pre-fix driver stops at the first `HLT` and never reaches the
+marker (`SVM_DESIGN.md` section 18.1 in `SVM_HLT_RESUME.md`).
+
+**Proved vs inferred.**  Proved in Bochs: the dispatch clears the intercept and
+resumes; the re-executed `HLT` halts the CPU; a real LAPIC interrupt wakes it;
+the handler runs; the guest continues at the next instruction; six times; and
+the guest then keeps running to its completion marker.  Inferred (APM section
+15.16/15.17, not silicon): that a K8 delivers a maskable interrupt to the guest
+with GIF=1 and the INTR intercept clear, and that a guest-mode `HLT` with the
+intercept clear wakes on it.  The same disposition is already relied on by the
+parked AP (section 16.1.5) and by every firmware timer tick the launch guest
+takes.
+
+---
+
 ## Appendix A: evidence collected in this round
 
 Phase 1 (the scaffold) rows first, then the phase-2 rows, then the phase-3

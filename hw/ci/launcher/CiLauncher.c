@@ -769,6 +769,303 @@ CiApStartTest (
 }
 #endif // CI_LAUNCHER_AP_START
 
+//
+// TEST-ONLY, OFF IN THE COMMITTED IMAGE: the resumable-guest-HLT proof
+// (docs/SVM_DESIGN.md section 18).  At 1 the launcher - after ExitBootServices
+// has returned, so it is running as the hypervisor's guest - installs one
+// interrupt gate for a private vector, programs the local APIC timer to raise
+// that vector, and then executes HLT six times.  Each HLT must stop the guest
+// until the timer fires and resume it at the instruction after the HLT; the
+// line printed after each one is the guest's own evidence that it did.  A
+// guest whose HLT is terminal (the pre-section-18 behaviour) prints the first
+// line and never another, and the rig's completion marker never appears.
+//
+// The vector is private (0x40) and the gate is restored before returning, so
+// the firmware's own IDT entries are untouched; the timer is masked and the
+// APIC left as it was found.
+//
+#ifndef CI_LAUNCHER_HLT_IDLE
+#define CI_LAUNCHER_HLT_IDLE  0
+#endif
+
+#if CI_LAUNCHER_HLT_IDLE
+
+#define CI_HLT_VECTOR        0x40u
+#define CI_HLT_IDLES         6u
+#define CI_HLT_SPIN          10000000u
+#define CI_LAPIC_ID          0x020u
+#define CI_LAPIC_TPR         0x080u
+#define CI_LAPIC_EOI         0x0B0u
+#define CI_LAPIC_SVR         0x0F0u
+#define CI_LAPIC_LVT_TIMER   0x320u
+#define CI_LAPIC_TIMER_INIT  0x380u
+#define CI_LAPIC_TIMER_DIV   0x3E0u
+//
+// LVT timer bits: 16 = masked, 17 = periodic (0 = one-shot).  The idles need a
+// timer that keeps firing, and the initial count is reloaded before each HLT
+// as well, so one interrupt per idle is guaranteed even if a model treats a
+// reload of a periodic timer differently.
+//
+#define CI_LAPIC_TIMER_PERIODIC  0x20000u
+#define CI_LAPIC_TIMER_MASKED    0x10000u
+#define CI_LAPIC_TIMER_RELOAD    200000u
+
+//
+// Written by the interrupt gate below and by this file.  Not STATIC: the gate
+// is emitted by the top-level __asm__ block, which names both symbols directly
+// (x64 PE/COFF has no leading underscore, so the C name is the symbol).
+//
+volatile UINT64  gCiHltApicBase;
+volatile UINT64  gCiHltTicks;
+
+extern VOID  CiHltIsr (VOID);
+
+//
+// The gate's target.  It runs at ring 0, so the CPU pushed RFLAGS:CS:RIP only;
+// iretq is the exact match.  EOI the LAPIC that raised the vector (otherwise
+// the in-service bit blocks the next tick) and count the wake.
+//
+__asm__ (
+  ".text\n"
+  ".p2align 4\n"
+  ".globl CiHltIsr\n"
+  "CiHltIsr:\n"
+  "    pushq %rax\n"
+  "    movq  gCiHltApicBase(%rip), %rax\n"
+  "    movl  $0, 0xB0(%rax)\n"
+  "    incq  gCiHltTicks(%rip)\n"
+  "    popq  %rax\n"
+  "    iretq\n"
+  );
+
+#pragma pack(1)
+typedef struct {
+  UINT16  Limit;
+  UINT64  Base;
+} CI_IDTR;
+#pragma pack()
+
+STATIC
+UINT64
+CiHltReadMsr (
+  IN UINT32  Index
+  )
+{
+  UINT32  Lo;
+  UINT32  Hi;
+
+  __asm__ __volatile__ ("rdmsr" : "=a" (Lo), "=d" (Hi) : "c" (Index));
+  return ((UINT64)Hi << 32) | (UINT64)Lo;
+}
+
+STATIC
+UINT16
+CiHltReadCs (
+  VOID
+  )
+{
+  UINT16  Cs;
+
+  __asm__ __volatile__ ("mov %%cs, %0" : "=r" (Cs));
+  return Cs;
+}
+
+STATIC
+VOID
+CiHltInstruction (
+  VOID
+  )
+{
+  __asm__ __volatile__ ("hlt" ::: "memory");
+}
+
+STATIC
+VOID
+CiHltEnableInterrupts (
+  VOID
+  )
+{
+  __asm__ __volatile__ ("sti" ::: "memory");
+}
+
+STATIC
+VOID
+CiHltDisableInterrupts (
+  VOID
+  )
+{
+  __asm__ __volatile__ ("cli" ::: "memory");
+}
+
+/**
+  Fill one 64-bit interrupt-gate descriptor (present, DPL 0, IST 0).
+**/
+STATIC
+VOID
+CiHltWriteGate (
+  IN UINT8   *Gate,
+  IN UINT16  Cs,
+  IN UINT64  Handler
+  )
+{
+  UINTN  i;
+
+  for (i = 0; i < 16; i++) {
+    Gate[i] = 0;
+  }
+  Gate[0] = (UINT8)(Handler & 0xFFu);
+  Gate[1] = (UINT8)((Handler >> 8) & 0xFFu);
+  Gate[2] = (UINT8)(Cs & 0xFFu);
+  Gate[3] = (UINT8)((Cs >> 8) & 0xFFu);
+  Gate[5] = 0x8Eu;                      // P=1, DPL=0, 64-bit interrupt gate
+  Gate[6] = (UINT8)((Handler >> 16) & 0xFFu);
+  Gate[7] = (UINT8)((Handler >> 24) & 0xFFu);
+  Gate[8] = (UINT8)((Handler >> 32) & 0xFFu);
+  Gate[9] = (UINT8)((Handler >> 40) & 0xFFu);
+  Gate[10] = (UINT8)((Handler >> 48) & 0xFFu);
+  Gate[11] = (UINT8)((Handler >> 56) & 0xFFu);
+}
+
+/**
+  Idle the guest six times and print the line that proves each idle resumed.
+
+  This runs as the launched guest, so every HLT here is a real guest HLT, the
+  interrupt is a real local-APIC interrupt, and the resume is the CPU's own
+  architectural wake-up.
+**/
+STATIC
+VOID
+CiHltIdleTest (
+  VOID
+  )
+{
+  CI_IDTR  Idtr;
+  UINT8    SavedGate[16];
+  UINT8    *Gate;
+  UINT16   Cs;
+  UINT64   T0;
+  UINTN    Spin;
+  UINTN    K;
+  UINT32   CpuidEax;
+  UINT32   CpuidEbx;
+  UINT32   CpuidEcx;
+  UINT32   CpuidEdx;
+
+  CiMark ("HLT idle test - guest HLT must stop until an interrupt and resume "
+          "at the next instruction");
+
+  //
+  // Patch the gate and program the timer with interrupts off: the gate is
+  // written byte by byte and must never be half-written when a vector is
+  // delivered.
+  //
+  CiHltDisableInterrupts ();
+
+  gCiHltApicBase = CiHltReadMsr (0x1Bu) & 0xFFFFF000ULL;
+  if (gCiHltApicBase == 0) {
+    CiHltEnableInterrupts ();
+    CiMark ("HLT idle test FAIL - no local APIC base in IA32_APIC_BASE");
+    return;
+  }
+
+  __asm__ __volatile__ ("sidt %0" : "=m" (Idtr));
+  if ((Idtr.Base == 0) || (Idtr.Limit < (UINT16)(CI_HLT_VECTOR * 16u + 15u))) {
+    CiHltEnableInterrupts ();
+    CiMark ("HLT idle test FAIL - IDT unusable");
+    return;
+  }
+
+  Cs     = CiHltReadCs ();
+  Gate   = (UINT8 *)(UINTN)(Idtr.Base + CI_HLT_VECTOR * 16u);
+  for (K = 0; K < 16; K++) {
+    SavedGate[K] = Gate[K];
+  }
+  CiHltWriteGate (Gate, Cs, (UINT64)(UINTN)CiHltIsr);
+
+  //
+  // The local APIC: software-enable it, take everything (TPR=0), divide by 1,
+  // and arm a periodic timer on the private vector.  The LVT entry is unmasked
+  // (bit 16 clear) and in fixed-delivery mode.
+  //
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_TPR) = 0;
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_SVR) =
+    *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_SVR) | 0x100u;
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_TIMER_DIV) = 0x0Bu;
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_LVT_TIMER) =
+    CI_HLT_VECTOR | CI_LAPIC_TIMER_PERIODIC;
+  gCiHltTicks = 0;
+  CiHltEnableInterrupts ();
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_TIMER_INIT) =
+    CI_LAPIC_TIMER_RELOAD;
+
+  //
+  // Never HLT on a timer that has not proven it can reach this guest: if this
+  // check fails the test reports it and the rig continues, instead of hanging
+  // in a halted state with nothing to wake it.
+  //
+  T0 = gCiHltTicks;
+  for (Spin = 0; (Spin < CI_HLT_SPIN) && (gCiHltTicks == T0); Spin++) {
+    CpuPause ();
+  }
+  if (gCiHltTicks == T0) {
+    *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_LVT_TIMER) =
+      CI_HLT_VECTOR | CI_LAPIC_TIMER_MASKED;
+    *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_TIMER_INIT) = 0;
+    CiHltDisableInterrupts ();
+    for (K = 0; K < 16; K++) {
+      Gate[K] = SavedGate[K];
+    }
+    CiHltEnableInterrupts ();
+    CiMark ("HLT idle test SKIP - the local APIC timer did not fire");
+    return;
+  }
+
+  CiPuts ("CI-LAUNCHER: HLT idle test - timer live, idling ");
+  CiPutDec (CI_HLT_IDLES);
+  CiPuts (" time(s)\n");
+
+  for (K = 1; K <= CI_HLT_IDLES; K++) {
+    //
+    // One intercepted instruction before each idle: this is the exit that lets
+    // the hypervisor re-arm its HLT intercept, so every HLT below is handled by
+    // the VMM - not just the first one.
+    //
+    AsmCpuid (0x40000000u, &CpuidEax, &CpuidEbx, &CpuidEcx, &CpuidEdx);
+
+    //
+    // Reload the timer's initial count: whatever the previous idle consumed,
+    // this guarantees one tick after the HLT below.
+    //
+    *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_TIMER_INIT) =
+      CI_LAPIC_TIMER_RELOAD;
+
+    T0 = gCiHltTicks;
+    CiHltInstruction ();
+    //
+    // Reached only because an interrupt woke the CPU and the handler above ran;
+    // RIP is the instruction after the HLT.
+    //
+    CiPuts ("CI-LAUNCHER: HLT idle/wake ");
+    CiPutDec (K);
+    CiPuts (" - resumed after hlt, ticks=");
+    CiPutDec ((UINTN)(gCiHltTicks - T0));
+    CiPuts ("\n");
+  }
+
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_LVT_TIMER) =
+    CI_HLT_VECTOR | CI_LAPIC_TIMER_MASKED;
+  *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_TIMER_INIT) = 0;
+  CiHltDisableInterrupts ();
+  for (K = 0; K < 16; K++) {
+    Gate[K] = SavedGate[K];
+  }
+  CiHltEnableInterrupts ();
+
+  CiMark ("HLT idle test PASS - 6 HLTs each stopped the guest and resumed it "
+          "from a real interrupt; the guest is still running");
+}
+#endif // CI_LAUNCHER_HLT_IDLE
+
 /**
   The handoff itself: the OS-loader-equivalent point.  Called from the
   ReadyToBoot notification after every notification queued behind it has been
@@ -830,6 +1127,10 @@ CiHandoff (
     AsmCpuid (0x00000000, &Eax, &Ebx, &Ecx, &Edx);
     (VOID)AsmReadTsc ();
   }
+
+#if CI_LAUNCHER_HLT_IDLE
+  CiHltIdleTest ();
+#endif
 
 #if CI_LAUNCHER_AP_PROOF
   CiApProof ();

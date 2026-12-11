@@ -952,6 +952,17 @@ typedef struct {
   UINT32              IoLastSize;
   UINT32              IoBytes;         ///< bytes the emulation moved
   BOOLEAN             IoInterceptsOn;
+
+  //
+  // Section 18: guest HLT is an idle, not a stop, for the OS-facing launch
+  // guest.  Set by SvmLaunchGuestPrepare() (the launch VMCB builder); every
+  // synthetic M1/M2/M3 test VMCB leaves it FALSE because there the HLT is the
+  // test's completion signal and the run must end.  Read by SvmExitDispatch().
+  // Both the writer and the reader run in the relocated copy, at launch time
+  // and later, so this field is not part of SvmHostCheckCopySync()'s manifest
+  // (which covers only values decided in the ORIGINAL image after the copy).
+  //
+  BOOLEAN             HltResumable;
 } SVM_VCPU;
 
 //

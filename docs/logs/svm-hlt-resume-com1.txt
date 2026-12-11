@@ -1,0 +1,1526 @@
+# Section-18 resumable-HLT proof, COM1 (the guest), 2026-12-11.
+# Bochs 3.1 local MSVC build with BX_SUPPORT_SVM=1 (hw/bochs/patches 0001..0016),
+# cpu: count=2, model=turion64_tyler (K8 rev G, SVM, no NPT), 1024 MiB.
+# Firmware out/rig/OVMF-ci-launcher-hlt.fd (sha256 F0F04741C7362328BAA2628279A71CB6632C1D811066ACF709BB69BF075B9B5E):
+# the launcher variant with the driver staged at SSE42HV_SVM_LAUNCH=1 and the
+# test-only CI_LAUNCHER_HLT_IDLE block enabled.  The six HLT idle/wake lines and
+# the PASS line are the guest's own evidence that each HLT stopped it and an
+# interrupt resumed it at the next instruction.  Run: tools/hlt-resume/run.ps1.
+SecCoreStartupWithStack(0xFFFCC000, 0x820000)
+Register PPI Notify: DCD0BE23-9586-40F4-B643-06522CED4EDE
+Install PPI: 8C8CE578-8A3D-4F1C-9935-896185C32DD3
+Install PPI: 5473C07A-3DCB-4DCA-BD6F-1E9689E7349A
+The 0th FV[6938079B-B503-4E3D-9D24-B28337A25806] start address is 0x00000830000, size is 0x000D0000, handle is 0x830000
+Register PPI Notify: 49EDB1C1-BF21-4761-BB12-EB0031AABB39
+Register PPI Notify: EA7CA24B-DED5-4DAD-A389-BF827E8F9B38
+Install PPI: B9E0ABFE-5979-4914-977F-6DEE78C278A6
+Install PPI: DBE23AA9-A345-4B97-85B6-B226F1617389
+Install PPI: 138F9CF4-F0E7-4721-8F49-F5FFECF42D40
+Install PPI: 869C711D-649C-44FE-8B9E-2CBB2911C3E6
+Register PPI Notify: 605EA650-C65C-42E1-BA80-91A52AB618C6
+DiscoverPeimsAndOrderWithApriori(): Found 0x9 PEI FFS files in the 0th FV
+Loading PEIM 9B3ADA4F-AE56-4C24-8DEA-F03B7558AE50
+Loading PEIM at 0x0000083A020 EntryPoint=0x0000083A3D8 PcdPeim.efi
+Install PPI: 06E81C58-4AD7-44BC-8390-F10265F72480
+Install PPI: 01F34D25-4DE2-23AD-3FF3-36353FF323F1
+Install PPI: 4D8B155B-C059-4C8F-8926-06FD4331DB8A
+Install PPI: A60C6B59-E459-425D-9C69-0BCC9CB27D81
+Register PPI Notify: 605EA650-C65C-42E1-BA80-91A52AB618C6
+Loading PEIM A3610442-E69F-4DF3-82CA-2360C4031A23
+Loading PEIM at 0x0000083D820 EntryPoint=0x0000083DC08 ReportStatusCodeRouterPei.efi
+Install PPI: 0065D394-9951-4144-82A3-0AFC8579C251
+Install PPI: 229832D3-7A30-4B36-B827-F40CB7D45436
+Loading PEIM 9D225237-FA01-464C-A949-BAABC02D31D0
+Loading PEIM at 0x0000083F920 EntryPoint=0x0000083FCD8 StatusCodeHandlerPei.efi
+Loading PEIM FCB3A3D6-6274-411C-A548-BD0E717D533A
+Loading PEIM at 0x00000840120 EntryPoint=0x00000840560 TdTcg2Pei.efi
+Loading PEIM 222C386D-5ABC-4FB4-B124-FBB82488ACF4
+Loading PEIM at 0x00000842BA0 EntryPoint=0x000008448CC PlatformPei.efi
+Platform PEIM Loaded
+Select Item: 0x0
+Select Item: 0x1
+QemuFwCfgProbe: Supported 1, DMA 1
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x0
+Cache FwCfg Name: QemuFwCfgSignature Item:0x0 Size: 0x4 
+Select Item: 0x1
+Cache FwCfg Name: QemuFwCfgInterfaceVersion Item:0x1 Size: 0x4 
+Select Item: 0x19
+Cache FwCfg Name: QemuFwCfgFileDri Item:0x19 Size: 0x144 
+Select Item: 0x20
+Cache FwCfg Name: etc/e820 Item:0x20 Size: 0x14 
+Select Item: 0x24
+Cache FwCfg Name: etc/system-states Item:0x24 Size: 0x6 
+Select Item: 0xE
+Cache FwCfg Name: BootMenu Item:0xE Size: 0x2 
+QemuFwCfgInitCache Pass!!!
+CMOS:
+00: 49 00 34 00 04 00 06 11 12 26 26 02 00 80 00 00
+10: 00 00 00 00 06 80 02 00 FC 00 00 00 00 00 00 00
+20: 00 00 00 00 00 00 00 00 00 00 00 00 00 20 01 A4
+30: 00 FC 20 00 00 3F 00 20 00 00 00 00 00 01 00 00
+40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Select Item: 0x19
+Select Item: 0x24
+S3 support was detected on QEMU
+Install PPI: 7408D748-FC8C-4EE6-9288-C4BEC092A410
+Select Item: 0x19
+Select Item: 0x19
+Select Item: 0x20
+Select Item: 0x19
+Select Item: 0x19
+PlatformSetupPagingLevel: using 4-level paging (PcdUse5LevelPageTable disabled)
+PlatformAddressWidthFromCpuid: Signature: 'AuthenticAMD', PhysBits: 32, GuestPhysBits: 0, QemuQuirk: On, la57: Off, Valid: No
+AddressWidthInitialization: Pci64Base=0x800000000 Pci64Size=0x800000000
+Select Item: 0x5
+PlatformMaxCpuCountInitialization: BootCpuCount=2 MaxCpuCount=2
+Select Item: 0x19
+Select Item: 0x20
+PlatformGetLowMemoryCB: LowMemory=0x40000000
+GetPeiMemoryCap: page tables:    268 KB (1/1/1/64 pages for levels 5/4/3/2)
+GetPeiMemoryCap: ap stacks:       64 KB (2 cpus)
+GetPeiMemoryCap: memory cap:   65868 KB
+PublishPeiMemory: PhysMemAddressWidth=36 PeiMemoryCap=65868 KB
+PeiInstallPeiMemory MemoryBegin 0x3BF1D000, MemoryLength 0x4053000
+Select Item: 0x19
+Select Item: 0x20
+PlatformQemuInitializeRam called
+PlatformIgvmParamReserve: 0x812000 +0x1000
+Select Item: 0x19
+Select Item: 0x20
+Select Item: 0x19
+Select Item: 0x20
+Platform PEI Firmware Volume Initialization
+Install PPI: 49EDB1C1-BF21-4761-BB12-EB0031AABB39
+Notify: PPI Guid: 49EDB1C1-BF21-4761-BB12-EB0031AABB39, Peim notify entry point: 832461
+The 1th FV[7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1] start address is 0x00000900000, size is 0x00E80000, handle is 0x900000
+Select Item: 0x19
+Select Item: 0x20
+Select Item: 0x19
+Register PPI Notify: EE16160A-E8BE-47A6-820A-C6900DB0250A
+Select Item: 0x19
+Select Item: 0x19
+Reserved variable store memory: 0x3FEEC000; size: 528kb
+Temp Stack : BaseAddress=0x81A000 Length=0x6000
+Temp Heap  : BaseAddress=0x814000 Length=0x6000
+Total temporary memory:    49152 bytes.
+  temporary memory stack ever used:       17760 bytes.
+  temporary memory heap used for HobList: 8184 bytes.
+  temporary memory heap occupied by memory pages: 0 bytes.
+Memory Allocation 0x00000006 0x812000 - 0x812FFF
+Memory Allocation 0x0000000A 0x3FF70000 - 0x3FFFFFFF
+Memory Allocation 0x0000000A 0x814000 - 0x81FFFF
+Memory Allocation 0x0000000A 0x807000 - 0x807FFF
+Memory Allocation 0x0000000A 0x800000 - 0x805FFF
+Memory Allocation 0x0000000A 0x806000 - 0x806FFF
+Memory Allocation 0x0000000A 0x80B000 - 0x80BFFF
+Memory Allocation 0x0000000A 0x820000 - 0x82FFFF
+Memory Allocation 0x0000000A 0x830000 - 0x8FFFFF
+Memory Allocation 0x00000004 0x900000 - 0x177FFFF
+Memory Allocation 0x00000006 0x3FEEC000 - 0x3FF6FFFF
+Old Stack size 24576, New stack size 131072
+Stack Hob: BaseAddress=0x3BF1D000 Length=0x20000
+Heap Offset = 0x3B729000 Stack Offset = 0x3B71D000
+TemporaryRamMigration(0x814000, 0x3BF37000, 0xC000)
+Loading PEIM 52C05B14-0B98-496C-BC3B-04B50211D680
+Loading PEIM at 0x0003FEE2000 EntryPoint=0x0003FEE23F8 PeiCore.efi
+Reinstall PPI: 8C8CE578-8A3D-4F1C-9935-896185C32DD3
+Reinstall PPI: 5473C07A-3DCB-4DCA-BD6F-1E9689E7349A
+Reinstall PPI: B9E0ABFE-5979-4914-977F-6DEE78C278A6
+Install PPI: F894643D-C449-42D1-8EA8-85BDD8C65BDE
+Loading PEIM 9B3ADA4F-AE56-4C24-8DEA-F03B7558AE50
+Loading PEIM at 0x0003FEDE000 EntryPoint=0x0003FEDE3B8 PcdPeim.efi
+Reinstall PPI: 06E81C58-4AD7-44BC-8390-F10265F72480
+Reinstall PPI: 4D8B155B-C059-4C8F-8926-06FD4331DB8A
+Reinstall PPI: 01F34D25-4DE2-23AD-3FF3-36353FF323F1
+Reinstall PPI: A60C6B59-E459-425D-9C69-0BCC9CB27D81
+Loading PEIM 86D70125-BAA3-4296-A62F-602BEBBB9081
+Loading PEIM at 0x0003FEDA000 EntryPoint=0x0003FEDA418 DxeIpl.efi
+Install PPI: 1A36E4E7-FAB6-476A-8E75-695A0576FDD7
+Install PPI: 0AE8CE5D-E448-4437-A8D7-EBF5F194F731
+Loading PEIM 89E549B0-7CFE-449D-9BA3-10D8B2312D71
+Loading PEIM at 0x0003FED6000 EntryPoint=0x0003FED64E8 S3Resume2Pei.efi
+Install PPI: 6D582DBC-DB85-4514-8FCC-5ADF6227B147
+Loading PEIM EDADEB9D-DDBA-48BD-9D22-C1C169C8C5C6
+Loading PEIM at 0x0003FEC6000 EntryPoint=0x0003FEC805C CpuMpPei.efi
+Register PPI Notify: F894643D-C449-42D1-8EA8-85BDD8C65BDE
+Notify: PPI Guid: F894643D-C449-42D1-8EA8-85BDD8C65BDE, Peim notify entry point: 3FECCD80
+AP Loop Mode is 1
+AP Vector: non-16-bit = 3FEAB000/48D
+WakeupBufferStart = 9F000, WakeupBufferSize = 1000
+AP Vector: 16-bit = 9F000/39, ExchangeInfo = 9F040/A5
+APIC MODE is 1
+MpInitLib: Find 2 processors in system.
+GetMicrocodePatchInfoFromHob: Microcode patch cache HOB is not found.
+No Microcode patch file found
+Register PPI Notify: 96F5296D-05F7-4F3C-8467-E456890E0CB5
+Buffer[cpu1] for InitializeExceptionStackSwitchHandlers: 0x3FEA7000 with size 0x10C8
+Does not find any stored CPU BIST information from PPI!
+  APICID - 0x00000000, BIST - 0x00000000
+  APICID - 0x00000001, BIST - 0x00000000
+Install PPI: 9E9F374B-8F16-4230-9824-5846EE766A97
+Install PPI: 5CB9CB3D-31A4-480C-9498-29D269BACFBA
+Install PPI: EE16160A-E8BE-47A6-820A-C6900DB0250A
+Notify: PPI Guid: EE16160A-E8BE-47A6-820A-C6900DB0250A, Peim notify entry point: 849828
+PlatformPei: ClearCacheOnMpServicesAvailable
+Creating MpInformation2 HOB...
+  Processor[0000]: ProcessorId = 0x0, StatusFlag = 0x7, CoreType = 0x0
+    Location = Package:0 Core:0 Thread:0
+    Location2 = Package:0 Die:0 Tile:0 Module:0 Core:0 Thread:0
+  Processor[0001]: ProcessorId = 0x1, StatusFlag = 0x6, CoreType = 0x0
+    Location = Package:1 Core:0 Thread:0
+    Location2 = Package:1 Die:0 Tile:0 Module:0 Core:0 Thread:0
+Creating MpInformation2 HOB...
+DiscoverPeimsAndOrderWithApriori(): Found 0x0 PEI FFS files in the 1th FV
+DXE IPL Entry
+Loading PEIM D6A2CB7F-6A18-4E2F-B43B-9920A733700A
+Loading PEIM at 0x0003FE80000 EntryPoint=0x0003FE8297C DxeCore.efi
+Loading DXE CORE at 0x0003FE80000 EntryPoint=0x0003FE8297C
+AddressBits=36 LevelOfPaging=4 1GPage=0
+Pml5=1 Pml4=1 Pdp=64 TotalPage=66
+Install PPI: 605EA650-C65C-42E1-BA80-91A52AB618C6
+Notify: PPI Guid: 605EA650-C65C-42E1-BA80-91A52AB618C6, Peim notify entry point: 834C6C
+PeiDelayedDispatchOnEndOfPei Count of dispatch cycles is 0
+Notify: PPI Guid: 605EA650-C65C-42E1-BA80-91A52AB618C6, Peim notify entry point: 83AF7C
+CoreInitializeMemoryServices:
+  BaseAddress - 0x3BF47000 Length - 0x3CB9000 MinimalMemorySizeNeeded - 0x322000
+AllocateMemoryTypeInformationBins: Allocated 0x3F8ED000 - 0x3FBFEFFF for memory bins
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3FE9C4E0
+ProtectUefiImageCommon - 0x3FE9C4E0
+  - 0x000000003FE80000 - 0x0000000000027000
+Resource Descriptor HOBs:
+Index Ver Type       Range                             Capabilities     MemoryAttr       Owner
+===== === ========== ================================= ================ ================= ====================================
+    0  v1 0x00000000 0000000000000000-000000000009FFFF 0000000000003C07 0000000000000000 00000000-0000-0000-0000-000000000000
+    1  v1 0x00000000 0000000000100000-000000003FFFFFFF 0000000000003C07 0000000000000000 00000000-0000-0000-0000-000000000000
+    2  v1 0x00000001 00000000000A0000-00000000000FFFFF 0000000000000407 0000000000000000 00000000-0000-0000-0000-000000000000
+    3  v1 0x00000001 0000000080000000-00000000FBFFFFFF 0000000000000407 0000000000000000 00000000-0000-0000-0000-000000000000
+    4  v1 0x00000001 00000000FEC00000-00000000FEC00FFF 0000000000000407 0000000000000000 00000000-0000-0000-0000-000000000000
+    5  v1 0x00000001 00000000FED00000-00000000FED003FF 0000000000000407 0000000000000000 00000000-0000-0000-0000-000000000000
+    6  v1 0x00000001 00000000FEE00000-00000000FEEFFFFF 0000000000000407 0000000000000000 00000000-0000-0000-0000-000000000000
+    7  v1 0x00000002 000000000000C000-000000000000FFFF 0000000000000003 0000000000000000 00000000-0000-0000-0000-000000000000
+
+GCD Addressable Memory Space:
+GCDMemType Range                             Capabilities     Attributes
+========== ================================= ================ ================
+SystemMem  0000000000000000-000000000009FFFF 800000000000000F 0000000000000000
+MMIO       00000000000A0000-00000000000FFFFF C700000000000001 0000000000000000
+SystemMem  0000000000100000-000000003FFFFFFF 800000000000000F 0000000000000000
+NonExist   0000000040000000-000000007FFFFFFF 0000000000000000 0000000000000000
+MMIO       0000000080000000-00000000FBFFFFFF C700000000000001 0000000000000000
+NonExist   00000000FC000000-00000000FEBFFFFF 0000000000000000 0000000000000000
+MMIO       00000000FEC00000-00000000FEC00FFF C700000000000001 0000000000000000
+NonExist   00000000FEC01000-00000000FECFFFFF 0000000000000000 0000000000000000
+MMIO       00000000FED00000-00000000FED003FF C700000000000001 0000000000000000
+NonExist   00000000FED00400-00000000FEDFFFFF 0000000000000000 0000000000000000
+MMIO       00000000FEE00000-00000000FEEFFFFF C700000000000001 0000000000000000
+NonExist   00000000FEF00000-0000000FFFFFFFFF 0000000000000000 0000000000000000
+
+DxeMain: MemoryBaseAddress=0x3BF47000 MemoryLength=0x3CB9000
+HOBLIST address in DXE = 0x3F8E1018
+Memory Allocation 0x00000006 0x812000 - 0x812FFF
+Memory Allocation 0x0000000A 0x3FF70000 - 0x3FFFFFFF
+Memory Allocation 0x0000000A 0x814000 - 0x81FFFF
+Memory Allocation 0x0000000A 0x807000 - 0x807FFF
+Memory Allocation 0x0000000A 0x800000 - 0x805FFF
+Memory Allocation 0x0000000A 0x806000 - 0x806FFF
+Memory Allocation 0x0000000A 0x80B000 - 0x80BFFF
+Memory Allocation 0x0000000A 0x820000 - 0x82FFFF
+Memory Allocation 0x0000000A 0x830000 - 0x8FFFFF
+Memory Allocation 0x00000004 0x900000 - 0x177FFFF
+Memory Allocation 0x00000006 0x3FEEC000 - 0x3FF6FFFF
+Memory Allocation 0x00000004 0x3BF1D000 - 0x3BF3CFFF
+Memory Allocation 0x00000003 0x3FEE2000 - 0x3FEEBFFF
+Memory Allocation 0x00000003 0x3FEDE000 - 0x3FEE1FFF
+Memory Allocation 0x00000003 0x3FEDA000 - 0x3FEDDFFF
+Memory Allocation 0x00000003 0x3FED6000 - 0x3FED9FFF
+Memory Allocation 0x00000003 0x3FEC6000 - 0x3FED5FFF
+Memory Allocation 0x00000004 0x3FEAC000 - 0x3FEC5FFF
+Memory Allocation 0x00000003 0x3FEAB000 - 0x3FEABFFF
+Memory Allocation 0x00000004 0x3FEAA000 - 0x3FEAAFFF
+Memory Allocation 0x00000007 0x3FEA9000 - 0x3FEA9FFF
+Memory Allocation 0x00000004 0x3FEA7000 - 0x3FEA8FFF
+Memory Allocation 0x00000003 0x3FE80000 - 0x3FEA6FFF
+Memory Allocation 0x00000003 0x3FE80000 - 0x3FEA6FFF
+Memory Allocation 0x00000004 0x3FE60000 - 0x3FE7FFFF
+Memory Allocation 0x00000004 0x3FC00000 - 0x3FDFFFFF
+Memory Allocation 0x00000007 0x3FE00000 - 0x3FE5FFFF
+FV Hob            0x900000 - 0x177FFFF
+InstallProtocolInterface: D8117CFE-94A6-11D4-9A3A-0090273FC14D 3FE9C340
+InstallProtocolInterface: 8F644FA9-E850-4DB1-9CE2-0B44698E8DA4 3F8DD230
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3F8DD718
+InstallProtocolInterface: 220E73B6-6BDB-4413-8405-B974B108619A 3F8DBF30
+InstallProtocolInterface: EE4E5898-3914-4259-9D6E-DC7BD79403CF 3FE9D200
+Loading driver 9B680FCE-AD6B-4F3A-B60B-F59899003443
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F56B140
+Loading driver at 0x0003F551000 EntryPoint=0x0003F552158 DevicePathDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F56B718
+ProtectUefiImageCommon - 0x3F56B140
+  - 0x000000003F551000 - 0x000000000000E000
+InstallProtocolInterface: 0379BE4E-D706-437D-B037-EDB82FB772A4 3F559000
+InstallProtocolInterface: 8B843E20-8132-4852-90CC-551A4E4A7F1C 3F559040
+InstallProtocolInterface: 05C99A21-C70F-4AD2-8A5F-35DF3343F51E 3F559050
+Loading driver 80CF7257-87AB-47F9-A3FE-D50B76D89541
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F5681C0
+Loading driver at 0x0003F549000 EntryPoint=0x0003F54A178 PcdDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F568098
+ProtectUefiImageCommon - 0x3F5681C0
+  - 0x000000003F549000 - 0x0000000000008000
+InstallProtocolInterface: 11B34006-D85B-4D0A-A290-D5A571310EF7 3F54E010
+InstallProtocolInterface: 13A3F0F6-264A-3EF0-F2E0-DEC512342F34 3F54E108
+InstallProtocolInterface: 5BE40F57-FA68-4610-BBBF-E9C5FCDAD365 3F54E198
+InstallProtocolInterface: FD0F4478-0EFD-461D-BA2D-E58C45FD5F5E 3F54E1B0
+Loading driver 2EC9DA37-EE35-4DE9-86C5-6D9A81DC38A7
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F5675C0
+Loading driver at 0x0003F541000 EntryPoint=0x0003F54224C AmdSevDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F568918
+ProtectUefiImageCommon - 0x3F5675C0
+  - 0x000000003F541000 - 0x0000000000008000
+Error: Image at 0003F541000 start failed: Unsupported
+Loading driver E750224E-7BCE-40AF-B5BB-47E3611EB5C2
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F5675C0
+Loading driver at 0x0003F541000 EntryPoint=0x0003F542318 TdxDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F568898
+ProtectUefiImageCommon - 0x3F5675C0
+  - 0x000000003F541000 - 0x0000000000008000
+InstallProtocolInterface: BB00A5CA-08CE-462F-A537-43C74A825CA4 0
+Loading driver 733CBAC2-B23F-4B92-BC8E-FB01CE5907B7
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F5620C0
+Loading driver at 0x0003FAE5000 EntryPoint=0x0003FAE624C FvbServicesRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F562D98
+ProtectUefiImageCommon - 0x3F5620C0
+  - 0x000000003FAE5000 - 0x0000000000008000
+QEMU Flash: Attempting flash detection at FFC00010
+QemuFlashDetected => FD behaves as ROM
+QemuFlashDetected => No
+QEMU flash was not detected. Writable FVB is not being installed.
+Error: Image at 0003FAE5000 start failed: Write Protected
+Loading driver D93CE3D8-A7EB-4730-8C8E-CC466A9ECC3C
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F5620C0
+Loading driver at 0x0003FAE6000 EntryPoint=0x0003FAE71A8 ReportStatusCodeRouterRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F562E18
+ProtectUefiImageCommon - 0x3F5620C0
+  - 0x000000003FAE6000 - 0x0000000000007000
+InstallProtocolInterface: 86212936-0E76-41C8-A03A-2AF2FC1C39E2 3FAEA028
+InstallProtocolInterface: D2B2B828-0826-48A7-B3DF-983C006024F0 3FAEA020
+Loading driver B601F8C4-43B7-4784-95B1-F4226CB40CEE
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F561040
+Loading driver at 0x0003FAE0000 EntryPoint=0x0003FAE11A8 RuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F561D18
+ProtectUefiImageCommon - 0x3F561040
+  - 0x000000003FAE0000 - 0x0000000000006000
+InstallProtocolInterface: B7DFB4E1-052F-449F-87BE-9818FC91B733 3FAE3050
+Loading driver F80697E9-7FD6-4665-8646-88E33EF71DFC
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F561440
+Loading driver at 0x0003F533000 EntryPoint=0x0003F534178 SecurityStubDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F561718
+ProtectUefiImageCommon - 0x3F561440
+  - 0x000000003F533000 - 0x0000000000009000
+InstallProtocolInterface: 94AB2F58-1438-4EF1-9152-18941A3A0E68 3F5390B8
+InstallProtocolInterface: A46423E3-4617-49F1-B9FF-D1BFA9115839 3F5390B0
+InstallProtocolInterface: 15853D7C-3DDF-43E0-A1CB-EBF85B8F872C 3F5390F0
+Loading driver 13AC6DD0-73D0-11D4-B06B-00AA00BD6DE7
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F564240
+Loading driver at 0x0003F523000 EntryPoint=0x0003F524268 EbcDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F564818
+ProtectUefiImageCommon - 0x3F564240
+  - 0x000000003F523000 - 0x000000000000A000
+InstallProtocolInterface: 13AC6DD1-73D0-11D4-B06B-00AA00BD6DE7 3F563018
+InstallProtocolInterface: 96F46153-97A7-4793-ACC1-FA19BF78EA97 3F52A040
+InstallProtocolInterface: 2755590C-6F3C-42FA-9EA4-A3BA543CDA25 3F563B98
+InstallProtocolInterface: AAEACCFD-F27B-4C17-B610-75CA1F2DFB52 3F563098
+Loading driver A19B1FE7-C1BC-49F8-875F-54A5D542443F
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F563140
+Loading driver at 0x0003F11C000 EntryPoint=0x0003F11D278 CpuIo2Dxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F563398
+ProtectUefiImageCommon - 0x3F563140
+  - 0x000000003F11C000 - 0x0000000000007000
+InstallProtocolInterface: AD61F191-AE5F-4C0E-B9FA-E869D288C64F 3F120000
+Loading driver 1A1E4886-9517-440E-9FDE-3BE44CEE2136
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F560B40
+Loading driver at 0x0003F0EB000 EntryPoint=0x0003F0EDE1C CpuDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F560E98
+ProtectUefiImageCommon - 0x3F560B40
+  - 0x000000003F0EB000 - 0x000000000001E000
+Paging: added 512 pages to page table pool
+CurrentPagingContext:
+  MachineType   - 0x8664
+  PageTableBase - 0x3FC01000
+  Attributes    - 0x40000002
+InstallProtocolInterface: 26BACCB1-6F42-11D4-BCE7-0080C73C8881 3F0FF060
+MemoryProtectionCpuArchProtocolNotify:
+InstallProtocolInterface: F4560CF6-40EC-4B4A-A192-BF1D57D0B189 3F0FF118
+MpInitLibInitialize: ProcessorIndex=0 CpuCount=2
+AP Loop Mode is 1
+AP Vector: non-16-bit = 3F55F000/48D
+FirstMpHandOff->WaitLoopExecutionMode: 0000, sizeof (VOID *): 0008
+GetMicrocodePatchInfoFromHob: MicrocodeBase = 0x0, MicrocodeSize = 0x0
+WakeupBufferStart = 87000, WakeupBufferSize = E5
+AP Vector: 16-bit = 87000/39, ExchangeInfo = 87040/A5
+No Microcode patch file found
+AP Page Table Buffer Size = 4000
+Detect CPU count: 2
+Buffer[cpu1] for InitializeExceptionStackSwitchHandlers: 0x3F9E9000 with size 0x10D0
+InstallProtocolInterface: 3FDDA605-A76E-4F46-AD29-12F4531B3D08 3F0FF190
+Loading driver F6697AC4-A776-4EE1-B643-1FEFF2B615BB
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F540C40
+Loading driver at 0x0003F52E000 EntryPoint=0x0003F52F158 IncompatiblePciDeviceSupportDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F53FF98
+ProtectUefiImageCommon - 0x3F540C40
+  - 0x000000003F52E000 - 0x0000000000005000
+InstallProtocolInterface: EB23F55A-7863-4AC2-8D3D-956535DE0375 3F531028
+Loading driver 11A6EDF6-A9BE-426D-A6CC-B22FE51D9224
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F540140
+Loading driver at 0x0003F111000 EntryPoint=0x0003F112188 PciHotPlugInitDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F540B18
+ProtectUefiImageCommon - 0x3F540140
+  - 0x000000003F111000 - 0x0000000000007000
+InstallProtocolInterface: AA0E8BC1-DABC-46B0-A844-37B8169B2BEA 3F116060
+Loading driver 4B28E4C7-FF36-4E10-93CF-A82159E777C5
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F5404C0
+Loading driver at 0x0003FAD9000 EntryPoint=0x0003FADA178 ResetSystemRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F53F998
+ProtectUefiImageCommon - 0x3F5404C0
+  - 0x000000003FAD9000 - 0x0000000000007000
+InstallProtocolInterface: 27CFAC88-46CC-11D4-9A38-0090273FC14D 0
+InstallProtocolInterface: 9DA34AE0-EAF9-4BBF-8EC3-FD60226C44BE 3FADD058
+InstallProtocolInterface: 695D7835-8D47-4C11-AB22-FA8ACCE7AE7A 3FADD080
+InstallProtocolInterface: 2DF6BA0B-7092-440D-BD04-FB091EC3F3C1 3FADD0A8
+Loading driver C8339973-A563-4561-B858-D8476F9DEFC4
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F53EB40
+Loading driver at 0x0003F10A000 EntryPoint=0x0003F10B178 Metronome.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F53EE98
+ProtectUefiImageCommon - 0x3F53EB40
+  - 0x000000003F10A000 - 0x0000000000007000
+InstallProtocolInterface: 26BACCB2-6F42-11D4-BCE7-0080C73C8881 3F10E010
+Loading driver C10194E7-DEB2-4AF4-9EEE-BFFDE4D7D4C7
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F53E140
+Loading driver at 0x0003F0CA000 EntryPoint=0x0003F0CB178 TimestampDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F53E418
+ProtectUefiImageCommon - 0x3F53E140
+  - 0x000000003F0CA000 - 0x0000000000007000
+TimerFrequency:0x369E99, TimerLibStartTime:0x0, TimerLibEndtime:0xFFFFFF
+InstallProtocolInterface: AFBFDE41-2E6E-4262-BA65-62B9236E5495 3F0CE010
+Loading driver 29E54F5E-365A-4235-BA62-C832D7660852
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F53DCC0
+Loading driver at 0x0003F0C3000 EntryPoint=0x0003F0C4178 CxlDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F53DB98
+ProtectUefiImageCommon - 0x3F53DCC0
+  - 0x000000003F0C3000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3F0C7010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3F0C70A0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3F0C70B8
+Loading driver 348C4D62-BFBD-4882-9ECE-C80BB1C4783B
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F53D340
+Loading driver at 0x0003F093000 EntryPoint=0x0003F094198 HiiDatabase.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F53CB18
+ProtectUefiImageCommon - 0x3F53D340
+  - 0x000000003F093000 - 0x000000000001A000
+InstallProtocolInterface: E9CA4775-8657-47FC-97E7-7ED65A084324 3F0AA158
+InstallProtocolInterface: 0FD96974-23AA-4CDC-B9CB-98D17750322A 3F0AA1D0
+InstallProtocolInterface: EF9FC172-A1B2-4693-B327-6D32FC416042 3F0AA1F8
+InstallProtocolInterface: 587E72D7-CC50-4F79-8209-CA291FC1A10F 3F0AA250
+InstallProtocolInterface: 0A8BADD5-03B8-4D19-B128-7B8F0EDAA596 3F0AA280
+InstallProtocolInterface: 31A6406A-6BDF-4E46-B2A2-EBAA89C40920 3F0AA178
+InstallProtocolInterface: 1A1241E6-8F19-41A9-BC0E-E8EF39E06546 3F0AA1A0
+Loading driver BDCE85BB-FBAA-4F4E-9264-501A2C249581
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F53C240
+Loading driver at 0x0003F0B5000 EntryPoint=0x0003F0B61A8 S3SaveStateDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F52DB18
+ProtectUefiImageCommon - 0x3F53C240
+  - 0x000000003F0B5000 - 0x0000000000009000
+InstallProtocolInterface: BD445D79-B7AD-4F04-9AD8-29BD2040EB3C 0
+InstallProtocolInterface: E857CAF6-C046-45DC-BE3F-EE0765FBA887 3F0BB0B0
+Loading driver 9622E42C-8E38-4A08-9E8F-54F784652F6B
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F52D1C0
+Loading driver at 0x0003F089000 EntryPoint=0x0003F08A178 AcpiTableDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F52D698
+ProtectUefiImageCommon - 0x3F52D1C0
+  - 0x000000003F089000 - 0x000000000000A000
+Fail to locate AcpiSiliconHob!!
+InstallProtocolInterface: FFE06BDD-6107-46A6-7BB2-5A9C7EC5275C 3F11BCA0
+InstallProtocolInterface: EB97088E-CFDF-49C6-BE4B-D906A5B20E86 3F11BCB0
+Loading driver A210F973-229D-4F4D-AA37-9895E6C9EABA
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F11A040
+Loading driver at 0x0003F0AF000 EntryPoint=0x0003F0B0158 DpcDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F11AD98
+ProtectUefiImageCommon - 0x3F11A040
+  - 0x000000003F0AF000 - 0x0000000000006000
+InstallProtocolInterface: 480F8AE9-0C46-4AA9-BC89-DB9FBA619806 3F0B2000
+Loading driver 8657015B-EA43-440D-949A-AF3BE365C0FC
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F11B340
+Loading driver at 0x0003F080000 EntryPoint=0x0003F08124C IoMmuDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F11B918
+ProtectUefiImageCommon - 0x3F11B340
+  - 0x000000003F080000 - 0x0000000000009000
+InstallProtocolInterface: F8775D50-8ABD-4ADF-92AC-853E51F6C8DC 0
+Loading driver 60740CF3-D428-4500-80E6-04A5798241ED
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F11A9C0
+Loading driver at 0x0003F079000 EntryPoint=0x0003F07A178 VirtHstiDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F11A898
+ProtectUefiImageCommon - 0x3F11A9C0
+  - 0x000000003F079000 - 0x0000000000007000
+InstallProtocolInterface: E5DD1403-D622-C24E-8488-C71B17F5E802 3F11A5B0
+Loading driver 22DC2B60-FE40-42AC-B01F-3AB1FAD9AAD8
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F1192C0
+Loading driver at 0x0003FAD2000 EntryPoint=0x0003FAD3178 EmuVariableFvbRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F119518
+ProtectUefiImageCommon - 0x3F1192C0
+  - 0x000000003FAD2000 - 0x0000000000007000
+EMU Variable FVB Started
+EMU Variable FVB: Using pre-reserved block at 3FEEC000
+EMU Variable FVB: Basic FV headers were invalid
+EMU Variable FVB: Initialized FV from ROM template.
+Installing FVB for EMU Variable support
+InstallProtocolInterface: 8F644FA9-E850-4DB1-9CE2-0B44698E8DA4 3FAD6070
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3FAD6038
+Loading driver CBD2E4D5-7068-4FF5-B462-9822B4AD8D60
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F118040
+Loading driver at 0x0003FAC3000 EntryPoint=0x0003FAC41A8 VariableRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F118298
+ProtectUefiImageCommon - 0x3F118040
+  - 0x000000003FAC3000 - 0x000000000000F000
+VarCheckLibRegisterSetVariableCheckHandler - 0x3FAC55CF Success
+Variable driver common space: 0x3FF9C 0x3FF9C 0x3FF9C
+Variable driver will work with auth variable format!
+InstallProtocolInterface: CD3D0A05-9E24-437C-A891-1EE053DB7638 3FACF690
+InstallProtocolInterface: AF23B340-97B4-4685-8D4F-A3F28169B21D 3FACF6D8
+VarCheckLibRegisterSetVariableCheckHandler - 0x3FAC6DC7 Success
+InstallProtocolInterface: 81D1675C-86F6-48DF-BD95-9A6E4F0925C3 3FACF698
+InstallProtocolInterface: 1E5668E2-8481-11D4-BCF1-0080C73C8881 0
+Loading driver B981A835-6EE8-4F4C-AE0B-210AA0BFBF01
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F109BC0
+Loading driver at 0x0003F072000 EntryPoint=0x0003F0731F7 RngDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F109118
+ProtectUefiImageCommon - 0x3F109BC0
+  - 0x000000003F072000 - 0x0000000000007000
+Error: Image at 0003F072000 start failed: 00000001
+Loading driver 6C2004EF-4E0E-4BE4-B14C-340EB4AA5891
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F109BC0
+Loading driver at 0x0003FABE000 EntryPoint=0x0003FABF178 StatusCodeHandlerRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F109998
+ProtectUefiImageCommon - 0x3F109BC0
+  - 0x000000003FABE000 - 0x0000000000005000
+Loading driver 52FE8196-F9DE-4D07-B22F-51F77A0E7C41
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F109440
+Loading driver at 0x0003F072000 EntryPoint=0x0003F0731D8 LocalApicTimerDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F109798
+ProtectUefiImageCommon - 0x3F109440
+  - 0x000000003F072000 - 0x0000000000007000
+TimerDriverInitialize: local APIC timer frequency 1000000000 Hz (PcdFSBClock 1000000000 Hz)
+InstallProtocolInterface: 26BACCB3-6F42-11D4-BCE7-0080C73C8881 3F076010
+Loading driver 128FB770-5E79-4176-9E51-9BB268A17DD1
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0BF0C0
+Loading driver at 0x0003F05E000 EntryPoint=0x0003F05F298 PciHostBridgeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0BFD98
+ProtectUefiImageCommon - 0x3F0BF0C0
+  - 0x000000003F05E000 - 0x000000000000C000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+Select Item: 0x19
+PciHostBridgeUtilityInitRootBridge: populated root bus 0, with room for 255 subordinate bus(es)
+RootBridge: PciRoot(0x0)
+  Support/Attr: 70069 / 70069
+    DmaAbove4G: No
+NoExtConfSpace: Yes
+     AllocAttr: 3 (CombineMemPMem Mem64Decode)
+           Bus: 0 - FF Translation=0
+            Io: C000 - FFFF Translation=0
+           Mem: 80000000 - FBFFFFFF Translation=0
+    MemAbove4G: 800000000 - FFFFFFFFF Translation=0
+          PMem: FFFFFFFFFFFFFFFF - 0 Translation=0
+   PMemAbove4G: FFFFFFFFFFFFFFFF - 0 Translation=0
+InstallProtocolInterface: CF8034BE-6768-4D8B-B739-7CCE683A9FBE 3F0BF7C0
+InstallProtocolInterface: BB465AEA-5165-4FDF-B4B0-FD3A1D4CC6D8 3F0BF800
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3F0BF518
+InstallProtocolInterface: 2F707EBB-4A1A-11D4-9A38-0090273FC14D 3F0C21F0
+Loading driver EBF342FE-B1D3-4EF8-957C-8048606FF671
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0C24C0
+Loading driver at 0x0003F035000 EntryPoint=0x0003F036178 SetupBrowser.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0C2818
+ProtectUefiImageCommon - 0x3F0C24C0
+  - 0x000000003F035000 - 0x0000000000017000
+InstallProtocolInterface: B9D4C360-BCFB-4F9B-9298-53C136982258 3F049140
+InstallProtocolInterface: A770C357-B693-4E6D-A6CF-D21C728E550B 3F049170
+InstallProtocolInterface: 1F73B18D-4630-43C1-A1DE-6F80855D7DA4 3F049150
+Loading driver F9D88642-0737-49BC-81B5-6889CD57D9EA
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0C11C0
+Loading driver at 0x0003F056000 EntryPoint=0x0003F057298 SmbiosDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0C1598
+ProtectUefiImageCommon - 0x3F0C11C0
+  - 0x000000003F056000 - 0x0000000000008000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+InstallProtocolInterface: 03583FF6-CB36-4940-947E-B9B39F4AFAF7 3F05B130
+Loading driver 17985E6F-E778-4D94-AEFA-C5DD2B77E186
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0C0CC0
+Loading driver at 0x0003F04D000 EntryPoint=0x0003F04E300 QemuFwCfgAcpiPlatform.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0C0A98
+ProtectUefiImageCommon - 0x3F0C0CC0
+  - 0x000000003F04D000 - 0x0000000000009000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+AcpiPlatformEntryPoint: waiting for root bridges to be connected, registered callback
+Loading driver FA20568B-548B-4B2B-81EF-1BA08D4A3CEC
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0C03C0
+Loading driver at 0x0003F00F000 EntryPoint=0x0003F01195C BootScriptExecutorDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0C0318
+ProtectUefiImageCommon - 0x3F0C03C0
+  - 0x000000003F00F000 - 0x0000000000018000
+Loading driver F74D20EE-37E7-48FC-97F7-9B1047749C69
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0BE0C0
+Loading driver at 0x0003F02B000 EntryPoint=0x0003F02C178 LogoDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0BED18
+InstallProtocolInterface: 6A1EE763-D47A-43B4-AABE-EF1DE2AB56FC 3F031060
+ProtectUefiImageCommon - 0x3F0BE0C0
+  - 0x000000003F02B000 - 0x000000000000A000
+InstallProtocolInterface: 53CD299F-2BC1-40C0-8C07-23F64FDB30E0 3F02F010
+Loading driver DCE1B094-7DC6-45D0-9FDD-D7FC3CC3E4EF
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0AE440
+Loading driver at 0x0003F007000 EntryPoint=0x0003F0082D8 QemuRamfbDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0AEE18
+ProtectUefiImageCommon - 0x3F0AE440
+  - 0x000000003F007000 - 0x0000000000008000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+Error: Image at 0003F007000 start failed: Not Found
+Loading driver FE5CEA76-4F72-49E8-986F-2CD899DFFE5D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0AE440
+Loading driver at 0x0003F007000 EntryPoint=0x0003F008178 FaultTolerantWriteDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0AED18
+ProtectUefiImageCommon - 0x3F0AE440
+  - 0x000000003F007000 - 0x0000000000008000
+Ftw: FtwWorkSpaceLba - 0x40, WorkBlockSize  - 0x1000, FtwWorkSpaceBase - 0x0
+Ftw: FtwSpareLba     - 0x42, SpareBlockSize - 0x1000
+Ftw: NumberOfWorkBlock - 0x1, FtwWorkBlockLba - 0x40
+Ftw: WorkSpaceLbaInSpare - 0x0, WorkSpaceBaseInSpare - 0x0
+Ftw: Work block header check mismatch
+Ftw: Init.. WorkSpaceRefresh failed: Status = Aborted
+Ftw: Work block header check mismatch
+Ftw: Work block header check mismatch
+Ftw: Both working and spare blocks are invalid, init workspace
+Ftw: start to reclaim work space
+Ftw: reclaim work space successfully
+InstallProtocolInterface: 3EBD9E82-2C78-4DE6-9786-8D4BFCB7C881 3F06D028
+NOTICE - AuthVariableLibInitialize() returns Unsupported!
+Variable driver will continue to work without auth variable support!
+RecordSecureBootPolicyVarData GetVariable SecureBoot Status E
+InstallProtocolInterface: 6441F818-6362-4E44-B570-7DBA31DD2453 0
+Loading driver F6394DD2-BAFD-4D8E-999E-7590DF8FC546
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0ADD40
+Loading driver at 0x0003F002000 EntryPoint=0x0003F003158 WsmtDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0AEB98
+ProtectUefiImageCommon - 0x3F0ADD40
+  - 0x000000003F002000 - 0x0000000000005000
+Error: Image at 0003F002000 start failed: Unsupported
+Loading driver F062221E-C607-44C2-B0B4-C3886331D351
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0AD040
+Loading driver at 0x0003EDF5000 EntryPoint=0x0003EDF61D8 TdTcg2Dxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0AE898
+ProtectUefiImageCommon - 0x3F0AD040
+  - 0x000000003EDF5000 - 0x000000000000B000
+Error: Image at 0003EDF5000 start failed: Unsupported
+Loading driver 0253F9FA-129A-4A8D-B12E-7DC2B6376302
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0AD040
+Loading driver at 0x0003EDE8000 EntryPoint=0x0003EDE91C8 dpDynamicCommand.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0ADD18
+InstallProtocolInterface: 6A1EE763-D47A-43B4-AABE-EF1DE2AB56FC 3EDF2060
+ProtectUefiImageCommon - 0x3F0AD040
+  - 0x000000003EDE8000 - 0x000000000000E000
+InstallProtocolInterface: 3C7200E9-005F-4EA4-87DE-A3DFAC8A27C3 3EDF00C0
+Loading driver 17D0EF2A-5933-4007-8950-5749169D3DC5
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0AD4C0
+Loading driver at 0x0003EDDD000 EntryPoint=0x0003EDDE1C8 VariablePolicyDynamicCommand.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F0AD918
+InstallProtocolInterface: 6A1EE763-D47A-43B4-AABE-EF1DE2AB56FC 3EDE5060
+ProtectUefiImageCommon - 0x3F0AD4C0
+  - 0x000000003EDDD000 - 0x000000000000B000
+InstallProtocolInterface: 3C7200E9-005F-4EA4-87DE-A3DFAC8A27C3 3EDE30B0
+Loading driver 2F30DA26-F51B-4B6F-85C4-31873C281BCA
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F06B7C0
+Loading driver at 0x0003EDD3000 EntryPoint=0x0003EDD41DA LinuxInitrdDynamicShellCommand.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F06B598
+InstallProtocolInterface: 6A1EE763-D47A-43B4-AABE-EF1DE2AB56FC 3EDDB060
+ProtectUefiImageCommon - 0x3F06B7C0
+  - 0x000000003EDD3000 - 0x000000000000A000
+InstallProtocolInterface: 3C7200E9-005F-4EA4-87DE-A3DFAC8A27C3 3EDD90D0
+Loading driver 2B7D9A3E-5C41-4F08-9A22-1B2C3D4E5F6A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F06AB40
+Loading driver at 0x0003EC15000 EntryPoint=0x0003EC1742C Sse42HvDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F04C018
+ProtectUefiImageCommon - 0x3F06AB40
+  - 0x000000003EC15000 - 0x0000000000121000
+3C-IO-OK
+3CInstallProtocolInterface: 4E9F1A2C-7B33-4D08-9C55-AABBCCDDEEFF 0
+InstallProtocolInterface: 9A4E6C21-3F7D-4B58-8E12-7AC53120D469 3F95CD98
+Loading driver 378D7B65-8DA9-4773-B6E4-A47826A833E1
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F04C7C0
+Loading driver at 0x0003FAB7000 EntryPoint=0x0003FAB8178 PcRtc.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F04C498
+ProtectUefiImageCommon - 0x3F04C7C0
+  - 0x000000003FAB7000 - 0x0000000000007000
+InstallProtocolInterface: 27CFAC87-46CC-11D4-9A38-0090273FC14D 0
+Loading driver F099D67F-71AE-4C36-B2A3-DCEB0EB2B7D8
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F027840
+Loading driver at 0x0003EDF9000 EntryPoint=0x0003EDFA158 WatchdogTimer.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F04C318
+ProtectUefiImageCommon - 0x3F027840
+  - 0x000000003EDF9000 - 0x0000000000007000
+InstallProtocolInterface: 665E3FF5-46CC-11D4-9A38-0090273FC14D 3EDFD030
+Loading driver AD608272-D07F-4964-801E-7BD3B7888652
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F002040
+Loading driver at 0x0003FAB1000 EntryPoint=0x0003FAB2158 MonotonicCounterRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F002F18
+ProtectUefiImageCommon - 0x3F002040
+  - 0x000000003FAB1000 - 0x0000000000006000
+InstallProtocolInterface: 1DA97072-BDDC-4B30-99F1-72A0B56FFF2A 0
+Loading driver 42857F0A-13F2-4B21-8A23-53D3F714B840
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F004AC0
+Loading driver at 0x0003FAAC000 EntryPoint=0x0003FAAD1A8 CapsuleRuntimeDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F004F18
+ProtectUefiImageCommon - 0x3F004AC0
+  - 0x000000003FAAC000 - 0x0000000000005000
+InstallProtocolInterface: 5053697E-2CBC-4819-90D9-0580DEEE5754 0
+Loading driver EBF8ED7C-0DD1-4787-84F1-F48D537DCACF
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F004040
+Loading driver at 0x0003EDC5000 EntryPoint=0x0003EDC6178 DriverHealthManagerDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F002718
+ProtectUefiImageCommon - 0x3F004040
+  - 0x000000003EDC5000 - 0x0000000000009000
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EDCB098
+InstallProtocolInterface: 330D4706-F2A0-4E4F-A369-B66FA8D54385 3EDCB080
+Loading driver 6D33944A-EC75-4855-A54D-809C75241F6C
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F003440
+Loading driver at 0x0003ED95000 EntryPoint=0x0003ED96348 BdsDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F001F18
+ProtectUefiImageCommon - 0x3F003440
+  - 0x000000003ED95000 - 0x000000000001A000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+InstallProtocolInterface: 665E3FF6-46CC-11D4-9A38-0090273FC14D 3EDAC0F0
+Loading driver 28A03FF4-12B3-4305-A417-BB1A4F94081E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F001440
+Loading driver at 0x0003EDB1000 EntryPoint=0x0003EDB234C RamDiskDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F001718
+ProtectUefiImageCommon - 0x3F001440
+  - 0x000000003EDB1000 - 0x000000000000C000
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3F000018
+InstallProtocolInterface: 330D4706-F2A0-4E4F-A369-B66FA8D54385 3EDB90C0
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EDB9C08
+InstallProtocolInterface: 330D4706-F2A0-4E4F-A369-B66FA8D54385 3EDF8E30
+InstallProtocolInterface: AB38A0DF-6873-44A9-87E6-D4EB56148449 3EDB9148
+InstallProtocolInterface: 28A03FF4-12B3-4305-A417-BB1A4F94081E 3EDF8E18
+Loading driver E660EA85-058E-4B55-A54B-F02F83A24707
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F0000C0
+Loading driver at 0x0003ED6F000 EntryPoint=0x0003ED7067E DisplayEngine.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F000318
+ProtectUefiImageCommon - 0x3F0000C0
+  - 0x000000003ED6F000 - 0x0000000000015000
+InstallProtocolInterface: 9BBE29E9-FDA1-41EC-AD52-452213742D2E 3ED7F0B0
+InstallProtocolInterface: 4311EDC0-6054-46D4-9E40-893EA952FCCC 3ED7F0C8
+Loading driver 4110465D-5FF3-4F4B-B580-24ED0D06747A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD0140
+Loading driver at 0x0003ED8F000 EntryPoint=0x0003ED90298 SmbiosPlatformDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F000818
+ProtectUefiImageCommon - 0x3EDD0140
+  - 0x000000003ED8F000 - 0x0000000000006000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Error: Image at 0003ED8F000 start failed: Not Found
+Loading driver D9DCC5DF-4007-435E-9098-8970935504B2
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD0140
+Loading driver at 0x0003ED8E000 EntryPoint=0x0003ED8F1FC PlatformDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD0C98
+ProtectUefiImageCommon - 0x3EDD0140
+  - 0x000000003ED8E000 - 0x0000000000007000
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3ED93090
+InstallProtocolInterface: 330D4706-F2A0-4E4F-A369-B66FA8D54385 3ED93600
+Loading driver D27FED59-ABB4-4FED-BEAD-2A878C7E4A7E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC38C0
+Loading driver at 0x0003ED87000 EntryPoint=0x0003ED88178 SmbiosMeasurementDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC3598
+ProtectUefiImageCommon - 0x3EDC38C0
+  - 0x000000003ED87000 - 0x0000000000007000
+The Smbios Table Version: 2.8
+Loading driver 2F6C0A51-9D4B-4E77-8C3A-6B1E5D0F9A42
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC0040
+Loading driver at 0x0003ED69000 EntryPoint=0x0003ED6A1AC CiLauncher.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC0F18
+ProtectUefiImageCommon - 0x3EDC0040
+  - 0x000000003ED69000 - 0x0000000000006000
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+Loading driver 93B80004-9FB3-11D4-9A3A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC0AC0
+Loading driver at 0x0003ED49000 EntryPoint=0x0003ED4A178 PciBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC0918
+ProtectUefiImageCommon - 0x3EDC0AC0
+  - 0x000000003ED49000 - 0x0000000000012000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED581B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED58148
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED58160
+InstallProtocolInterface: 19CB87AB-2CB9-4665-8360-DDCF6054F79D 3ED58040
+Loading driver 83DD3B39-7CAF-4FAC-A542-E050B767E3A7
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC2B40
+Loading driver at 0x0003ED63000 EntryPoint=0x0003ED64178 VirtioPciDeviceDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC2098
+ProtectUefiImageCommon - 0x3EDC2B40
+  - 0x000000003ED63000 - 0x0000000000006000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED66040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED66010
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED66028
+Loading driver 0170F60C-1D40-4651-956D-F0BD9879D527
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC21C0
+Loading driver at 0x0003ED41000 EntryPoint=0x0003ED421A8 Virtio10.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC2518
+ProtectUefiImageCommon - 0x3EDC21C0
+  - 0x000000003ED41000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED46040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED46028
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED46010
+Loading driver 11D92DFB-3CA9-4F93-BA2E-4780ED3E03B5
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC1CC0
+Loading driver at 0x0003ED5C000 EntryPoint=0x0003ED5D178 VirtioBlkDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC1B98
+ProtectUefiImageCommon - 0x3EDC1CC0
+  - 0x000000003ED5C000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED60060
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED60030
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED60048
+Loading driver FAB5D4F4-83C0-4AAF-8480-442D11DF6CEA
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDC12C0
+Loading driver at 0x0003ED3A000 EntryPoint=0x0003ED3B178 VirtioScsiDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC1598
+ProtectUefiImageCommon - 0x3EDC12C0
+  - 0x000000003ED3A000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED3E060
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED3E030
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED3E048
+Loading driver 23CACE14-EBA4-49F6-9681-C697FF0B649E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDBF1C0
+Loading driver at 0x0003EAEC000 EntryPoint=0x0003EAED178 VirtioSerialDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDBFB98
+ProtectUefiImageCommon - 0x3EDBF1C0
+  - 0x000000003EAEC000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAF10B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAF1038
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAF1020
+Loading driver F141B1E5-9C7C-44CC-AFAA-E87D7689B113
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDBF5C0
+Loading driver at 0x0003EADE000 EntryPoint=0x0003EADF178 VirtioInputDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDBF918
+ProtectUefiImageCommon - 0x3EDBF5C0
+  - 0x000000003EADE000 - 0x0000000000009000
+Virtio input driver has been loaded.......................
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAE4080
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAE4028
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAE4010
+Loading driver 51CCF399-4FDF-4E55-A45B-E123F84D456A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDBE0C0
+Loading driver at 0x0003EAD6000 EntryPoint=0x0003EAD7178 ConPlatformDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDBEA18
+ProtectUefiImageCommon - 0x3EDBE0C0
+  - 0x000000003EAD6000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EADB080
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EADB190
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EADB1A8
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EADB0B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EADB190
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EADB1A8
+Loading driver 408EDCEC-CF6D-477C-A5A8-B4844E3DE281
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDBD040
+Loading driver at 0x0003EAC6000 EntryPoint=0x0003EAC7178 ConSplitterDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDBDD98
+ProtectUefiImageCommon - 0x3EDBD040
+  - 0x000000003EAC6000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EACD5D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EACD408
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EACD420
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EACD610
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EACD438
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EACD450
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EACD650
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EACD468
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EACD480
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EACD690
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EACD498
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EACD4B0
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EACD6D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EACD4C8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EACD4E0
+InstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3EACD020
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3EACD050
+InstallProtocolInterface: 31878C87-0B75-11D5-9A4F-0090273FC14D 3EACD0C0
+InstallProtocolInterface: 8D59D32B-C655-4AE9-9B15-F25904992A43 3EACD118
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3EACD1C8
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3EACD2A8
+Loading driver CCCB0C28-4B24-11D5-9A5A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED863C0
+Loading driver at 0x0003EABD000 EntryPoint=0x0003EABE178 GraphicsConsoleDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED86718
+ProtectUefiImageCommon - 0x3ED863C0
+  - 0x000000003EABD000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAC2218
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAC37B0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAC37C8
+Loading driver 9E863906-A40F-4875-977F-5B93FF237FC6
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED85940
+Loading driver at 0x0003EAB3000 EntryPoint=0x0003EAB4178 TerminalDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED85898
+ProtectUefiImageCommon - 0x3ED85940
+  - 0x000000003EAB3000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EABA400
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EABA398
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EABA3B0
+Loading driver 806040CA-DAD9-4978-A3B4-2D2AB0C8A48F
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED84040
+Loading driver at 0x0003EAAB000 EntryPoint=0x0003EAAC298 QemuKernelLoaderFsDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED84F18
+ProtectUefiImageCommon - 0x3ED84040
+  - 0x000000003EAAB000 - 0x0000000000008000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+QemuKernelLoaderFsDxeEntrypoint: igvm blobs
+QemuKernelLoaderFsDxeEntrypoint: named blobs (etc/boot/*)
+Select Item: 0x19
+QemuKernelLoaderFsDxeEntrypoint: traditional blobs
+Select Item: 0x17
+Select Item: 0x8
+Select Item: 0xB
+Select Item: 0x14
+QemuKernelLoaderFsDxeEntrypoint: no kernel and no named blobs present -> quit
+Error: Image at 0003EAAB000 start failed: Not Found
+Loading driver 6B38F7B4-AD98-40E9-9093-ACA2B5A253C4
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED84040
+Loading driver at 0x0003EAAC000 EntryPoint=0x0003EAAD178 DiskIoDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED84F18
+ProtectUefiImageCommon - 0x3ED84040
+  - 0x000000003EAAC000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAB0010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAB00B0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAB00C8
+Loading driver 1FA1F39E-FEFF-4AAE-BD7B-38A070A3B609
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED84440
+Loading driver at 0x0003EAA3000 EntryPoint=0x0003EAA4178 PartitionDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED84A18
+ProtectUefiImageCommon - 0x3ED84440
+  - 0x000000003EAA3000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAA9010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAA90F8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAA9110
+Loading driver CD3BAFB6-50FB-4FE8-8E4E-AB74D2C1A600
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED5BBC0
+Loading driver at 0x0003EAD0000 EntryPoint=0x0003EAD1158 EnglishDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED5BB18
+ProtectUefiImageCommon - 0x3ED5BBC0
+  - 0x000000003EAD0000 - 0x0000000000006000
+InstallProtocolInterface: A4C751FC-23AE-4C3E-92E9-4964CF63F349 3EAD3000
+Loading driver 0167CCC4-D0F7-4F21-A3EF-9E64B7CDCE8B
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED5B340
+Loading driver at 0x0003EA9C000 EntryPoint=0x0003EA9D178 ScsiBus.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED5B698
+ProtectUefiImageCommon - 0x3ED5B340
+  - 0x000000003EA9C000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAA0020
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAA00C0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAA00D8
+Loading driver 0A66E322-3740-4CCE-AD62-BD172CECCA35
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED39C40
+Loading driver at 0x0003EA87000 EntryPoint=0x0003EA88178 ScsiDisk.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED39A98
+ProtectUefiImageCommon - 0x3ED39C40
+  - 0x000000003EA87000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA90130
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA900D0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA900E8
+Loading driver 820C59BB-274C-43B2-83EA-DAC673035A59
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED392C0
+Loading driver at 0x0003EA95000 EntryPoint=0x0003EA96178 SataController.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED39798
+ProtectUefiImageCommon - 0x3ED392C0
+  - 0x000000003EA95000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA990E0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA99060
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA99078
+Loading driver 5E523CB4-D397-4986-87BD-A6DD8B22F455
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED38C40
+Loading driver at 0x0003EA6F000 EntryPoint=0x0003EA70178 AtaAtapiPassThruDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED38A98
+ProtectUefiImageCommon - 0x3ED38C40
+  - 0x000000003EA6F000 - 0x000000000000E000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA7A320
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA7A2E0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA7A2F8
+Loading driver 19DF145A-B1D4-453F-8507-38816676D7F6
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED38240
+Loading driver at 0x0003EA66000 EntryPoint=0x0003EA67178 AtaBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED38598
+ProtectUefiImageCommon - 0x3ED38240
+  - 0x000000003EA66000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA6C310
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA6C2D0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA6C2E8
+Loading driver 5BE3BDF4-53CF-46A3-A6A9-73C34A6E5EE3
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED371C0
+Loading driver at 0x0003EA59000 EntryPoint=0x0003EA5A2CA NvmExpressDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED37E98
+ProtectUefiImageCommon - 0x3ED371C0
+  - 0x000000003EA59000 - 0x000000000000D000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA631D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA63148
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA63160
+InstallProtocolInterface: 5C198761-16A8-4E69-972C-89D67954F81D 3EA63040
+Loading driver 864E1CA8-85EB-4D63-9DCC-6E0FC90FFD55
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED376C0
+Loading driver at 0x0003EA81000 EntryPoint=0x0003EA82178 SioBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED36018
+ProtectUefiImageCommon - 0x3ED376C0
+  - 0x000000003EA81000 - 0x0000000000006000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA84020
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA84108
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA84120
+Loading driver E2775B47-D453-4EE3-ADA7-391A1B05AC17
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED36840
+Loading driver at 0x0003EA4B000 EntryPoint=0x0003EA4C178 PciSioSerialDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED36198
+ProtectUefiImageCommon - 0x3ED36840
+  - 0x000000003EA4B000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA511D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA51170
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA51188
+Loading driver C4D1F932-821F-4744-BF06-6D30F7730F8D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAE9040
+Loading driver at 0x0003EA42000 EntryPoint=0x0003EA43178 Ps2KeyboardDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED36518
+ProtectUefiImageCommon - 0x3EAE9040
+  - 0x000000003EA42000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA48100
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA480A0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA480B8
+Loading driver B8E62775-BB0A-43F0-A843-5BE8B14F8CCD
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAE9440
+Loading driver at 0x0003EA3B000 EntryPoint=0x0003EA3C178 BootGraphicsResourceTableDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAE9B18
+ProtectUefiImageCommon - 0x3EAE9440
+  - 0x000000003EA3B000 - 0x0000000000007000
+InstallProtocolInterface: CDEA2BD3-FC25-4C1C-B97C-B31186064990 3EA3F010
+InstallProtocolInterface: 4B5DC1DF-1EAA-48B2-A7E9-EAC489A00B5C 3EA3F018
+Loading driver 961578FE-B6B7-44C3-AF35-6BC705CD2B1F
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAE8D40
+Loading driver at 0x0003EA27000 EntryPoint=0x0003EA28315 Fat.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAE8118
+ProtectUefiImageCommon - 0x3EAE8D40
+  - 0x000000003EA27000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA30130
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA300B0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA300C8
+Loading driver 905F13B0-8F91-4B0A-BD76-E1E78F9422E4
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAE8440
+Loading driver at 0x0003EA1E000 EntryPoint=0x0003EA1F178 UdfDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAE8798
+ProtectUefiImageCommon - 0x3EAE8440
+  - 0x000000003EA1E000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA24010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA24138
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA24150
+Loading driver 7BD9DDF7-8B83-488E-AEC9-24C78610289C
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAE70C0
+Loading driver at 0x0003EA13000 EntryPoint=0x0003EA14178 VirtioFsDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAE8298
+ProtectUefiImageCommon - 0x3EAE70C0
+  - 0x000000003EA13000 - 0x000000000000B000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA1C048
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA1C078
+Loading driver 63E3BDCF-2AC7-4AC0-9B92-03A7541422FF
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAE74C0
+Loading driver at 0x0003EA33000 EntryPoint=0x0003EA34178 Hash2DxeCrypto.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAE7B18
+ProtectUefiImageCommon - 0x3EAE74C0
+  - 0x000000003EA33000 - 0x0000000000008000
+InstallProtocolInterface: DA836F8D-217F-4CA0-99C2-1CA4E16077EA 3EA94028
+Loading driver A92CDB4B-82F1-4E0B-A516-8A655D371524
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA940C0
+Loading driver at 0x0003EA0A000 EntryPoint=0x0003EA0B298 VirtioNetDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAE7318
+ProtectUefiImageCommon - 0x3EA940C0
+  - 0x000000003EA0A000 - 0x0000000000009000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+EntryPointFwCfgOverride: opt/org.tianocore/VirtioNetSupport = enabled (default)
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA100D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA10060
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA10078
+Loading driver 2FB92EFA-2EE0-4BAE-9EB6-7464125E1EF7
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA94540
+Loading driver at 0x0003E9FA000 EntryPoint=0x0003E9FB178 UhciDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA94C18
+ProtectUefiImageCommon - 0x3EA94540
+  - 0x000000003E9FA000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA010E0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA01080
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA01098
+Loading driver BDFE430E-8F2A-4DB0-9991-6F856594777E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA937C0
+Loading driver at 0x0003E9E9000 EntryPoint=0x0003E9EA178 EhciDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA93E18
+ProtectUefiImageCommon - 0x3EA937C0
+  - 0x000000003E9E9000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9F00E0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9F0080
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9F0098
+Loading driver B7F50E91-A759-412C-ADE4-DCD03E7F7C28
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA80040
+Loading driver at 0x0003E9D0000 EntryPoint=0x0003E9D1178 XhciDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA93298
+ProtectUefiImageCommon - 0x3EA80040
+  - 0x000000003E9D0000 - 0x000000000000E000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9DB160
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9DB100
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9DB118
+Loading driver 240612B7-A063-11D4-9A3A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA80AC0
+Loading driver at 0x0003E9C4000 EntryPoint=0x0003E9C5178 UsbBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA80998
+ProtectUefiImageCommon - 0x3EA80AC0
+  - 0x000000003E9C4000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9CD040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9CD1A8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9CD1C0
+Loading driver 2D2E62CF-9ECF-43B7-8219-94E7FC713DFE
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA7F040
+Loading driver at 0x0003E9E1000 EntryPoint=0x0003E9E2178 UsbKbDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA80818
+ProtectUefiImageCommon - 0x3EA7F040
+  - 0x000000003E9E1000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9E6820
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9E67C8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9E67E0
+Loading driver 9FB4B4A7-42C0-4BCD-8540-9BCC6711F83E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA7F440
+Loading driver at 0x0003E9BA000 EntryPoint=0x0003E9BB298 UsbMassStorageDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA7FB98
+ProtectUefiImageCommon - 0x3EA7F440
+  - 0x000000003E9BA000 - 0x000000000000A000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+EntryPointFwCfgOverride: opt/org.tianocore/UsbStorageSupport = enabled (default)
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9C1020
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9C1190
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9C11A8
+Loading driver E3752948-B9A1-4770-90C4-DF41C38986BE
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA7E040
+Loading driver at 0x0003E9B1000 EntryPoint=0x0003E9B21B4 QemuVideoDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA7F998
+ProtectUefiImageCommon - 0x3EA7E040
+  - 0x000000003E9B1000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9B72B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9B7230
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9B7248
+Loading driver D6099B94-CD97-4CC5-8714-7F6312701A8A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA7E5C0
+Loading driver at 0x0003E9A8000 EntryPoint=0x0003E9A9198 VirtioGpuDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA7E398
+ProtectUefiImageCommon - 0x3EA7E5C0
+  - 0x000000003E9A8000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9AE030
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9AD000
+Loading driver 58E26F0D-CBAC-4BBA-B70F-18221415665A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA7D040
+Loading driver at 0x0003E9F3000 EntryPoint=0x0003E9F4178 VirtioRngDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA7DE98
+ProtectUefiImageCommon - 0x3EA7D040
+  - 0x000000003E9F3000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9F7040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9F7028
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9F7010
+Loading driver 8E325979-3FE1-4927-AAE2-8F5C4BD2AF0D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA7D4C0
+Loading driver at 0x0003E98F000 EntryPoint=0x0003E990298 SdMmcPciHcDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA7DB98
+ProtectUefiImageCommon - 0x3EA7D4C0
+  - 0x000000003E98F000 - 0x000000000000F000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+EntryPointFwCfgOverride: opt/org.tianocore/SDCardSupport = enabled (default)
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E99B310
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E99B290
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E99B2A8
+Loading driver 430AC2F7-EEC6-4093-94F7-9F825A7C1C40
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA58CC0
+Loading driver at 0x0003E99F000 EntryPoint=0x0003E9A0178 SdDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA58A18
+ProtectUefiImageCommon - 0x3EA58CC0
+  - 0x000000003E99F000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9A5280
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9A5240
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9A5258
+Loading driver 2145F72F-E6F1-4440-A828-59DC9AAB5F89
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA583C0
+Loading driver at 0x0003E97D000 EntryPoint=0x0003E97E178 EmmcDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA58898
+ProtectUefiImageCommon - 0x3EA583C0
+  - 0x000000003E97D000 - 0x000000000000B000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E985240
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E985200
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E985218
+[Bds] Entry...
+[BdsDxe] Locate Variable Policy protocol - Success
+Variable Driver Auto Update Lang, Lang:eng, PlatformLang:en Status: Success
+PlatformBootManagerBeforeConsole
+Registered NotifyDevPath Event
+PCI Bus First Scanning
+PciBus: Discovered PCI @ [00|00|00]  [VID = 0x8086, DID = 0x1237]
+
+PciBus: Discovered PCI @ [00|01|00]  [VID = 0x8086, DID = 0x7000]
+
+PciBus: Discovered PCI @ [00|01|01]  [VID = 0x8086, DID = 0x7010]
+   BAR[4]: Type =   Io32; Alignment = 0xF;	Length = 0x10;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|02]  [VID = 0x8086, DID = 0x7020]
+   BAR[4]: Type =   Io32; Alignment = 0x1F;	Length = 0x20;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|03]  [VID = 0x8086, DID = 0x7113]
+
+PCI Bus Second Scanning
+PciBus: Discovered PCI @ [00|00|00]  [VID = 0x8086, DID = 0x1237]
+
+PciBus: Discovered PCI @ [00|01|00]  [VID = 0x8086, DID = 0x7000]
+
+PciBus: Discovered PCI @ [00|01|01]  [VID = 0x8086, DID = 0x7010]
+   BAR[4]: Type =   Io32; Alignment = 0xF;	Length = 0x10;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|02]  [VID = 0x8086, DID = 0x7020]
+   BAR[4]: Type =   Io32; Alignment = 0x1F;	Length = 0x20;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|03]  [VID = 0x8086, DID = 0x7113]
+
+PciBus: Discovered PCI @ [00|00|00]  [VID = 0x8086, DID = 0x1237]
+
+PciBus: Discovered PCI @ [00|01|00]  [VID = 0x8086, DID = 0x7000]
+
+PciBus: Discovered PCI @ [00|01|01]  [VID = 0x8086, DID = 0x7010]
+   BAR[4]: Type =   Io32; Alignment = 0xF;	Length = 0x10;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|02]  [VID = 0x8086, DID = 0x7020]
+   BAR[4]: Type =   Io32; Alignment = 0x1F;	Length = 0x20;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|03]  [VID = 0x8086, DID = 0x7113]
+
+PciHostBridge: SubmitResources for PciRoot(0x0)
+ I/O: Granularity/SpecificFlag = 0 / 01
+      Length/Alignment = 0x1000 / 0xFFF
+PciBus: HostBridge->SubmitResources() - Success
+PciHostBridge: NotifyPhase (AllocateResources)
+ RootBridge: PciRoot(0x0)
+  I/O: Base/Length/Alignment = C000/1000/FFF - Success
+PciBus: HostBridge->NotifyPhase(AllocateResources) - Success
+Process Option ROM: BAR Base/Length = 0/0
+PciBus: Resource Map for Root Bridge PciRoot(0x0)
+Type =   Io16; Base = 0xC000;	Length = 0x1000;	Alignment = 0xFFF
+   Base = 0xC000;	Length = 0x20;	Alignment = 0x1F;	Owner = PCI [00|01|02:20]
+   Base = 0xC020;	Length = 0x10;	Alignment = 0xF;	Owner = PCI [00|01|01:20]
+
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA57C98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA56028
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA56E98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA56428
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA56F18
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA56828
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA56F98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA55028
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA55E98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA55428
+InstallProtocolInterface: 30CFE3E7-3DE1-4586-BE20-DEABA1B3B793 0
+OnRootBridgesConnected: root bridges have been connected, installing ACPI tables
+Select Item: 0x19
+Select Item: 0x23
+Select Item: 0x19
+Select Item: 0x24
+Select Item: 0x19
+Select Item: 0x21
+Select Item: 0x19
+Select Item: 0x22
+InstallProtocolInterface: 928939B2-4235-462F-9580-F6A2B2C21A4F 0
+InstallQemuFwCfgTables: installed 6 tables
+DXE - Total Runtime Image Count: 0x9
+DXE - Dump Runtime Image Records:
+CapsuleRuntimeDxe.efi: 0x3FAAC000 - 0x3FAB1000
+  Code Section: 0x3FAAD000 - 0x3FAAE000
+MonotonicCounterRuntimeDxe.efi: 0x3FAB1000 - 0x3FAB7000
+  Code Section: 0x3FAB2000 - 0x3FAB4000
+PcRtc.efi: 0x3FAB7000 - 0x3FABE000
+  Code Section: 0x3FAB8000 - 0x3FABB000
+StatusCodeHandlerRuntimeDxe.efi: 0x3FABE000 - 0x3FAC3000
+  Code Section: 0x3FABF000 - 0x3FAC0000
+VariableRuntimeDxe.efi: 0x3FAC3000 - 0x3FAD2000
+  Code Section: 0x3FAC4000 - 0x3FACD000
+EmuVariableFvbRuntimeDxe.efi: 0x3FAD2000 - 0x3FAD9000
+  Code Section: 0x3FAD3000 - 0x3FAD5000
+ResetSystemRuntimeDxe.efi: 0x3FAD9000 - 0x3FAE0000
+  Code Section: 0x3FADA000 - 0x3FADC000
+RuntimeDxe.efi: 0x3FAE0000 - 0x3FAE6000
+  Code Section: 0x3FAE1000 - 0x3FAE2000
+ReportStatusCodeRouterRuntimeDxe.efi: 0x3FAE6000 - 0x3FAED000
+  Code Section: 0x3FAE7000 - 0x3FAE9000
+[Variable]END_OF_DXE is signaled
+Initialize variable error flag (FF)
+AcpiS3ContextSave!
+AcpiS3ContextSave TotalPageTableSize - 0xE pages
+AcpiS3Context: AcpiFacsTable is 0x3FBFB000
+AcpiS3Context: IdtrProfile is 0x3FB5E000
+AcpiS3Context: S3NvsPageTableAddress is 0x3FB4F000
+AcpiS3Context: S3DebugBufferAddress is 0x3FB46000
+AcpiS3Context: BootScriptStackBase is 0x3FB47000
+AcpiS3Context: BootScriptStackSize is 0x    8000
+Found LPC Bridge device
+BdsPlatform.c+567: COM1 DevPath: PciRoot(0x0)/Pci(0x1,0x0)/Serial(0x0)/Uart(115200,8,N,1)/VenMsg(AD15A0D6-8BEC-4ACF-A073-D01DE77E2D88)
+BdsPlatform.c+605: COM2 DevPath: PciRoot(0x0)/Pci(0x1,0x0)/Serial(0x1)/Uart(115200,8,N,1)/VenMsg(AD15A0D6-8BEC-4ACF-A073-D01DE77E2D88)
+InstallProtocolInterface: 60FF8964-E906-41D0-AFED-F241E974E08E 0
+InstallProtocolInterface: FA20568B-548B-4B2B-81EF-1BA08D4A3CEC 0
+Select Item: 0xE
+Select Item: 0x19
+[Bds]RegisterKeyNotify: 000C/0000 80000000/00 Success
+[Bds]RegisterKeyNotify: 0017/0000 80000000/00 Success
+[Bds]RegisterKeyNotify: 0000/000D 80000000/00 Success
+InstallProtocolInterface: 864E1CA8-85EB-4D63-9DCC-6E0FC90FFD55 3EA09918
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA09098
+InstallProtocolInterface: 215FDD18-BD50-4FEB-890B-58CA0B4739E9 3EA09038
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA09698
+InstallProtocolInterface: 215FDD18-BD50-4FEB-890B-58CA0B4739E9 3EA097B8
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA07B98
+InstallProtocolInterface: 215FDD18-BD50-4FEB-890B-58CA0B4739E9 3EA07E38
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA09418
+InstallProtocolInterface: BB25CF6F-F1D4-11D2-9A0C-0090273FC1FD 3EA092A8
+PciSioSerial: Create SIO child serial device - Success
+Terminal - Mode 0, Column = 80, Row = 25
+Terminal - Mode 1, Column = 80, Row = 50
+Terminal - Mode 2, Column = 100, Row = 31
+Terminal - Mode 3, Column = 128, Row = 40
+Terminal - Mode 4, Column = 160, Row = 42
+Terminal - Mode 5, Column = 240, Row = 56
+[2J[001;001H[=3h[2J[001;001HInstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3EA061C0
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3EA062A8
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3EA061D8
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA06798
+InstallProtocolInterface: D3B36F2B-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2C-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2D-D551-11D4-9A46-0090273FC14D 0
+[2J[001;001H[8;056;240t[2J[001;001HInstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA05518
+InstallProtocolInterface: BB25CF6F-F1D4-11D2-9A0C-0090273FC1FD 3EA049A8
+PciSioSerial: Create SIO child serial device - Success
+Terminal - Mode 0, Column = 80, Row = 25
+Terminal - Mode 1, Column = 80, Row = 50
+Terminal - Mode 2, Column = 100, Row = 31
+Terminal - Mode 3, Column = 128, Row = 40
+Terminal - Mode 4, Column = 160, Row = 42
+Terminal - Mode 5, Column = 240, Row = 56
+InstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3EA04840
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3EA04928
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3EA04858
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9DE818
+InstallProtocolInterface: D3B36F2B-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2C-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2D-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3E98A028
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3E98A040
+InstallProtocolInterface: D3B36F2B-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: 3E745226-9818-45B6-A2AC-D7CD0E8BA2BC 3E9895A0
+InstallProtocolInterface: 240612B7-A063-11D4-9A3A-0090273FC14D 3E9400A0
+Uhci2GetCapability: 2 ports
+UsbRootHubInit: root hub 3E93FC98 - max speed 0, 2 ports
+UsbBusStart: usb bus started on 3EA54E18, root hub 3E93FC98
+PlatformBootManagerAfterConsole
+Found Mass Storage device: PciRoot(0x0)/Pci(0x1,0x1)
+SataControllerStart start
+Original PCI Attributes = 0x4000
+Supported PCI Attributes = 0xE560
+Enabled PCI Attributes = 0x500
+InstallProtocolInterface: A1E37052-80D9-4E65-A317-3E9A55C43EC9 3E93F9A0
+SataControllerStart end with Success
+==AtaAtapiPassThru Start== Controller = 3EA55B98
+InstallProtocolInterface: 1D3DE7F0-0807-424F-AA69-11A54E19A46F 3E93F0C0
+InstallProtocolInterface: 143B7632-B81B-4CB7-ABD3-B625A5B9BFFE 3E93F110
+InstallProtocolInterface: 19DF145A-B1D4-453F-8507-38816676D7F6 3E93ED18
+InstallProtocolInterface: 0167CCC4-D0F7-4F21-A3EF-9E64B7CDCE8B 3E93F820
+Boot Mode:0
+Select Item: 0x19
+PlatformBdsConnectSequence
+Select Item: 0x19
+EfiBootManagerConnectAll
+Select Item: 0x19
+Select Item: 0x19
+[Bds]OsIndication: 0000000000000000
+[Bds]=============Begin Load Options Dumping ...=============
+  Driver Options:
+  SysPrep Options:
+  Boot Options:
+    Boot0000: BootManagerMenuApp 		 0x0109
+    Boot0001: EFI Firmware Setup 		 0x0101
+    Boot0002: EFI Internal Shell 		 0x0101
+  PlatformRecovery Options:
+    PlatformRecovery0000: Default PlatformRecovery 		 0x0001
+[Bds]=============End Load Options Dumping=============
+[Bds]BdsWait ...Zzzzzzzzzzzz...
+[Bds]Exit the waiting!
+VirtHstiQemuFirmwareFlashCheck: FFC84010 behaves as ROM
+[Bds]Stop Hotkey Service!
+[Bds]UnregisterKeyNotify: 000C/0000 Success
+[Bds]UnregisterKeyNotify: 0017/0000 Success
+[Bds]UnregisterKeyNotify: 0000/000D Success
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+MpInitChangeApLoopCallback() done!
+
+[AP-PARKED]
+CI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
+CI-LAUNCHER: HLT idle test - guest HLT must stop until an interrupt and resume at the next instruction
+CI-LAUNCHER: HLT idle test - timer live, idling 6 time(s)
+CI-LAUNCHER: HLT idle/wake 1 - resumed after hlt, ticks=11
+CI-LAUNCHER: HLT idle/wake 2 - resumed after hlt, ticks=11
+CI-LAUNCHER: HLT idle/wake 3 - resumed after hlt, ticks=11
+CI-LAUNCHER: HLT idle/wake 4 - resumed after hlt, ticks=11
+CI-LAUNCHER: HLT idle/wake 5 - resumed after hlt, ticks=11
+CI-LAUNCHER: HLT idle/wake 6 - resumed after hlt, ticks=11
+CI-LAUNCHER: HLT idle test PASS - 6 HLTs each stopped the guest and resumed it from a real interrupt; the guest is still running
+CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
+CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
+CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2 instructions it executed on that CPU were emulated
+CI-LAUNCHER: AP-start test: parked APIC ID 1, vector 0x8F, target 0x0008F000
+CI-LAUNCHER: AP-start PASS - the captured VV started the parked AP at VV << 12 and its guest wrote the marker
+CI-LAUNCHER: guest workload done - halting
