@@ -751,6 +751,19 @@ typedef struct {
   EFI_STATUS    DecodeStatus;
   UINT8         DecodeLength;
   UINT8         DecodeBytes[2];
+  //
+  // Section 17.1: the receiver-side real-mode shape an AP needs at its SIPI
+  // vector.  A second VMCB with CR0 = 0x10 (PE=0, PG=0), 16-bit CS at the code
+  // page and a HLT intercept.  There is no identity map and no CR shadowing;
+  // this is a test of the VMCB, not an AP launch.
+  //
+  BOOLEAN       RealModeOk;
+  UINT64        RealModeExitCode;
+  UINT64        RealModeExitRip;
+  UINT64        RealModeRax;
+  UINT64        RealModeCr0;
+  UINT64        RealModeCsBase;
+  BOOLEAN       RealModeEferSvme;
 } SVM_LAUNCH_RESULT;
 
 //

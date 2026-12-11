@@ -829,6 +829,24 @@ SvmFillFlatSegment (
 }
 
 /**
+  Fill one 16-bit real-mode segment record.  Base 0, limit 64 KiB, attribute
+  from the caller.  The AP's real-mode VMCB uses this shape; CS.base is set by
+  the caller to the SIPI vector's 64-KiB-aligned base.
+**/
+VOID
+SvmFillRealModeSegment (
+  IN OUT SVM_SEGMENT  *Segment,
+  IN     UINT16        Selector,
+  IN     UINT16        Attributes
+  )
+{
+  Segment->Selector = Selector;
+  Segment->Attrib   = Attributes;
+  Segment->Limit    = 0xFFFFu;
+  Segment->Base     = 0;
+}
+
+/**
   Build the minimal flat 32-bit protected-mode guest and run it until HLT.
 **/
 EFI_STATUS
@@ -1061,6 +1079,80 @@ SvmRunMinimalLaunchTest (
     break;
   }
 
+  //
+  // Section 17.1: the receiver-side real-mode VMCB.  CR0 = 0x10 (ET only,
+  // PE=0, PG=0) is legal guest state on SVM; the guest runs unpaged with a
+  // 16-bit CS whose base is the SIPI-style 64-KiB-aligned vector base, and
+  // takes the HLT intercept.  This is the shape an AP needs at VV << 12; it is
+  // deliberately a second VMCB in the existing M1 test, not an AP launch, and
+  // it is the one receiver-side fact section 17.1 leaves unmeasured.
+  //
+  Result->RealModeOk = FALSE;
+  Code[0] = 0xB8;                       // mov ax, 0x1234 (16-bit immediate!)
+  Code[1] = 0x34;
+  Code[2] = 0x12;
+  Code[3] = 0xF4;                       // hlt (intercepted)
+  ZeroMem (Vmcb, SVM_VMCB_SIZE);
+
+  Vmcb->Control.Intercept   = SVM_INTERCEPT_HLT;
+  Vmcb->Control.IopmBasePa  = IopmPa;
+  Vmcb->Control.MsrpmBasePa = MsrpmPa;
+  Vmcb->Control.GuestAsid   = 1;
+  Vmcb->Control.TlbControl  = 1;        // flush the previous guest's TLB
+  Vmcb->Control.ExitCode    = SVM_EXIT_INVALID;
+
+  SvmFillRealModeSegment (&Vmcb->Save.Es, 0, 0x0092);
+  SvmFillRealModeSegment (&Vmcb->Save.Ss, 0, 0x0092);
+  SvmFillRealModeSegment (&Vmcb->Save.Ds, 0, 0x0092);
+  SvmFillRealModeSegment (&Vmcb->Save.Fs, 0, 0x0092);
+  SvmFillRealModeSegment (&Vmcb->Save.Gs, 0, 0x0092);
+  SvmFillRealModeSegment (&Vmcb->Save.Cs, 0, 0x009A);
+  Vmcb->Save.Cs.Base = CodePa & ~(UINT64)0xFFF;  // the VV << 12 shape
+  Vmcb->Save.Gdtr.Selector = 0;
+  Vmcb->Save.Gdtr.Attrib   = 0;
+  Vmcb->Save.Gdtr.Limit    = 0;
+  Vmcb->Save.Gdtr.Base     = 0;
+  Vmcb->Save.Idtr.Selector = 0;
+  Vmcb->Save.Idtr.Attrib   = 0;
+  Vmcb->Save.Idtr.Limit    = 0;
+  Vmcb->Save.Idtr.Base     = 0;
+  Vmcb->Save.Ldtr.Selector = 0;
+  Vmcb->Save.Ldtr.Attrib   = 0;
+  Vmcb->Save.Ldtr.Limit    = 0;
+  Vmcb->Save.Ldtr.Base     = 0;
+  Vmcb->Save.Tr.Selector   = 0;
+  Vmcb->Save.Tr.Attrib     = 0x008Bu;   // busy 32-bit TSS
+  Vmcb->Save.Tr.Limit      = 0x0067u;
+  Vmcb->Save.Tr.Base       = 0;
+  Vmcb->Save.Cpl    = 0;
+  Vmcb->Save.Cr0    = 0x00000010u;      // ET only: PE=0, PG=0
+  Vmcb->Save.Cr3    = 0;
+  Vmcb->Save.Cr4    = 0;
+  Vmcb->Save.Efer   = SVM_EFER_SVME;
+  Vmcb->Save.Rflags = 0x00000002u;      // IF=0: no interrupt can reach it
+  Vmcb->Save.Rip    = 0;                // the code page is 4 KiB aligned
+  Vmcb->Save.Rsp    = 0x00001000u;
+  Vmcb->Save.Rax    = 0;
+  Vmcb->Save.Dr6    = 0xFFFF0FF0u;
+  Vmcb->Save.Dr7    = 0x00000400u;
+
+  MemoryFence ();
+  AsmSvmVmrun (VmcbPa);
+  MemoryFence ();
+
+  Result->RealModeExitCode = Vmcb->Control.ExitCode;
+  Result->RealModeExitRip  = Vmcb->Save.Rip;
+  Result->RealModeRax      = Vmcb->Save.Rax;
+  Result->RealModeCr0      = Vmcb->Save.Cr0;
+  Result->RealModeCsBase   = Vmcb->Save.Cs.Base;
+  Result->RealModeEferSvme = (BOOLEAN)((AsmReadMsr64 (SVM_MSR_EFER) &
+                                        SVM_EFER_SVME) != 0);
+  Result->RealModeOk = (BOOLEAN)((Result->RealModeExitCode == SVM_EXIT_HLT) &&
+                                 (Result->RealModeExitRip == 3) &&
+                                 (Result->RealModeRax == 0x1234u) &&
+                                 (Result->RealModeCr0 == 0x00000010u) &&
+                                 Result->RealModeEferSvme);
+
   if (SvmEnabled) {
     SvmDisable (SavedEfer);
     Result->SvmEnabled = FALSE;
@@ -1069,7 +1161,8 @@ SvmRunMinimalLaunchTest (
   gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)Block, BlockPages);
 
   if ((Result->FirstExitCode == SVM_EXIT_CPUID) &&
-      (Result->SecondExitCode == SVM_EXIT_HLT)) {
+      (Result->SecondExitCode == SVM_EXIT_HLT) &&
+      Result->RealModeOk) {
     Result->Status = EFI_SUCCESS;
   } else {
     Result->Status = EFI_DEVICE_ERROR;
