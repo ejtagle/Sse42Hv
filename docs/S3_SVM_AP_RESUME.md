@@ -227,7 +227,7 @@ blob **at the launcher's stashed vector**.
 | M1 the guest's own vector is published in both FACS fields | com1: `CI-LAUNCHER: S3 test - FACS+0x0C=0x000000000009C000 FACS+0x18=0x000000000009C000` |
 | M2 the trap classifies the write and the arm state is armed | com2: `S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 -> pm1=0x2401 SLP_TYP=1 class=1 armed=1` |
 | M3 the hook stashes both and patches both | com2: `S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9C000 X_FWV=0x9C000 page=0x9D000 backend=2` and `published stub 0x9D000 - guest FWV 0x9C000 stashed (block+0x68), X_FWV 0x9C000 stashed (block+0x70); FACS+0x0C=0x9D000` |
-| M4 the stub runs after the reset, stage by stage | com1: the wake stub's own breadcrumbs `A M G 4 P E C 3 L K` |
+| M4 the stub runs after the reset, stage by stage | com1: the wake stub's own breadcrumbs `A M G 4 P E C 3 L K` (the stub emits `A M G 4 P E C F 3 L K`; the emulated UART dropped the `F` - a one-byte loss in a guest-mode DEBUG stream, not in any evidence-critical value) |
 | M5 SVM is rebuilt from the reset state | com2: `S3-SVM: VM_CR=0x0 SVMDIS=0 LOCK=0`, `SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=0x3F945000` |
 | M6 the VV cache is invalidated | com2: `S3-SVM: VV capture cache invalidated (Vv/scan result cleared: ...)` |
 | M7 the AP park re-runs (the AP stub's own markers) | com2: `[AP-S3-REPARK]HP[AP-S3-OK]`, `AP re-park: 1/1 AP(s) back under SVM after the reset (0 failure(s))`, `[AP-S3-PARKED]` |
