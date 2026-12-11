@@ -352,6 +352,11 @@ def main(argv=None):
     parser.add_argument("--usbswap-retries", type=int, default=USB_SWAP_RETRIES,
                         help="bounded attempts when usbswap reports an in-flight "
                              "bulk transfer (default %(default)s)")
+    parser.add_argument("--bypass-timeout", type=int, default=60,
+                        help="seconds to wait for the menu's bypass scan to finish "
+                             "before breaking the guest (the scan reads through the "
+                             "USB transport; breaking mid-read and swapping the "
+                             "medium hung the resumed read - default %(default)s)")
     parser.add_argument("--pci", default="pci: enabled=1, chipset=i440fx, slot1=pcivga",
                         help="verbatim PCI line (the bootmenu-gpt USB arm's topology)")
     parser.add_argument("--seconds", type=int, default=300, help="hard timeout")
@@ -493,6 +498,30 @@ def main(argv=None):
             # blocks until the emulator stops in the debugger; the timer kills
             # Bochs if it never does, so a missed break cannot hang the probe.
             append_bytes(keyfile, b"q")
+            #
+            # Wait for the BYPASS SCAN to finish before breaking.  The scan
+            # reads every volume's \EFI\BOOT\BOOTX64.EFI through the USB
+            # transport; breaking in the middle of that read and then swapping
+            # the medium left the emulated OHCI with a transfer that never
+            # completed, so the menu never reached its key loop and the 'r'
+            # keys were never processed.  Measured on run 48837720862: COM1
+            # stopped at "config: no entries to apply DefaultEntry='1' to"
+            # with no "bypass check" line and no "rescan requested", while the
+            # same arm at 6fbeb18 logged both.  The experiment is the rescan of
+            # an IDLE menu - the scan is not part of it - so wait for the scan's
+            # own completion marker (bounded; a menu without it keeps the old
+            # behaviour rather than hanging the arm).
+            #
+            bypass_deadline = time.time() + args.bypass_timeout
+            bypass_t0 = time.time()
+            while time.time() < bypass_deadline:
+                if process.poll() is not None:
+                    break
+                if "bypass check" in read_text(args.com1):
+                    break
+                time.sleep(0.1)
+            say("menu idle: the bypass scan has finished (waited %.1fs)"
+                % (time.time() - bypass_t0))
             append_bytes(breakfile, b"1")
             match, _ = channel.read_until(PROMPT, 30.0, killer=process.kill)
             if match is None:
