@@ -1,0 +1,12 @@
+megs: 64
+romimage: file="E:/dr7-icr/bochs-build/bochs-src/bochs/bios/BIOS-bochs-latest"
+vgaromimage: file="E:/dr7-icr/bochs-build/bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin"
+cpu: count=3, model=turion64_tyler, ips=1000000000
+floppya: 1_44="E:/ap-trampoline/rig/apcache.img", status=inserted
+boot: floppy
+display_library: nogui
+log: "E:/ap-trampoline/rig/bochs.log"
+port_e9_hack: enabled=1
+panic: action=report
+error: action=report
+clock: sync=none, time0=local
