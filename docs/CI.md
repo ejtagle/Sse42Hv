@@ -471,6 +471,12 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   no MADT), and the project's rule is that an S3 arm must be the 2-vCPU
   configuration.  S3 remains the OVMF `linux-s3` arm's business, which is red
   and EXPERIMENTAL.
+* **S3 is now unconditional** (2026-12-11).  `PcdSse42HvS3Enable` and
+  `PcdSse42HvS3TestArm` are still declared because the build scripts and the
+  OVMF rig assert them, but **they gate nothing**: every build arms S3 whenever
+  the platform can service it, and the arm allows multiple vCPUs because the
+  resume re-parks every AP (`docs/S3_SVM_AP_RESUME.md`).  A reader who knows
+  only the old PCDs would assume the opposite.
 
 **Budgets.**  `bootmenu-linux` is on the per-push path: the image build runs on
 `windows-2022` in parallel with the existing jobs and reuses `build.yml`'s edk2
