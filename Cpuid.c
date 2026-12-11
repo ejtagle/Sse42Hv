@@ -487,17 +487,17 @@ CpuidPlatformCoreCount (
     no VT-d / no interrupt remapping, Windows' HAL makes interrupt remapping
     mandatory as soon as it sees a firmware-enabled x2APIC (IA32_APIC_BASE[10]
     or type-9 MADT entries) and bugchecks 0x5C HAL_INITIALIZATION_FAILED with
-    "Iommu" (measured; docs/WIN_IOMMU_5C_FIX.md).  The bit is therefore a
-    *platform* claim driven by the profile, NOT a capability that leaks
-    through from the host.
+    "Iommu" (measured; hw/docs/project/WIN_IOMMU_5C_FIX.md).  The bit is
+    therefore a *platform* claim driven by the profile, NOT a capability that
+    leaks through from the host.
 
     HYPERVISOR (31): always advertised.  The guest needs it to know it may ask
     for leaf 0x40000000, where this driver reports its own vendor string and a
     zero feature word - no Microsoft Hv#1 signature, no paravirtual interface.
     That combination is what every past run measured: Windows identifies
     "hypervisor present, unknown vendor", probes no enlightenment, and boots
-    (docs/WIN_IOMMU_5C_FIX.md records WinPE 25H2 reaching user mode with
-    exactly these leaves).
+    (hw/docs/project/WIN_IOMMU_5C_FIX.md records WinPE 25H2 reaching user mode
+    with exactly these leaves).
 
   @param[in] HostEcx  The host's own CPUID.01H:ECX, the answer to start from.
   @param[in] Cr4View  The guest's CR4 as CPUID must report it (bit 27 only).
