@@ -33,9 +33,13 @@
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+
+#include <Protocol/BlockIo.h>
+#include <Protocol/DevicePath.h>
 
 
 
@@ -79,11 +83,18 @@ typedef struct {
 } INT13_PROBE_EDD_PARAMS;
 #pragma pack()
 
+#if defined(SSE42HV_BOOTMENU_INT13_PROBE)
+//
+// TEST BUILD ONLY: the full drive-number window, used when the re-enumeration
+// arm deliberately removes Int13BlockIoDxe and there is no published set to
+// probe.  The shipped build probes exactly the drives the driver published.
+//
 STATIC CONST UINT8  mProbeDrives[INT13_PROBE_DRIVES] = {
   0x00, 0x01, 0x02, 0x03,
   0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
   0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F
 };
+#endif
 
 STATIC THUNK_CONTEXT            mThunk;
 STATIC UINT8                    *mLowBuffer;
@@ -101,6 +112,114 @@ STATIC BOOLEAN                  mReenumerated;
 STATIC CHAR8                    mStatus[64];
 STATIC INT13_PROBE_DRIVE        mDrives[INT13_PROBE_DRIVES];
 STATIC UINTN                    mDriveCount;
+//
+// How many real-mode INT 13h calls this probe issued, and which drive numbers
+// the firmware's Int13BlockIoDxe published.  Both are the measurement the
+// loader-time question needs: on the board every one of these calls is an SMM
+// round trip, and the shipped pass used to spend them on absent drive numbers.
+//
+STATIC UINTN                    mCallCount;
+STATIC UINTN                    mPublishedCount;
+
+//
+// Int13BlockIoDxe's device-path node (the same GUID Sse42HvBootMenu.c uses).
+// It is the only way to know which drive numbers the firmware actually
+// published as EFI_BLOCK_IO, which is the set worth probing.
+//
+STATIC CONST EFI_GUID  mInt13BlockIoGuid = {
+  0x6f2a9c14, 0x3b7d, 0x4e58, { 0x9a, 0x61, 0x2c, 0x84, 0x7f, 0x05, 0xd3, 0x11 }
+};
+
+/**
+  Collect the BIOS drive numbers the firmware's INT13 block driver published.
+
+  The driver's enumeration asks AH=15h/AH=41h/AH=48h for every number it
+  publishes, so probing those numbers again is redundant but cheap, while
+  probing the 16 absent fixed-disk numbers the driver skipped is what made the
+  diagnostic expensive.  A firmware without that driver yields 0 and the caller
+  falls back to the full window.
+
+  @param  Drives  Receives the drive numbers, in discovery order.
+  @param  Max     Capacity of Drives.
+  @return The number written.
+**/
+STATIC
+UINTN
+Int13ProbePublishedDrives (
+  OUT UINT8  *Drives,
+  IN  UINTN  Max
+  )
+{
+  EFI_HANDLE                *Handles;
+  UINTN                     Count;
+  UINTN                     Index;
+  UINTN                     Found;
+  UINTN                     Inner;
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  VENDOR_DEVICE_PATH        *Vendor;
+  BOOLEAN                   Duplicate;
+
+  Handles = NULL;
+  Count   = 0;
+  Found   = 0;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiBlockIoProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    return 0;
+  }
+
+  for (Index = 0; (Index < Count) && (Found < Max); Index++) {
+    Node = DevicePathFromHandle (Handles[Index]);
+    for ( ; (Node != NULL) && !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
+      if ((DevicePathType (Node) == HARDWARE_DEVICE_PATH) &&
+          (DevicePathSubType (Node) == HW_VENDOR_DP) &&
+          (DevicePathNodeLength (Node) >= sizeof (VENDOR_DEVICE_PATH) + 1))
+      {
+        Vendor = (VENDOR_DEVICE_PATH *) Node;
+        if (!CompareGuid (&Vendor->Guid, &mInt13BlockIoGuid)) {
+          continue;
+        }
+
+        Duplicate = FALSE;
+        for (Inner = 0; Inner < Found; Inner++) {
+          if (Drives[Inner] == *((UINT8 *) Vendor + sizeof (VENDOR_DEVICE_PATH))) {
+            Duplicate = TRUE;
+            break;
+          }
+        }
+
+        if (!Duplicate) {
+          Drives[Found++] = *((UINT8 *) Vendor + sizeof (VENDOR_DEVICE_PATH));
+        }
+
+        break;
+      }
+    }
+  }
+
+  FreePool (Handles);
+  mPublishedCount = Found;
+  return Found;
+}
+
+/**
+  How many INT 13h calls the probe issued.  The loader-time measurement uses
+  this to separate "our diagnostic multiplied the BIOS round trips" from "the
+  firmware is slow on its own".
+**/
+UINTN
+Int13ProbeCallCount (
+  VOID
+  )
+{
+  return mCallCount;
+}
 
 /**
   Enter real mode and execute one software interrupt.  Same transition the
@@ -154,6 +273,7 @@ Int13ProbeCall (
 
   Eflags = AsmReadEflags ();
   DisableInterrupts ();
+  mCallCount++;
   AsmThunk16 (&mThunk);
 
   if ((Eflags & BIT9) != 0) {
@@ -565,12 +685,27 @@ Int13ProbeReset (
   first pass gets AH=00h/11h/0Dh/15h, so a diagnostic cannot take the medium
   that booted the machine away from it.  The second pass then re-reads LBA 0
   on every drive and the two readable sets are reported.
+
+  Cost, and why this pass is bounded: every call below is a real-mode thunk,
+  and on the target board the BIOS services it through SMM, so each call is a
+  system-management round trip.  The shipped pass asked AH=15h, AH=41h, AH=48h
+  and AH=08h plus two read attempts on EACH of twenty drive numbers - about a
+  hundred calls, most of them for drives the BIOS had just said were absent.
+  Two rules replace that:
+
+    1. when Int13BlockIoDxe published drives, probe exactly those (it already
+       asked AH=15h/41h/48h for each); the full window is only the fallback for
+       a firmware where the driver is absent;
+    2. even in the fallback, a number the BIOS calls ABSENT (AH=15h type 0 with
+       no EDD answer) costs two calls and is not asked for geometry or read.
 **/
 VOID
 Int13ProbeRun (
   VOID
   )
 {
+  UINT8  Drives[INT13_PROBE_DRIVES];
+  UINTN  DriveCount;
   UINTN  Index;
   UINT8  Drive;
 
@@ -586,13 +721,58 @@ Int13ProbeRun (
     return;
   }
 
-  for (Index = 0; Index < INT13_PROBE_DRIVES; Index++) {
-    Drive = mProbeDrives[Index];
+  DriveCount = Int13ProbePublishedDrives (Drives, ARRAY_SIZE (Drives));
+  if (DriveCount == 0) {
+#if defined(SSE42HV_BOOTMENU_INT13_PROBE)
+    //
+    // TEST BUILD ONLY: no Int13BlockIoDxe published a drive, so fall back to
+    // the full enumeration window.  This is what the re-enumeration arm needs
+    // when it deliberately removes the driver.
+    //
+    for (Index = 0; Index < ARRAY_SIZE (mProbeDrives); Index++) {
+      Drives[Index] = mProbeDrives[Index];
+    }
+
+    DriveCount = ARRAY_SIZE (mProbeDrives);
+#else
+    //
+    // No INT13 block driver: this firmware has no BIOS disk view to probe (a
+    // pure UEFI firmware such as OVMF).  Calling INT 13h here would jump into
+    // whatever the IVT holds, so the shipped diagnostic must NOT try: the row
+    // count is zero and the page says why.  On the target board the driver is
+    // in the firmware volume and publishes at least the boot drive, so this
+    // branch is the UEFI-firmware case only.
+    //
+    AsciiSPrint (
+      mStatus,
+      sizeof (mStatus),
+      "skipped: no INT13 block driver (this firmware has no BIOS disk view)"
+      );
+    return;
+#endif
+  }
+
+  for (Index = 0; Index < DriveCount; Index++) {
+    Drive = Drives[Index];
     ZeroMem (&mDrives[mDriveCount], sizeof (mDrives[mDriveCount]));
     mDrives[mDriveCount].Drive = Drive;
 
     Int13ProbeType (Drive, &mDrives[mDriveCount]);
     Int13ProbeExtensions (Drive, &mDrives[mDriveCount]);
+
+    //
+    // A number the BIOS says is absent and that has no EDD answer is not going
+    // to read a sector.  Two calls and move on - the diagnostics page names it
+    // as `t00 e--` instead of spending five more SMM trips on it.
+    //
+    if (!mDrives[mDriveCount].EddAnswered &&
+        mDrives[mDriveCount].TypeKnown &&
+        (mDrives[mDriveCount].Type == 0))
+    {
+      mDriveCount++;
+      continue;
+    }
+
     if (mDrives[mDriveCount].EddSignature && mDrives[mDriveCount].Extended) {
       Int13ProbeParameters (Drive, &mDrives[mDriveCount]);
     }
@@ -607,11 +787,20 @@ Int13ProbeRun (
     {
       Int13ProbeGeometry (Drive, &mDrives[mDriveCount]);
     }
+
     Int13ProbeReadZero (Drive, &mDrives[mDriveCount], FALSE);
 
     mDriveCount++;
   }
 
+  AsciiSPrint (
+    mStatus,
+    sizeof (mStatus),
+    "ok drives=%d published=%d calls=%d",
+    (UINT32) mDriveCount,
+    (UINT32) mPublishedCount,
+    (UINT32) mCallCount
+    );
 }
 
 /**
