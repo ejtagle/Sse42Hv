@@ -79,7 +79,16 @@ typedef struct {
   UINT32  SectorsPerTrack;
   UINT64  PhysicalSectors;
   UINT16  BytesPerSector;
-  UINT8   Rest[0x42 - 0x1A];
+  //
+  // EDD 3.0 appends the device path of the *hardware* device at 0x1A:
+  // one length byte, one flags byte, then the path node bytes.  It is the
+  // BIOS's own physical identity for the drive: two drive numbers that alias
+  // one medium answer the same path, two different sticks answer different
+  // paths.  This is what the boot menu's media identity is built on.
+  //
+  UINT8   DevicePathLength;
+  UINT8   DevicePathFlags;
+  UINT8   DevicePath[0x42 - 0x1C];
 } INT13_PROBE_EDD_PARAMS;
 #pragma pack()
 
@@ -445,6 +454,31 @@ Int13ProbeExtensions (
 }
 
 /**
+  FNV-1a.  The medium identity: a 64-bit value with no allocation and the same
+  result on the board and in Bochs.
+**/
+STATIC
+UINT64
+Int13ProbeHash (
+  IN CONST VOID  *Buffer,
+  IN UINTN       Length
+  )
+{
+  CONST UINT8  *Bytes;
+  UINT64       Hash;
+  UINTN        Index;
+
+  Bytes = (CONST UINT8 *) Buffer;
+  Hash  = 0xcbf29ce484222325ULL;
+  for (Index = 0; Index < Length; Index++) {
+    Hash ^= Bytes[Index];
+    Hash *= 0x100000001b3ULL;
+  }
+
+  return Hash;
+}
+
+/**
   One INT 13h AH=48h call, with an EDD 1.1 retry when the BIOS rejects the
   EDD 3.0 buffer size.  A few AMI implementations answer AH=01 to a size other
   than 0x1A; retrying with 0x1A costs one call and can be the difference
@@ -493,6 +527,26 @@ Int13ProbeParameters (
                                   (Result->SectorSize <= 4096) &&
                                   ((Result->SectorSize & (Result->SectorSize - 1)) == 0));
     Result->ParamsSizeUsed = Sizes[Index];
+    //
+    // EDD 3.0 only: the device path is at 0x1A of the 0x42-byte answer.
+    // A path length outside the answer (or inside the table) is not used:
+    // an unknown identity must not make two media look the same.
+    //
+    Result->MediaPathLength = 0;
+    Result->MediaPathFlags  = 0;
+    Result->MediaHash       = 0;
+    if (Sizes[Index] == 0x42) {
+      Result->MediaPathLength = mParams->DevicePathLength;
+      Result->MediaPathFlags  = mParams->DevicePathFlags;
+      if ((mParams->DevicePathLength >= 4) &&
+          (mParams->DevicePathLength <= sizeof (mParams->DevicePath)))
+      {
+        Result->MediaHash = Int13ProbeHash (
+                              mParams->DevicePath,
+                              mParams->DevicePathLength
+                              );
+      }
+    }
     return;
   }
 }
@@ -930,6 +984,47 @@ Int13ProbeCount (
   )
 {
   return mDriveCount;
+}
+
+/**
+  The EDD 3.0 device-path hash of one probed drive.  This is the BIOS's own
+  physical identity for the medium behind the drive number: two drive numbers
+  that alias one stick answer the same path; two different sticks answer
+  different paths.  Returns 0 when the BIOS did not answer a usable path.
+**/
+UINT64
+Int13ProbeMediaHash (
+  IN UINT8  Drive
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < mDriveCount; Index++) {
+    if (mDrives[Index].Drive == Drive) {
+      return mDrives[Index].MediaHash;
+    }
+  }
+
+  return 0;
+}
+
+/**
+  Length of the EDD 3.0 device path the BIOS answered for Drive, or 0.
+**/
+UINT8
+Int13ProbeMediaPathLength (
+  IN UINT8  Drive
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < mDriveCount; Index++) {
+    if (mDrives[Index].Drive == Drive) {
+      return mDrives[Index].MediaPathLength;
+    }
+  }
+
+  return 0;
 }
 
 /**

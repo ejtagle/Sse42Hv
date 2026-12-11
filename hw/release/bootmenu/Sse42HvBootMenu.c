@@ -1,4 +1,4 @@
-﻿/** @file
+/** @file
   Sse42Hv Boot Manager - the \EFI\BOOT\BOOTX64.EFI application of the generic
   legacy-BIOS USB boot image.
 
@@ -287,37 +287,32 @@ typedef struct {
 //
 // One bootable volume, with the MEDIA IDENTITY the boot list deduplicates on.
 //
-// The identity is deliberately NOT the label and NOT the handle.  A firmware
-// can publish the same physical medium more than once - the board this menu
-// was written for exposes one USB stick under two BIOS drive numbers, and the
-// `[D]` page once showed the same FAT32 `SSE42HV` 256 MiB volume as `vol0.1`
-// and `vol2.1` on a boot with ONE stick attached.  Two handles, one medium:
-// a menu that treats every SimpleFileSystem handle as a volume lists it twice.
+// The identity is deliberately NOT the label, the size or the content.  The
+// board this menu was written for exposes ONE USB stick under two BIOS drive
+// numbers: a single-stick boot showed the same FAT32 "SSE42HV" 256 MiB volume
+// as vol0.1 and vol2.1 of the [D] page, and the menu listed it twice.  A menu
+// that treats every SimpleFileSystem handle as a medium lists it twice.
 //
-//   PathFingerprint + MediaId  identify one  *volume instance*.  Two handles
-//                              that agree on both are literally the same view
-//                              (MediaId is bumped by the block driver when the
-//                              medium changes, so it also detects a swap).
-//   Fingerprint                identifies the  *medium's contents at a fixed
-//                              place*: FNV-1a over the volume's first sector
-//                              (the FAT VBR, or sector 0 of a superfloppy), its
-//                              first root-directory sector, the volume's byte
-//                              size and the partition number from the device
-//                              path.  Two handles aliasing one stick read the
-//                              same bytes at the same offsets, so they collide
-//                              by construction; a genuinely different stick does
-//                              not (a different image with the same label still
-//                              differs in its root directory).
+// The identity rule, stated once: ONE ENTRY PER (MEDIUM, LOADER PATH).
 //
-//   The one case the menu cannot tell apart: two DIFFERENT physical sticks
-//   written with byte-identical images, exposed under two BIOS drive numbers
-//   that carry no USB path.  At this level they are indistinguishable from one
-//   medium seen twice, so they collapse to one entry - booting either runs the
-//   same bytes - and the suppression is logged with both handles.
+//   INT13-published volume (the BIOS is the only producer on the board):
+//       ( EDD 3.0 device-path hash, partition number )
+//     The BIOS answers the *hardware* device path in AH=48h.  Two drive
+//     numbers that alias one stick answer the same path, so they collapse to
+//     one medium; two different sticks answer different paths, so two sticks
+//     flashed with the SAME image still yield two entries.  The path is read
+//     by Sse42HvInt13Probe before the menu, and the drive number comes from
+//     Int13BlockIoDxe's vendor device-path node.
 //
-// The identity rule, stated once: ONE ENTRY PER (MEDIUM, LOADER PATH).  A
-// medium exposed under two handles yields one entry per loader, not two, and
-// a loader that exists on two distinct media still yields two entries.
+//   Native volume (ATA/SCSI/NVMe/USB stack):
+//       ( EFI_BLOCK_IO_MEDIA.MediaId, UEFI device path )
+//     MediaId changes when the medium behind the path changes, and the path
+//     (controller, port, partition node) distinguishes two media that the
+//     driver publishes independently.
+//
+//   A zero/unknown identity is never evidence of sameness: it never
+//   suppresses.  The same medium exposed twice yields one entry per loader;
+//   a loader that exists on two distinct media yields two entries.
 //
 typedef struct {
   EFI_HANDLE         Handle;
@@ -326,7 +321,7 @@ typedef struct {
   UINT64             Bytes;
   UINT32             MediaId;
   UINT64             PathFingerprint;
-  UINT64             Fingerprint;
+  UINT64             MediumHash;
   UINT64             Partition;
   BOOLEAN            Int13;
 } MENU_VOLUME;
@@ -412,12 +407,14 @@ typedef struct {
   BOOLEAN  IsInt13;                    // producer is Int13BlockIoDxe
   BOOLEAN  HasDiskIo;                  // DiskIo is on this handle too
   BOOLEAN  CachedRead;                 // data is the pre-[U] snapshot, not a live read
+  UINT8    Drive;                      // INT13 drive number, or 0xFF
   UINT8    Part0Type;                  // first valid MBR entry, type byte
   UINT8    Part0Boot;                  // first valid MBR entry, boot-flag byte
   UINT8    First4[4];                  // sector 0 bytes 0..3, when ReadOk
   UINT32   BlockSize;
   UINT32   MediaId;
   UINT64   LastBlock;
+  UINT64   ParentPathFp;               // device path up to the partition node
   UINT32   Part0Start;                 // first valid MBR entry, start LBA
   UINT32   Part0Count;                 // first valid MBR entry, sector count
   EFI_STATUS ReadStatus;               // ReadBlocks(LBA 0) status
@@ -438,6 +435,10 @@ typedef struct {
   BOOLEAN  BootDir;
   BOOLEAN  Loader;
   BOOLEAN  EspType;                    // GPT type GUID is the EFI System Partition
+  BOOLEAN  FromPartition;              // recorded from the partition handle
+  UINT64   BaseLba;                    // absolute first sector of the volume
+  UINT64   ParentPathFp;               // its block's medium-level device path
+  UINT64   MediumHash;                 // INT13 EDD path hash, 0 when native
   CHAR8    Label[12];
   UINT64   Bytes;
   CHAR8    Note[40];
@@ -570,6 +571,15 @@ STATIC UINT32       mAcpiRevision;
 STATIC BOOLEAN      mS3Armed;
 STATIC BOOLEAN      mSelfKnown;
 STATIC UINT64       mSelfSize;
+//
+// The loaded image's own MEDIUM IDENTITY, the same (device path, MediaId) pair
+// MENU_VOLUME carries.  IsSelf()'s byte comparison is only allowed to skip a
+// loader on the SAME medium: two sticks flashed with the same release image are
+// byte-identical, and skipping the second one as "self" is how the second stick
+// became unbootable from the menu.
+//
+STATIC UINT64       mSelfPathFingerprint;
+STATIC UINT32       mSelfMediaId;
 //
 // Set once the graphical table geometry has been written to the COM1 marker
 // stream; a rescan clears it because the labels and sizes may have changed.
@@ -828,6 +838,31 @@ AutoBootEntry (
   );
 
 /**
+  TEST BUILD ONLY (-DSSE42HV_BOOTMENU_SERIAL_INIT=1): bring the machine-readable
+  log port up as 115200 8N1.  The firmware initialises COM1 (its debug port)
+  and COM2 (its terminal console) for the menu's normal port choice; a rig that
+  moves LogLine to an unused 16550 (COM3 on 0x3E8) finds it at its reset line
+  control of 5 data bits, which truncates every ASCII byte.  This programs the
+  standard divisor and frame once.  Never defined in a shipped build, where the
+  firmware's own port is already configured and must not be disturbed.
+**/
+#if defined(SSE42HV_BOOTMENU_SERIAL_INIT)
+STATIC
+VOID
+SerialInit (
+  VOID
+  )
+{
+  IoWrite8 (MENU_COM1_BASE + 3, 0x80);   // DLAB: next two writes are the divisor
+  IoWrite8 (MENU_COM1_BASE + 0, 0x01);   // divisor 1 = 115200
+  IoWrite8 (MENU_COM1_BASE + 1, 0x00);
+  IoWrite8 (MENU_COM1_BASE + 3, 0x03);   // 8 data bits, no parity, one stop
+  IoWrite8 (MENU_COM1_BASE + 2, 0xC7);   // FIFO enable + clear
+  IoWrite8 (MENU_COM1_BASE + 4, 0x03);   // DTR + RTS
+}
+#endif
+
+/**
   Bounded 16550 transmit.  A missing UART must never hang the boot menu, so
   the THRE poll is a spin count, not a wait loop.
 **/
@@ -839,7 +874,19 @@ SerialPutC (
 {
   UINTN  Spin;
 
+#ifdef SSE42HV_BOOTMENU_SERIAL_INIT
+  //
+  // TEST BUILD ONLY: the rig's port is a 16550 with the standard 115200
+  // divisor, and Bochs charges 87 us of emulated time per character.  At the
+  // rig's instruction rate the shipped 20,000-poll budget is shorter than one
+  // character time, so a byte written into a busy THR is dropped and the
+  // capture loses characters mid-line.  The larger budget is still bounded;
+  // it is never used by the shipped build, whose firmware port is ready.
+  //
+  for (Spin = 0; Spin < 2000000; Spin++) {
+#else
   for (Spin = 0; Spin < 20000; Spin++) {
+#endif
     if ((IoRead8 (MENU_COM1_BASE + 5) & 0x20) != 0) {
       break;
     }
@@ -1285,23 +1332,28 @@ FileExists (
 }
 
 /**
-  Read everything the menu needs to know about one volume from ONE block read:
-  the FAT label for the column, the byte size from the block device, the
-  partition node from the device path, and two fingerprints:
+  Read the identity of one volume: the FAT label for the column, the byte size
+  and MediaId from the block device, the handle's device path, and - for a
+  volume published by the BIOS - the EDD 3.0 device-path hash the INT13 probe
+  recorded for its drive number.
 
-    PathFingerprint  FNV-1a over the whole device path (producer leaf, drive
-                     number and partition node included) - the handle's own
-                     identity.
-    Fingerprint      FNV-1a over the volume's own first sector folded with its
-                     byte size and its partition number - the MEDIUM's identity,
-                     which is what two aliasing handles of one stick agree on.
-                     (A partition's first sector is its VBR, a superfloppy's is
-                     the FAT boot sector; either way it is the volume's own
-                     content, not the label.)
+    PathFingerprint  FNV-1a over the whole UEFI device path (producer leaf,
+                     drive number and partition node included).
+    MediumHash       FNV-1a over the BIOS's EDD 3.0 device path for an INT13
+                     volume, 0 otherwise.  This is the BIOS's physical identity:
+                     two drive numbers aliasing one stick answer the same path.
+    MediaId          EFI_BLOCK_IO_MEDIA.MediaId, which the block driver bumps
+                     when the medium behind the path changes.
+
+  The medium identity (see MENU_VOLUME) is (MediumHash, Partition) for an INT13
+  volume and (PathFingerprint, MediaId) for a native one.  It is explicitly not
+  the label and not the content: "SSE42HV" is the release stick's label, so a
+  label test would merge every stick flashed with the same image, and a content
+  test would merge two such sticks even when the firmware publishes them as two
+  genuine media.
 
   Every read is optional: a volume whose BlockIo cannot be read still gets a
-  usable "VOLn" label, a zero size and an unreadable identity (Fingerprint 0,
-  which never deduplicates - an unknown identity is not evidence of sameness).
+  usable "VOLn" label and a zero size.  An unknown identity never suppresses.
 **/
 STATIC
 VOID
@@ -1312,28 +1364,29 @@ VolumeIdentity (
   OUT UINT64      *Bytes,
   OUT UINT32      *MediaId,
   OUT UINT64      *PathFingerprint,
-  OUT UINT64      *Fingerprint,
+  OUT UINT64      *MediumHash,
   OUT UINT64      *Partition,
   OUT BOOLEAN     *Int13
   )
 {
   EFI_BLOCK_IO_PROTOCOL     *BlockIo;
   EFI_DEVICE_PATH_PROTOCOL  *Node;
+  UINT8                     Drive;
   UINTN                     PartitionNumber;
   UINTN                     Cell;
   UINTN                     PathSize;
-  UINT64                    Fold[2];
   CHAR8                     Ascii[12];
 
   *Bytes           = 0;
   *MediaId         = 0;
-  *Fingerprint     = 0;
   *PathFingerprint = 0;
+  *MediumHash      = 0;
   *Partition       = 0;
   *Int13           = FALSE;
   PartitionNumber  = 0;
+  Drive            = 0;
 
-  *Int13 = MenuHandleIsInt13 (Handle, NULL);
+  *Int13 = MenuHandleIsInt13 (Handle, &Drive);
 
   Node = DevicePathFromHandle (Handle);
   if (Node != NULL) {
@@ -1354,6 +1407,16 @@ VolumeIdentity (
 
   *Partition = PartitionNumber;
 
+  //
+  // The BIOS's own physical path for this drive number.  The probe ran before
+  // this function, so an INT13 volume can be identified by the medium, not by
+  // its drive number: drive 0x80 and drive 0x00 aliasing one stick carry the
+  // same EDD path and collapse; two different sticks do not.
+  //
+  if (*Int13) {
+    *MediumHash = Int13ProbeMediaHash (Drive);
+  }
+
   AsciiSPrint (Ascii, sizeof (Ascii), "VOL%d", (UINT32)Index);
 
   BlockIo = NULL;
@@ -1369,22 +1432,9 @@ VolumeIdentity (
 
     ZeroMem (mSector, sizeof (mSector));
     if (!EFI_ERROR (MenuReadBlock (BlockIo, 0, mSector))) {
-      *Fingerprint = MenuHash (mSector, 512, 0);
-      Fold[0]      = *Bytes;
-      Fold[1]      = *Partition;
-      *Fingerprint = MenuHash (Fold, sizeof (Fold), *Fingerprint);
-
       if ((mSector[510] == 0x55) && (mSector[511] == 0xAA) &&
           (CompareMem (&mSector[82], "FAT32   ", 8) == 0))
       {
-        UINT32  BytesPerSector;
-        UINT32  SectorsPerCluster;
-        UINT32  Reserved;
-        UINT32  NumFats;
-        UINT32  SectorsPerFat;
-        UINT32  RootCluster;
-        UINT64  RootLba;
-
         for (Cell = 0; Cell < 11; Cell++) {
           Ascii[Cell] = (CHAR8)mSector[71 + Cell];
         }
@@ -1396,35 +1446,6 @@ VolumeIdentity (
 
         if (Cell == 0) {
           AsciiSPrint (Ascii, sizeof (Ascii), "VOL%d", (UINT32)Index);
-        }
-
-        //
-        // Fold the first sector of the volume's ROOT DIRECTORY into the
-        // identity.  Two sticks flashed with different images but the same
-        // label and geometry share a boot sector byte-for-byte; their root
-        // directories do not (the files listed there differ).  One extra
-        // read per volume is a fair price for not merging two media that the
-        // firmware exposes separately.
-        //
-        BytesPerSector   = (UINT32) mSector[11] | ((UINT32) mSector[12] << 8);
-        SectorsPerCluster = (UINT32) mSector[13];
-        Reserved         = (UINT32) mSector[14] | ((UINT32) mSector[15] << 8);
-        NumFats          = (UINT32) mSector[16];
-        SectorsPerFat    = (UINT32) mSector[36] | ((UINT32) mSector[37] << 8) |
-                           ((UINT32) mSector[38] << 16) | ((UINT32) mSector[39] << 24);
-        RootCluster      = (UINT32) mSector[44] | ((UINT32) mSector[45] << 8) |
-                           ((UINT32) mSector[46] << 16) | ((UINT32) mSector[47] << 24);
-
-        if ((BytesPerSector == BlockIo->Media->BlockSize) &&
-            (SectorsPerCluster != 0) && (NumFats != 0) && (RootCluster >= 2))
-        {
-          RootLba = (UINT64) Reserved + (UINT64) NumFats * SectorsPerFat +
-                    (UINT64)(RootCluster - 2) * SectorsPerCluster;
-          if ((RootLba != 0) && (RootLba <= BlockIo->Media->LastBlock)) {
-            if (!EFI_ERROR (MenuReadBlock (BlockIo, RootLba, mSector))) {
-              *Fingerprint = MenuHash (mSector, 512, *Fingerprint);
-            }
-          }
         }
       }
     }
@@ -1452,7 +1473,7 @@ VolumeInfo (
 {
   UINT32   MediaId;
   UINT64   PathFingerprint;
-  UINT64   Fingerprint;
+  UINT64   MediumHash;
   UINT64   Partition;
   BOOLEAN  Int13;
 
@@ -1463,7 +1484,7 @@ VolumeInfo (
     Bytes,
     &MediaId,
     &PathFingerprint,
-    &Fingerprint,
+    &MediumHash,
     &Partition,
     &Int13
     );
@@ -1858,6 +1879,72 @@ MenuHandleIsInt13 (
 }
 
 /**
+  The medium-level device path of a block handle: FNV-1a over the path up to
+  (not including) the MEDIA/HARDDRIVE partition node.  A whole disk and each
+  of its partition handles hash the same bytes, which is what lets the [D]
+  volume list show ONE row for a partition instead of the parent-disk view and
+  the partition view.  Two disks / two sticks hash differently.
+**/
+STATIC
+UINT64
+DiagParentPathFp (
+  IN EFI_HANDLE  Handle
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  EFI_DEVICE_PATH_PROTOCOL  *Start;
+  UINTN                     Length;
+
+  Start = DevicePathFromHandle (Handle);
+  if (Start == NULL) {
+    return 0;
+  }
+
+  Length = 0;
+  for (Node = Start; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
+    if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) &&
+        (DevicePathSubType (Node) == MENU_MEDIA_HARDDRIVE_DP))
+    {
+      break;
+    }
+
+    Length += DevicePathNodeLength (Node);
+  }
+
+  if (Length == 0) {
+    Length = GetDevicePathSize (Start);
+  }
+
+  return (Length != 0) ? MenuHash (Start, Length, 0) : 0;
+}
+
+/**
+  First absolute sector of a partition handle's volume, from the MEDIA/HARDDRIVE
+  device-path node.  0 for a whole disk or a superfloppy.
+**/
+STATIC
+UINT64
+DiagPartitionStart (
+  IN EFI_HANDLE  Handle
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+
+  for (Node = DevicePathFromHandle (Handle);
+       (Node != NULL) && !IsDevicePathEnd (Node);
+       Node = NextDevicePathNode (Node))
+  {
+    if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) &&
+        (DevicePathSubType (Node) == MENU_MEDIA_HARDDRIVE_DP))
+    {
+      return ((HARDDRIVE_DEVICE_PATH *)Node)->PartitionStart;
+    }
+  }
+
+  return 0;
+}
+
+/**
   Read one block through the volume's own BlockIo, counting it.  The counters
   are what turns "device scanning is slow" into "N reads of M bytes through
   this producer", which is the measurement the loader-time question needs.
@@ -2075,34 +2162,39 @@ OpenVolumes (
       &Volume->Bytes,
       &Volume->MediaId,
       &Volume->PathFingerprint,
-      &Volume->Fingerprint,
+      &Volume->MediumHash,
       &Volume->Partition,
       &Volume->Int13
       );
 
     //
-    // ONE MEDIUM, ONE ENTRY: suppress a handle that is another view of a volume
-    // already accepted.  Two independent tests, in the order the identity rule
-    // states them:
+    // ONE MEDIUM, ONE ENTRY.  The identity rule is in MENU_VOLUME:
     //
-    //   1. the medium fingerprint (content + size + partition start), which is
-    //      what two BIOS drive numbers aliasing one stick agree on; and
-    //   2. the exact view (device path + MediaId), which catches two SFS
-    //      protocol instances on one block device and a media change that the
-    //      block driver numbered differently.
+    //   INT13 volume    (MediumHash, Partition)       - the BIOS's EDD path
+    //   native volume   (PathFingerprint, MediaId)    - the UEFI view
     //
-    // A zero fingerprint is an unreadable identity, never evidence of sameness.
+    // The first test is what collapses the board's two drive numbers aliasing
+    // one stick: both answer the same EDD device path, and the partition
+    // number says which volume on that medium.  It is deliberately not a
+    // label test (the release label is the same on every stick) and not a
+    // content test (two sticks flashed with the same image are two media).
+    // The second test catches duplicate SimpleFileSystem views of one native
+    // block device (a re-bind, a second FAT driver).
+    //
+    // An unknown identity never suppresses.
     //
     Duplicate = FALSE;
     for (Other = 0; Other < mVolumeCount; Other++) {
-      if ((Volume->Fingerprint != 0) &&
-          (mVolumes[Other].Fingerprint == Volume->Fingerprint))
+      if ((Volume->MediumHash != 0) &&
+          (mVolumes[Other].MediumHash == Volume->MediumHash) &&
+          (mVolumes[Other].Partition == Volume->Partition))
       {
         Duplicate = TRUE;
         break;
       }
 
-      if ((mVolumes[Other].PathFingerprint == Volume->PathFingerprint) &&
+      if ((Volume->PathFingerprint != 0) &&
+          (mVolumes[Other].PathFingerprint == Volume->PathFingerprint) &&
           (mVolumes[Other].MediaId == Volume->MediaId))
       {
         Duplicate = TRUE;
@@ -2115,28 +2207,30 @@ OpenVolumes (
       Root->Close (Root);
       LogLine (
         "SSE42HV-BOOTMENU: volume sfs%d SUPPRESSED - same medium as volume %d "
-        "(label=%s mediaid=%d bytes=%d part=%d fp=0x%lx); one entry per medium",
+        "(edd=0x%lx part=%d | pathfp=0x%lx mediaid=%d; label=%s bytes=%d); "
+        "one entry per medium",
         (UINT32) Index,
         (UINT32) Other,
-        Volume->Label,
-        Volume->MediaId,
-        Volume->Bytes,
+        Volume->MediumHash,
         Volume->Partition,
-        Volume->Fingerprint
+        Volume->PathFingerprint,
+        Volume->MediaId,
+        Volume->Label,
+        Volume->Bytes
         );
       continue;
     }
 
     LogLine (
       "SSE42HV-BOOTMENU: volume %d label=%s bytes=%d mediaid=%d part=%d "
-      "int13=%d fp=0x%lx pathfp=0x%lx",
+      "int13=%d edd=0x%lx pathfp=0x%lx",
       (UINT32) mVolumeCount,
       Volume->Label,
       Volume->Bytes,
       Volume->MediaId,
       Volume->Partition,
       Volume->Int13 ? 1 : 0,
-      Volume->Fingerprint,
+      Volume->MediumHash,
       Volume->PathFingerprint
       );
     mVolumeCount++;
@@ -2721,10 +2815,17 @@ Done:
   Two tests, because one is not enough:
 
    1. same volume handle and same path - the common case;
-   2. same file size and same first 512 bytes - needed because DUET's CSM
-      block I/O can expose the SAME stick twice (measured: hd0p1 and hd1p1 in
-      the ATA rig), and then a path/handle comparison misses the second view
-      and the menu boots itself.
+   2. same file size and same first 512 bytes, but ONLY on the same medium:
+      DUET's CSM block I/O can expose one stick twice (measured: hd0p1 and
+      hd1p1 in the ATA rig), and a handle comparison alone misses the second
+      view of that medium.
+
+  The second test deliberately requires the (device path, MediaId) identity of
+  the loaded image's medium.  Without it, a second stick flashed with the SAME
+  release image is byte-identical to this menu and was skipped as "self" - the
+  board's "the second stick is never offered".  Two media are two boot targets
+  even when their bytes are identical; only a second view of the SAME medium is
+  self.
 **/
 STATIC
 BOOLEAN
@@ -2755,6 +2856,17 @@ IsSelf (
   }
 
   if (!mSelfKnown) {
+    return FALSE;
+  }
+
+  //
+  // Different medium: a byte-identical loader there is a bootable target, not
+  // this application.  This is the whole point of the identity rule for self.
+  //
+  if ((mSelfPathFingerprint == 0) ||
+      (Volume->PathFingerprint != mSelfPathFingerprint) ||
+      (Volume->MediaId != mSelfMediaId))
+  {
     return FALSE;
   }
 
@@ -2813,11 +2925,46 @@ LoadSelfIdentity (
 
   mSelfKnown    = FALSE;
   mSelfSize     = 0;
+  mSelfPathFingerprint = 0;
+  mSelfMediaId  = 0;
   Handles       = NULL;
   Count         = 0;
 
   if ((mSelfImage == NULL) || (mSelfImage->FilePath == NULL) || (mSelfImage->DeviceHandle == NULL)) {
     return;
+  }
+
+  //
+  // Record the medium identity of the volume this application was loaded
+  // from, in the same shape MENU_VOLUME uses.  IsSelf() compares it before it
+  // is allowed to skip a byte-identical loader, so a second stick flashed with
+  // this same image is not mistaken for a second view of the boot medium.
+  //
+  {
+    EFI_BLOCK_IO_PROTOCOL     *SelfBlockIo;
+    EFI_DEVICE_PATH_PROTOCOL  *SelfNode;
+    UINTN                     SelfPathSize;
+
+    SelfBlockIo = NULL;
+    SelfNode    = DevicePathFromHandle (mSelfImage->DeviceHandle);
+    if (SelfNode != NULL) {
+      SelfPathSize = GetDevicePathSize (SelfNode);
+      if (SelfPathSize != 0) {
+        mSelfPathFingerprint = MenuHash (SelfNode, SelfPathSize, 0);
+      }
+    }
+
+    if (!EFI_ERROR (gBS->HandleProtocol (mSelfImage->DeviceHandle, &gEfiBlockIoProtocolGuid, (VOID **)&SelfBlockIo)) &&
+        (SelfBlockIo != NULL) && (SelfBlockIo->Media != NULL))
+    {
+      mSelfMediaId = SelfBlockIo->Media->MediaId;
+    }
+
+    LogLine (
+      "SSE42HV-BOOTMENU: self medium pathfp=0x%lx mediaid=%d - a byte-identical loader on another medium is NOT self",
+      mSelfPathFingerprint,
+      mSelfMediaId
+      );
   }
 
   Text = ConvertDevicePathToText (mSelfImage->FilePath, FALSE, FALSE);
@@ -2892,6 +3039,7 @@ EnumerateEntries (
 {
   UINTN   Candidate;
   UINTN   Volume;
+  UINTN   VolumeCount;
   UINT64  StartMs;
   UINT64  OpenMs;
   UINT64  ProbeMs;
@@ -3005,6 +3153,11 @@ EnumerateEntries (
   }
 
   ProbeMs = MenuElapsedMs (StartMs + OpenMs);
+  //
+  // CloseVolumes() zeroes mVolumeCount; the timing line still has to name how
+  // many volumes the live walk found, or it reports 0 on every boot.
+  //
+  VolumeCount = mVolumeCount;
 
   CloseVolumes ();
 
@@ -3039,7 +3192,7 @@ EnumerateEntries (
     (UINT32) OpenMs,
     (UINT32) ProbeMs,
     (UINT32) DiagMs,
-    (UINT32) mVolumeCount,
+    (UINT32) VolumeCount,
     (UINT32) mEntryCount,
     (UINT32)(mBlockReads - ReadsBefore),
     (UINT32) mVolumeDuplicates,
@@ -3900,12 +4053,16 @@ DiagProbeFat (
   IN UINTN                  BlockIndex,
   IN UINT32                 Partition,
   IN BOOLEAN                EspType,
-  IN UINT64                 BaseLba,
+  IN UINT64                 ReadBaseLba,
+  IN UINT64                 VolumeStart,
   IN CONST UINT8            *Vbr
   )
 {
   MENU_DIAG_FAT  Fat;
   MENU_DIAG_VOL  *Vol;
+  MENU_DIAG_VOL  *Existing;
+  UINTN          Index;
+  BOOLEAN        SameMedium;
   UINT32         Cluster;
   UINT32         Bytes;
   UINT8          Attr;
@@ -3916,7 +4073,7 @@ DiagProbeFat (
   UINT32         FileBytes;
   UINT8          FileAttr;
 
-  DiagFatParse (Bio, BaseLba, Vbr, &Fat);
+  DiagFatParse (Bio, ReadBaseLba, Vbr, &Fat);
   if (!Fat.Valid) {
     LogLine (
       "SSE42HV-BOOTMENU: diag volume block=%d part=%d invalid=%a",
@@ -3937,8 +4094,72 @@ DiagProbeFat (
   Vol->Fat32      = Fat.Fat32;
   Vol->Fat16      = Fat.Fat16;
   Vol->EspType    = EspType;
+  Vol->FromPartition = mDiagMedia.Block[BlockIndex].LogicalPartition;
+  Vol->BaseLba    = VolumeStart;
+  Vol->ParentPathFp = mDiagMedia.Block[BlockIndex].ParentPathFp;
+  Vol->MediumHash =
+    (mDiagMedia.Block[BlockIndex].Drive != 0xFF)
+      ? Int13ProbeMediaHash (mDiagMedia.Block[BlockIndex].Drive)
+      : 0;
   CopyMem (Vol->Label, Fat.Label, sizeof (Vol->Label));
   Vol->Bytes = MultU64x64 ((UINT64)Fat.TotalSectors, (UINT64)Fat.BytesPerSector);
+
+  //
+  // ONE ROW PER VOLUME.  The [D] scan walks a whole disk's partition table AND
+  // the partition handles the firmware published, so the same volume used to
+  // be recorded twice (the board's vol0.1 and vol2.1 of a SINGLE stick).  Its
+  // two views agree on the absolute start LBA, the byte size, and the medium:
+  //
+  //   INT13    the BIOS's EDD 3.0 device path (two aliasing drive numbers
+  //            answer the same hash);
+  //   native   the device path up to the partition node (one disk, and every
+  //            partition handle on it, share it).
+  //
+  // Two genuinely different media never agree on the medium part.  The row is
+  // skipped with a log line, never silently.
+  //
+  for (Index = 0; Index < mDiagMedia.Volumes; Index++) {
+    Existing = &mDiagMedia.Vol[Index];
+    SameMedium = FALSE;
+    if ((Vol->MediumHash != 0) && (Existing->MediumHash == Vol->MediumHash)) {
+      SameMedium = TRUE;
+    } else if ((Vol->MediumHash == 0) && (Vol->ParentPathFp != 0) &&
+               (Existing->ParentPathFp == Vol->ParentPathFp)) {
+      SameMedium = TRUE;
+    }
+
+    if (SameMedium && (Existing->BaseLba == Vol->BaseLba) &&
+        (Existing->Bytes == Vol->Bytes))
+    {
+      //
+      // Prefer the partition-handle view when it is the one being skipped:
+      // it is the handle the firmware could have bound a file system to, and
+      // the "unbound loader" verdict is decided from exactly that fact.  The
+      // Fat32/Fat16/LoaderVolumes counters were incremented for the existing
+      // row and are not incremented again.
+      //
+      if (Vol->FromPartition && !Existing->FromPartition) {
+        CopyMem (Existing, Vol, sizeof (*Existing));
+        if (Existing->Loader && !mDiagMedia.Block[BlockIndex].HasSfs) {
+          mDiagMedia.UnboundLoaders++;
+        }
+      }
+
+      LogLine (
+        "SSE42HV-BOOTMENU: diag volume block=%d part=%d DUPLICATE view of "
+        "vol%d.%d (base=%ld bytes=%ld edd=0x%lx pfp=0x%lx) - one row per volume",
+        (UINT32)BlockIndex,
+        (UINT32)Partition,
+        (UINT32)Existing->BlockIndex,
+        (UINT32)Existing->Partition,
+        Vol->BaseLba,
+        Vol->Bytes,
+        Vol->MediumHash,
+        Vol->ParentPathFp
+        );
+      return;
+    }
+  }
 
   if (Fat.Fat32) {
     mDiagMedia.Fat32++;
@@ -4008,6 +4229,10 @@ DiagProbeFat (
   Read the volume boot record at Lba and, when it is FAT, record and scan it.
   A non-FAT sector is silently skipped: the MBR entries of a Linux disk are full
   of non-FAT partitions and naming each one would drown the interesting lines.
+
+  VolumeStart is the volume's first absolute sector on its medium.  A partition
+  handle reads its VBR at LBA 0, so Lba alone cannot tell the parent-disk view
+  and the partition view apart; VolumeStart can.
 **/
 STATIC
 VOID
@@ -4016,7 +4241,8 @@ DiagProbeAt (
   IN UINTN                  BlockIndex,
   IN UINT32                 Partition,
   IN BOOLEAN                EspType,
-  IN UINT64                 Lba
+  IN UINT64                 Lba,
+  IN UINT64                 VolumeStart
   )
 {
   if (mDiagMedia.Volumes >= MENU_DIAG_VOL_MAX) {
@@ -4038,7 +4264,7 @@ DiagProbeAt (
     return;
   }
 
-  DiagProbeFat (Bio, BlockIndex, Partition, EspType, Lba, mDiagSector);
+  DiagProbeFat (Bio, BlockIndex, Partition, EspType, Lba, VolumeStart, mDiagSector);
 }
 
 /**
@@ -4092,6 +4318,15 @@ DiagScanBlock (
   Block->BlockSize        = Bio->Media->BlockSize;
   Block->MediaId          = Bio->Media->MediaId;
   Block->LastBlock        = Bio->Media->LastBlock;
+  Block->Drive            = 0xFF;
+  {
+    UINT8  BlockDrive;
+
+    if (MenuHandleIsInt13 (Handle, &BlockDrive)) {
+      Block->Drive = BlockDrive;
+    }
+  }
+  Block->ParentPathFp     = DiagParentPathFp (Handle);
   VolumesBefore           = mDiagMedia.Volumes;
   LoadersBefore           = mDiagMedia.LoaderVolumes;
 
@@ -4211,10 +4446,12 @@ DiagScanBlock (
 
   if (Block->LogicalPartition) {
     //
-    // A partition handle: LBA 0 is the volume's own boot record.
+    // A partition handle: LBA 0 is the volume's own boot record.  Its absolute
+    // start comes from the partition node, so the parent-disk MBR view of the
+    // same volume (above) and this handle agree on it.
     //
     Block->Table = 3;
-    DiagProbeAt (Bio, mDiagMedia.Blocks, 1, FALSE, 0);
+    DiagProbeAt (Bio, mDiagMedia.Blocks, 1, FALSE, 0, DiagPartitionStart (Handle));
     goto Done;
   }
 
@@ -4292,7 +4529,7 @@ DiagScanBlock (
         }
 
         Block->Partitions++;
-        DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), Esp, FirstLba);
+        DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), Esp, FirstLba, FirstLba);
       }
 
       goto Done;
@@ -4331,7 +4568,7 @@ DiagScanBlock (
       }
 
       Block->Partitions++;
-      DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), FALSE, (UINT64)Start);
+      DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), FALSE, (UINT64)Start, (UINT64)Start);
     }
 
     goto Done;
@@ -4341,7 +4578,7 @@ DiagScanBlock (
   // No MBR signature: a superfloppy, i.e. the FAT volume starts at LBA 0.
   //
   Block->Table = 3;
-  DiagProbeAt (Bio, mDiagMedia.Blocks, 0, FALSE, 0);
+  DiagProbeAt (Bio, mDiagMedia.Blocks, 0, FALSE, 0, 0);
 
 Done:
   Block->Volumes = mDiagMedia.Volumes - VolumesBefore;
@@ -5664,9 +5901,13 @@ STATIC CHAR8  mGfxBypass2[128];
 //
 // v60: `[D] Diag` is the read-only diagnostics page.  D does not collide with
 // any existing key (S support, A install, C config, R/Esc rescan, Enter boot).
+// `[U] USB` is the one-way native-USB claim; it was previously reachable only
+// by knowing the key.  The `+/-` and Esc synonyms still work but are not named
+// on this line: the line must stay inside the 800x600 text column, so the
+// space came from the two synonyms.
 //
 STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
-  { "[Up/Down/+/-]", GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { "[Up/Down]",     GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { ": Select  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[Enter]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Boot  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
@@ -5678,7 +5919,9 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { " Config  ",     GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[D]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Diag  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
-  { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { "[U]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " USB  ",        GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[R]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Re-walk",      GFX_MENU_HINT_FG, GFX_MENU_BG    }
 };
 
@@ -5710,6 +5953,8 @@ STATIC CONST MENU_TEXT_RUN  mTextKeysRuns2[] = {
   { " Config  ",      MENU_TEXT_ATTR   },
   { "[D]",            MENU_KEY_ATTR    },
   { " Diag  ",        MENU_TEXT_ATTR   },
+  { "[U]",            MENU_KEY_ATTR    },
+  { " USB  ",         MENU_TEXT_ATTR   },
   { "[R/Esc]",        MENU_KEY_ATTR    },
   { " Re-walk",       MENU_TEXT_ATTR   }
 };
@@ -9886,6 +10131,29 @@ DiagAddInt13Probe (
 
     DiagAddLine (INSTALL_STYLE_NORMAL, "%a", Line);
     LogLine ("SSE42HV-BOOTMENU: int13 %a", Line);
+
+    //
+    // The medium identity the boot list deduplicates on.  Two drive numbers
+    // that alias one stick answer the SAME EDD 3.0 device path, so they carry
+    // the same value here; two different sticks do not.  A zero means this
+    // BIOS did not answer a usable path and the menu cannot collapse aliases
+    // for this drive.
+    //
+    if (Drive->MediaHash != 0) {
+      DiagAddLine (
+        INSTALL_STYLE_DIM,
+        "    d%02x medium edd=0x%lx path_len=%d (equal values = one medium)",
+        (UINT32) Drive->Drive,
+        Drive->MediaHash,
+        (UINT32) Drive->MediaPathLength
+        );
+      LogLine (
+        "SSE42HV-BOOTMENU: int13 medium d%02x edd=0x%lx path_len=%d",
+        (UINT32) Drive->Drive,
+        Drive->MediaHash,
+        (UINT32) Drive->MediaPathLength
+        );
+    }
   }
 
   //
@@ -11337,6 +11605,22 @@ GateLogRefusal (
 }
 
 /**
+  Arm (or keep disarmed) the boot countdown.  One place, because the rule is a
+  contract: the timer starts only when the list has something to select, and
+  every path that returns to the key loop restarts it.  A list that became
+  non-empty through [R] or [U] starts it here; a list that became empty stops
+  it.
+**/
+STATIC
+VOID
+MenuArmCountdown (
+  VOID
+  )
+{
+  mCountdown = (mEntryCount == 0) ? 0 : mConfigTimeout;
+}
+
+/**
   The menu loop.  Returns only after the firmware's console is gone; normally a
   loader takes the machine over.  An empty media list, an expired countdown and
   a hypervisor that refused all leave the loop RUNNING: v60 removed the last
@@ -11380,7 +11664,7 @@ RunMenu (
   // spent and it booted one by itself.  An empty list is an instruction, not a
   // deadline: mCountdown stays 0 (disarmed) until entries exist.
   //
-  mCountdown = (mEntryCount == 0) ? 0 : mConfigTimeout;
+  MenuArmCountdown ();
   Repaint    = TRUE;
 
   if (mEntryCount == 0) {
@@ -11450,8 +11734,9 @@ RunMenu (
       mCountdown--;
       PaintStatusRow ();
       LogLine (
-        "SSE42HV-BOOTMENU: timer %d s%s",
+        "SSE42HV-BOOTMENU: timer %d s at %dms%a",
         (UINT32) mCountdown,
+        (UINT32) MenuClockMs (),
         (mCountdown == 0) ? " - expiring" : ""
         );
       if (mCountdown > 0) {
@@ -11564,11 +11849,12 @@ RunMenu (
     // not a one-shot that survives input.  The status row is repainted at once
     // so the reset is visible, not just logged.
     //
-    mCountdown = (mEntryCount == 0) ? 0 : mConfigTimeout;
+    MenuArmCountdown ();
     if (mEntryCount != 0) {
       LogLine (
-        "SSE42HV-BOOTMENU: timer reset to %d s by key scan=0x%x char=0x%x",
+        "SSE42HV-BOOTMENU: timer reset to %d s at %dms by key scan=0x%x char=0x%x",
         (UINT32) mCountdown,
+        (UINT32) MenuClockMs (),
         (UINT32) Key.ScanCode,
         (UINT32) Key.UnicodeChar
         );
@@ -11616,7 +11902,7 @@ RunMenu (
     if ((Key.UnicodeChar == L's') || (Key.UnicodeChar == L'S')) {
       LogLine ("SSE42HV-BOOTMENU: support requested");
       ShowSupport ();
-      mCountdown = mConfigTimeout;
+      MenuArmCountdown ();
       Repaint    = TRUE;
       continue;
     }
@@ -11625,7 +11911,7 @@ RunMenu (
       LogLine ("SSE42HV-BOOTMENU: install screen requested");
       ShowInstall ();
       LogLine ("SSE42HV-BOOTMENU: install screen closed");
-      mCountdown = mConfigTimeout;
+      MenuArmCountdown ();
       Repaint    = TRUE;
       continue;
     }
@@ -11640,7 +11926,7 @@ RunMenu (
         );
       ConfigResolveDefault ();
       ScanForBypass ();
-      mCountdown = mConfigTimeout;
+      MenuArmCountdown ();
       Repaint    = TRUE;
       continue;
     }
@@ -11648,7 +11934,7 @@ RunMenu (
     if ((Key.UnicodeChar == L'v') || (Key.UnicodeChar == L'V')) {
       LogLine ("SSE42HV-BOOTMENU: vtx-enable requested");
       ShowVtxEnable ();
-      mCountdown = mConfigTimeout;
+      MenuArmCountdown ();
       Repaint    = TRUE;
       continue;
     }
@@ -11657,7 +11943,7 @@ RunMenu (
       LogLine ("SSE42HV-BOOTMENU: diagnostics requested");
       ShowDiagnostics ();
       LogLine ("SSE42HV-BOOTMENU: diagnostics closed");
-      mCountdown = mConfigTimeout;
+      MenuArmCountdown ();
       Repaint    = TRUE;
       continue;
     }
@@ -11673,7 +11959,7 @@ RunMenu (
         UsbNativeClaimAndRescan ();
       }
 
-      mCountdown = mConfigTimeout;
+      MenuArmCountdown ();
       Repaint    = TRUE;
       continue;
     }
@@ -11682,6 +11968,18 @@ RunMenu (
       LogLine ("SSE42HV-BOOTMENU: rescan requested");
       DeepRescan ();
       LogLine ("SSE42HV-BOOTMENU: entries=%d after rescan", (UINT32)mEntryCount);
+      //
+      // A rescan can turn an empty list into a populated one.  The countdown
+      // was disarmed then, so arm it here - exactly when there is something to
+      // select - and never before.
+      //
+      MenuArmCountdown ();
+      LogLine (
+        "SSE42HV-BOOTMENU: countdown %a after rescan entries=%d timeout=%d",
+        (mCountdown != 0) ? "armed" : "still disarmed (nothing to boot)",
+        (UINT32)mEntryCount,
+        (UINT32)mConfigTimeout
+        );
       Repaint = TRUE;
       continue;
     }
@@ -12955,6 +13253,10 @@ UefiMain (
     mConOut->SetAttribute (mConOut, EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK));
     mConOut->ClearScreen (mConOut);
   }
+
+#if defined(SSE42HV_BOOTMENU_SERIAL_INIT)
+  SerialInit ();
+#endif
 
   LogLine ("SSE42HV-BOOTMENU: begin");
   MenuClockInit ();
