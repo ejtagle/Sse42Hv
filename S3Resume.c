@@ -67,7 +67,19 @@
 
 #include "Internal.h"
 #include "Emulator.h"
+#include "S3Wake.h"
 #include "Sse42HvPanic.h"
+
+//
+// AcpiSleep.c: apply the S3 sleep-state policy (\_S3 kept or renamed out) from
+// a FINAL armed state.  DxeMain.c carries its own forward declaration for the
+// same function; Internal.h does not declare it, and S3ApplyAcpiPolicy() below
+// is the one place the shared S3 path calls it.
+//
+VOID
+Sse42HvAcpiApplyS3Policy (
+  IN BOOLEAN  Armed
+  );
 
 //
 // Forward declaration.  S3VmxReArm is defined further down in this file, but
@@ -1057,43 +1069,24 @@ Sse42HvApSelfStart (
 // The wake block: a fixed-offset structure inside the < 1 MiB wake page, so the
 // 16-bit stub can reach it with DS = CS (base = page, 16-bit offsets).
 //
-//   0x000  stage 1 + stage 2 code (the FACS vector points at page + 0)
-//   0x100  WAKE_BLOCK (fields below, offsets are relative to this page)
-//   0x180  GDT (4 descriptors: null, 64-bit code 0x08, data 0x10, 16-bit code)
-//   0x1C0  GDTR (6 bytes)      0x1C8 IDTR (6 bytes)     0x1D0 far pointer
-//   0x1E0  stack top          0x1E8 C entry              0x1F0 ctx (= page)
+//   0x000  stage 1 (16-bit) + stage 2 (32-bit) + stage 3 (64-bit) code; the
+//          FACS waking vector points at page + 0, so the platform's real-mode
+//          entry lands on `cli`
+//   0x200  WAKE_BLOCK (fields below; offsets relative to the page)
+//   0x280  GDT (4 descriptors: null, 64-bit code 0x08, data 0x10, 32-bit code)
+//   0x2C0  GDTR (6 bytes)      0x2C8 IDTR (6 bytes)
+//   0x2E0  stack top          0x2E8 C entry              0x2F0 ctx (= page)
+//   0xF00  initial 16-bit SP (the stack grows down toward 0x2F8 at most)
 //
 // The assembler constants are EMITTED FROM THESE MACROS (see S3WakeStubAsm
 // below), so the C writer and the 16-bit code can never drift apart.
 //
 #define S3_WAKE_PAGE_SIZE       0x1000
-#define S3_WAKE_BLOCK_OFF       0x0200
-#define S3_WB_MAGIC_LO          0x00    ///< 'S','3','W','K'
-#define S3_WB_MAGIC_HI          0x04    ///< 'B','L','K','1'
-#define S3_WB_OSVECTOR          0x08    ///< UINT32: the OS's 32-bit FACS vector
-#define S3_WB_OSVEC64           0x0C    ///< UINT32: low half of the OS's 64-bit vector (0 if none)
-#define S3_WB_PAGE              0x10    ///< UINT64: this page (physical == virtual)
-#define S3_WB_PML4              0x18    ///< UINT64: identity PML4 the stub loads
-#define S3_WB_PDPT32            0x20    ///< UINT64: 32-bit PAE PDPT for the VM86 guest
-#define S3_WB_VMXON             0x28    ///< UINT64: BSP VMXON region
-#define S3_WB_VMCS              0x30    ///< UINT64: BSP VMCS
-#define S3_WB_FACS              0x38    ///< UINT64: FACS physical address (diagnostics)
-#define S3_WB_CENTRY            0x40    ///< UINT64: relocated S3WakeChainEntry
-#define S3_WB_CR0               0x48    ///< UINT64: CR0 for the real-mode trampoline
-#define S3_WB_CR4               0x50    ///< UINT64: CR4 for the real-mode trampoline
-#define S3_WB_CPUCOUNT          0x58    ///< UINT32
 //
-// V41/P2 (audit-1 F14): permanent fail-open marker.  When any step of the S3
-// re-arm fails the resume continues BARE (the OS runs with the hypervisor's
-// CPUID promises but no hypervisor).  That is a loud, diagnosable state now:
-// the wake block - which lives in reserved RAM and survives the resume - gets
-// "S3RF" | step | detail, and an ERROR line is printed (prod prints ERROR).
+// The wake-block ABI (S3_WAKE_BLOCK_OFF and S3_WB_*) lives in S3Wake.h: the
+// AMD-V wake entry reads the backend tag and the stashed vectors from the same
+// block, so the layout cannot be private to this file.
 //
-#define S3_WB_REARM_FAIL        0x60    ///< UINT64: 'S3RF'|step|detail
-#define S3_REARM_FAIL_MAGIC     0x5333524600000000ULL   // 'S','3','R','F'
-#define S3_WB_MAGIC_LO_VAL      0x4B573353u   ///< 'S','3','W','K' little-endian
-#define S3_WB_MAGIC_HI_VAL      0x314B4C42u   ///< 'B','L','K','1' little-endian
-
 #define S3_WAKE_GDT_OFF         0x0280
 #define S3_WAKE_GDTR_OFF        0x02C0
 #define S3_WAKE_IDTR_OFF        0x02C8
@@ -1604,6 +1597,24 @@ S3WakeBuildGuestPageTables (
 }
 
 /**
+  The identity PML4 of the backend that owns this boot: the VT-x host map, or
+  the AMD-V host map when that backend's launch is armed.  The two backends
+  build their own; the wake stub must switch to the right one, and "is any
+  identity map present" must not be answered with the VT-x one alone.
+**/
+STATIC
+UINT64
+S3Pml4ForActiveBackend (
+  VOID
+  )
+{
+  if (S3SvmLaunchArmed ()) {
+    return S3SvmIdentityPml4 ();
+  }
+  return gVmxHostBlock.Pml4Phys;
+}
+
+/**
   Allocate and build the < 1 MiB wake page.  Called at driver entry, only when
   the firmware has NO PI S3 stack (the wake chain is the only resume route).
 
@@ -1619,9 +1630,10 @@ S3WakeChainAllocate (
   EFI_STATUS            Status;
   UINTN                 Page;
 
-  if (gVmxHostBlock.Pml4Phys == 0) {
+  if (S3Pml4ForActiveBackend () == 0) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 wake: no identity page tables yet - wake chain NOT armed\n"));
+            "[Sse42Hv] S3 wake: no identity page tables yet (backend PML4=0) - "
+            "wake chain NOT armed\n"));
     return EFI_NOT_READY;
   }
 
@@ -1783,6 +1795,11 @@ S3WakeChainPrepare (
     gVmxContext[i].S3FacsVersion = Version;
   }
   S3PublishArmState ();
+  //
+  // The AMD-V exit path runs from a relocated copy made before this point, so
+  // the cached FACS must be republished into it.  A no-op on VT-x.
+  //
+  S3SvmSyncArmState ();
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 wake: FACS=0x%lx len=0x%x ver=%u (wake vector field %a), "
@@ -1802,6 +1819,7 @@ NotFound:
   if (mS3WakePrepareCalls < 2) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot\n"));
+    S3SvmSyncArmState ();
     return;
   }
   DEBUG ((DEBUG_ERROR,
@@ -1812,18 +1830,370 @@ NotFound:
     gVmxContext[i].S3Armed     = FALSE;
   }
   S3PublishArmState ();
+  S3SvmSyncArmState ();
 }
 
 /**
-  The trap side: record the OS's published wake vector in the wake block, fill
-  everything the stub needs, publish OUR stub into the FACS (and the rig's
-  private port hook), and flush.
+  Capture this boot's S3 arm state.
 
-  Runs in the post-ExitBootServices VM-exit context on the BSP: no UEFI boot
-  services, no gST walk - only the cached fields and raw port I/O.
+  The AMD-V backend makes its relocated image copy at driver entry and this
+  file's S3 arming runs after that, so the copy's copy of the state starts
+  zeroed.  S3SvmSyncArmState() calls this and publishes the whole struct with
+  one SvmHostSyncScalar(), which is why the state is a plain-data struct.
+**/
+VOID
+S3GetArmState (
+  OUT S3_ARM_STATE  *State
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[0];
 
-  @retval TRUE   the block is filled and the stub is published - suspend.
-  @retval FALSE  nothing serviceable was published; the caller must NOT sleep.
+  ZeroMem (State, sizeof (*State));
+  State->WakePagePa    = (UINT64)mS3WakePage;
+  State->Pml4Pa        = gVmxHostBlock.Pml4Phys;
+  State->FacsPa        = Ctx->S3FacsPhys;
+  State->FacsLength    = Ctx->S3FacsLength;
+  State->FacsVersion   = (UINT32)Ctx->S3FacsVersion;
+  State->NumCpus       = Ctx->S3NumCpus;
+  State->WakeChain     = Ctx->S3WakeChain ? 1u : 0u;
+  State->Armed         = Ctx->S3Armed ? 1u : 0u;
+  State->S3Found       = Ctx->S3Found ? 1u : 0u;
+  State->S3SlpTypValid = Ctx->S3SlpTypValid ? 1u : 0u;
+  State->S3SlpTyp      = (UINT32)Ctx->S3SlpTyp;
+  State->S5SlpTypValid = Ctx->S5SlpTypValid ? 1u : 0u;
+  State->S5SlpTyp      = (UINT32)Ctx->S5SlpTyp;
+  State->SleepTrusted  = Ctx->SleepTrusted ? 1u : 0u;
+  State->Pm1aPort      = (UINT32)Sse42HvAcpiResolveSleepPort (Ctx->Pm1aCntPort);
+  State->Pm1bPort      = (UINT32)Ctx->Pm1bCntPort;
+}
+
+/**
+  Record a permanent fail-closed marker in the wake block and print it.
+
+  Shared by the VT-x and AMD-V resume paths: the block is the only channel that
+  survives the reset, so a failed re-arm leaves "S3RF"|step|detail there for
+  the next boot (or a debugger) to read.
+**/
+VOID
+S3WakeBlockMarkFailure (
+  IN UINTN   WakePage,
+  IN UINT32  Step,
+  IN UINT64  Detail
+  )
+{
+  if ((WakePage == 0) || ((WakePage & 0xFFF) != 0)) {
+    return;
+  }
+  *(volatile UINT64 *)(UINTN)(WakePage + S3_WAKE_BLOCK_OFF + S3_WB_REARM_FAIL) =
+    S3_REARM_FAIL_MAGIC | ((UINT64)(Step & 0xFFFF) << 16) | (Detail & 0xFFFF);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] S3-REARM-FAIL step=%u detail=0x%lx - marker in the S3 wake "
+          "block at +0x%x; halting (fail closed)\n",
+          Step, Detail, S3_WAKE_BLOCK_OFF + S3_WB_REARM_FAIL));
+}
+
+/**
+  Classify one PM1_CNT write against the arm state.  One implementation for
+  both backends; the AMD-V device code calls this instead of duplicating the
+  classifier's inputs (the exact bug class that made an S3-typed write reach
+  the chipset in v42).
+**/
+UINT32
+S3ClassifySleepWrite (
+  IN UINT16               Value16,
+  IN CONST S3_ARM_STATE  *State
+  )
+{
+  STATIC_ASSERT (S3_SLEEP_NONE   == SSE42HV_SLEEP_NONE,   "sleep class NONE");
+  STATIC_ASSERT (S3_SLEEP_S3     == SSE42HV_SLEEP_S3,     "sleep class S3");
+  STATIC_ASSERT (S3_SLEEP_S5     == SSE42HV_SLEEP_S5,     "sleep class S5");
+  STATIC_ASSERT (S3_SLEEP_REFUSE == SSE42HV_SLEEP_REFUSE, "sleep class REFUSE");
+
+  return Sse42HvAcpiClassifySleepWrite (
+           Value16,
+           (BOOLEAN)(State->Armed != 0),
+           (BOOLEAN)(State->S3Found != 0),
+           (BOOLEAN)(State->S3SlpTypValid != 0),
+           (UINT8)State->S3SlpTyp,
+           (BOOLEAN)(State->S5SlpTypValid != 0),
+           (UINT8)State->S5SlpTyp,
+           (BOOLEAN)(State->SleepTrusted != 0)
+           );
+}
+
+/**
+  Apply the ACPI S3 policy from the final armed state.  The VT-x launch path
+  does this inline after VMLAUNCH; the AMD-V launch path returns from
+  Sse42HvDeferredLaunch before that code, so it calls this instead.  Keeping
+  one implementation means the two backends cannot offer different ACPI
+  contracts.
+**/
+VOID
+S3ApplyAcpiPolicy (
+  IN BOOLEAN  Armed
+  )
+{
+  Sse42HvAcpiApplyS3Policy (Armed);
+
+  DEBUG ((Armed ? DEBUG_INFO : DEBUG_ERROR,
+          "[Sse42Hv] S3 policy applied from the FINAL armed state: %a\n",
+          Armed ? "ARMED (\\_S3 kept, PM1_CNT trapped, resume re-arms the "
+                  "hypervisor)"
+                : "DISARMED (\\_S3 removed, S3-typed SLP_EN writes dropped)"));
+
+  if (!Armed && !Sse42HvAcpiSleepStateTrusted ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] FAIL-CLOSED: S3 is disarmed AND the ACPI sleep state is "
+            "NOT TRUSTED - the guest could still reach a sleep state this "
+            "hypervisor cannot survive; halting\n"));
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathAcpiFailClose, 0xE5, 0);
+  }
+}
+
+/**
+  The trap side, shared by both backends: read the guest's own FACS waking
+  vectors, stash BOTH, overwrite BOTH with our stub, fill the wake block and
+  flush the caches.
+
+  THE DECISION THAT MATTERS: the #VMEXIT IS NOT RESUMED.
+  =======================================================
+  S3 is a package reset.  On the way down the platform has already been told
+  to power down; on the way up it restarts the BSP at the FACS waking vector
+  (real mode, CS = vector >> 4, IP = vector & 0xF), exactly like a cold reset
+  except that DRAM - and therefore our block, the stub, the relocated image and
+  the guest's saved image - survives.  There is no architectural event that
+  returns control to the instruction after the OUT: EFER.SVME, VM_CR,
+  VM_HSAVE_PA, the debug registers, the LAPIC and the host GDTR/IDTR are all
+  reset on the VT-x side and on the AMD-V side alike.  So the only correct
+  behaviour here is:
+    * publish the stub as the platform's waking vector,
+    * let the real OUT reach the chipset (the caller does it after TRUE),
+    * never advance the guest's RIP and never "return" from this exit.
+  A caller that resumed the exit would be emulating a return that the platform
+  never produces.  The refusal contract is the other half: when nothing
+  serviceable can be published, this returns FALSE and the caller DROPS the
+  write (the guest keeps running under the hypervisor) instead of sleeping
+  into a vector we cannot service.
+
+  @param[in] State     Arm state (must name a wake page and a FACS).
+  @param[in] Backend   S3_WAKE_BACKEND_VMX or S3_WAKE_BACKEND_SVM.
+  @param[in] Pml4Pa    Identity PML4 the 16-bit stage loads.
+  @param[in] Cr0       CR0 the 16-bit stage loads.
+  @param[in] Cr4       CR4 the 16-bit stage loads.
+  @param[in] CEntryPa  Relocated-copy address of S3WakeChainEntry.
+
+  @retval TRUE   published; the caller must now execute the real OUT.
+  @retval FALSE  nothing published; the caller must NOT sleep.
+**/
+BOOLEAN
+S3WakeChainPublishEx (
+  IN CONST S3_ARM_STATE  *State,
+  IN UINT32               Backend,
+  IN UINT64               Pml4Pa,
+  IN UINT64               Cr0,
+  IN UINT64               Cr4,
+  IN UINTN                CEntryPa
+  )
+{
+  volatile UINT8  *Facs;
+  UINT8           *P;
+  UINT32           OsVector;
+  UINT64           OsVector64;
+  BOOLEAN          HasX;
+  UINTN            i;
+  UINTN            Far64Off;
+
+  if ((State->WakePagePa == 0) || (State->FacsPa == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: no FACS (0x%lx) or no wake page (0x%lx) at the "
+            "SLP_EN trap - refusing the S3 write\n",
+            (UINT64)State->FacsPa, (UINT64)State->WakePagePa));
+    return FALSE;
+  }
+  if ((State->WakePagePa & 0xFFF) != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: wake page 0x%lx is not 4 KiB aligned - refusing "
+            "the S3 write\n", (UINT64)State->WakePagePa));
+    return FALSE;
+  }
+  Facs = (volatile UINT8 *)(UINTN)State->FacsPa;
+  //
+  // The guest's own vectors, read BEFORE the patch.  The 64-bit field exists
+  // only when the FACS advertises it (ACPI 2.0+ length/version); an unguarded
+  // read past an ACPI 1.0 FACS would consume the next object in memory and
+  // "stash" garbage as the guest's vector.
+  //
+  OsVector = *(volatile UINT32 *)(UINTN)(Facs + 0x0C);       // FIRMWARE_WAKING_VECTOR
+  HasX     = (BOOLEAN)((State->FacsLength > 32) && (State->FacsVersion >= 1));
+  OsVector64 = 0;
+  if (HasX) {
+    OsVector64 = *(volatile UINT64 *)(UINTN)(Facs + 0x18);   // X_FIRMWARE_WAKING_VECTOR
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: FACS=0x%lx len=0x%x ver=%u guest FWV=0x%x "
+          "X_FWV=0x%lx page=0x%lx backend=%u\n",
+          (UINT64)State->FacsPa, (UINT32)State->FacsLength,
+          (UINT32)State->FacsVersion, OsVector, OsVector64,
+          (UINT64)State->WakePagePa, Backend));
+
+  //
+  // Refusal rules (design section 6.3): only a real-mode entry we can actually
+  // virtualise is serviceable.  A 64-bit-only vector, an absent vector, or a
+  // vector at or above 1 MiB gets the S3 write DROPPED, which is exactly what
+  // the unarmed path does: the machine keeps running under the hypervisor and
+  // the FACS is left untouched.
+  //
+  if (OsVector == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: the guest published NO 32-bit wake vector "
+            "(X_FWV=0x%lx) - refusing the S3 write (F5: nothing to chain to)\n",
+            OsVector64));
+    return FALSE;
+  }
+  if (OsVector >= 0x100000) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: guest wake vector 0x%x is not a real-mode entry "
+            "(>= 1 MiB) - refusing the S3 write\n", OsVector));
+    return FALSE;
+  }
+  //
+  // The 64-bit field is a linear address; a non-zero value we cannot enter is
+  // named rather than silently ignored.  A guest that published only the
+  // 64-bit form is unserviceable and was refused above.
+  //
+  if (HasX && (OsVector64 != 0) && (OsVector64 >= 0x100000)) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 wake: guest X_FWV=0x%lx is not a real-mode entry - it "
+            "is stashed and overwritten; the 32-bit vector 0x%x is the entry the "
+            "stub will re-enter\n", OsVector64, OsVector));
+  }
+
+  //
+  // Fill the block.  Everything the post-reset stub needs is here: it must not
+  // re-read the FACS (finding F1 - the OS may restore ACPI NVS over it).
+  //
+  P = (UINT8 *)(UINTN)State->WakePagePa;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) = S3_WB_MAGIC_LO_VAL;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) = S3_WB_MAGIC_HI_VAL;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR) = OsVector;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC64)  = (UINT32)OsVector64;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC32_RAW) = (UINT64)OsVector;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC64_RAW) = OsVector64;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PAGE)     = (UINT64)State->WakePagePa;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PDPT32)   = 0;   // VT-x fills below
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMXON)    = 0;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMCS)     = 0;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_FACS)     = (UINT64)State->FacsPa;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CENTRY)   = (UINT64)CEntryPa;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CPUCOUNT) = State->NumCpus;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_BACKEND)  = Backend;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_REARM_FAIL) = 0;
+  *(UINT64 *)(P + S3_WAKE_STACK_OFF) = (UINT64)(State->WakePagePa +
+                                                 S3_WAKE_STACK_TOP - 0x10);
+  *(UINT64 *)(P + S3_WAKE_ENTRY_OFF) = (UINT64)CEntryPa;
+  *(UINT64 *)(P + S3_WAKE_CTX_OFF)   = (UINT64)State->WakePagePa;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PML4) = Pml4Pa;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0)  = Cr0;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4)  = Cr4;
+
+  //
+  // The VT-x-specific block fields (the VMXON/VMCS regions and the isolated
+  // 32-bit PAE PDPT the VM86 wake guest runs on).  Kept out of the shared
+  // struct: the AMD-V stub never reads them, and the VT-x wrapper below fills
+  // them from the BSP's context exactly as before.
+  //
+  if (Backend == S3_WAKE_BACKEND_VMX) {
+    VMX_CPU_CONTEXT  *Ctx = &gVmxContext[0];
+    *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PDPT32) =
+      (Ctx->S3WakePdpt32Phys != 0) ? Ctx->S3WakePdpt32Phys : gVmxHostBlock.Pdpt32Phys;
+    *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMXON)  = Ctx->VmxonRegionPhys;
+    *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMCS)   = Ctx->VmcsPhys;
+  }
+
+  //
+  // Publish.  BOTH FACS pointer paths are patched with the same stub address:
+  // the FADT's 32-bit FIRMWARE_CTRL points at this FACS and the FACS's 32-bit
+  // FIRMWARE_WAKING_VECTOR is patched here; firmware that honours only the
+  // 64-bit X_FIRMWARE_WAKING_VECTOR (the ACPI 2.0+ form) gets the same stub in
+  // FACS+0x18.  A zero X field would ALSO select the 32-bit path, but a
+  // firmware that reads X regardless of zero, or that compares the two fields,
+  // is the case this covers: both name the stub, so either path lands on it.
+  //
+  *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = (UINT32)State->WakePagePa;
+  if (HasX) {
+    *(volatile UINT64 *)(UINTN)(Facs + 0x18) = (UINT64)State->WakePagePa;
+  }
+
+  //
+  // Rig scaffolding: this emulator's S3 wake reads the vector from a private
+  // port block (0x4FA..0x4FD, LSB first), NOT from the FACS - see
+  // docs/S3_WAKE_CHAIN_DESIGN.md 3.5 and Bochs iodev/keyboard.cc.  Gated by
+  // PcdSse42HvS3WakeChainPorts (default FALSE; only the S3 rig build sets it).
+  // A real platform relies on the FACS alone, and this hook cannot disable S3:
+  // it only ADDS the emulator channel.
+  //
+  if (FeaturePcdGet (PcdSse42HvS3WakeChainPorts)) {
+    for (i = 0; i < 4; i++) {
+      IoWrite8 ((UINT16)(0x4FA + i), (UINT8)(State->WakePagePa >> (i * 8)));
+    }
+  }
+
+  //
+  // The stub and the block must be in RAM before the platform resets.  ACPI
+  // tells OSPM to flush caches before SLP_EN for exactly this reason.
+  //
+  AsmWbinvd ();
+
+  //
+  // DIAGNOSTIC: read the block back from root mode.  The next consumer is real
+  // mode after a platform reset, where nothing can be inspected without a
+  // debugger, so every value the stub depends on is logged here instead.
+  //
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: block magic=0x%x 0x%x vec=0x%x entry=0x%lx "
+          "stack=0x%lx\n",
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO),
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI),
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR),
+          *(volatile UINT64 *)(P + S3_WAKE_ENTRY_OFF),
+          *(volatile UINT64 *)(P + S3_WAKE_STACK_OFF)));
+  //
+  // Print the far pointer the stub will actually execute, not the obsolete
+  // indirect far-pointer block field: the transition is an IMMEDIATE
+  // `66 EA <off32> <sel16>` at S3WakeStubFar64, patched by S3WakeBuildPage.
+  //
+  Far64Off = (UINTN)S3WakeStubFar64 - (UINTN)S3WakeStubTemplate;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: stub far=0x%x:0x%x gdtr=0x%lx/0x%x gdt1=0x%lx "
+          "gdt2=0x%lx cr0=0x%lx cr4=0x%lx\n",
+          (UINT32)*(volatile UINT16 *)(P + Far64Off + 4),
+          *(volatile UINT32 *)(P + Far64Off),
+          (UINT64)*(volatile UINT32 *)(P + S3_WAKE_GDTR_OFF + 2),
+          (UINT32)*(volatile UINT16 *)(P + S3_WAKE_GDTR_OFF),
+          *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 8),
+          *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 16),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4)));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: published stub 0x%lx - guest FWV 0x%x stashed "
+          "(block+0x%x), X_FWV 0x%lx stashed (block+0x%x); FACS+0x0C=0x%x%s "
+          "FACS+0x18=0x%lx.  The SLP_EN exit is NOT resumed: the platform "
+          "restarts at the stub.\n",
+          (UINT64)State->WakePagePa, OsVector,
+          (UINT32)S3_WB_OSVEC32_RAW, OsVector64, (UINT32)S3_WB_OSVEC64_RAW,
+          *(volatile UINT32 *)(UINTN)(Facs + 0x0C),
+          FeaturePcdGet (PcdSse42HvS3WakeChainPorts) ? ", ports 0x4FA..0x4FD written" : "",
+          HasX ? *(volatile UINT64 *)(UINTN)(Facs + 0x18) : (UINT64)0));
+  return TRUE;
+}
+
+/**
+  The VT-x wrapper: fill the arm state from the BSP context and the VMX
+  capability MSRs, then run the shared hook.
+
+  @retval TRUE   published - the caller executes the real OUT and never resumes.
+  @retval FALSE  unserviceable - the caller drops the write and resumes.
 **/
 STATIC
 BOOLEAN
@@ -1831,83 +2201,15 @@ S3WakeChainPublish (
   VOID
   )
 {
-  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[0];
-  volatile UINT8   *Facs;
-  UINT8            *P;
-  UINT32            OsVector;
-  UINT64            OsVector64 = 0;
-  UINT64            Cr0Fixed0;
-  UINT64            Cr0Fixed1;
-  UINT64            Cr4Fixed0;
-  UINT64            Cr4Fixed1;
-  UINT64            Cr0;
-  UINT64            Cr4;
-  UINTN             i;
-  UINTN             Far64Off;
+  S3_ARM_STATE  State;
+  UINT64        Cr0Fixed0;
+  UINT64        Cr0Fixed1;
+  UINT64        Cr4Fixed0;
+  UINT64        Cr4Fixed1;
+  UINT64        Cr0;
+  UINT64        Cr4;
 
-  if (Ctx->S3FacsPhys == 0 || Ctx->S3WakePagePhys == 0) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 wake: no FACS (0x%lx) or no wake page (0x%lx) at the "
-            "SLP_EN trap - refusing the S3 write\n",
-            Ctx->S3FacsPhys, Ctx->S3WakePagePhys));
-    return FALSE;
-  }
-  Facs = (volatile UINT8 *)(UINTN)Ctx->S3FacsPhys;
-  OsVector = *(volatile UINT32 *)(UINTN)(Facs + 0x0C);       // firmware_waking_vector
-  if (Ctx->S3FacsLength > 32 && Ctx->S3FacsVersion >= 1) {
-    OsVector64 = *(volatile UINT64 *)(UINTN)(Facs + 0x18);   // x_firmware_waking_vector
-  }
-
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 wake: FACS=0x%lx len=0x%x ver=%u wake32=0x%x wake64=0x%lx "
-          "page=0x%lx\n",
-          Ctx->S3FacsPhys, Ctx->S3FacsLength, (UINT32)Ctx->S3FacsVersion,
-          OsVector, OsVector64, Ctx->S3WakePagePhys));
-
-  //
-  // Refusal rules (design section 6.3): only a real-mode entry we can actually
-  // virtualise is serviceable.  A 64-bit-only or absent vector gets the write
-  // dropped, which is exactly what the unarmed path does - the platform then
-  // does whatever it would have done without us, and the FACS is left untouched.
-  //
-  if (OsVector == 0) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 wake: the OS published NO 32-bit wake vector (wake64="
-            "0x%lx) - refusing the S3 write (F5: nothing to chain to)\n",
-            OsVector64));
-    return FALSE;
-  }
-  if (OsVector >= 0x100000) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 wake: wake vector 0x%x is not a real-mode entry "
-            "(>= 1 MiB) - refusing the S3 write\n", OsVector));
-    return FALSE;
-  }
-
-  //
-  // Fill the block.  Everything the post-reset stub needs is here: it must not
-  // re-read the FACS (finding F1 - the OS may restore ACPI NVS over it).
-  //
-  P = (UINT8 *)(UINTN)Ctx->S3WakePagePhys;
-  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) = S3_WB_MAGIC_LO_VAL;
-  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) = S3_WB_MAGIC_HI_VAL;
-  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR) = OsVector;
-  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC64)  = (UINT32)OsVector64;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PAGE)     = Ctx->S3WakePagePhys;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PDPT32)   =
-    (Ctx->S3WakePdpt32Phys != 0) ? Ctx->S3WakePdpt32Phys : gVmxHostBlock.Pdpt32Phys;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMXON)    = Ctx->VmxonRegionPhys;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMCS)     = Ctx->VmcsPhys;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_FACS)     = Ctx->S3FacsPhys;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CENTRY)   =
-    (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3WakeChainEntry);
-  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CPUCOUNT) = Ctx->S3NumCpus;
-  *(UINT64 *)(P + S3_WAKE_STACK_OFF) = (UINT64)(Ctx->S3WakePagePhys +
-                                                 S3_WAKE_STACK_TOP - 0x10);
-  *(UINT64 *)(P + S3_WAKE_ENTRY_OFF) =
-    (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3WakeChainEntry);
-  *(UINT64 *)(P + S3_WAKE_CTX_OFF)   = Ctx->S3WakePagePhys;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PML4) = gVmxHostBlock.Pml4Phys;
+  S3GetArmState (&State);
 
   //
   // The CR0/CR4 the 16-bit stage loads.  The CPU is at its reset state, so both
@@ -1932,86 +2234,19 @@ S3WakeChainPublish (
   //
   // CR4.OSFXSR / OSXMMEXCPT are included: the 64-bit stage is compiled C and
   // the VM-exit trampoline spills XMM0..XMM15 with MOVDQU, both of which are
-  // #UD without OSFXSR.  This is the same defect class that killed AP
-  // bring-up (the AP stub had to inherit the BSP's CR4 for the trampoline's
-  // MOVDQU); the S3 wake path had the same hole and only escaped it because
-  // no compiler had (yet) emitted an SSE instruction in the root-mode C stage
-  // before the first VM exit loaded HOST_CR4 from the preserved VMCS.
+  // #UD without OSFXSR.
   //
   Cr4 = ((Cr4Fixed0 & ~(UINT64)CR4_VMXE) | BIT5 /*PAE*/ |
          CR4_OSFXSR | BIT10 /*OSXMMEXCPT*/) & Cr4Fixed1;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0) = Cr0;
-  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4) = Cr4;
 
-  //
-  // Publish.  FACS+0x0C is the architectural handoff; FACS+0x18 is zeroed so the
-  // platform stays on the 32-bit path (mirrors what the OS does, and only when
-  // the field is architecturally present).
-  //
-  *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = (UINT32)Ctx->S3WakePagePhys;
-  if (Ctx->S3FacsLength > 32 && Ctx->S3FacsVersion >= 1) {
-    *(volatile UINT64 *)(UINTN)(Facs + 0x18) = 0;
-  }
-
-  //
-  // Rig scaffolding: this emulator's S3 wake reads the vector from a private
-  // port block (0x4FA..0x4FD, LSB first), NOT from the FACS - see
-  // docs/S3_WAKE_CHAIN_DESIGN.md 3.5 and edkenv/Bochs bochs iodev/keyboard.cc.
-  // Gated by PcdSse42HvS3WakeChainPorts (default TRUE on the rig; a real
-  // platform should build it FALSE and rely on the FACS alone).
-  //
-  if (FeaturePcdGet (PcdSse42HvS3WakeChainPorts)) {
-    for (i = 0; i < 4; i++) {
-      IoWrite8 ((UINT16)(0x4FA + i), (UINT8)(Ctx->S3WakePagePhys >> (i * 8)));
-    }
-  }
-
-  //
-  // The stub and the block must be in RAM before the platform resets.  ACPI
-  // tells OSPM to flush caches before SLP_EN for exactly this reason.
-  //
-  AsmWbinvd ();
-
-  //
-  // DIAGNOSTIC: read the wake page back from root mode.  The next consumer is
-  // real mode after a platform reset, where nothing can be inspected without a
-  // debugger, so every value the stub depends on is logged here instead.
-  //
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 wake: block magic=0x%x 0x%x vec=0x%x entry=0x%lx "
-          "stack=0x%lx\n",
-          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO),
-          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI),
-          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR),
-          *(volatile UINT64 *)(P + S3_WAKE_ENTRY_OFF),
-          *(volatile UINT64 *)(P + S3_WAKE_STACK_OFF)));
-  //
-  // Print the far pointer the stub will actually execute, not the obsolete
-  // indirect far-pointer block field: the transition is an IMMEDIATE
-  // `66 EA <off32> <sel16>` at S3WakeStubFar64, patched by S3WakeBuildPage.
-  // (The block field was never written, so this diagnostic always printed
-  // 0x0:0x0 and documented a transition that no longer exists.)
-  //
-  Far64Off = (UINTN)S3WakeStubFar64 - (UINTN)S3WakeStubTemplate;
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 wake: stub far=0x%x:0x%x gdtr=0x%lx/0x%x gdt1=0x%lx "
-          "gdt2=0x%lx cr0=0x%lx cr4=0x%lx\n",
-          (UINT32)*(volatile UINT16 *)(P + Far64Off + 4),
-          *(volatile UINT32 *)(P + Far64Off),
-          (UINT64)*(volatile UINT32 *)(P + S3_WAKE_GDTR_OFF + 2),
-          (UINT32)*(volatile UINT16 *)(P + S3_WAKE_GDTR_OFF),
-          *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 8),
-          *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 16),
-          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0),
-          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4)));
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 wake: published stub 0x%lx (OS vector 0x%x saved in "
-          "block 0x%lx), FACS+0x0C=0x%x%s\n",
-          Ctx->S3WakePagePhys, OsVector,
-          Ctx->S3WakePagePhys + S3_WAKE_BLOCK_OFF,
-          *(volatile UINT32 *)(UINTN)(Facs + 0x0C),
-          FeaturePcdGet (PcdSse42HvS3WakeChainPorts) ? ", ports 0x4FA..0x4FD written" : ""));
-  return TRUE;
+  return S3WakeChainPublishEx (
+           &State,
+           S3_WAKE_BACKEND_VMX,
+           gVmxHostBlock.Pml4Phys,
+           Cr0,
+           Cr4,
+           (UINTN)VmxHostCopyOf ((VOID *)S3WakeChainEntry)
+           );
 }
 
 /**
@@ -2447,6 +2682,26 @@ S3WakeChainEntry (
             "through to the OS image on bare metal)\n", Vector));
     Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 2);
   }
+
+  //
+  // Which rebuild path?  The wake block names the backend, so the decision was
+  // made BEFORE the reset (in the SLP_EN trap) and survives it.  The AMD-V
+  // entry re-enables SVM from the reset state and VMRUNs the guest at the
+  // stashed vector; it halts on every failure (fail closed) and never returns
+  // on success.  NEVER fall through to the VT-x code for an AMD-V block: a
+  // VMXON on a K8 is a #UD at CPL 0 with no IDT, i.e. a reset loop.
+  //
+  if (*(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_BACKEND) ==
+      S3_WAKE_BACKEND_SVM) {
+    if (S3SvmWakeEntry (WakePage)) {
+      return;                       // the AMD-V entry returned (it halted)
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: the block names the AMD-V backend but this build "
+            "has no AMD-V wake entry - halting (never run the OS bare)\n"));
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 10);
+  }
+
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 WAKE: block: vmxon=0x%lx vmcs=0x%lx pml4=0x%lx pdpt32=0x%lx "
           "cr0=0x%lx cr4=0x%lx cpu=%u\n",
@@ -3018,6 +3273,7 @@ S3ResumePrepare (
 {
   EFI_STATUS  Status;
   UINTN       i;
+  BOOLEAN     SvmBackend;
 
   ZeroMem (&mS3Plan, sizeof (mS3Plan));
 
@@ -3034,64 +3290,52 @@ S3ResumePrepare (
   VmxFetchCacheFlushAll ();
 
   //
-  // Build-time safety gate (PcdSse42HvS3Enable, default FALSE): S3
-  // arming is only correct on firmware whose S3 RESUME actually
-  // completes (the dispatch hook runs during that resume - if the
-  // firmware dies in its own PEI resume path first, an armed S3 entry
-  // sleeps the machine into a dead resume).  The emulated test platform's
-  // OVMF S3 resume currently crashes before the wake vector (proven
-  // bare, no hypervisor), so the safe default keeps S3 refused.
+  // S3 IS NOT OPTIONAL.
+  //
+  // The user's directive is explicit: "if it works on the emulator, it is
+  // not optional, it will always be compiled in".  The old
+  // PcdSse42HvS3Enable / PcdSse42HvS3TestArm gates are GONE from this path:
+  // every build arms S3 whenever the platform can service it.  A guest offered
+  // an S3 the hypervisor cannot survive is the one outcome that must never
+  // happen, and refusing S3 entirely is not an option on a machine whose whole
+  // purpose is to keep the OS running through a suspend.
+  //
+  // The two PCDs stay DECLARED because the release build scripts and the OVMF
+  // rig assert their values, but they no longer gate anything: a build with
+  // either set FALSE behaves exactly like one with them TRUE.  The rig-only
+  // PcdSse42HvS3WakeChainPorts only ADDS the emulator's private port channel
+  // (0x4FA..0x4FD); it cannot disable the FACS hook either.
+  //
+  // What actually decides whether S3 may sleep is SERVICEABILITY, below: with
+  // no FACS, no park slot or no resume hook, S3Armed stays FALSE, \_S3 is
+  // removed and an S3-typed SLP_EN write is dropped.  The gates only ever
+  // chose between "the machine keeps running" and "the machine might sleep",
+  // and that choice is now made from evidence instead of a build flag.
   //
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3ResumePrepare: PcdSse42HvS3Enable runtime value = %d (expect 1 for armed)\n",
-          (UINTN)FeaturePcdGet (PcdSse42HvS3Enable)));
-  if (!FeaturePcdGet (PcdSse42HvS3Enable)) {
+          "[Sse42Hv] S3: unconditional arm - legacy PCDs ignored "
+          "(S3Enable=%d S3TestArm=%d, %lu vCPU(s)); serviceability decides\n",
+          (UINTN)FeaturePcdGet (PcdSse42HvS3Enable),
+          (UINTN)FeaturePcdGet (PcdSse42HvS3TestArm), (UINT64)NumCpus));
+  if (NumCpus > 1) {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3 resume support present but DISABLED by "
-            "PcdSse42HvS3Enable - S3 stays refused (v0.18.0 safe "
-            "behaviour)\n"));
-    return EFI_UNSUPPORTED;
-  }
-
-  //
-  // Multi-vCPU test-arm gate (PcdSse42HvS3TestArm, shipped default FALSE).
-  // Separate from PcdSse42HvS3Enable on purpose: that PCD stays the "S3 may be
-  // armed at all" switch, this one only decides whether the arm may happen on a
-  // platform with more than one vCPU.
-  //
-  // Why the split: a 2-vCPU resume is a test-only configuration.  Until V45 it
-  // was measured to LOSE the APs (the BSP came back and printed
-  // "S3INIT: WAKE-OK" while CPU1 was re-launched into a context that triple
-  // faulted); that defect is fixed (docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6) and
-  // the 2-CPU rig is green, but real-hardware multi-vCPU S3 remains unvalidated.
-  // A shipped build must not arm it by accident, so with the PCD FALSE the arm
-  // is refused HERE: S3Armed stays FALSE, Sse42HvAcpiApplyS3Policy removes
-  // \_S3 and HandleIoInstruction drops an S3-typed SLP_EN write.  Refusing is
-  // the fail-closed answer: the machine keeps running on every CPU.
-  //
-  // Rig builds set the PCD TRUE, which is what lets the Clover 2-CPU S3 rig
-  // still exercise the cycle - the regression test runs where we can run it.
-  // Real-hardware multi-vCPU resume remains UNVALIDATED either way (H-2, see
-  // docs/S3_REAL_HARDWARE_UNVALIDATED.md).
-  //
-  if ((NumCpus > 1) && !FeaturePcdGet (PcdSse42HvS3TestArm)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 REFUSED: %lu vCPUs and PcdSse42HvS3TestArm = FALSE - "
-            "a multi-vCPU S3 resume is unvalidated and can lose every AP, so "
-            "S3 stays disarmed, \\_S3 is removed and S3-typed SLP_EN writes are "
-            "dropped.  Set PcdSse42HvS3TestArm only on a test build; see "
-            "docs/S3_REAL_HARDWARE_UNVALIDATED.md\n",
-            (UINT64)NumCpus));
-    return EFI_UNSUPPORTED;
-  }
-  if ((NumCpus > 1) && FeaturePcdGet (PcdSse42HvS3TestArm)) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3: TEST ARM - %lu vCPUs with PcdSse42HvS3TestArm = "
-            "TRUE; a multi-vCPU resume is test-only and unvalidated (H-2)\n",
-            (UINT64)NumCpus));
+            "[Sse42Hv] S3: multi-vCPU arm - every AP is parked before the "
+            "sleep and re-parked on resume; real-hardware multi-vCPU resume "
+            "remains UNVALIDATED\n"));
   }
 
   mS3Plan.NumCpus = NumCpus;
+  //
+  // The AMD-V backend has no boot-script dispatch to re-arm VMRUN, so the
+  // FACS wake chain is its ONLY resume hook.  When that backend owns the
+  // launch, take the wake-chain arming regardless of the PI protocol.
+  //
+  SvmBackend = S3SvmLaunchArmed ();
+  if (SvmBackend) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3: the AMD-V backend owns the launch - using the FACS "
+            "wake chain (the PI boot-script path cannot re-arm VMRUN)\n"));
+  }
 
   //
   // The firmware's S3 stack: without the save-state protocol there is
@@ -3114,11 +3358,21 @@ S3ResumePrepare (
   // WARN line never reaches the log - which is exactly how this reason stayed
   // invisible for three batches.  Report it once, at the level that survives.
   //
-  Status = gBS->LocateProtocol (
-                  &gEfiS3SaveStateProtocolGuid,
-                  NULL,
-                  (VOID **)&mS3Plan.SaveState
-                  );
+  if (!SvmBackend) {
+    Status = gBS->LocateProtocol (
+                    &gEfiS3SaveStateProtocolGuid,
+                    NULL,
+                    (VOID **)&mS3Plan.SaveState
+                    );
+  } else {
+    //
+    // Force the wake-chain branch below.  The AMD-V stub replaces the
+    // firmware's waking vector anyway, so a PI boot-script dispatch entry would
+    // be a hook that never runs (and there is no VMRUN re-arm to put in it).
+    //
+    mS3Plan.SaveState = NULL;
+    Status            = EFI_NOT_FOUND;
+  }
   if (EFI_ERROR (Status)) {
     //
     // No PI S3 stack: this is the LEGACY firmware case, and it is the second
@@ -3160,42 +3414,70 @@ S3ResumePrepare (
     // CPU.
     //
     mS3Plan.PiPath = FALSE;
-    Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
-                                  &mS3Plan.ApCount);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3: legacy wake chain park slots unavailable (%r) - "
-              "S3 stays REFUSED: refusing to arm a suspend with %lu CPU(s) "
-              "claimed and fewer APs parked (an un-parked AP would keep running "
-              "guest code through the power cut).  \\_S3 is removed\n",
-              Status, (UINT64)NumCpus));
-      mS3Plan.ApCount  = 0;
-      mS3Plan.Enabled  = FALSE;
-      return Status;
-    }
-    if (mS3Plan.ApCount + 1 != NumCpus) {
+    if (!SvmBackend) {
+      Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
+                                    &mS3Plan.ApCount);
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] S3: legacy wake chain park slots unavailable (%r) - "
+                "S3 stays REFUSED: refusing to arm a suspend with %lu CPU(s) "
+                "claimed and fewer APs parked (an un-parked AP would keep running "
+                "guest code through the power cut).  \\_S3 is removed\n",
+                Status, (UINT64)NumCpus));
+        mS3Plan.ApCount  = 0;
+        mS3Plan.Enabled  = FALSE;
+        return Status;
+      }
+      if (mS3Plan.ApCount + 1 != NumCpus) {
+        //
+        // Belt-and-braces: never publish a CPU count the park loop cannot honour.
+        // S3AllocateParkSlots returns exactly NumCpus-1 on success today; a future
+        // partial-allocation change must be refused here, not slept through.
+        //
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] S3: legacy wake chain has %lu/%lu AP park slot(s) - "
+                "S3 stays REFUSED (a partial park cannot be slept through)\n",
+                (UINT64)mS3Plan.ApCount, (UINT64)(NumCpus - 1)));
+        mS3Plan.Enabled = FALSE;
+        return EFI_DEVICE_ERROR;
+      }
+    } else {
       //
-      // Belt-and-braces: never publish a CPU count the park loop cannot honour.
-      // S3AllocateParkSlots returns exactly NumCpus-1 on success today; a future
-      // partial-allocation change must be refused here, not slept through.
+      // The AMD-V park has its own stub page, parameter table and per-AP
+      // status pages (hw/svm/SvmAp.c), all allocated and parked at
+      // ExitBootServices.  There is no VMX park VMCS to build here, and
+      // S3BuildParkVmcs executes VMX instructions - forbidden on this backend.
+      // The AP count is the one the SVM park has already proven (all machine
+      // CPUs), and the wake entry re-runs that park before it VMRUNs the OS
+      // vector, so the count is still a hard requirement rather than a wish.
       //
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3: legacy wake chain has %lu/%lu AP park slot(s) - "
-              "S3 stays REFUSED (a partial park cannot be slept through)\n",
-              (UINT64)mS3Plan.ApCount, (UINT64)(NumCpus - 1)));
-      mS3Plan.Enabled = FALSE;
-      return EFI_DEVICE_ERROR;
+      mS3Plan.ApCount = 0;
+      if (!S3SvmParkReady (NumCpus)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] S3: the AMD-V AP park is not ready for %lu CPU(s) - "
+                "S3 stays REFUSED (an un-parked AP must never race the power "
+                "cut, and the resume must be able to re-park every one)\n",
+                (UINT64)NumCpus));
+        mS3Plan.Enabled = FALSE;
+        return EFI_UNSUPPORTED;
+      }
     }
     for (i = 0; i < NumCpus; i++) {
       gVmxContext[i].S3WakeChain      = TRUE;
       gVmxContext[i].S3WakePagePhys   = (UINT64)mS3WakePage;
-      gVmxContext[i].S3WakePml4Phys   = gVmxHostBlock.Pml4Phys;
+      gVmxContext[i].S3WakePml4Phys   = SvmBackend ? (UINT64)S3SvmIdentityPml4 ()
+                                                   : gVmxHostBlock.Pml4Phys;
       gVmxContext[i].S3WakePdpt32Phys = (UINT64)mS3WakePdpt32;
       gVmxContext[i].Present          = TRUE;
     }
     gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
     S3PublishArmState ();
     mS3Plan.Enabled = TRUE;
+    //
+    // The AMD-V exit path runs from a relocated copy made BEFORE this function,
+    // so it needs the arm state published into that copy now.  No-op on VT-x.
+    //
+    S3SvmSyncArmState ();
     return EFI_SUCCESS;
   }
 
@@ -3215,6 +3497,65 @@ S3ResumePrepare (
 
   gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
   mS3Plan.Enabled = TRUE;
+  return EFI_SUCCESS;
+}
+
+/**
+  Prepare S3 from the AMD-V gate, which returns from the driver entry before the
+  shared preparation site runs.
+
+  The gate has already armed the deferred launch (so S3SvmLaunchArmed() is TRUE
+  and the wake chain is the right arm mode); this locates MP services and calls
+  the SAME S3ResumePrepare the VT-x path uses, so both backends decide
+  serviceability with one implementation.  A failure is reported and leaves S3
+  disarmed: SvmS3GuestFinalize applies the ACPI policy from that state and
+  removes \_S3.
+
+  @retval EFI_SUCCESS      the wake chain is prepared (FACS cached later).
+  @retval other            S3 stays disarmed.
+**/
+EFI_STATUS
+S3ResumePrepareForSvm (
+  VOID
+  )
+{
+  EFI_MP_SERVICES_PROTOCOL  *MpServices = NULL;
+  EFI_STATUS                 Status;
+  UINTN                      NumCpus = 1;
+  UINTN                      Enabled = 1;
+
+  Status = gBS->LocateProtocol (
+                  &gEfiMpServiceProtocolGuid,
+                  NULL,
+                  (VOID **)&MpServices
+                  );
+  if (EFI_ERROR (Status) || (MpServices == NULL)) {
+    MpServices = NULL;
+    NumCpus    = 1;
+  } else {
+    Status = MpServices->GetNumberOfProcessors (MpServices, &NumCpus, &Enabled);
+    if (EFI_ERROR (Status) || (NumCpus == 0)) {
+      NumCpus = 1;
+    }
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3-SVM: preparing the FACS wake chain from the AMD-V gate "
+          "(%lu CPU(s), %a MP services)\n",
+          (UINT64)NumCpus, (MpServices != NULL) ? "with" : "without"));
+
+  Status = S3ResumePrepare (MpServices, NumCpus);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3-SVM: S3ResumePrepare failed (%r) - S3 stays "
+            "DISARMED\n", Status));
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3-SVM: wake chain prepared - page 0x%lx, %lu CPU(s); the "
+          "FACS is cached at ReadyToBoot and published into the relocated "
+          "copy\n", (UINT64)mS3WakePage, (UINT64)mS3Plan.NumCpus));
   return EFI_SUCCESS;
 }
 

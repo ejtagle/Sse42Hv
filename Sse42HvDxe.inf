@@ -81,7 +81,10 @@
   Svm.c
   SvmHost.c
   SvmAp.c
+  SvmS3.c
   Svm.h
+  SvmS3.h
+  S3Wake.h
   SvmApParkBlob.h
   SvmDecode.c
   SvmDecode.h

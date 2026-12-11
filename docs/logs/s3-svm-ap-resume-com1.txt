@@ -1,0 +1,9 @@
+# run r9, COM1 - the launcher and the resumed guest.  Excerpt: from the S3
+# test to the end of the run.  Firmware output is verbatim apart from the
+# trailing whitespace the repository whitespace gate rejects.
+
+CI-LAUNCHER: S3 test - guest publishing its own FACS waking vector
+CI-LAUNCHER: S3 test - blob at 0x0x000000000009C000 (0x00000000000001F0 bytes), FACS=0x0x000000003FBFB000 len=0x0x0000000000000040 PM1a=0x0x000000000000B004
+CI-LAUNCHER: S3 test - FACS+0x0C=0x0x000000000009C000 FACS+0x18=0x0x000000000009C000 - the guest's own waking vector
+CI-LAUNCHER: S3 test - writing SLP_TYP=S3|SLP_EN; the platform suspends now
+AMG4PEC3LKRV00010800000020011789FBFFM334E4753

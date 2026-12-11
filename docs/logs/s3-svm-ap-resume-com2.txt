@@ -1,0 +1,25 @@
+# run r9, COM2 - the driver.  Excerpt: every S3/SVM line from the park to the
+# resumed guest's first HLT.
+
+[Sse42Hv] S3-SVM: preparing the FACS wake chain from the AMD-V gate (2 CPU(s), with MP services)
+[Sse42Hv] S3 wake: page 0x9D000 (stub 0x9D000, block 0x9D200, gdt 0x9D280), identity PML4 0x0, wake-guest PDPT 0x0
+[Sse42Hv] S3-SVM: wake chain prepared - page 0x9D000, 2 CPU(s); the FACS is cached at ReadyToBoot and published into the relocated copy
+[Sse42Hv] S3 wake: FADT not found (call 1)
+[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot
+[Sse42Hv] SVM AP invariant: launch allowed - guest_visible=1 (BSP), machine CPUs=2, APs pre-staged=1, every other CPU is excluded by the MADT pin and will be parked at the EBS notification
+[AP-EBS]
+HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]FSWG?YPX[Sse42Hv] SVM: CPU0 I/O #10 OUT port=0x2F8 size=1 value=0x58 len=1 rip=0x3EBFD0B5 exitinfo1=0x2F80210
+[Sse42Hv] S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 -> pm1=0x2401 SLP_TYP=1 class=1 armed=1
+[Sse42Hv] S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9C000 X_FWV=0x9C000 page=0x9D000 backend=2
+[Sse42Hv] S3 wake: block magic=0x4B573353 0x314B4C42 vec=0x9C000 entry=0x3EAE2024 stack=0x9DEF0
+[Sse42Hv] S3 wake: stub far=0x8:0x9D0D6 gdtr=0x9D280/0x1F gdt1=0xAF9B000000FFFF gdt2=0xCF93000000FFFF cr0=0xE0000031 cr4=0x620
+[Sse42Hv] S3 wake: published stub 0x9D000 - guest FWV 0x9C000 stashed (block+0x68), X_FWV 0x9C000 stashed (block+0x70); FACS+0x0C=0x9D000??????????????????????????????????????????m?????????????m??????m?????m??????????????????????????????????????????l?????
+[Sse42Hv] S3-SVM: post-reset entry - wake page 0x9D000, guest vector 0x9C000 (stashed raw 0x9C000/0x9C000), 2 CPU(s), HSAVE=0x3F945000 VMCB=0x3F944000
+[Sse42Hv] S3-SVM: VM_CR=0x0 SVMDIS=0 LOCK=0
+[Sse42Hv] S3-SVM: SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=0x3F945000, host identity CR3=0x3FB60000
+[Sse42Hv] S3-SVM: VV capture cache invalidated (Vv/scan result cleared: the trampoline may have moved across the sleep)
+[AP-S3-REPARK]HP[AP-S3-OK][Sse42Hv] S3-SVM: AP re-park: 1/1 AP(s) back under SVM after the reset (0 failure(s))
+[AP-S3-PARKED][Sse42Hv] SVM AP invariant: launch allowed - guest_visible=1 (BSP), machine CPUs=2, APs pre-staged=1, every other CPU is excluded by the MADT pin and will be parked at the EBS notification
+[Sse42Hv] S3-SVM: invariant holds - guest_visible_cpus=1 (the virtualized BSP), every other CPU re-parked
+[Sse42Hv] S3-SVM: VMRUN -> guest at CS:IP 9C00:0000 (linear 0x9C000), real mode, the guest's own stashed waking vector
+[Sse42Hv] SVM: CPU0 HLT idle 1 at RIP=0x52 - intercept dropped, guest halts natively until an interrupt (exits=14315)
