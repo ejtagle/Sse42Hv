@@ -136,10 +136,23 @@ $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiS3Enable|TRUE' $
 $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdDebugIoPort|0xE9' $nl
 $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgVarName|"opt/org.tianocore/UnusedSupport"' $nl
 
-# The guest self-test asserts CPUID.1:ECX[21] (x2APIC); select the profile the
-# project's x2 rigs use, as prepare-ovmf.ps1 does.  Without it the self-test
-# fails and the follow-up XSAVE checks #UD before Windows is ever reached.
-$dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|TRUE' $nl
+# The APIC profile for a WINDOWS guest on this hardware is the firmware's own
+# xAPIC, i.e. CPUID.1:ECX[21]=0.  Do not select the x2APIC profile here: the
+# target platform has no IOMMU (Wolfdale has no VT-d; no DMAR/IVRS), and a
+# firmware-enabled x2APIC claim makes the 25H2 HAL require interrupt
+# remapping.  Measured on exactly that platform: HAL init bugchecks 0x5C
+# (HAL_INITIALIZATION_FAILED) with component "Iommu" before any console can
+# paint (hw/docs/project/WIN_IOMMU_5C_FIX.md).
+#
+# This used to be forced TRUE because the verbose guest self-test asserted
+# CPUID.1:ECX[21] unconditionally.  That assertion now follows the platform
+# (DxeMain.c: (bit21 != 0) == ApicX2ApicPlatformLocked()), so the xAPIC
+# profile passes its own self-test.  XSAVE is advertised independently of the
+# APIC profile (Cpuid.c sets CPUID.1:ECX[26] before the x2APIC gate), and the
+# XSAVE/OSXSAVE self-test block is not conditional on it, so there is no XSAVE
+# dependency on x2APIC to preserve.  The opt-in x2APIC profile remains for the
+# Linux rigs (prepare-ovmf.ps1 -Variant x2).
+$dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE' $nl
 
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $anchor = "[Components]$nl"
