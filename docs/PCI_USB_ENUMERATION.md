@@ -120,16 +120,16 @@ the `duet-fv` gate compares the rebuilt volume with the new committed blob:
 
 | artifact | SHA256 | bytes |
 |---|---|---|
-| `DUETEFIMAINFV.Fv` | `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042` | 1,048,576 (16 x 64 KiB) |
-| `Efildr20` | `88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5` | 495,616 |
-| `Efildr20Pure` | `8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46` | 469,166 |
+| `DUETEFIMAINFV.Fv` | `7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF` | 1,048,576 (16 x 64 KiB) |
+| `Efildr20` | `3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6` | 495,616 |
+| `Efildr20Pure` | `0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42` | 469,290 |
 
-The volume's used prefix is 1,033,824 B (54 FFS files, 1,033,542 B of file
-bytes; the last file ends at `0xFC660`) with 14,752 B free.  On top of 0013's
+The volume's used prefix is 1,033,888 B (54 FFS files, 1,033,606 B of file
+bytes; the last file ends at `0xFC69A`) with 14,688 B free.  On top of 0013's
 PCI fix, this round changes exactly two FV files, `UsbMassStorageDxe` and
 `EnhancedFatDxe`; 0013's `PcatPciRootBridge` and `PciBusNoEnumerationDxe` are
-unchanged by it.  The pure loader is 469,166 B - 61 B smaller than the 0013
-build's 469,227 B - still 1,874 B under the `0x73000` page-table offset, so no
+unchanged by it.  The pure loader is 469,290 B - 61 B smaller than the 0013
+build's 469,227 B - still 1,750 B under the `0x73000` page-table offset, so no
 loader-envelope move was needed.  The diagnostic volume built from the patched tree already contained
 the fix in this round; the board can still confirm the enumeration with
 `Sse42Hv_UsbDiag.img`.

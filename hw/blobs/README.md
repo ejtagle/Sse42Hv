@@ -33,7 +33,7 @@ because rebuilding requires the private EDK2 environment described in
 |---|---|---|
 | `fv/DUETEFIMAINFV.Fv` | 1,048,576 | RELEASE DUET firmware volume (GenFds + PostBuild output; 16 x 64 KiB blocks) |
 | `fv/Efildr20` | 495,616 | 32-bit DUET EFI loader (`mkduet.py` copies this as `EFILDR20`; page table at `0x73000`) |
-| `fv/Efildr20Pure` | 469,166 | pure loader used by the CSM image (under the `0x73000` page-table offset) |
+| `fv/Efildr20Pure` | 469,290 | pure loader used by the CSM image (under the `0x73000` page-table offset) |
 | `launcher/Sse42HvLauncher.efi` | 9,152 | `\EFI\BOOT\BOOTX64.EFI` launcher that loads and starts `Sse42HvDxe.efi` before bootmgfw |
 | `launcher/NvTest_pad.efi` | 9,152 | test-only NV-variable probe app (never in the shipped FV) |
 | `bootsector/Mbr.com` | 512 | DUET MBR; `mkduet.py` grafts the partition table |
@@ -42,21 +42,21 @@ because rebuilding requires the private EDK2 environment described in
 | `bootsector/bootsect.com`, `bs16.com` | 512 each | stock DUET boot-sector stages, for comparison |
 | `bootsector/Start32.com` | 4,096 | stock 32-bit start stage |
 
-The FV and `Efildr20` were rebuilt on 2026-12-10 with the **unified thirteen-patch
+The FV and `Efildr20` were rebuilt on 2026-12-11 with the **unified thirteen-patch
 series** (master 0001-0009, native USB on request 0010, ATA/SCSI/NVMe and the
 one-BlockIo-per-medium dedup rule 0011, OHCI 0012, the PCI function-0 scan 0013),
-plus the no-media LUN and FAT logical-sector-size corrections in 0010.
-They are now
-`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042` (1,048,576 B,
+plus the no-media LUN, zero-`BlockSize` and FAT logical-sector-size corrections
+in 0010.  They are now
+`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF` (1,048,576 B,
 16 x 64 KiB blocks - the six native storage drivers and the five gated USB
 drivers do not fit the old 15-block envelope; no driver was dropped) and
-`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5` (495,616 B);
+`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6` (495,616 B);
 `Efildr20Pure` is
-`8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46` (469,166 B).
+`0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42` (469,290 B).
 The loader is 495,616 B because the page table sits at `0x73000` (absolute
 `0x93000`, ending at `0x99000`) instead of the nine-patch `0x70000`; patch 0011
 carries that offset in `GenPage` and in the three `St*_64.com` boot stubs.
-`Efildr20Pure` is 469,166 B, 1,874 B under the offset, so this round did not
+`Efildr20Pure` is 469,290 B, 1,750 B under the offset, so this round did not
 need another move.
 The release gate assembles the boot image from this `Efildr20` plus the
 driver/menu built by the same commit and records the image hash in the release;

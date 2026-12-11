@@ -27,23 +27,23 @@ The short version:
 > x2APIC and S3 arms remain experimental.  See "The Linux guest booted" and
 > "The Linux console reaches the adapter" below.
 
-## Current status (2026-12-10): the unified DUET volume and one BlockIo per medium
+## Current status (2026-12-11): the unified DUET volume and one BlockIo per medium
 
 The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
 ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
-`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
-(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,824 B used by the 54 FFS files
-plus the volume header, 14,752 B free) and the committed `Efildr20` is
-`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
+`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`
+(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,888 B used by the 54 FFS files
+plus the volume header, 14,688 B free) and the committed `Efildr20` is
+`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`
 (495,616 B).  The five native USB drivers (86,364 B) and the six ATA/SCSI/NVMe
 drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the used
-prefix is 50,784 B over - and **no driver was dropped**: GenFds emitted the next whole
+prefix is 50,848 B over - and **no driver was dropped**: GenFds emitted the next whole
 block.  The loader is 495,616 B (12 KiB larger than the 483,328 B nine-patch one):
 the boot page table moved from `0x70000` to `0x73000` (`GenPage.c` and the one
 immediate pair in each of `St16_64.com`, `St32_64.com`, `Start64.com`) when
-OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,166 B,
-1,874 B under that offset, and the table at `0x93000` still ends at `0x99000`.
+OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,290 B,
+1,750 B under that offset, and the table at `0x93000` still ends at `0x99000`.
 
 **The dedup rule is enforced in the firmware, not in the menu.**
 `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and from
@@ -68,7 +68,14 @@ absence) instead of the old always-green name grep.
 * the same image booted as an OHCI USB stick with no ATA disk stays visible
   (`INT13: DEDUP disk 0x80 no legacy ATA match - INT13 exposes it`,
   `exposed=1`, `volume 0`), so the USB stick is not lost;
-* the ATA-only control passes (the install run above is ATA-only).
+* the ATA-only control passes (the install run above is ATA-only);
+* a no-media USB LUN is published with a sane block size and DiskIo bound: the
+  `[U]` claim-only autotest over a test-only READ CAPACITY(16) fixture reports
+  `blk 512B last=0 id=0 mp=0 dio=1` with `read: No Media` and
+  `VOLDIAG: BlockIo=4 DiskIo=4 ... Partition=1` (the fix for the zero
+  `BlockSize` that used to make DiskIo's `AllocateAlignedPages(0)` fail), and
+  the same build with a 100 MiB FAT32 stick mounts it as
+  `FAT32 "USBTARGET" 100MiB` / 104,857,600 B (`DiskIo=5`, `Partition=2`).
 
 **The USB gate has no opener in this branch.**  The five USB drivers are depex-gated on `gSse42HvUsbNativePolicyProtocolGuid`; this series carries the patch side only, not the boot-menu `[U]` claim action (that work is on `feat/usb-native-harvest`, PR #5).  They are therefore present but undispatched - the USB stick in the proof below is served by INT 13h, and folding the menu side in is a follow-up.  **NVMe is present, not proved.**  The FFS file and code path are in the volume,
 but Bochs 3.1 has no NVMe model.  The BAR0 diagnostic extension (walk every
@@ -658,13 +665,13 @@ The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
 to the committed blob.  After the thirteen-patch unification (master 0001-0009 +
 native USB 0010 + ATA/SCSI/NVMe and the dedup rule 0011 + OHCI 0012 + the
 PCI function-0 scan 0013) the pinned volume is
-`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
+`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`
 (**1,048,576 B, 16 x 64 KiB blocks**), with `Efildr20`
-`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
+`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`
 (495,616 B) and `Efildr20Pure`
-`8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46`
-(469,166 B).  The unified set does **not** fit the old 15-block envelope: the
-used prefix is 1,033,824 B, 50,784 B over the 983,040 B of blocks, and no driver
+`0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42`
+(469,290 B).  The unified set does **not** fit the old 15-block envelope: the
+used prefix is 1,033,888 B, 50,848 B over the 983,040 B of blocks, and no driver
 was dropped to close that gap.  The loader is 12 KiB larger than the
 nine-patch one because the extra compressed payload needed the boot page table
 moved from `0x70000` to `0x73000` (patch 0011 carries that offset in `GenPage`
