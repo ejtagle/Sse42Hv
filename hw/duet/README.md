@@ -286,12 +286,12 @@ returns `EFI_STATUS`; `EhciDxe` fails the binding closed (no reset, no
 `CONFIGFLAG`) if the BIOS will not release the controller, so a refused native
 claim leaves INT 13h working instead of breaking it without gaining a volume.
 UHCI keeps the stock `UhciTurnOffUsbEmulation()` (write 0 to `0xC0`), the
-OpenDuetPkg UoL path.  The patch changes 13 files and adds the header;
+OpenDuetPkg UoL path.  The patch changes 14 files and adds the header;
 `PcdTurnOffUsbLegacySupport|TRUE` comes from patch 0009, so 0010 does not
 duplicate it.  The default boot path is unchanged: the BIOS keeps the
 controllers and serves INT 13h until someone asks for `[U]`.
 
-**No-media LUN and FAT sector-size fixes (this round).**  `UsbMassInitMedia()`
+**No-media LUN, block-size and FAT sector-size fixes (this round).**  `UsbMassInitMedia()`
 used to start every LUN at `MediaId = 1`; on `EFI_NO_MEDIA` it now leaves
 `MediaPresent = FALSE`, `LastBlock = 0` and `MediaId = 0`, and
 `UsbMassInitMultiLun()` logs the empty LUN it still publishes.  `MediaId = 0`
@@ -300,12 +300,52 @@ changes it to 1; with the old value the first insert was invisible to a
 consumer that cached the handle, and the empty LUN looked like a present
 zero-capacity disk.  Failing `Start` was rejected: a multi-slot reader may
 legitimately have one empty slot, and skipping the LUN would remove the only
-handle through which an insertion could ever be noticed.  `FatOpenDevice()`
-now refuses a BPB whose `SectorSize` is below the parent
+handle through which an insertion could ever be noticed.
+
+**The zero `BlockSize` that stopped DiskIo from binding.**  A published
+no-media LUN could still carry `BlockSize = 0`.  `UsbBootReadCapacity16()`
+pre-zeroes the media state (`UsbMassBoot.c:430-432`: `MediaPresent = FALSE`,
+`LastBlock = 0`, `BlockSize = 0`) before it issues READ CAPACITY(16); when the
+command answers CHECK CONDITION / MEDIUM NOT PRESENT, the function returns
+`EFI_NO_MEDIA` with exactly that state, and `UsbMassInitMedia()`'s
+`EFI_NO_MEDIA` branch published it as-is.  (The other way in is
+`UsbBootInquiry()` itself returning `EFI_NO_MEDIA`, before either class
+default is applied.)  The consequence is all stock code: `DiskIoDxe` sizes its
+shared buffer as `64 * BlockSize` (`DiskIo.c:185`) and
+`AllocateAlignedPages(0)` returns NULL by design, so its `Start()` fails with
+`EFI_OUT_OF_RESOURCES` and **DiskIo is never installed**;
+`PartitionDriverBindingSupported()` requires `EFI_DISK_IO_PROTOCOL` on the
+same handle (`Partition.c:105`), so Partition cannot bind either, and neither
+can FAT.  That is the board's `[U]` result exactly: `blk` 11 -> 13 (the two
+empty reader slots publish `BlockIo`) while `part` stays 4 and no
+`SimpleFileSystem` appears.  Both places now use the class default while no
+capacity has been read - 512 for direct access, 2048 for the optical classes,
+the same values `UsbBootGetParams()` applies - so a failed READ CAPACITY(16)
+leaves `MediaPresent = FALSE`, `LastBlock = 0`, `MediaId = 0` **and a sane
+`BlockSize`**.  The state is now: DiskIo binds, Partition sees a removable
+device with no medium, probes (`Partition.c:304-307`), gets `EFI_NO_MEDIA`
+from the producer, and declines cleanly and visibly instead of the handle
+vanishing from every layer.
+
+The same pre-zero was also a media-present window: a medium that answers READ
+CAPACITY(10) with the all-ones placeholder (or any value that reaches the
+16-byte path) and then fails READ CAPACITY(16) was published as no-media with
+`BlockSize = 0` - a stick that is present but unmountable - and, once DiskIo
+was bound, a later failure through that path could hand DiskIo a zero block
+size (its `DivU64x32Remainder(Offset, BlockSize)` would divide by zero).  The
+no-media LUN keeps its `BlockIo`: the alternative, not publishing it, makes a
+later insertion invisible through the only handle that could ever notice it.
+`[D]` therefore shows one row for it - `bs=512 last=0 id=0 rm=1 mp=0 dio=1`
+(the board's reader reports the INQUIRY removable bit, so `rm=1`),
+`read=No Media`, `part=0`, no `SimpleFileSystem` - while `part` no longer
+changes.
+
+`FatOpenDevice()` now refuses a BPB whose `SectorSize` is below the parent
 `BlockIo->Media->BlockSize` (Linux's "logical sector size too small for
 device") and DEBUG-logs both values; it previously accepted a 512-byte BPB on
 a 2048-byte-block device and read every cluster at the wrong offset.  The
-patch now changes 13 files (adds `UsbMassImpl.c` and `EnhancedFatDxe/Init.c`).
+patch now changes 14 files (adds `UsbMassImpl.c`, `UsbMassBoot.c` and
+`EnhancedFatDxe/Init.c`).
 
 **Reachability in this series.**  This is the patch side only: nothing here
 installs `gSse42HvUsbNativePolicyProtocolGuid`, so the five drivers stay
@@ -408,25 +448,25 @@ The full reasoning, the Clover diff and the Bochs control are in
 | | nine-patch | + block drivers only | **unified 0001-0013** |
 |---|---:|---:|---:|
 | `DUETEFIMAINFV.Fv` | 851,968 (13 x 64 KiB) | 983,040 (15) | **1,048,576 (16)** |
-| used / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,824 / 14,752** |
+| used / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,888 / 14,688** |
 | `Efildr20` | 483,328 | 483,328 | **495,616** |
-| `Efildr20Pure` | 398,794 | 432,701 | **469,166** |
-| `DUETEFIMAINFV.z` | 302,454 | 336,421 | **372,893** |
-| FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`11CDFA19...99B042`** |
+| `Efildr20Pure` | 398,794 | 432,701 | **469,290** |
+| `DUETEFIMAINFV.z` | 302,454 | 336,421 | **372,960** |
+| FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`7E12BCDE...D6329EF`** |
 
-The 16th block is arithmetic, not waste: 1,033,824 FFS bytes exceed 983,040
+The 16th block is arithmetic, not waste: 1,033,888 FFS bytes exceed 983,040
 by 50,470, and **six** USB drivers (109,128 B: UHCI 16,652, EHCI 19,852, OHCI
 22,764, UsbBus 20,236, UsbKb 15,436, UsbMassStorage 14,188), six storage
 producers (110,984 B) and the INT 13h driver with its dedup object (18,004 B)
 are all in the volume.  GenFds emits the smallest whole number of blocks;
-14,752 B of the 1,048,576 are free.  The loader's page table sits at
+14,688 B of the 1,048,576 are free.  The loader's page table sits at
 `0x73000` because OHCI pushed `Efildr20Pure` from 461,805 B to 469,136 B, past
 the `0x71000` offset the earlier build had chosen; patch 0011 carries
 `EFI_PAGE_BASE_OFFSET_IN_LDR = 0x73000` (`GenPage.c` plus the
 `0x93000`/`0x73000` immediate pair in each of `St16_64.com`, `St32_64.com` and
 `Start64.com`), so the table sits at `0x93000` and ends at `0x99000` - still
 `0x7000` below the `0xA0000` VGA/EBDA hole.  The 0013 round grew the pure loader
-to 469,227 B; this round rebuilds it at 469,166 B (61 B smaller), leaving 1,874 B
+to 469,227 B; this round rebuilds it at 469,290 B (61 B smaller), leaving 1,750 B
 of headroom under the offset.  `Efildr20` is not
 byte-reproducible across build roots (its PE debug records carry the absolute
 edk2 source path); the **FV is**, and two clean builds at different paths
@@ -443,7 +483,7 @@ therefore moves the diagnostic loader to `-PageTableOffset 0x78000`
 passes the matching `-f`/`-b` pair to GenPage.  The diagnostic table runs
 `0x98000..0x9E000` (still 0x2000 below the VGA/EBDA hole) and the diagnostic
 `Efildr20` is 516,096 B (0x7E000).  The shipped volume
-(`11CDFA19...99B042`) and its `88B19BA0...` loader blob are untouched: patch
+(`7E12BCDE...D6329EF`) and its `3E01A64B...` loader blob are untouched: patch
 0011 and `hw/blobs/duet/fv` keep the shipped `0x73000` envelope.  A clean build
 from a deleted `Build/` tree and a GenFds/PostBuild rerun both produced the
 same diagnostic FV (`CF8B726B...2E607174`) and the same loader
@@ -466,7 +506,7 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
 * **`DUETEFIMAINFV.Fv` is path-independent and reproducible.**  Two clean
   `edk2-stable201808` trees at different absolute paths, with the same
   thirteen patches and toolchain, build the same
-  `11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`
+  `7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`
   volume and the same `DUETEFIMAINFV.z`.
 * **`Efildr20` is path-dependent.**  `PostBuild` LZMA-compresses the
   standalone `DxeCore.efi` / `DxeIpl.efi`, and their PE debug records embed
@@ -483,7 +523,7 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
   (`Efildr20Pure`
   `6CC5AA0C217D775FA1F39F4501A7B8D6C3174C25DA46B6F805900D9C21941648`,
   469,232 B) from `edk2-b`.  Earlier rounds recorded `995343BC...` and
-  `7A2E3AA3...` for other scratch roots.  The shipped `88B19BA0...` blob is
+  `7A2E3AA3...` for other scratch roots.  The shipped `3E01A64B...` blob is
   the `edk2-a` build; that path is the only reason its loader hash is
   meaningful.
 * **The assembler is part of the FV contract too.**  The same `IoFifo.iii`
@@ -522,7 +562,7 @@ until it runs on the board, "NVMe works" is not claimed.
 ### The Bochs proof of the unified volume
 
 The release image assembled from this FV (the committed `Efildr20`
-`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`,
+`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`,
 495,616 B, with the menu and driver built from source) was booted in Bochs 3.1
 + SeaBIOS 1.16.0 (`core2_penryn_t9600`, 1 GiB, `ips=200000000`, the pinned
 `tmp/roms/bios.bin-1.16.0` and `VGABIOS-lgpl-latest.bin`) through the committed
@@ -641,13 +681,74 @@ and `ConnectController()` returned `EFI_NOT_FOUND` for both controllers -
 `controllers=2 usbio=0 new_blocks=0`, no volume.  The fix walks
 `gST->ConfigurationTable`, and the numbers above are from the fixed build.
 
+**The no-media and media-present arms (this round).**  The same rig, with a
+menu build carrying `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` +
+`SSE42HV_BOOTMENU_USB_CLAIM_ONLY_AUTOTEST` (the claim and the bounded
+connect loop, without the post-claim deep rescan Bochs' BOT model stalls in)
++ `SSE42HV_BOOTMENU_DIAG_AUTOTEST`, on a volume built from this series with
+`INT DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf` commented out (test-only;
+the shipped FV is unchanged and still carries it).  The no-media LUN is
+produced by a **test-only** `UsbMassBoot.c` fixture that answers READ
+CAPACITY(10) with the all-ones placeholder and READ CAPACITY(16) with MEDIUM
+NOT PRESENT - only the device's answers are replaced; the firmware's own
+state handling (the pre-zero in `UsbBootReadCapacity16()` and
+`UsbMassInitMedia()`'s no-media branch) runs unmodified.  Fixture FV
+`AE348C374070F3F887D697D17EC9D945CCD1A73F65F57A65A9FA2EE910F64EAC`
+(`Efildr20` `CC231EAA1928A7B6D6EAE6F866BE747E5C2A3069AD754B0D807C8D4457F386FE`),
+UHCI port 1 = one 16 MiB USB disk, COM1 in order:
+
+```
+SSE42HV-BOOTMENU: USB native AUTOTEST claim-only status=Success controllers=1 stable=1 passes=1 usbio=1 blockio=4
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  fallback: a FAT32 volume carries \EFI\BOOT\BOOTX64.EFI
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  media: EFI_BLOCK_IO=4 SimpleFileSystem=1 opened=1 entries=1
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  VOLDIAG: BlockIo=4 DiskIo=4 SimpleFs=1 Partition=1 opened=1 rejected=0
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=blk02/04 2048B last=0 id=0 mbr=NOMED pt=0 same=none
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  ro=1 rm=1 mp=0 sfs=0 lp=0 dio=1 s0=00000000 PciRoot/Pci(1,1)/Ata(1,0)
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=    read: No Media (0x800000000000000C)
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=blk04/04 512B last=0 id=0 mbr=NOMED pt=0 same=none
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  ro=0 rm=0 mp=0 sfs=0 lp=0 dio=1 s0=00000000 PciRoot/Pci(1,2)/USB(0,0)
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=    read: No Media (0x800000000000000C)
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=    note: no media
+```
+
+`blk04` is the published no-media USB LUN: **`BlockSize` 512**, `LastBlock`
+0, `MediaId` 0, `MediaPresent` 0, and `DiskIo=1` on the handle  (`DiskIo=4`
+for four `BlockIo` handles); `Partition` stays 1 (the boot volume) and no
+`SimpleFileSystem` appears, so the layers above decline with
+`EFI_NO_MEDIA`, visibly.  Bochs' USB disk reports the INQUIRY removable bit
+as 0, so Partition declines at its media gate rather than probing; the empty
+ATAPI bay (`blk02`, 2048 B, `rm=1 mp=0 dio=1`, `read: No Media`) is the same
+downstream behaviour for a removable no-media LUN.  The media-present arm
+repeats the run with the shipped (gated) volume minus the INT13 producer
+(`6194F5307F1EED37535D7FD3E9CF94C44C536DFFE9D9DD533FBCA6DB090147C1`) and a
+100 MiB FAT32 `USBTARGET` stick:
+
+```
+SSE42HV-BOOTMENU: USB native AUTOTEST claim-only status=Success controllers=1 stable=1 passes=1 usbio=1 blockio=5
+SSE42HV-BOOTMENU: diag volume block=3 part=1 fs=FAT32 label=USBTARGET bytes=104857600 esp=0 efidir=0 bootdir=0 loader=0 note=
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  VOLDIAG: BlockIo=5 DiskIo=5 SimpleFs=2 Partition=2 opened=1 rejected=0
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=blk04/05 512B last=206847 id=2 mbr=55AA pt=1 same=none
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  ro=0 rm=0 mp=1 sfs=0 lp=0 dio=1 s0=00000000 PciRoot/Pci(1,2)/USB(0,0)
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=blk05/05 512B last=204799 id=2 mbr=55AA pt=0 same=none
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  vol3.1 FAT32 "USBTARGET" 100MiB esp=0 efi=0 boot=0 load=0
+SSE42HV-BOOTMENU: diag-snapshot after-claim line=  vol4.1 FAT32 "USBTARGET" 100MiB esp=0 efi=0 boot=0 load=0
+```
+
+That is the `#7` target reproduced through the native stack: `blk04` is the
+stick's whole-disk `BlockIo`, `blk05` the `HD(1)` partition child, and
+`vol3.1` is `FAT32 "USBTARGET"` at **104,857,600 B** (the same number as the
+`#7` run).  The volume the menu booted from is a 640 MiB ATA image, hence the
+`609MiB` rows next to it.  The pre-fix A/B (the same fixture with
+`BlockSize = 0` restored) is recorded in
+[`../docs/out/USBMASS_BLOCKSIZE_AB.md`](../docs/out/USBMASS_BLOCKSIZE_AB.md).
+
 **ATA-only control.** The two-disk runs above are ATA-only and the install
 autotest completes with `verified=1 ... verdict=healthy`, so the block-driver
 work's ATA control still passes with the dedup rule active.  The loader's 4 KiB
 page-table move (`0x70000 -> 0x73000`) is exercised by every one of these
 boots: the 1,048,576-byte FV is decompressed after `GenPage` placed the table at
 `0x91000`, and BDS reaches the menu; the loader hash tested is the committed
-`88B19BA0...` blob.
+`3E01A64B...` blob.
 
 **What Bochs cannot exercise**: the board's AMI SMM-assisted legacy USB
 handler; a drive that really has **no EDD** (SeaBIOS always offers EDD, so the
@@ -814,15 +915,15 @@ recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02): `build_duet_rel.cmd`
 compiled the modules and exited 1 at its own GenFds step as documented, then
 `build_fv.cmd`/`build_fv_ci.ps1` produced
 `Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
-`88B19BA0D16405CADD600618BC422CA94220BB18B987FED8E09CA009455F68D5`
+`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`
 (`DUETEFIMAINFV.Fv`
-`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`,
+`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`,
 **1,048,576 bytes, 16 x 64 KiB blocks**; `Efildr20Pure`
-`8D6C76A9D702C168458712AA316C173798F08B02903B4F194CEC5DA35ED7BD46`,
-469,166 bytes).  The volume needs the 16th block: the FFS files total
-1,033,824 B used, 50,784 B more than the 15-block 983,040 B envelope, and all thirteen
+`0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42`,
+469,290 bytes).  The volume needs the 16th block: the FFS files total
+1,033,888 B used, 50,848 B more than the 15-block 983,040 B envelope, and all thirteen
 drivers are present.  The loader is 495,616 B (not 483,328): the boot page
-table moved from `0x70000` to `0x73000` so the 469,166-byte pure loader fits
+table moved from `0x70000` to `0x73000` so the 469,290-byte pure loader fits
 under it, with the table still ending at `0x99000`.  That loader is what is
 committed in `hw/blobs/duet/fv`; the release image is assembled from it by the
 release gate, and this host booted the assembled image through SeaBIOS as an
@@ -843,7 +944,7 @@ The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
 run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
 `edk2-stable201808` at `cb5f4f45`, applies the thirteen patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
-`11CDFA19EC9A9E393FA4D56A649645A06499757CC5A9E99BA2EF9D979F99B042`**.  The same
+`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
 14.29, NASM 3.02) from two clean trees at different paths.  `Efildr20` is
 uploaded with the FV, but its hash is not the reproducibility contract:
@@ -851,7 +952,7 @@ PostBuild LZMA-compresses the standalone `DxeCore.efi`/`DxeIpl.efi`, whose PE
 debug records embed the absolute edk2 source path, so the wrapper differs when
 the tree is built from a different root even though the volume is identical
 (measurements in "Reproducibility" above).  The shipped loader remains the
-locally built `88B19BA0...` blob; the CI job proves the FV inside it.
+locally built `3E01A64B...` blob; the CI job proves the FV inside it.
 
 Before the FV hash is even checked, the script validates the loader envelope
 (see "Reproducibility" above): `X64\DxeCore.efi` must exist, `Efildr20Pure`
@@ -920,7 +1021,7 @@ needed for the build themselves. They are not build inputs.
 [`../blobs/duet`](../blobs/duet) contains the irreplaceable small outputs:
 
 * `fv/DUETEFIMAINFV.Fv` (1,048,576 B), `fv/Efildr20` (495,616 B),
-  `fv/Efildr20Pure` (469,166 B);
+  `fv/Efildr20Pure` (469,290 B);
 * `launcher/Sse42HvLauncher.efi` (9,152 B) and `launcher/NvTest_pad.efi`
   (9,152 B);
 * `bootsector/` - `Mbr.com`, upstream `bs32.com`, the patched

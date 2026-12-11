@@ -477,8 +477,30 @@ index 6febffcd..830a6de1 100644
    if ((FatBs.FatBsb.SectorsPerCluster & (FatBs.FatBsb.SectorsPerCluster - 1)) != 0) {
      return EFI_UNSUPPORTED;
    }
+diff --git a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassBoot.c b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassBoot.c
+index dd5950c5..98ca33b0 100644
+--- a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassBoot.c
++++ b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassBoot.c
+@@ -429,7 +429,16 @@ UsbBootReadCapacity16 (
+ 
+   Media->MediaPresent = FALSE;
+   Media->LastBlock    = 0;
+-  Media->BlockSize    = 0;
++  //
++  // A no-media LUN is still published, and DiskIoDxe sizes its shared
++  // buffer from BlockSize before it installs DiskIo: 64 blocks, and
++  // AllocateAlignedPages(0) returns NULL, so BlockSize 0 makes Start fail
++  // and PartitionDxe/FatDxe never get a DiskIo to bind.  While no capacity
++  // has been read, the class default is the honest value (512 for direct
++  // access, 2048 for the optical classes; UsbBootGetParams() uses the same
++  // two defaults).  READ CAPACITY overwrites it on success.
++  //
++  Media->BlockSize    = UsbMass->OpticalStorage ? 0x0800 : 0x0200;
+ 
+   ZeroMem (CapacityCmd, sizeof (CapacityCmd));
+   ZeroMem (&CapacityData, sizeof (CapacityData));
 diff --git a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c
-index 62bf3c58..064c5209 100644
+index 62bf3c58..0e733cf2 100644
 --- a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c
 +++ b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassImpl.c
 @@ -358,7 +358,12 @@ UsbMassInitMedia (
@@ -495,7 +517,7 @@ index 62bf3c58..064c5209 100644
  
    Status = UsbBootGetParams (UsbMass);
    DEBUG ((DEBUG_INFO, "UsbMassInitMedia: UsbBootGetParams (%r)\n", Status));
-@@ -368,6 +373,17 @@ UsbMassInitMedia (
+@@ -368,6 +373,24 @@ UsbMassInitMedia (
      // Treat it as SUCCESS
      //
      Status = EFI_SUCCESS;
@@ -509,11 +531,18 @@ index 62bf3c58..064c5209 100644
 +    Media->MediaPresent = FALSE;
 +    Media->LastBlock    = 0;
 +    Media->MediaId      = 0;
++    //
++    // The published no-media state is no capacity, no media and a sane
++    // BlockSize.  UsbBootGetParams() can return EFI_NO_MEDIA from INQUIRY,
++    // before either class default is applied; a 0 here stops DiskIoDxe
++    // (AllocateAlignedPages(0) == NULL), so Partition and FAT never bind.
++    //
++    Media->BlockSize    = UsbMass->OpticalStorage ? 0x0800 : 0x0200;
 +    DEBUG ((DEBUG_INFO, "UsbMassInitMedia: no media, published empty (MediaId=0)\n"));
    }
    return Status;
  }
-@@ -524,6 +540,9 @@ UsbMassInitMultiLun (
+@@ -524,6 +547,9 @@ UsbMassInitMultiLun (
        FreePool (UsbMass);
        continue;
      }
