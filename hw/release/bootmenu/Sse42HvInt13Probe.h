@@ -33,6 +33,14 @@ typedef struct {
   UINT8   ReadStatus;         ///< INT 13h AH on failure
   UINT8   FirstBytes[4];      ///< first four bytes of LBA 0 when the read worked
   //
+  // EDD 3.0 device path (AH=48h, buffer 0x42): the BIOS's physical identity of
+  // the device behind this drive number.  MediaHash is FNV-1a over the path
+  // bytes; 0 means the BIOS did not answer a usable path.
+  //
+  UINT64  MediaHash;
+  UINT8   MediaPathLength;
+  UINT8   MediaPathFlags;
+  //
   // Re-enumeration half: a BIOS's legacy-USB INT13 handler is normally
   // installed once at POST.  The probe resets/recalibrates only the drives
   // that were NOT readable in the first pass (the boot volume is never reset),
@@ -52,6 +60,9 @@ VOID                    Int13ProbeReenumerate (VOID);
 BOOLEAN                 Int13ProbeDone (VOID);
 BOOLEAN                 Int13ProbeReenumerated (VOID);
 UINTN                   Int13ProbeCount (VOID);
+UINTN                   Int13ProbeCallCount (VOID);
+UINT64                  Int13ProbeMediaHash (IN UINT8 Drive);
+UINT8                   Int13ProbeMediaPathLength (IN UINT8 Drive);
 CONST INT13_PROBE_DRIVE *Int13ProbeAt (IN UINTN Index);
 CONST CHAR8             *Int13ProbeStatus (VOID);
 BOOLEAN                 Int13ProbeResetChanged (VOID);
