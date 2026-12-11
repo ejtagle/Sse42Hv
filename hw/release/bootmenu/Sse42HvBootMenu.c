@@ -427,6 +427,9 @@ typedef struct {
   UINTN            SfsRejected;
   UINTN            Entries;
   UINTN            Blocks;
+  UINTN            LiveRows;    // rows produced by the live handle walk
+  UINTN            CachedRows;  // pre-[U] Int13 rows appended because the handle is gone
+  UINTN            Gather;      // gather sequence; a new number proves a fresh walk
   UINTN            Volumes;
   UINTN            Fat32;
   UINTN            Fat16;
@@ -3471,6 +3474,37 @@ DiagProbeAt (
 }
 
 /**
+  The pre-claim row for one Int13 handle, or NULL when the snapshot has none.
+
+  The snapshot is keyed by the handle the firmware published, not by its row
+  index: an index is a property of one enumeration, and the whole point of the
+  record is that it survives a later enumeration that numbers the handles
+  differently (or no longer publishes some of them).
+**/
+STATIC
+CONST MENU_DIAG_BLOCK *
+DiagCachedInt13Row (
+  IN EFI_HANDLE  Handle
+  )
+{
+  UINTN  Index;
+
+  if (!mDiagPreClaimValid) {
+    return NULL;
+  }
+
+  for (Index = 0; Index < mDiagPreClaim.Blocks; Index++) {
+    if (mDiagPreClaim.Block[Index].IsInt13 &&
+        (mDiagPreClaim.Block[Index].EfiHandle == Handle))
+    {
+      return &mDiagPreClaim.Block[Index];
+    }
+  }
+
+  return NULL;
+}
+
+/**
   Scan one EFI_BLOCK_IO handle the way the fallback needs it: is it a partition
   or a whole disk, does it carry an MBR, a GPT or a FAT boot sector, and which
   FAT32 volumes (and loaders) are on it.
@@ -3492,7 +3526,6 @@ DiagScanBlock (
   UINT8            Mbr[64];
   UINT32           BlockSize;
   UINTN            Part;
-  UINTN            CacheIndex;
   UINT64           FirstLba;
   UINT64           LastLba;
   UINT64           EntriesLba;
@@ -3557,32 +3590,29 @@ DiagScanBlock (
   // BIOS answered before the claim, and it is what `same=` compares.
   //
   if (mDiagNativeClaimed && Block->IsInt13) {
-    if (mDiagPreClaimValid) {
-      for (CacheIndex = 0; CacheIndex < mDiagPreClaim.Blocks; CacheIndex++) {
-        if ((mDiagPreClaim.Block[CacheIndex].IsInt13) &&
-            (mDiagPreClaim.Block[CacheIndex].EfiHandle == Handle))
-        {
-          CopyMem (Block, &mDiagPreClaim.Block[CacheIndex], sizeof (*Block));
-          Block->Handle     = HandleIndex;
-          Block->EfiHandle  = Handle;
-          Block->CachedRead = TRUE;
-          AsciiSPrint (Block->Note, sizeof (Block->Note), "cached before [U]");
-          LogLine (
-            "SSE42HV-BOOTMENU: diag blockio %d cached-pre-claim last=%d mbr=%d "
-            "first4=%02x%02x%02x%02x prod=%a",
-            (UINT32)HandleIndex,
-            Block->LastBlock,
-            Block->MbrSignature ? 1 : 0,
-            (UINT32)Block->First4[0],
-            (UINT32)Block->First4[1],
-            (UINT32)Block->First4[2],
-            (UINT32)Block->First4[3],
-            Block->Producer
-            );
-          mDiagMedia.Blocks++;
-          return;
-        }
-      }
+    CONST MENU_DIAG_BLOCK  *Cached;
+
+    Cached = DiagCachedInt13Row (Handle);
+    if (Cached != NULL) {
+      CopyMem (Block, Cached, sizeof (*Block));
+      Block->Handle     = HandleIndex;
+      Block->EfiHandle  = Handle;
+      Block->CachedRead = TRUE;
+      AsciiSPrint (Block->Note, sizeof (Block->Note), "cached before [U]");
+      LogLine (
+        "SSE42HV-BOOTMENU: diag blockio %d cached-pre-claim last=%d mbr=%d "
+        "first4=%02x%02x%02x%02x prod=%a",
+        (UINT32)HandleIndex,
+        Block->LastBlock,
+        Block->MbrSignature ? 1 : 0,
+        (UINT32)Block->First4[0],
+        (UINT32)Block->First4[1],
+        (UINT32)Block->First4[2],
+        (UINT32)Block->First4[3],
+        Block->Producer
+        );
+      mDiagMedia.Blocks++;
+      return;
     }
 
     Block->CachedRead = TRUE;
@@ -3992,6 +4022,9 @@ DiagGatherMedia (
   EFI_HANDLE  *Handles;
   UINTN       Count;
   UINTN       Index;
+  UINTN       CacheIndex;
+  UINTN       Cached;
+  MENU_DIAG_BLOCK  *Block;
 
   mDiagMedia.BlockHandles  = 0;
   mDiagMedia.BlockSkipped  = 0;
@@ -4002,6 +4035,9 @@ DiagGatherMedia (
   mDiagMedia.BlockAta      = 0;
   mDiagMedia.BlockOther    = 0;
   mDiagMedia.Blocks        = 0;
+  mDiagMedia.LiveRows      = 0;
+  mDiagMedia.CachedRows    = 0;
+  mDiagMedia.Gather++;
   mDiagMedia.Volumes       = 0;
   mDiagMedia.Fat32         = 0;
   mDiagMedia.Fat16         = 0;
@@ -4124,10 +4160,80 @@ DiagGatherMedia (
       DiagScanBlock (Index, Handles[Index], Bio, HasSfs);
     }
 
+    mDiagMedia.LiveRows = mDiagMedia.Blocks;
+
+    //
+    // The live walk above is the CURRENT handle set: a handle the native claim
+    // published is listed because it is in the database now, not because a
+    // previous gather saw it.  What the live walk cannot do is show a handle the
+    // firmware has STOPPED publishing - and the pre-claim Int13 record is
+    // exactly the case that matters, because after [U] the BIOS path that
+    // produced those handles is gone.  So append every cached Int13 row whose
+    // handle is no longer in the live list.  The row says why it is there and is
+    // not counted in BlockHandles: the live total stays the live total, and the
+    // BIOS view survives a handle-list change instead of silently vanishing.
+    //
+    Cached = 0;
+    if (mDiagNativeClaimed && mDiagPreClaimValid) {
+      for (CacheIndex = 0; CacheIndex < mDiagPreClaim.Blocks; CacheIndex++) {
+        CONST MENU_DIAG_BLOCK  *Pre;
+        BOOLEAN                StillLive;
+
+        Pre = &mDiagPreClaim.Block[CacheIndex];
+        if (!Pre->IsInt13) {
+          continue;
+        }
+
+        StillLive = FALSE;
+        for (Index = 0; Index < Count; Index++) {
+          if (Handles[Index] == Pre->EfiHandle) {
+            StillLive = TRUE;
+            break;
+          }
+        }
+
+        if (StillLive) {
+          continue;
+        }
+
+        if (mDiagMedia.Blocks >= MENU_DIAG_BLOCK_MAX) {
+          LogLine (
+            "SSE42HV-BOOTMENU: diag blockio %d cached-pre-claim row DROPPED - table full",
+            (UINT32)mDiagMedia.Blocks
+            );
+          break;
+        }
+
+        Block = &mDiagMedia.Block[mDiagMedia.Blocks];
+        CopyMem (Block, Pre, sizeof (*Block));
+        Block->Handle     = mDiagMedia.Blocks;
+        Block->CachedRead = TRUE;
+        AsciiSPrint (Block->Note, sizeof (Block->Note),
+                     "cached before [U], handle gone");
+        LogLine (
+          "SSE42HV-BOOTMENU: diag blockio %d cached-pre-claim HANDLE GONE "
+          "last=%d mbr=%d first4=%02x%02x%02x%02x prod=%a",
+          (UINT32)mDiagMedia.Blocks,
+          Block->LastBlock,
+          Block->MbrSignature ? 1 : 0,
+          (UINT32)Block->First4[0],
+          (UINT32)Block->First4[1],
+          (UINT32)Block->First4[2],
+          (UINT32)Block->First4[3],
+          Block->Producer
+          );
+        mDiagMedia.Blocks++;
+        mDiagMedia.CachedRows++;
+        Cached++;
+      }
+    }
+
     LogLine (
-      "SSE42HV-BOOTMENU: diag gather loop done count=%d blocks=%d skipped=%d",
+      "SSE42HV-BOOTMENU: diag gather #%d live=%d rows=%d cached=%d skipped=%d",
+      (UINT32)mDiagMedia.Gather,
       (UINT32)Count,
-      (UINT32)mDiagMedia.Blocks,
+      (UINT32)mDiagMedia.LiveRows,
+      (UINT32)Cached,
       (UINT32)mDiagMedia.BlockSkipped
       );
     FreePool (Handles);
@@ -4140,6 +4246,22 @@ DiagGatherMedia (
       (UINT32) mDiagMedia.BlockOther,
       (UINT32) mDiagMedia.BlockHandles
       );
+    if ((mDiagMedia.BlockInt13 + mDiagMedia.BlockUsb + mDiagMedia.BlockAta +
+         mDiagMedia.BlockOther) != mDiagMedia.BlockHandles)
+    {
+      //
+      // Cannot happen by construction (the classification runs before every
+      // `continue`), but a page whose counts do not add up is a defect and must
+      // be named, not printed as if it were fine.
+      //
+      LogLine (
+        "SSE42HV-BOOTMENU: VOLDIAG blockio COUNT MISMATCH: %d classified of %d",
+        (UINT32)(mDiagMedia.BlockInt13 + mDiagMedia.BlockUsb +
+                 mDiagMedia.BlockAta + mDiagMedia.BlockOther),
+        (UINT32)mDiagMedia.BlockHandles
+        );
+    }
+
     LogLine ("SSE42HV-BOOTMENU: diag gather handle buffer freed");
   }
 
@@ -5088,8 +5210,14 @@ STATIC CHAR8  mGfxBypass2[128];
 // v60: `[D] Diag` is the read-only diagnostics page.  D does not collide with
 // any existing key (S support, A install, C config, R/Esc rescan, Enter boot).
 //
+// The native-USB claim is `[U]`.  It used to be reachable but not named
+// anywhere on the page, so the one action that changes who owns the USB
+// controllers was undiscoverable; it is in this line now.  Four characters are
+// given back by dropping the `/+/-` aliases from the select hint (the keys
+// still work, they are just no longer advertised).
+//
 STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
-  { "[Up/Down/+/-]", GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { "[Up/Down]",     GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { ": Select  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[Enter]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Boot  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
@@ -5101,6 +5229,8 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { " Config  ",     GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[D]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Diag  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[U]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " USB  ",        GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Re-walk",      GFX_MENU_HINT_FG, GFX_MENU_BG    }
 };
@@ -5113,7 +5243,8 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
 // characters for a 79-column screen (measured in the 80x25 capture: it ended
 // `[R/Esc] Res`), and adding `[D] Diag` would have cut two more words.  The
 // text page gives up one table row for the second key row; the graphics page
-// keeps all thirteen and its single measured line.
+// keeps its single measured line.  `[U] USB` is on the second text row and its
+// length was checked against the 79-column model (the row is 61 characters).
 //
 STATIC CONST MENU_TEXT_RUN  mTextKeysRuns[] = {
   { "  ",             MENU_TEXT_ATTR   },
@@ -5133,7 +5264,9 @@ STATIC CONST MENU_TEXT_RUN  mTextKeysRuns2[] = {
   { " Config  ",      MENU_TEXT_ATTR   },
   { "[D]",            MENU_KEY_ATTR    },
   { " Diag  ",        MENU_TEXT_ATTR   },
-  { "[R/Esc]",        MENU_KEY_ATTR    },
+  { "[U]",            MENU_KEY_ATTR    },
+  { " USB",           MENU_TEXT_ATTR   },
+  { "  [R/Esc]",      MENU_KEY_ATTR    },
   { " Re-walk",       MENU_TEXT_ATTR   }
 };
 
@@ -9534,10 +9667,30 @@ DiagBuildLines (
   //
   DiagAddLine (
     INSTALL_STYLE_HEADER,
-    "BLOCKS %d of %d EFI_BLOCK_IO handles - every one, row n/N",
-    (UINT32)mDiagMedia.Blocks,
-    (UINT32)mDiagMedia.BlockHandles
+    "BLOCKS %d live of %d EFI_BLOCK_IO handles - fresh walk #%d, row n/N",
+    (UINT32)mDiagMedia.LiveRows,
+    (UINT32)mDiagMedia.BlockHandles,
+    (UINT32)mDiagMedia.Gather
     );
+  if (mDiagMedia.CachedRows != 0) {
+    //
+    // Rows below the live ones, not instead of them: the pre-claim Int13 record
+    // is shown because its handle is no longer in the database, and the live
+    // total above deliberately does not count it.
+    //
+    DiagAddLine (
+      INSTALL_STYLE_WARN,
+      "  + %d pre-[U] Int13 row(s) kept: handle no longer published",
+      (UINT32)mDiagMedia.CachedRows
+      );
+  }
+  if (mDiagMedia.BlockOther != 0) {
+    DiagAddLine (
+      INSTALL_STYLE_WARN,
+      "  %d handle(s) classified other: no Int13/USB/ATA producer path",
+      (UINT32)mDiagMedia.BlockOther
+      );
+  }
   if (mDiagMedia.BlockSkipped != 0) {
     DiagAddLine (
       INSTALL_STYLE_WARN,
@@ -9555,7 +9708,7 @@ DiagBuildLines (
       (UINT32)(mDiagMedia.BlockHandles - mDiagMedia.BlockSkipped - MENU_DIAG_BLOCK_MAX)
       );
   }
-  if (mDiagMedia.Blocks == 0) {
+  if (mDiagMedia.LiveRows == 0) {
     DiagAddLine (INSTALL_STYLE_WARN, "  no EFI_BLOCK_IO handle to read: nothing to scan");
   }
   DiagAddLine (
@@ -9581,6 +9734,10 @@ DiagBuildLines (
   DiagAddLine (
     INSTALL_STYLE_NORMAL,
     "  note \"cached before [U]\": BIOS sector 0 from the pre-claim snapshot"
+    );
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  note \"handle gone\": row kept after its handle left the handle list"
     );
 
   for (Index = 0; Index < mDiagMedia.Blocks; Index++) {
@@ -9785,6 +9942,8 @@ ConfirmUsbNative (
                "This takes the USB controllers from the BIOS and stops its USB emulation.");
   InstallLine (3, INSTALL_STYLE_WARN,
                "INT 13h USB reads stop at that moment; that is how the emulation works.");
+  InstallLine (4, INSTALL_STYLE_NORMAL,
+               "Reached with [U] on the boot menu; [D] lists the handles it adds.");
   InstallLine (5, INSTALL_STYLE_NORMAL,
                "Use it to enumerate a volume the BIOS did not expose (e.g. an ICH7 UHCI stick).");
   InstallLine (6, INSTALL_STYLE_NORMAL,
@@ -10871,7 +11030,7 @@ RunMenu (
     // already exposes, [U] changes who owns the hardware (and stops INT13 USB).
     //
     if ((Key.UnicodeChar == L'u') || (Key.UnicodeChar == L'U')) {
-      LogLine ("SSE42HV-BOOTMENU: USB native requested");
+      LogLine ("SSE42HV-BOOTMENU: USB native requested ([U] on the boot menu)");
       if (ConfirmUsbNative ()) {
         UsbNativeClaimAndRescan ();
       }
