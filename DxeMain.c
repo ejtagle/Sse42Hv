@@ -6266,11 +6266,28 @@ Sse42HvDxeEntry (
     // so the wrapper cannot launch a second time.
     //
     (VOID)Sse42HvDeferredLaunch (TRUE);
+    //
+    // Boot menu evidence, not launch state: record the CPUID.01H:ECX a guest
+    // reads so the menu's [D] page can print the measured guest word instead of
+    // leaving its own (host) word unlabelled.  Read-only CPUID/CR4 plus one
+    // volatile variable; the launch above is untouched.  First call wins - the
+    // ReadyToBoot/ExitBootServices call sites then become no-ops.
+    //
+    CpuidLogGuestLeaf1 ();
     return EFI_SUCCESS;
   }
 
   Sse42HvHwConsole (
     L"Sse42Hv: firmware runs natively - VMLAUNCH deferred to ExitBootServices\r\n");
+
+  //
+  // Same evidence, emitted before VMLAUNCH on purpose: the [D] page is shown by
+  // the boot menu that loaded this image, i.e. before the deferred launch ever
+  // runs, and with no VMCS current the guest CR4 view is the architectural
+  // reset value - which is the same OSXSAVE=0 the measured guest word
+  // (0x8498639D on the board) has.  Nothing here touches VMX state.
+  //
+  CpuidLogGuestLeaf1 ();
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the "

@@ -60,8 +60,11 @@
 
 #include <Uefi.h>
 #include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 #include "Emulator.h"
+#include "Sse42HvCpuidEvidence.h"
 #include "Vmx.h"
 #include "Internal.h"
 #include "Apic.h"
@@ -581,18 +584,35 @@ CpuidGuestEcx (
 
   Called from ApicLockX2ApicPlatform(), i.e. once per boot at the point the
   x2APIC profile is decided (driver entry in the x2APIC profile, OS handoff in
-  the default one).
+  the default one), and once from the driver entry point after the launch
+  decision, so the boot menu's [D] page can show the word before the OS handoff
+  ever happens.  The first call wins: the word is a boot fact, and the platform
+  profile does not change after the first call that sees it fixed.
+
+  The word is also published as SSE42HV_CPUID1_EVIDENCE_VARIABLE (see
+  Sse42HvCpuidEvidence.h) because the [D] page runs in a different image and
+  must not re-derive a policy it cannot see.
 **/
 VOID
 CpuidLogGuestLeaf1 (
   VOID
   )
 {
-  UINT32  HostEax;
-  UINT32  HostEbx;
-  UINT32  HostEcx;
-  UINT32  HostEdx;
-  UINT32  GuestEcx;
+  STATIC BOOLEAN  Published;
+  UINT32          HostEax;
+  UINT32          HostEbx;
+  UINT32          HostEcx;
+  UINT32          HostEdx;
+  UINT32          GuestEcx;
+  EFI_STATUS      Status;
+  EFI_GUID        EvidenceGuid = SSE42HV_CPUID1_EVIDENCE_GUID;
+  SSE42HV_CPUID1_EVIDENCE  Evidence;
+
+  if (Published) {
+    return;
+  }
+
+  Published = TRUE;
 
   AsmCpuid (1, &HostEax, &HostEbx, &HostEcx, &HostEdx);
   GuestEcx = CpuidGuestEcx (HostEcx, CpuidGuestCr4View ());
@@ -610,6 +630,31 @@ CpuidLogGuestLeaf1 (
     (GuestEcx & CPUID_FEATURE_XSAVE) ? 1 : 0,
     (GuestEcx & CPUID_FEATURE_OSXSAVE) ? 1 : 0,
     (GuestEcx & CPUID_FEATURE_HYPERVISOR) ? 1 : 0));
+
+  //
+  // Publish the same two words for the boot menu's [D] page.  The page cannot
+  // call CpuidGuestEcx() - it is a different image - and it must not duplicate
+  // the policy, so it reads what this function computed.  A failure here is
+  // recorded and tolerated: the page then says "not published", which is true.
+  //
+  ZeroMem (&Evidence, sizeof (Evidence));
+  Evidence.Signature = SSE42HV_CPUID1_EVIDENCE_SIGNATURE;
+  Evidence.GuestEcx  = GuestEcx;
+  Evidence.HostEcx   = HostEcx;
+  Status = gRT->SetVariable (
+                  SSE42HV_CPUID1_EVIDENCE_VARIABLE,
+                  &EvidenceGuid,
+                  EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                  sizeof (Evidence),
+                  &Evidence
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "[Sse42Hv] guest CPUID.1:ECX not published for the boot menu: %r\n",
+      Status
+      ));
+  }
 }
 
 //

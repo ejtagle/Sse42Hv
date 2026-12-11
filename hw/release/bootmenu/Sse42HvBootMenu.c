@@ -76,6 +76,7 @@
 
 #include "Sse42HvBootGfx.h"
 #include "Sse42HvBootText.h"
+#include "Sse42HvCpuidEvidence.h"
 #include "Sse42HvInstall.h"
 #include "Sse42HvInt13Probe.h"
 #include "Sse42HvRefusal.h"
@@ -465,6 +466,16 @@ typedef struct {
   BOOLEAN  FeatureControlRead;
   UINT64   FeatureControl;
   CHAR8    Brand[52];
+  //
+  // The GUEST's CPUID.01H:ECX, as published by the driver
+  // (Sse42HvCpuidEvidence.h).  Valid is FALSE both when the driver has not
+  // published it and when the record failed validation; the page must not
+  // print a word it cannot attribute.  The menu's own Ecx above is the HOST
+  // word and is never presented as the guest's.
+  //
+  BOOLEAN  GuestValid;
+  UINT32   GuestEcx;
+  UINT32   GuestHostEcx;
 } MENU_DIAG_CPU;
 
 typedef struct {
@@ -5225,6 +5236,72 @@ DiagEmptyStatus (
 }
 
 /**
+  Read the GUEST's CPUID.01H:ECX from the record the driver publishes
+  (Sse42HvCpuidEvidence.h).
+
+  This is the second half of the [D] label fix.  The CPUID word this menu reads
+  itself is the HOST's - the page runs before any guest exists - and printing
+  it next to the driver's policy names made two different things look like one.
+  The driver computes the guest word in one place (CpuidGuestEcx, the same
+  function the VM-exit handler uses) and publishes it here; this function only
+  validates and copies it, never re-derives it, so the page cannot invent a
+  guest word the handler would not produce.
+
+  Read at DiagGatherCpu() time, i.e. after StartHypervisor() has run the
+  driver's entry point, where the record is published.  A missing or malformed
+  record leaves GuestValid FALSE and the page says "not published"; it never
+  falls back to the host word.
+**/
+STATIC
+VOID
+DiagGatherGuestCpuid (
+  VOID
+  )
+{
+  EFI_STATUS               Status;
+  UINTN                    Size;
+  UINT32                   Attributes;
+  EFI_GUID                 EvidenceGuid = SSE42HV_CPUID1_EVIDENCE_GUID;
+  SSE42HV_CPUID1_EVIDENCE  Evidence;
+
+  mDiagCpu.GuestValid   = FALSE;
+  mDiagCpu.GuestEcx     = 0;
+  mDiagCpu.GuestHostEcx = 0;
+
+  Size = sizeof (Evidence);
+  ZeroMem (&Evidence, sizeof (Evidence));
+  Status = gRT->GetVariable (
+                  SSE42HV_CPUID1_EVIDENCE_VARIABLE,
+                  &EvidenceGuid,
+                  &Attributes,
+                  &Size,
+                  &Evidence
+                  );
+  if (EFI_ERROR (Status) || (Size != sizeof (Evidence)) ||
+      (Evidence.Signature != SSE42HV_CPUID1_EVIDENCE_SIGNATURE))
+  {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag guest-cpuid1 not published (%r, size=%d) - the "
+      "driver did not reach its launch decision; [D] prints no guest word",
+      Status,
+      (UINT32)Size
+      );
+    return;
+  }
+
+  mDiagCpu.GuestValid   = TRUE;
+  mDiagCpu.GuestEcx     = Evidence.GuestEcx;
+  mDiagCpu.GuestHostEcx = Evidence.HostEcx;
+  LogLine (
+    "SSE42HV-BOOTMENU: diag guest-cpuid1 ecx=0x%08x (host 0x%08x) "
+    "x2apic=%d - published by the driver, not read by the menu",
+    mDiagCpu.GuestEcx,
+    mDiagCpu.GuestHostEcx,
+    (mDiagCpu.GuestEcx & BIT21) ? 1 : 0
+    );
+}
+
+/**
   The CPU half: CPUID, the brand string, and IA32_FEATURE_CONTROL.  Read-only;
   the MSR read is guarded by the VMX bit because the MSR does not exist
   without it (SDM Vol. 3, 2.2.1) and an unguarded rdmsr would #GP.
@@ -5249,6 +5326,12 @@ DiagGatherCpu (
   CHAR8   EdxBits[64];
 
   ZeroMem (&mDiagCpu, sizeof (mDiagCpu));
+
+  //
+  // The guest word first: it is an independent fact (published by the driver),
+  // and the early return below must not lose it when CPUID.1 itself is absent.
+  //
+  DiagGatherGuestCpuid ();
 
   AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
   mDiagCpu.MaxLeaf = MaxLeaf;
@@ -5342,9 +5425,22 @@ DiagGatherCpu (
   // next to the host's own feature word: the two lines together are what makes
   // a mismatch visible instead of a guess.
   //
+  // x2APIC is NOT a constant of this policy.  It is a platform claim decided by
+  // the profile (ApicX2ApicPlatformLocked), so it is printed from the guest
+  // word the driver published - the same decision CPUID.1:ECX[21] comes from.
+  // Before this record existed the line said "x2apic=faked" unconditionally,
+  // which is false in the shipped xAPIC profile and cost a whole investigation:
+  // a reader decoded the host hex, saw bit 21 clear, and could not tell whether
+  // the line or the word was the lie.  "profile" here means "not published
+  // yet", never "guessed".
+  //
   LogLine (
     "SSE42HV-BOOTMENU: diag emulator-guest-policy vmx=hidden pdcm=hidden "
-    "sse41=1 sse42=1 popcnt=1 xsave=1 osxsave=1 x2apic=faked hypervisor-bit=1"
+    "pcid=hidden tsc_deadline=hidden sse41=1 sse42=1 popcnt=1 xsave=1 "
+    "osxsave=cr4 x2apic=%a hypervisor-bit=1",
+    mDiagCpu.GuestValid
+      ? ((mDiagCpu.GuestEcx & BIT21) ? "1" : "0")
+      : "profile(not-published)"
     );
 }
 
@@ -10462,6 +10558,7 @@ DiagBuildLines (
   )
 {
   CHAR8            EcxBits[64];
+  CHAR8            GuestBits[64];
   CHAR8            EdxBits[32];
   CHAR8            StatusName[24];
   CHAR8            Same[16];
@@ -10476,6 +10573,18 @@ DiagBuildLines (
   AsciiSPrint (StatusName, sizeof (StatusName), "%r", mDiagDriver.Status);
   DiagFormatBits (mDiagCpu.Ecx, mDiagEcxKeyBits, ARRAY_SIZE (mDiagEcxKeyBits),
                   EcxBits, sizeof (EcxBits));
+  //
+  // The guest word is decoded with the same table as the host word, so a
+  // reader can compare like with like - but it is only produced when the
+  // driver published one; an unpublished guest word must never be rendered
+  // from the host's bits.
+  //
+  if (mDiagCpu.GuestValid) {
+    DiagFormatBits (mDiagCpu.GuestEcx, mDiagEcxKeyBits, ARRAY_SIZE (mDiagEcxKeyBits),
+                    GuestBits, sizeof (GuestBits));
+  } else {
+    GuestBits[0] = '\0';
+  }
   DiagFormatBits (mDiagCpu.Edx, mDiagEdxKeyBits, ARRAY_SIZE (mDiagEdxKeyBits),
                   EdxBits, sizeof (EdxBits));
 
@@ -10536,11 +10645,60 @@ DiagBuildLines (
   DiagAddLine (INSTALL_STYLE_NORMAL, "  brand: %a", mDiagCpu.Brand);
 
   if (mDiagCpu.Cpuid1) {
-    DiagAddLine (INSTALL_STYLE_NORMAL, "  CPUID.1:ECX=0x%08x", mDiagCpu.Ecx);
-    DiagAddLine (INSTALL_STYLE_NORMAL, "    %a", EcxBits);
-    DiagAddLine (INSTALL_STYLE_NORMAL, "  CPUID.1:EDX=0x%08x  %a", mDiagCpu.Edx, EdxBits);
-    DiagAddLine (INSTALL_STYLE_DIM,
-                 "  guest CPUID: VMX hidden; SSE4.1/4.2/POPCNT/XSAVE advertised");
+    //
+    // THREE different things used to be two lines here, and a reader could not
+    // tell them apart:
+    //
+    //   1. the HOST word.  The menu reads CPUID.1 itself, before any guest
+    //      exists; this is that answer, and it is labelled "host";
+    //   2. the GUEST word.  Only the driver can produce it (CpuidGuestEcx), so
+    //      it is shown from the record the driver publishes - or the page says
+    //      it is not published yet, and never substitutes the host word;
+    //   3. the POLICY.  Named names with target values, not a decode of either
+    //      word: VMX/PDCM/PCID/TSC_DEADLINE are hidden because this virtual CPU
+    //      cannot honour them, the emulated set is advertised, OSXSAVE follows
+    //      the guest's CR4 and x2APIC follows the platform profile.
+    //
+    // The previous page printed the host hex, then that word's decoded bits,
+    // then the sentence "guest CPUID: VMX hidden; SSE4.1/4.2/POPCNT/XSAVE
+    // advertised".  Decoding the hex with the page's own table gives only
+    // VMX SSE4.1 XSAVE, but the adjacent names read like a decode of it, and
+    // the resulting "x2APIC is advertised" reading was investigated as a hang
+    // cause.  It was the host word and the policy vocabulary, not the guest.
+    //
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  host CPUID.1:ECX=0x%08x  (this menu, before any guest)",
+      mDiagCpu.Ecx
+      );
+    DiagAddLine (INSTALL_STYLE_DIM, "    host bits: %a", EcxBits);
+    DiagAddLine (INSTALL_STYLE_NORMAL, "  host CPUID.1:EDX=0x%08x  %a",
+                 mDiagCpu.Edx, EdxBits);
+    if (mDiagCpu.GuestValid) {
+      DiagAddLine (
+        INSTALL_STYLE_KEY,
+        "  guest CPUID.1:ECX=0x%08x  (published by the driver)",
+        mDiagCpu.GuestEcx
+        );
+      DiagAddLine (INSTALL_STYLE_DIM, "    guest bits: %a", GuestBits);
+    } else {
+      DiagAddLine (INSTALL_STYLE_WARN,
+                   "  guest CPUID.1:ECX - not published yet");
+      DiagAddLine (INSTALL_STYLE_DIM,
+                   "    the driver publishes it when it fixes the platform;");
+      DiagAddLine (INSTALL_STYLE_DIM,
+                   "    the word above is the HOST's, not the guest's");
+    }
+    DiagAddLine (INSTALL_STYLE_NORMAL, "  guest policy (target, not a decode):");
+    DiagAddLine (INSTALL_STYLE_NORMAL,
+                 "    VMX=hidden PDCM=hidden PCID=hidden TSC_DEADLINE=hidden");
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "    SSE4.1=1 SSE4.2=1 POPCNT=1 XSAVE=1 OSXSAVE=CR4 x2APIC=%a HYPERVISOR=1",
+      mDiagCpu.GuestValid
+        ? ((mDiagCpu.GuestEcx & BIT21) ? "1" : "0")
+        : "profile"
+      );
   } else {
     DiagAddLine (INSTALL_STYLE_WARN, "  CPUID.1:ECX - not available (max basic leaf %d)",
                  mDiagCpu.MaxLeaf);

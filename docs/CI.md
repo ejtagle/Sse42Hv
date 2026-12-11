@@ -1681,6 +1681,17 @@ from a transport error instead of being assumed, and MBR entry 0 is printed
 (`mbr0: start= size= type= boot=`) for a whole disk only - a partition
 handle's LBA 0 is its own boot record, not an entry.
 
+The CPUID block is labelled in three parts because two of them used to look
+like one: `host CPUID.1:ECX=0x...` is the **menu's own** answer (read before any
+guest exists), `guest CPUID.1:ECX=0x...` is the word the **driver published**
+through `Sse42HvCpuidEvidence.h` (or the page says it is not published yet, and
+never substitutes the host word), and `guest policy (target, not a decode)` is
+the driver's target vocabulary with each bit's target value.  `x2APIC=` in that
+policy line, and in the COM1 `diag emulator-guest-policy` line, is taken from the
+published guest word - it used to print `x2apic=faked` unconditionally, which is
+false in the shipped xAPIC profile and made a host word with bit 21 clear look
+like a contradiction.
+
 The check is a framebuffer read, not a log read:
 
 ```powershell
