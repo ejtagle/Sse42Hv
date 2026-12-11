@@ -958,6 +958,16 @@ SvmLaunchGuestPrepare (
   Vcpu->IoInterceptsOn  = TRUE;
   SvmVcpuViewsFromVmcb (Vcpu);
 
+  //
+  // Section 18: this is the OS-facing guest, so its HLT is an idle and not the
+  // end of the run.  SvmExitDispatch() drops the HLT intercept for one re-entry
+  // and lets the instruction execute natively instead of returning 1 here; the
+  // flag is per-VCPU and the synthetic test VMCBs leave it FALSE, because their
+  // HLT is the test's completion signal.  Set in the relocated copy at launch
+  // time, read by the same copy's dispatcher - it is not a copy-sync field.
+  //
+  Vcpu->HltResumable = TRUE;
+
   mSvmLaunchGuestRip = GuestRip;
   mSvmLaunchGuestRsp = GuestRsp;
   mSvmLaunchGuestCr3 = mSvmGuestCr3;

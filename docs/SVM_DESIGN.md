@@ -3560,6 +3560,90 @@ virtualization.
 
 ---
 
+## 18. Guest `HLT` is an idle, not a stop (the SVM launch fix)
+
+**Status.** Implemented in `hw/svm/Svm.c` (`SvmExitDispatch`, the `0x78` case),
+`hw/svm/Svm.h` (`SVM_VCPU.HltResumable`) and `hw/svm/SvmHost.c`
+(`SvmLaunchGuestPrepare`); proved in Bochs/OVMF with a CI-launcher payload that
+idles six times and wakes six times.  Full detail, including the alternative
+mechanisms, the exit sequence and the board checklist, is in
+[`SVM_HLT_RESUME.md`](SVM_HLT_RESUME.md).  No board result; the shipped profile
+is still 0 SVM instructions and `SSE42HV_SVM_BACKEND` is still 0.
+
+**Scope.**  This is the AMD-V (`SVM`) launch path.  `SvmExitDispatch` is
+installed only by the bring-up build (`SSE42HV_SVM_LAUNCH=1`) after
+`ShouldRunHereAmd()` returns TRUE; the shipped profile has no SVM instruction.
+The ASUS **P5G41T-M LX / E7500** is the Intel rig and runs the VT-x backend,
+whose `HandleHlt()` already treats a guest `HLT` as an idle.  The SVM dispatcher
+never runs on that board, so this fix cannot change it and must not be credited
+with a symptom observed there.  The machine this branch needs for a board test
+is an AMD-V one.
+
+**The defect.**  The `0x78` case wrote the guest back, returned 1 and so *ended
+the launch*.  The guest did not fault and did not print: the trampoline's
+launch unwind returned to `SvmDeferredLaunch()`, which saw host mode, disabled
+SVM, restored the host CR3 and returned `EFI_DEVICE_ERROR`; the
+`ExitBootServices` hook then reported "the OS continues natively" and re-ran
+the original `ExitBootServices` from the host, on a world the guest had already
+completed that call in and then booted a kernel on.  A Windows guest executes
+`HLT` within milliseconds of getting its idle thread, so the last frame the
+guest had drawn stays on the screen while the host resumes underneath it - a
+frozen frame with no exception and no message (measured on the AMD-V model as
+`deferred launch guest STOPPED (dispatcher=1)`; see `SVM_HLT_RESUME.md` 4.3).
+
+The VT-x backend already does the right thing (`HandleHlt()` in `VmxExit.c`:
+advance RIP, park in `GUEST_ACTIVITY_STATE = HLT`; its comment says in as many
+words why it must not resume immediately).  SVM has no activity-state field, so
+its twin is to let the guest execute the instruction for real.
+
+**The mechanism.**  `HltResumable` is set by the launch VMCB builder and left
+FALSE by every synthetic test VMCB (whose HLT is the run's completion signal).
+For a resumable vCPU the dispatcher leaves RIP **on** the `HLT`, clears
+`SVM_INTERCEPT_HLT` for one re-entry, counts the idle and returns 0, so the next
+`VMRUN` executes the `HLT` natively: the CPU stops until an interrupt is pending
+and resumes at `HLT+1` with the guest's own IDT, APIC and TPR.  The next exit of
+any kind re-arms the intercept, so the next idle after an exit is observed
+exactly once and there is no `VMRUN` loop while the guest is halted.  No
+`EVENTINJ`, no `V_IRQ`, no `STGI`: nothing is injected, so nothing can be lost.
+
+**Evidence (Bochs/OVMF, `turion64_tyler`, 2 CPUs).**  The launcher's test-only
+`CI_LAUNCHER_HLT_IDLE` block runs as the launched guest after
+`ExitBootServices`, installs one gate for vector `0x40`, runs a periodic LAPIC
+timer on it, and six times does `CPUID` + `HLT`.  The instruction after each
+`HLT` reads the wake counter **before printing anything**; it is 2 every time,
+which proves an interrupt had been delivered and the handler had run before the
+guest continued.  The guest then finishes its normal workload, AP proof and
+AP-start test included; the driver prints one bounded `HLT idle N` line per
+resumed exit, all six at the same guest RIP (`0x3ED6A771`), with the exit
+counter advancing by a constant +926 between them (the COM1 output plus the
+interleaved CPUID), and never prints `deferred launch guest STOPPED`.  Firmware
+`out/rig/OVMF-ci-launcher-hlt.fd` (4,194,304 B, SHA256
+`5D12DBD6FF8D5E6A52E80E34FCD183A490CA69E97D22914657A60944C92AE96D`), 34.3 s to
+the completion marker.  Build: `tools/hlt-resume/build_fw.ps1`; run:
+`tools/hlt-resume/run.ps1`; logs `docs/logs/svm-hlt-resume-com1.txt` /
+`-com2.txt`.  The same payload built against the pre-fix driver stops at the
+first `HLT` and never reaches the marker (`SVM_HLT_RESUME.md` 4.3).  The
+profile guard was re-run: shipped 632,096 B / **0** SVM instructions, launch
+716,832 B / **8** (3 `vmrun` + `vmmcall`/`vmload`/`vmsave`/`stgi`/`clgi`), no
+growth.
+
+**Proved vs inferred.**  Proved in Bochs: the dispatch clears the intercept and
+resumes; a real LAPIC interrupt is taken and the guest's own handler runs
+*before* the instruction after the `HLT`; the guest continues at that
+instruction; six times; and the guest then keeps running to its completion
+marker.  That the halt itself is native (not a VMM emulation of the stop) is a
+property of this code path and of the Bochs model - `cpu/proc_ctrl.cc` tests the
+SVM HLT intercept before `enter_sleep_state`, so a clear intercept executes the
+instruction natively, and `cpu/event.cc` delivers the wake-up to the guest when
+the INTR intercept is clear - not something the guest can observe.  Inferred
+(APM section 15.16/15.17, not silicon): that a K8 delivers a maskable interrupt
+to the guest with GIF=1 and the INTR intercept clear, and that a guest-mode
+`HLT` with the intercept clear wakes on it.  The same disposition is already
+relied on by the parked AP (section 16.1.5) and by every firmware timer tick the
+launch guest takes.
+
+---
+
 ## Appendix A: evidence collected in this round
 
 Phase 1 (the scaffold) rows first, then the phase-2 rows, then the phase-3

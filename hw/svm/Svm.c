@@ -2265,6 +2265,13 @@ SvmGuestHasIdt (
 }
 
 //
+// Section 18: how many resumable-HLT idles are printed.  A Windows guest idles
+// thousands of times per second, so the evidence has to be bounded; the counters
+// keep counting after the log stops.
+//
+#define SVM_HLT_IDLE_LOG_LIMIT  8u
+
+//
 // What the dispatcher records per CPU for the currently running test.  The
 // phase-2 M2 evidence and the phase-3 M3a/injection records are all read out of
 // this one structure, so the dispatcher does not need a per-test mode.
@@ -2323,6 +2330,14 @@ typedef struct {
   UINT32      RdtscExits;        ///< EXITCODE 0x6E
   UINT32      NmiExits;          ///< EXITCODE 0x61 (NMI doorbell / real NMI)
   UINT32      NmiForwarded;      ///< real NMIs injected through EVENTINJ type 2
+
+  //
+  // Section 18: the resumable-HLT evidence.  HltExits counts the 0x78 exits
+  // that were *observed*; HltIdles counts the ones that were resumed instead of
+  // ending the run (the launch guest's), and HltIdleLogged bounds the log.
+  //
+  UINT32      HltIdles;          ///< 0x78 exits resumed, not stopped
+  UINT32      HltIdleLogged;     ///< how many of them were printed
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
@@ -4079,6 +4094,25 @@ SvmExitDispatch (
   Vmcb->Control.EventInjErrorCode = 0;
 
   //
+  // Section 18, first half: re-arm the HLT intercept for the OS-facing guest.
+  // The control area is latched at VMRUN, so writing it here decides the next
+  // entry only.  The HLT case below clears the same bit for the one re-entry
+  // that lets the guest halt natively, so the invariant across exits is:
+  //
+  //   * every exit other than 0x78 leaves the intercept ARMED for the next
+  //     VMRUN, which is why each new idle episode is observed exactly once;
+  //   * the 0x78 exit leaves it CLEAR for exactly one entry, which is the
+  //     entry that executes the HLT architecturally.
+  //
+  // A synthetic test guest's HLT is its completion signal, so the re-arm is
+  // gated on the same per-VCPU policy that makes the 0x78 case resumable; the
+  // M1/M2/M3 VMCBs keep byte-identical control areas from VMRUN to VMRUN.
+  //
+  if (gSvmVcpu[CpuIndex].HltResumable) {
+    Vmcb->Control.Intercept |= SVM_INTERCEPT_HLT;
+  }
+
+  //
   // Phase B follow-up: the NMI doorbell.  The AP's INIT handler rang this CPU
   // through its own xAPIC (delivery mode 100b) because the VMCB control area
   // is latched at VMRUN: that NMI is the only signal that can make this CPU
@@ -4189,8 +4223,64 @@ SvmExitDispatch (
     // the window by name (the AP stays parked and the one-CPU pin stands).
     //
     SvmApIcrSenderHalted (Vmcb);
+
+    if (!gSvmVcpu[CpuIndex].HltResumable) {
+      //
+      // A synthetic test guest's HLT is the run's completion signal: write the
+      // guest back and end the run, exactly as every M1/M2/M3 test expects.
+      //
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 1;
+    }
+
+    //
+    // THE OS-FACING GUEST: HLT is an idle, not a stop (docs/SVM_DESIGN.md
+    // section 18).  This was the frozen-logo bug: the launch used to end here,
+    // so a Windows guest that executed HLT - which it does within
+    // milliseconds, parking a core or entering the idle loop - stopped
+    // silently, with no exception and no message.
+    //
+    // The mechanism is the architecture's own HLT, not an emulation of it:
+    //
+    //   * RIP is NOT advanced and NO event is injected.  The VMCB save area
+    //     still names the HLT, and that is what makes the re-entry below
+    //     re-execute it.
+    //   * The intercept is dropped for that one re-entry, so the instruction
+    //     runs NATIVELY: the CPU stops until an interrupt is pending and then
+    //     resumes at the *following* instruction, with the guest's own IDT,
+    //     APIC, TPR and interrupt-shadow state.  The VMM consumes nothing and
+    //     injects nothing, so no interrupt can be lost or duplicated.
+    //   * There is no VMRUN loop to livelock: while the guest is halted this
+    //     VMM is not running at all, and the host CPU is idle.  "Nothing
+    //     pending" is the architectural answer - the CPU stays halted until an
+    //     interrupt, NMI, INIT or reset arrives, exactly as on bare metal.
+    //   * The top of this function re-arms the intercept on the next exit, so a
+    //     guest that idles in a loop costs one 0x78 exit per idle episode, not
+    //     one per re-entry.  The alternatives were rejected: EVENTINJ needs an
+    //     interrupt to already be pending and would have to guess its vector;
+    //     arming V_IRQ needs an interrupt window the VMM cannot see; and
+    //     re-entering with the intercept still armed is the tight loop.
+    //
+    // APM Vol. 2 section 15.16 (GIF) and 15.17 (interrupt handling in guest
+    // mode): VMRUN sets GIF=1, the INTR intercept is clear in this VMCB, so a
+    // physical interrupt is delivered to the guest itself, and a guest HLT with
+    // the HLT intercept clear is the halted state section 16.1.5 already relies
+    // on for the parked AP.  Bochs models both (`cpu/svm.cc`: Svm_Vmexit for
+    // 0x78 before enter_sleep_state, else the native HLT; `cpu/event.cc`:
+    // HandleExtInterrupt delivers to the guest when the intercept is clear).
+    //
+    Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_HLT;
+    Stats->HltIdles++;
+    if (Stats->HltIdleLogged < SVM_HLT_IDLE_LOG_LIMIT) {
+      Stats->HltIdleLogged++;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM: CPU%u HLT idle %u at RIP=0x%Lx - intercept "
+              "dropped, guest halts natively until an interrupt (exits=%u)\n",
+              (UINT32)CpuIndex, Stats->HltIdleLogged, Guest->OrigRip,
+              Stats->Exits));
+    }
     SvmWriteBackGuest (Vmcb, Guest);
-    return 1;
+    return 0;
   }
 
   //
