@@ -944,8 +944,10 @@ CiHltIdleTest (
   UINT8    *Gate;
   UINT16   Cs;
   UINT64   T0;
+  UINT64   Woke;
   UINTN    Spin;
   UINTN    K;
+  UINTN    Fails;
   UINT32   CpuidEax;
   UINT32   CpuidEbx;
   UINT32   CpuidEcx;
@@ -1024,6 +1026,7 @@ CiHltIdleTest (
   CiPutDec (CI_HLT_IDLES);
   CiPuts (" time(s)\n");
 
+  Fails = 0;
   for (K = 1; K <= CI_HLT_IDLES; K++) {
     //
     // One intercepted instruction before each idle: this is the exit that lets
@@ -1042,14 +1045,26 @@ CiHltIdleTest (
     T0 = gCiHltTicks;
     CiHltInstruction ();
     //
-    // Reached only because an interrupt woke the CPU and the handler above ran;
-    // RIP is the instruction after the HLT.
+    // Read the wake count IMMEDIATELY after the HLT, before this line prints
+    // anything.  The instruction cannot retire until an interrupt is delivered
+    // and the handler above has run (it increments gCiHltTicks before IRET), so
+    // a real halt always leaves at least one tick here.  Reading it after the
+    // COM1 output would hide a "resumed without an interrupt" bug: the timer
+    // fires again while the line is printing, so the count would be nonzero
+    // either way.  This read is what makes the test prove the RESUME was caused
+    // by an interrupt rather than only that the guest continued past the HLT.
     //
+    Woke = gCiHltTicks - T0;
     CiPuts ("CI-LAUNCHER: HLT idle/wake ");
     CiPutDec (K);
     CiPuts (" - resumed after hlt, ticks=");
-    CiPutDec ((UINTN)(gCiHltTicks - T0));
-    CiPuts ("\n");
+    CiPutDec ((UINTN)Woke);
+    if (Woke == 0) {
+      CiPuts (" - FAIL: no interrupt before the resume\n");
+      Fails++;
+    } else {
+      CiPuts ("\n");
+    }
   }
 
   *(volatile UINT32 *)(UINTN)(gCiHltApicBase + CI_LAPIC_LVT_TIMER) =
@@ -1061,8 +1076,15 @@ CiHltIdleTest (
   }
   CiHltEnableInterrupts ();
 
-  CiMark ("HLT idle test PASS - 6 HLTs each stopped the guest and resumed it "
-          "from a real interrupt; the guest is still running");
+  if (Fails != 0) {
+    CiMark ("HLT idle test FAIL - the guest resumed at HLT+1 with no interrupt "
+            "taken (ticks=0 read immediately after the HLT)");
+    return;
+  }
+
+  CiMark ("HLT idle test PASS - 6 HLTs each stopped the guest, each resume had "
+          "already taken a real interrupt (ticks>=1 read immediately after the "
+          "HLT), and the guest is still running");
 }
 #endif // CI_LAUNCHER_HLT_IDLE
 

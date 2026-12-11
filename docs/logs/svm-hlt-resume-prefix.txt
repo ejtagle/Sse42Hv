@@ -1,7 +1,7 @@
 # Section-18 counterfactual, 2026-12-11: the SAME launcher idle-and-wake payload
-# built against the PRE-FIX driver (hw/svm at the parent commit; everything else
-# identical).  Firmware out/rig/OVMF-ci-launcher-prefix.fd, 4194304 B, sha256
-# F80F236ECB893297736650F76B3AF8EEC6701771B63736AC771C5C8D35F1678A.
+# built against the PRE-FIX driver (master's hw/svm; everything else identical).
+# Firmware out/rig/OVMF-ci-launcher-prefix.fd, 4194304 B, sha256
+# B2FBDABB32FA9786F36E756E6CA7FEF88257B14BEA9421DDEEF7B13C7D34EDAB.
 # Bochs 3.1 BX_SUPPORT_SVM=1, cpu: count=2, model=turion64_tyler, 1024 MiB.
 # The guest prints the idle banner and then stops for ever: no wake line, no
 # completion marker, and the driver names the stop (dispatcher=1 = the old
@@ -12,5 +12,5 @@ CI-LAUNCHER: ExitBootServices returned
 CI-LAUNCHER: HLT idle test - guest HLT must stop until an interrupt and resume at the next instruction
 CI-LAUNCHER: HLT idle test - timer live, idling 6 time(s)
 
-## COM2 (driver), the HLT/stop lines
+## COM2 (driver), the HLT/stop line
 [Sse42Hv] SVM: deferred launch guest STOPPED (dispatcher=1) after 6836 exit(s); guest rip=0x3EB08C7B cr3=0x3FC01000, host CR3=0x3FB60000

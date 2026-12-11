@@ -1,11 +1,17 @@
 # Section-18 resumable-HLT proof, COM1 (the guest), 2026-12-11.
 # Bochs 3.1 local MSVC build with BX_SUPPORT_SVM=1 (hw/bochs/patches 0001..0016),
 # cpu: count=2, model=turion64_tyler (K8 rev G, SVM, no NPT), 1024 MiB.
-# Firmware out/rig/OVMF-ci-launcher-hlt.fd (sha256 F0F04741C7362328BAA2628279A71CB6632C1D811066ACF709BB69BF075B9B5E):
+# Firmware out/rig/OVMF-ci-launcher-hlt.fd (sha256 5D12DBD6FF8D5E6A52E80E34FCD183A490CA69E97D22914657A60944C92AE96D):
 # the launcher variant with the driver staged at SSE42HV_SVM_LAUNCH=1 and the
-# test-only CI_LAUNCHER_HLT_IDLE block enabled.  The six HLT idle/wake lines and
-# the PASS line are the guest's own evidence that each HLT stopped it and an
-# interrupt resumed it at the next instruction.  Run: tools/hlt-resume/run.ps1.
+# test-only CI_LAUNCHER_HLT_IDLE block enabled.  Each "HLT idle/wake N" line
+# prints the tick count read IMMEDIATELY after its HLT, before any output:
+# >=1 is the proof that the CPU continued only because an interrupt had been
+# delivered and the guest's own handler had run (it increments the counter and
+# EOIs the LAPIC before IRET).  The six lines are therefore the guest's own
+# evidence of stop -> interrupt -> resume at HLT+1; the AP proof, AP-start test
+# and the completion marker that follow are its proof of progress.
+# Trailing blanks at end of line are trimmed for the repository whitespace gate.
+# Build: tools/hlt-resume/build_fw.ps1.  Run: tools/hlt-resume/run.ps1.
 SecCoreStartupWithStack(0xFFFCC000, 0x820000)
 Register PPI Notify: DCD0BE23-9586-40F4-B643-06522CED4EDE
 Install PPI: 8C8CE578-8A3D-4F1C-9935-896185C32DD3
@@ -49,20 +55,20 @@ Select Item: 0x19
 Select Item: 0x19
 Select Item: 0x19
 Select Item: 0x0
-Cache FwCfg Name: QemuFwCfgSignature Item:0x0 Size: 0x4 
+Cache FwCfg Name: QemuFwCfgSignature Item:0x0 Size: 0x4
 Select Item: 0x1
-Cache FwCfg Name: QemuFwCfgInterfaceVersion Item:0x1 Size: 0x4 
+Cache FwCfg Name: QemuFwCfgInterfaceVersion Item:0x1 Size: 0x4
 Select Item: 0x19
-Cache FwCfg Name: QemuFwCfgFileDri Item:0x19 Size: 0x144 
+Cache FwCfg Name: QemuFwCfgFileDri Item:0x19 Size: 0x144
 Select Item: 0x20
-Cache FwCfg Name: etc/e820 Item:0x20 Size: 0x14 
+Cache FwCfg Name: etc/e820 Item:0x20 Size: 0x14
 Select Item: 0x24
-Cache FwCfg Name: etc/system-states Item:0x24 Size: 0x6 
+Cache FwCfg Name: etc/system-states Item:0x24 Size: 0x6
 Select Item: 0xE
-Cache FwCfg Name: BootMenu Item:0xE Size: 0x2 
+Cache FwCfg Name: BootMenu Item:0xE Size: 0x2
 QemuFwCfgInitCache Pass!!!
 CMOS:
-00: 49 00 34 00 04 00 06 11 12 26 26 02 00 80 00 00
+00: 09 00 23 00 12 00 06 11 12 26 26 02 00 80 00 00
 10: 00 00 00 00 06 80 02 00 FC 00 00 00 00 00 00 00
 20: 00 00 00 00 00 00 00 00 00 00 00 00 00 20 01 A4
 30: 00 FC 20 00 00 3F 00 20 00 00 00 00 00 01 00 00
@@ -1510,13 +1516,13 @@ CI-LAUNCHER: ExitBootServices returned
 CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800 ecx=0x0000000000002001 edx=0x000000001789FBFF
 CI-LAUNCHER: HLT idle test - guest HLT must stop until an interrupt and resume at the next instruction
 CI-LAUNCHER: HLT idle test - timer live, idling 6 time(s)
-CI-LAUNCHER: HLT idle/wake 1 - resumed after hlt, ticks=11
-CI-LAUNCHER: HLT idle/wake 2 - resumed after hlt, ticks=11
-CI-LAUNCHER: HLT idle/wake 3 - resumed after hlt, ticks=11
-CI-LAUNCHER: HLT idle/wake 4 - resumed after hlt, ticks=11
-CI-LAUNCHER: HLT idle/wake 5 - resumed after hlt, ticks=11
-CI-LAUNCHER: HLT idle/wake 6 - resumed after hlt, ticks=11
-CI-LAUNCHER: HLT idle test PASS - 6 HLTs each stopped the guest and resumed it from a real interrupt; the guest is still running
+CI-LAUNCHER: HLT idle/wake 1 - resumed after hlt, ticks=2
+CI-LAUNCHER: HLT idle/wake 2 - resumed after hlt, ticks=2
+CI-LAUNCHER: HLT idle/wake 3 - resumed after hlt, ticks=2
+CI-LAUNCHER: HLT idle/wake 4 - resumed after hlt, ticks=2
+CI-LAUNCHER: HLT idle/wake 5 - resumed after hlt, ticks=2
+CI-LAUNCHER: HLT idle/wake 6 - resumed after hlt, ticks=2
+CI-LAUNCHER: HLT idle test PASS - 6 HLTs each stopped the guest, each resume had already taken a real interrupt (ticks>=1 read immediately after the HLT), and the guest is still running
 CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
 CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
 CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4

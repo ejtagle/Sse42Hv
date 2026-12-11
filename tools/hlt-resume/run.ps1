@@ -15,7 +15,7 @@
 [CmdletBinding()]
 param(
     [string]$Firmware = "",
-    [string]$OutDir = "E:\dsh-bochstest\hlt\run",
+    [string]$OutDir = "G:\hlt-resume\run",
     [string]$Bochs = "E:\ap-bringup\bin\bochs-svm.exe",
     [int]$TimeoutSec = 300
 )

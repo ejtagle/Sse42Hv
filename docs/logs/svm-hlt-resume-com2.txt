@@ -1,7 +1,10 @@
 # Section-18 resumable-HLT proof, COM2 (the driver), same run as -com1.
-# The six 'HLT idle N' lines are SvmExitDispatch's 0x78 case: RIP is left on the
-# HLT, the intercept is dropped for one re-entry, and the guest halts natively.
-# No 'deferred launch guest STOPPED' line appears: the launch never ended.
+# One "HLT idle N" line per 0x78 exit: RIP is left ON the HLT, the intercept is
+# dropped for exactly one re-entry, and the guest halts natively.  The six exits
+# are 926 exits apart (the guest's COM1 output plus the interleaved CPUID that
+# re-arms the intercept), and there is NO "deferred launch guest STOPPED" line:
+# the launch never ended.  The M3 lines above are the pre-launch test suite and
+# are unchanged by the section-18 change.
 [Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
 [Sse42Hv] CPU gate: AMD K8 rev G (Turion 64 X2 / Athlon 64 X2), family 15 (0xF) model 0x68 stepping 0x2, 64-bit=1, hardware SSE4.2=0
 [Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=1; CPUID.8000000AH rev=1 NASID=64 EDX=0x0 (NPT=0 LBR=0 SVMLock=0 NRIP=0 VMCBClean=0 FlushByASID=0 DecodeAssist=0)
@@ -130,12 +133,12 @@
 
 [AP-EBS]
 HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET][Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2267 (cpuid=26 io=2231 msr=10 other=0), io bytes=2231, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
-[Sse42Hv] SVM: CPU0 HLT idle 1 at RIP=0x3ED6A774 - intercept dropped, guest halts natively until an interrupt (exits=6899)
-[Sse42Hv] SVM: CPU0 HLT idle 2 at RIP=0x3ED6A774 - intercept dropped, guest halts natively until an interrupt (exits=7841)
-[Sse42Hv] SVM: CPU0 HLT idle 3 at RIP=0x3ED6A774 - intercept dropped, guest halts natively until an interrupt (exits=8783)
-[Sse42Hv] SVM: CPU0 HLT idle 4 at RIP=0x3ED6A774 - intercept dropped, guest halts natively until an interrupt (exits=9725)
-[Sse42Hv] SVM: CPU0 HLT idle 5 at RIP=0x3ED6A774 - intercept dropped, guest halts natively until an interrupt (exits=10667)
-[Sse42Hv] SVM: CPU0 HLT idle 6 at RIP=0x3ED6A774 - intercept dropped, guest halts natively until an interrupt (exits=11609)
+[Sse42Hv] SVM: CPU0 HLT idle 1 at RIP=0x3ED6A771 - intercept dropped, guest halts natively until an interrupt (exits=6899)
+[Sse42Hv] SVM: CPU0 HLT idle 2 at RIP=0x3ED6A771 - intercept dropped, guest halts natively until an interrupt (exits=7825)
+[Sse42Hv] SVM: CPU0 HLT idle 3 at RIP=0x3ED6A771 - intercept dropped, guest halts natively until an interrupt (exits=8751)
+[Sse42Hv] SVM: CPU0 HLT idle 4 at RIP=0x3ED6A771 - intercept dropped, guest halts natively until an interrupt (exits=9677)
+[Sse42Hv] SVM: CPU0 HLT idle 5 at RIP=0x3ED6A771 - intercept dropped, guest halts natively until an interrupt (exits=10603)
+[Sse42Hv] SVM: CPU0 HLT idle 6 at RIP=0x3ED6A771 - intercept dropped, guest halts natively until an interrupt (exits=11529)
 I
 [AP-ICR-ARM] via NMI doorbell
 [AP-ICR-NMI] doorbell takes=0x00000001
@@ -146,8 +149,8 @@ SX
 [AP-ICR-CAPTURE] icr=0x0100068F
  vv=0x0000008F
  exit=0x0000006E
- rip=0x3ED6AC06
- tsc=0x21E1A4DB
+ rip=0x3ED6AC31
+ tsc=0x22017C2C
 
 
 [AP-START] vv=0x0000008F
@@ -155,4 +158,3 @@ SX
  rax=0x0000BEEF
  rip=0x0000000D
  csbase=0x0008F000
-
