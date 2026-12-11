@@ -74,6 +74,7 @@
 
 #include "Svm.h"
 #include "SvmApParkBlob.h"
+#include "SvmS3.h"
 #include "Apic.h"
 
 #if SSE42HV_SVM_LAUNCH
@@ -1414,6 +1415,298 @@ SvmApAllParked (
 {
   return mSvmApAllParked;
 }
+/**
+  TRUE when the AMD-V AP park was prepared for exactly this many CPUs.
+
+  Called at S3 arming time: the park itself runs later (at ExitBootServices),
+  so this is the proof that every AP was pre-staged and that the low-memory
+  stub exists - i.e. that the S3 entry can park and the resume can RE-park,
+  rather than discovering at the power cut that an AP was never ours.
+**/
+BOOLEAN
+SvmApIsParkPrepared (
+  IN UINTN  NumCpus
+  )
+{
+  if (!mSvmApPrepared) {
+    return FALSE;
+  }
+  if (mSvmApMachineCpus != NumCpus) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM AP: the park was prepared for %lu CPU(s) but the S3 "
+            "plan claims %lu - refusing to arm S3 across a CPU-count change\n",
+            (UINT64)mSvmApMachineCpus, (UINT64)NumCpus));
+    return FALSE;
+  }
+  if (NumCpus <= 1) {
+    return TRUE;
+  }
+  return (BOOLEAN)((mSvmApStubPa != 0) &&
+                   (mSvmApTableCount == (NumCpus - 1)) &&
+                   ((mSvmApStagedMask & ~(UINTN)1) != 0));
+}
+
+/**
+  Invalidate the pre-sleep VV capture and every park fact the resume must not
+  trust.
+
+  The VV (the guest's SIPI vector) was learned from the sender's ICR on the
+  pre-sleep trampoline.  The guest's own S3 resume code re-runs AP bring-up and
+  may rebuild or move that trampoline, and DRAM surviving does not make the
+  cached value evidence about the resumed guest.  So the cache and the "all
+  parked" fact are cleared here; the wake entry re-parks from scratch and a
+  later capture starts clean.  This is also the hook the one-capture design
+  names as "invalidate at an S3 resume boundary".
+
+  The VV cascade's scan result is a SECOND cache with exactly the same
+  lifetime (SvmAp.c, "the VV resolution cascade"): the page a pre-sleep scan
+  found is not evidence about the resumed guest either, and a retained
+  "scan already ran" flag would serve it to the first re-parked AP without a
+  second scan.  SvmApVvInvalidate() clears both, so it is called here as the
+  S3 boundary the cascade's own contract names.  (The two branches that
+  introduced the caches were developed independently; this is the one line
+  that joins them.)
+**/
+VOID
+SvmApS3InvalidateCache (
+  VOID
+  )
+{
+  //
+  // The cascade state first: it owns the scan/cache tier.  Then the ICR
+  // capture state below, which predates the cascade and is reset separately
+  // for the relocated copy.
+  //
+  SvmApVvInvalidate ("s3-resume");
+
+  mSvmApIcrArmedMask = 0;
+  mSvmApIcrDone      = FALSE;
+  mSvmApIcrSuccess   = FALSE;
+  mSvmApIcrVv        = 0;
+  mSvmApIcrReported  = FALSE;
+  mSvmApIcrPolls     = 0;
+  mSvmApIcrNarrowed  = 0;
+  mSvmApIcrArmTsc    = 0;
+  mSvmApIcrLastIcrLo = 0;
+  mSvmApIcrLastIcrHi = 0;
+  mSvmApIcrExitCode  = 0;
+  mSvmApIcrExitRip   = 0;
+
+  mSvmApParkedMask = 0;
+  mSvmApAllParked  = FALSE;
+
+  //
+  // The wake entry runs from the relocated copy, which is where these statics
+  // live; publish them anyway so the invalidation is visible to both images
+  // (a no-op when the two are the same instance).
+  //
+  SvmHostSyncScalar (&mSvmApIcrArmedMask, sizeof (mSvmApIcrArmedMask));
+  SvmHostSyncScalar (&mSvmApIcrDone, sizeof (mSvmApIcrDone));
+  SvmHostSyncScalar (&mSvmApIcrSuccess, sizeof (mSvmApIcrSuccess));
+  SvmHostSyncScalar (&mSvmApIcrVv, sizeof (mSvmApIcrVv));
+  SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));
+  SvmHostSyncScalar (&mSvmApAllParked, sizeof (mSvmApAllParked));
+}
+/**
+  Publish the park's scalars into the relocated image copy.
+
+  SvmApParkAfterEbs() runs in the ORIGINAL image (the ExitBootServices
+  wrapper) while the S3 wake entry runs from the COPY, so the values the
+  re-park needs - the stub page its SIPI targets, the APIC-id table, the
+  status-page addresses and the staged mask - must be published explicitly.
+  SvmApParkAfterEbs already publishes the status-page array and the masks; the
+  stub placement, the APIC-id table and the machine CPU count were decided
+  before the copy existed and are published here.
+**/
+VOID
+SvmApS3SyncState (
+  VOID
+  )
+{
+  SvmHostSyncScalar (&mSvmApPrepared, sizeof (mSvmApPrepared));
+  SvmHostSyncScalar (&mSvmApMachineCpus, sizeof (mSvmApMachineCpus));
+  SvmHostSyncScalar (&mSvmApStagedMask, sizeof (mSvmApStagedMask));
+  SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));
+  SvmHostSyncScalar (&mSvmApAllParked, sizeof (mSvmApAllParked));
+  SvmHostSyncScalar (&mSvmApTableCount, sizeof (mSvmApTableCount));
+  SvmHostSyncScalar (&mSvmApStubPa, sizeof (mSvmApStubPa));
+  SvmHostSyncScalar (&mSvmApCanaryPa, sizeof (mSvmApCanaryPa));
+  SvmHostSyncScalar (&mSvmApBspApicId, sizeof (mSvmApBspApicId));
+  SvmHostSyncScalar (&mSvmApApicId, sizeof (mSvmApApicId));
+  SvmHostSyncScalar (&mSvmApStatusPa, sizeof (mSvmApStatusPa));
+  SvmHostSyncScalar (&gSvmVcpu[0], sizeof (gSvmVcpu));
+}
+
+
+/**
+  Re-run the AP park after the S3 reset.
+
+  WHY THIS MUST EXIST: the park's only trigger is the driver's
+  ExitBootServices wrapper, and that wrapper does not run again on an S3
+  resume.  The reset put every AP back in "halted until SIPI", with SVM off and
+  its EFER cleared, while the in-RAM state still says "parked".  So the wake
+  entry calls this BEFORE it VMRUNs the guest: the same INIT-SIPI-SIPI to the
+  same low-memory park stub the EBS park used, with the same status-page
+  handshake and the same fail-closed rule (an AP that does not re-park stops
+  the resume; a natively running AP must never race OS code).
+
+  The park stub, its parameter table and the per-AP VMCB/HSAVE/status pages
+  all live in reserved RAM and survived the sleep, which is why the stub is
+  re-entered rather than rebuilt.
+
+  @retval TRUE  every AP was parked again.
+  @retval FALSE a park failed; the caller must fail closed.
+**/
+BOOLEAN
+SvmApS3Repark (
+  VOID
+  )
+{
+  UINTN                Cpu;
+  UINTN                Parked = 0;
+  UINTN                Failed = 0;
+  SVM_AP_PARK_STATUS  *Status;
+  SVM_AP_PARK_ENTRY   *Entry;
+  SVM_VMCB            *Vmcb;
+  EFI_STATUS           IpiStatus;
+  UINT8                StubVector;
+  UINT64               ApicBase;
+
+  if (!mSvmApPrepared || (mSvmApMachineCpus <= 1)) {
+    SvmApSerial ("[AP-S3-NONE]");
+    return TRUE;
+  }
+
+  StubVector = (UINT8)(mSvmApStubPa >> 12);
+
+  //
+  // The S3 reset cleared the LAPIC's software-enable bit; INIT/SIPI delivery
+  // through the ICR still needs it.  Same first step as the VT-x resume park.
+  //
+  ApicBase = ApicGetBaseMsr () & ~(UINT64)0xFFF;
+  if (ApicBase != 0) {
+    MmioOr32 ((UINTN)ApicBase + 0x0F0, 0x100);   // LAPIC SVR: APIC_ENABLE
+  }
+
+  SvmApSerial ("[AP-S3-REPARK]");
+
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    Status = SvmApStatus (Cpu);
+    if ((Status == NULL) || ((mSvmApStagedMask & ((UINTN)1 << Cpu)) == 0)) {
+      Failed++;
+      continue;
+    }
+
+    //
+    // A fresh status page for a fresh park.  The AP's own stub rewrites it.
+    // The NMI doorbell is deliberately DISABLED here: the host IDT gate the
+    // launch installed was reset with everything else, so an AP that rang it
+    // would take an NMI into a gate that no longer exists.
+    //
+    ZeroMem (Status, sizeof (*Status));
+    Status->ApicId         = mSvmApApicId[Cpu];
+    Status->BspApicId      = mSvmApBspApicId;
+    Status->DoorbellEnable = 0;
+    //
+    // The pre-staging (SvmApStageEntry, at driver entry) is what "Staged"
+    // records, and it survives the sleep in RAM.  Zeroing the status page for
+    // the re-park must not erase it: the launch invariant re-checks every AP's
+    // Staged bit after this function returns, and that check is what refuses a
+    // resume on a half-staged CPU.
+    //
+    Status->Staged       = 1;
+    Status->StageStatus  = EFI_SUCCESS;
+
+    //
+    // Restore the AP's VMCB to the state the stub expects on its FIRST entry.
+    // The cold-boot park left it in the second-entry state: the stub cleared
+    // the VMMCALL intercept (bit 33), pointed RIP past the `vmmcall` (to 3) and
+    // then VMRUNed the `hlt` with the HLT intercept deliberately clear, so the
+    // AP halted natively inside its VMCB.
+    //
+    // Re-entering that VMCB as-is is what the first S3 re-park attempt did: the
+    // VMRUN went straight to `hlt`, never exited, and the stub never reached
+    // its handshake - measured as [AP-S3-TIMEOUT] with every status field zero
+    // and no AP marker on COM2.  Re-arming VMMCALL and RIP=0 makes the re-park
+    // repeat the cold-boot handshake exactly.
+    //
+    Entry = (SVM_AP_PARK_ENTRY *)((UINT8 *)(UINTN)mSvmApStubPa +
+                                  SVM_AP_PARK_OFF_TABLE) + (Cpu - 1);
+    if (Entry->VmcbPa != 0) {
+      Vmcb = (SVM_VMCB *)(UINTN)Entry->VmcbPa;
+      Vmcb->Control.Intercept |= (UINT64)SVM_INTERCEPT_VMMCALL;
+      Vmcb->Control.TlbControl = 1;
+      Vmcb->Control.ExitCode   = SVM_EXIT_INVALID;
+      Vmcb->Save.Rip = 0;
+      Vmcb->Save.Rax = 0;
+      MemoryFence ();
+    } else {
+      Failed++;
+      continue;
+    }
+
+    IpiStatus = ApicSendInitIpi (mSvmApApicId[Cpu]);
+    if (EFI_ERROR (IpiStatus)) {
+      Failed++;
+      continue;
+    }
+    SvmApWaitMs (10);
+
+    IpiStatus = ApicSendSipi (mSvmApApicId[Cpu], StubVector);
+    if (!EFI_ERROR (IpiStatus)) {
+      SvmApWaitMs (1);
+      IpiStatus = ApicSendSipi (mSvmApApicId[Cpu], StubVector);
+    }
+    if (EFI_ERROR (IpiStatus)) {
+      Failed++;
+      continue;
+    }
+
+    if (!SvmApWaitForValue (&Status->Parked, 1, 1000)) {
+      SvmApSerial ("[AP-S3-TIMEOUT]");
+      //
+      // Name how far the AP's stub got.  The stub records the APIC id the
+      // moment it finds its table entry (and before any MSR write), then
+      // Entered/VmrunCount around the first VMRUN, then Parked.  A timeout with
+      // ApicId set proves the SIPI started it and the table lookup matched; a
+      // zero ApicId means it never reached the stub's 32-bit stage.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3-SVM: AP%lu status: apicId=%u entered=%u vmrun=%u "
+              "parked=%u exit=0x%lx initSeen=%u eferSvme=0x%x startCs=0x%x "
+              "startTimeout=%u canary=0x%x\n",
+              (UINT64)Cpu, Status->ApicId, Status->Entered, Status->VmrunCount,
+              Status->Parked, (UINT64)Status->ExitCode, Status->InitSeen,
+              Status->EferSvme, Status->StartCsBase, Status->StartTimeout,
+              (UINT32)(*(volatile UINT16 *)(UINTN)
+                         (mSvmApCanaryPa + SVM_AP_PARK_OFF_CANARY_COUNTER))));
+      Failed++;
+      continue;
+    }
+    mSvmApParkedMask |= ((UINTN)1 << Cpu);
+    SvmApSerial ("[AP-S3-OK]");
+    Parked++;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3-SVM: AP re-park: %lu/%lu AP(s) back under SVM after the "
+          "reset (%lu failure(s))\n",
+          (UINT64)Parked, (UINT64)(mSvmApMachineCpus - 1), (UINT64)Failed));
+
+  if (Failed != 0) {
+    SvmApSerial ("[AP-S3-FAIL]");
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3-SVM: %lu AP(s) did NOT re-park - refusing to resume "
+            "(an AP outside SVM would run OS code natively)\n",
+            (UINT64)Failed));
+    return FALSE;
+  }
+
+  mSvmApAllParked = TRUE;
+  SvmApSerial ("[AP-S3-PARKED]");
+  return TRUE;
+}
+
 
 // ===========================================================================
 // Phase B: the ICR capture - PAUSE/RDTSC armed between the AP's INIT and the

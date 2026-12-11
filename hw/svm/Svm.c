@@ -31,6 +31,7 @@
 #include <Protocol/MpService.h>
 
 #include "Svm.h"
+#include "SvmS3.h"
 #include "CpuGate.h"
 //
 // The emulator's public API: the phase-2 dispatcher hands it the intercepted
@@ -508,7 +509,16 @@ SvmDisable (
 #if SSE42HV_SVM_LAUNCH && !SSE42HV_SVM_CONTROL_NO_REARM
   AsmSvmStgi ();
 #endif
-  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer);
+  //
+  // EFER.LMA (bit 10) is READ-ONLY: a WRMSR that has it set is a #GP on
+  // silicon and on this model ("attempt to set reserved bits of MSR_EFER").
+  // SvmEnable() saves the LIVE EFER, which in long mode has LMA=1, so a raw
+  // write-back faults - measured on the S3 rig when a guest stopped inside the
+  // launch and the host-mode unwind reached here.  The architectural restore
+  // is the saved value with LMA masked; LME (bit 8) stays writable and is
+  // restored as saved.
+  //
+  AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer & ~(UINT64)BIT10);
   return EFI_SUCCESS;
 }
 
@@ -2598,6 +2608,19 @@ SvmIoPolicyIntercepts (
   IN UINT16  Port
   )
 {
+  //
+  // The ACPI PM1a/PM1b control registers the S3 policy traps.  This row is the
+  // AMD-V twin of the VT-x I/O bitmaps' sleep-port bits: it is what turns an
+  // S3-typed OUT into #VMEXIT(0x7B) so the S3 entry hook can run at all.  The
+  // ports are 0 until the ACPI scan learns them; SvmS3GuestFinalize() adds the
+  // learned pair to the live IOPM at ExitBootServices and SvmS3IsSleepPort()
+  // keeps this predicate and the handler in agreement.  A port with no learned
+  // sleep register is never intercepted for this reason (an exit with no
+  // handler would only cost time).
+  //
+  if (SvmS3IsSleepPort (Port)) {
+    return TRUE;
+  }
   return (BOOLEAN)(((Port >= SVM_IO_COM1_BASE) &&
                     (Port <  SVM_IO_COM1_BASE + SVM_IO_UART_PORTS)) ||
                    ((Port >= SVM_IO_COM2_BASE) &&
@@ -3827,13 +3850,16 @@ SvmHandleIoExit (
   SVM_VMCB  *Vmcb;
   BOOLEAN   IsIn;
   BOOLEAN   IsString;
+  BOOLEAN   SleepHandled;
   UINT16    Port;
   UINT32    Size;
   UINT64    Value;
   UINT8     InsnLen;
-  UINT8     Bytes[2];
+  UINT8     Bytes[8];
   UINT64    Linear;
   UINT32    ShownValue;
+  UINTN     PrefixLen;
+  UINT8     Opcode;
   EFI_STATUS Status;
 
   Vmcb       = Vcpu->Vmcb;
@@ -3865,9 +3891,22 @@ SvmHandleIoExit (
   }
 
   //
-  // The instruction length: IN/OUT with an imm8 port are two bytes, with DX
-  // they are one.  The access size came from EXITINFO1 (which already folded
-  // in any 0x66 prefix), so only the port form has to be read.
+  // The instruction length: the opcode may be preceded by legacy prefixes.
+  // The access size came from EXITINFO1 (which already folded in any 0x66
+  // prefix), so this only has to find the opcode and therefore the length.
+  //
+  // The prefix skip is NOT cosmetic.  A C compiler emits `out dx, ax` (the
+  // 16-bit form a firmware or an OS uses to write PM1_CNT) as `66 EF`, and the
+  // old decoder read the FIRST byte only: the 0x66 sent it to the "does not
+  // decode" refusal, which stops the run - measured on the S3 rig as
+  // "I/O exit ... does not decode to IN/OUT (first byte 0x66)" on the SLP_EN
+  // write.  Skipping the legacy prefixes and decoding the opcode behind them is
+  // what makes a 16-bit OUT_16 to PM1_CNT reach the S3 handler at all.
+  //
+  // Prefixes that can legally precede IN/OUT: 66/67 (size/address), F0/F2/F3
+  // (LOCK/REP), and the six segment prefixes.  REP with INS/OUTS is string I/O
+  // and was refused above; before a non-string opcode REP is ignored by the
+  // hardware, so skipping it here is faithful.
   //
   Linear = Vmcb->Save.Cs.Base + Guest->OrigRip;
   if (!SvmGuestIs64Bit (Vmcb)) {
@@ -3878,20 +3917,41 @@ SvmHandleIoExit (
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  switch (Bytes[0]) {
+  PrefixLen = 0;
+  while (PrefixLen < sizeof (Bytes)) {
+    switch (Bytes[PrefixLen]) {
+    case 0x66: case 0x67: case 0xF0: case 0xF2: case 0xF3:
+    case 0x2E: case 0x36: case 0x3E: case 0x26: case 0x64: case 0x65:
+      PrefixLen++;
+      continue;
+    default:
+      break;
+    }
+    break;
+  }
+  if (PrefixLen >= sizeof (Bytes)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u I/O exit at RIP=0x%Lx is all prefixes - "
+            "stopping\n",
+            Vcpu->Published.CpuIndex, Guest->OrigRip));
+    return EFI_UNSUPPORTED;
+  }
+  Opcode = Bytes[PrefixLen];
+  switch (Opcode) {
   case 0xE4: case 0xE5: case 0xE6: case 0xE7:
   case 0xEC: case 0xED: case 0xEE: case 0xEF:
-    InsnLen = 1;
-    if ((Bytes[0] >= 0xE4) && (Bytes[0] <= 0xE7)) {
-      InsnLen = 2;                       // imm8 port
-      Port    = Bytes[1];                // the decoded port must agree
+    InsnLen = (UINT8)(PrefixLen + 1);
+    if ((Opcode >= 0xE4) && (Opcode <= 0xE7)) {
+      InsnLen++;                         // imm8 port
+      Port = Bytes[PrefixLen + 1];       // the decoded port must agree
     }
     break;
   default:
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] SVM: CPU%u I/O exit at RIP=0x%Lx does not decode to "
-            "IN/OUT (first byte 0x%02x)\n",
-            Vcpu->Published.CpuIndex, Guest->OrigRip, (UINT32)Bytes[0]));
+            "IN/OUT (prefixes=%lu byte=0x%02x)\n",
+            Vcpu->Published.CpuIndex, Guest->OrigRip, (UINT64)PrefixLen,
+            (UINT32)Opcode));
     return EFI_UNSUPPORTED;
   }
 
@@ -3914,15 +3974,38 @@ SvmHandleIoExit (
 #endif
 
   if (IsIn) {
+    UINT64  Rax;
+
     switch (Size) {
     case 1: Value = IoRead8 (Port);  break;
     case 2: Value = IoRead16 (Port); break;
     default: Value = IoRead32 (Port); break;
     }
+    //
+    // An 8-bit IN writes AL, a 16-bit IN writes AX, a 32-bit IN writes EAX -
+    // the REST of the register is architecturally unchanged.  This used to
+    // write the read value over the whole register, clobbering AH on every
+    // `in al, dx`.  Measured on the S3 rig: the resumed guest's serial putc
+    // keeps its character in AH while it polls the line-status register, so
+    // every byte it printed came out as 0x00 (a run of NULs after the S3
+    // resume).  A real OS serial driver does the same thing.
+    //
     if (SvmGuestIs64Bit (Vmcb)) {
-      X86SetGpr64 (REG_RAX, Value);
+      Rax = X86GetGpr64 (REG_RAX);
+      switch (Size) {
+      case 1:  Rax = (Rax & ~(UINT64)0xFFu)       | (Value & 0xFFu);        break;
+      case 2:  Rax = (Rax & ~(UINT64)0xFFFFu)     | (Value & 0xFFFFu);      break;
+      default: Rax = (Rax & ~(UINT64)0xFFFFFFFFu) | (Value & 0xFFFFFFFFu);  break;
+      }
+      X86SetGpr64 (REG_RAX, Rax);
     } else {
-      X86SetGpr32 (REG_RAX, (UINT32)Value);
+      Rax = (UINT64)X86GetGpr32 (REG_RAX);
+      switch (Size) {
+      case 1:  Rax = (Rax & ~(UINT64)0xFFu)   | (Value & 0xFFu);   break;
+      case 2:  Rax = (Rax & ~(UINT64)0xFFFFu) | (Value & 0xFFFFu); break;
+      default: Rax = Value & 0xFFFFFFFFu;                          break;
+      }
+      X86SetGpr32 (REG_RAX, (UINT32)Rax);
     }
   } else {
     if (SvmGuestIs64Bit (Vmcb)) {
@@ -3930,10 +4013,32 @@ SvmHandleIoExit (
     } else {
       Value = (UINT64)X86GetGpr32 (REG_RAX);
     }
-    switch (Size) {
-    case 1: IoWrite8 (Port, (UINT8)Value);   break;
-    case 2: IoWrite16 (Port, (UINT16)Value); break;
-    default: IoWrite32 (Port, (UINT32)Value); break;
+    //
+    // The S3/S5 hook.  SvmS3HandleSleepWrite() runs the SHARED classifier on
+    // the same normalized value the VT-x handler uses and decides:
+    //   EFI_SUCCESS     - the write was handled (dropped, or the machine went
+    //                     to S3/S5): do NOT touch the hardware, fall through to
+    //                     the common tail so the counters and the guest RIP are
+    //                     advanced exactly once;
+    //   EFI_UNSUPPORTED - not a sleep write: forward it exactly;
+    //   error           - stop the run.
+    // On an armed S3 this call publishes the FACS stub and executes the real
+    // OUT; the platform powers down and the #VMEXIT is never resumed.
+    //
+    SleepHandled = FALSE;
+    if (SvmS3IsSleepPort (Port)) {
+      Status = SvmS3HandleSleepWrite (Vcpu, Guest, Port, Size, Value);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      SleepHandled = (BOOLEAN)(Status == EFI_SUCCESS);
+    }
+    if (!SleepHandled) {
+      switch (Size) {
+      case 1: IoWrite8 (Port, (UINT8)Value);   break;
+      case 2: IoWrite16 (Port, (UINT16)Value); break;
+      default: IoWrite32 (Port, (UINT32)Value); break;
+      }
     }
   }
 

@@ -35,6 +35,8 @@
 #include "Internal.h"
 #include "CpuGate.h"
 #include "Svm.h"
+#include "SvmS3.h"
+#include "S3Wake.h"
 #include "Apic.h"
 #include "MadtX2Apic.h"
 #include "Emulator.h"
@@ -255,6 +257,18 @@ EFI_STATUS
 S3ResumePrepare (
   IN EFI_MP_SERVICES_PROTOCOL  *MpServices,
   IN UINTN                      NumCpus
+  );
+
+//
+// The AMD-V entry path returns from the driver entry before the shared S3
+// preparation runs (its launch is armed early and the entry ends), so this
+// helper locates MP services itself and performs the same preparation from the
+// gate.  Defined in S3Resume.c; a no-op-free stub is not needed - the caller is
+// inside #if SSE42HV_SVM_LAUNCH.
+//
+EFI_STATUS
+S3ResumePrepareForSvm (
+  VOID
   );
 
 VOID
@@ -1478,6 +1492,28 @@ ShouldRunHereAmd (
             );
           FreePool (M2);
           return FALSE;
+        }
+      }
+
+      //
+      // S3 on the AMD-V launch.  This backend has no PI boot-script hook, so
+      // the FACS wake chain is its only resume route; prepare it HERE, while
+      // boot services are usable - the wake-page allocation, the park-readiness
+      // check and the arming-time publish all happen in S3ResumePrepare.  The
+      // ReadyToBoot callback then caches the FACS (and publishes that into the
+      // relocated copy) and the ExitBootServices wrapper applies the final
+      // policy.  A failure leaves S3 disarmed: the finalize step removes \_S3.
+      //
+      if (SvmDeferredLaunchArmed ()) {
+        EFI_STATUS  S3Status;
+
+        S3Status = S3ResumePrepareForSvm ();
+        if (EFI_ERROR (S3Status)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] SVM: S3 wake chain NOT prepared (%r) - S3 will be "
+                  "DISARMED and \\_S3 removed by the finalize step\n", S3Status));
+        } else {
+          S3WakeChainPrepare ();
         }
       }
 
@@ -3709,6 +3745,15 @@ Sse42HvExitBootServicesHook (
     //
     if (mDeferredLaunchSucceeded) {
       SvmApParkAfterEbs ();
+      //
+      // S3 on the AMD-V backend: the PI-path policy application at the bottom
+      // of Sse42HvDeferredLaunch never runs here (that block returns early for
+      // SVM), so the FINAL armed state is decided and applied from this point:
+      // the learned PM1_CNT ports go into the BSP's IOPM as sleep registers and
+      // the ACPI policy follows the result.  Runs as the launch guest, before
+      // the loader regains control.
+      //
+      SvmS3GuestFinalize ();
     }
 #endif
     Sse42HvExitBootServicesBookkeeping ();
@@ -4104,6 +4149,13 @@ Sse42HvReadyToBootCallback (
   //
   S3WakeChainPrepare ();
   Sse42HvAcpiLateUpdate ();
+  //
+  // AMD-V: the SLP_EN trap and the wake entry run from the relocated copy, so
+  // the arm state the late ACPI rescan just completed must be published into
+  // that copy before ExitBootServices.  A no-op on VT-x (whose copy is
+  // published through gVmxContext instead).
+  //
+  S3SvmSyncArmState ();
 
   //
   // v60 (audit N-4): the ACPI tables (and therefore the FADT PM timer) are
@@ -6345,6 +6397,13 @@ Sse42HvDeferredLaunch (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: copy-sync drift=%lu at ExitBootServices - the "
               "deferred launch is NOT attempted\n", (UINT64)Drift));
+      //
+      // No launch means no S3 trap.  The ReadyToBoot policy was deferred
+      // because an arm plan was pending, so the disarmed policy must be
+      // applied HERE or the guest would still be offered a suspend nothing
+      // services.  Fail closed, never leave \_S3 behind a failed launch.
+      //
+      S3ApplyAcpiPolicy (FALSE);
       return EFI_DEVICE_ERROR;
     }
 
@@ -6385,6 +6444,11 @@ Sse42HvDeferredLaunch (
               "natively (no AMD-V backend in this build)\n", Status));
       Sse42HvHwConsole (
         L"Sse42Hv: AMD-V launch FAILED (%r) - guest NOT launched\r\n", Status);
+      //
+      // Fail closed on the ACPI contract: the guest must not be offered an S3
+      // this boot cannot service.
+      //
+      S3ApplyAcpiPolicy (FALSE);
       return Status;
     }
     mDeferredLaunchSucceeded = TRUE;

@@ -55,7 +55,37 @@
 #include <Guid/EventGroup.h>
 #include <Guid/Acpi.h>
 
+#include "CiS3Blob.h"
+
 #define CI_COM1_BASE  0x3F8
+
+//
+// TEST ONLY, OFF IN THE COMMITTED IMAGE: the S3-with-APs proof.
+//
+// At 1 the launcher, after ExitBootServices (i.e. as the hypervisor's guest),
+// does what an OS does on suspend:
+//   1. copies its real-mode resume blob (CiS3Resume.nasm) into a reserved page
+//      below 1 MiB, which it allocated before ExitBootServices;
+//   2. writes that page into the FACS FIRMWARE_WAKING_VECTOR and
+//      X_FIRMWARE_WAKING_VECTOR - its OWN vector, exactly the value the S3 hook
+//      must read and stash;
+//   3. writes SLP_TYP=S3|SLP_EN to the FADT's PM1a_CNT port.
+// The hypervisor's PM1_CNT trap runs the S3 entry: it stashes the vector,
+// publishes its own stub in the FACS and lets the real OUT power the machine
+// down.  After the reset the stub rebuilds SVM, re-parks the APs and VMRUNs the
+// guest AT THIS BLOB.  Its COM1 'R'/'V'/'M' markers are the proof that the
+// guest's own resume path ran under the rebuilt hypervisor.
+//
+// The rig build flips this in its staged copy only; a stock image compiles the
+// block out and is byte-identical.
+//
+#ifndef CI_LAUNCHER_S3
+#define CI_LAUNCHER_S3  0
+#endif
+
+#if CI_LAUNCHER_S3
+STATIC EFI_PHYSICAL_ADDRESS  mCiS3Page;
+#endif
 
 //
 // TEST-ONLY, OFF IN THE COMMITTED IMAGE: the OS-AP feature-consistency proof
@@ -1881,6 +1911,92 @@ CiHltIdleTest (
 #endif // CI_LAUNCHER_HLT_IDLE
 
 /**
+  The S3-with-APs test (CI_LAUNCHER_S3).  See the comment at the top.
+
+  Runs as the hypervisor's guest, after ExitBootServices returned.  Nothing
+  here may use boot services; only CPU instructions and port I/O.
+**/
+#if CI_LAUNCHER_S3
+STATIC
+VOID
+CiS3Test (
+  VOID
+  )
+{
+  UINT8   *Fadt;
+  UINT8   *Facs;
+  UINT32  FacsLen;
+  UINT8   FacsVersion;
+  UINT32  Pm1a;
+  UINT32  Wake32;
+  UINT64  Wake64;
+
+  CiMark ("S3 test - guest publishing its own FACS waking vector");
+
+  if (mCiS3Page == 0) {
+    CiMark ("S3 test SKIP - no reserved page below 1 MiB");
+    return;
+  }
+  Fadt = CiFindAcpiTable ("FACP");
+  if (Fadt == NULL) {
+    CiMark ("S3 test SKIP - no FADT visible to the guest");
+    return;
+  }
+  Facs = (UINT8 *)(UINTN)CiPeek32 (Fadt + 0x24);
+  if ((Facs == NULL) && (CiPeek32 (Fadt + 4) >= 0x88)) {
+    Facs = (UINT8 *)(UINTN)CiPeek64 (Fadt + 0x84);
+  }
+  if (Facs == NULL) {
+    CiMark ("S3 test SKIP - the FADT names no FACS");
+    return;
+  }
+  FacsLen     = CiPeek32 (Facs + 4);
+  FacsVersion = Facs[0x20];
+  Pm1a        = CiPeek32 (Fadt + 0x40);
+  if (Pm1a == 0) {
+    CiMark ("S3 test SKIP - the FADT names no PM1a_CNT port");
+    return;
+  }
+
+  //
+  // Publish OUR vector, exactly as an OS does: the blob is the real-mode entry
+  // the platform must jump to.  Both FACS pointer paths are written; the S3
+  // hook is expected to read and stash both.
+  //
+  CopyMem ((VOID *)(UINTN)mCiS3Page, mCiS3ResumeBlob, CI_S3_RESUME_BLOB_SIZE);
+  Wake32 = (UINT32)mCiS3Page;
+  Wake64 = (UINT64)mCiS3Page;
+  CiPuts ("CI-LAUNCHER: S3 test - blob at 0x");
+  CiPutHex (Wake64);
+  CiPuts (" (");
+  CiPutHex (CI_S3_RESUME_BLOB_SIZE);
+  CiPuts (" bytes), FACS=0x");
+  CiPutHex ((UINT64)(UINTN)Facs);
+  CiPuts (" len=0x");
+  CiPutHex (FacsLen);
+  CiPuts (" PM1a=0x");
+  CiPutHex (Pm1a);
+  CiPuts ("\n");
+
+  *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = Wake32;
+  if ((FacsLen > 32) && (FacsVersion >= 1)) {
+    *(volatile UINT64 *)(UINTN)(Facs + 0x18) = Wake64;
+  }
+  CiPuts ("CI-LAUNCHER: S3 test - FACS+0x0C=0x");
+  CiPutHex ((UINT64)*(volatile UINT32 *)(UINTN)(Facs + 0x0C));
+  CiPuts (" FACS+0x18=0x");
+  CiPutHex (((FacsLen > 32) && (FacsVersion >= 1))
+              ? *(volatile UINT64 *)(UINTN)(Facs + 0x18) : 0);
+  CiPuts (" - the guest's own waking vector\n");
+
+  CiMark ("S3 test - writing SLP_TYP=S3|SLP_EN; the platform suspends now");
+  IoWrite16 ((UINT16)Pm1a, 0x2401);          // SLP_TYP 1 (S3) | SLP_EN
+
+  CiMark ("S3 test FAIL - the PM1a_CNT write returned without suspending");
+}
+#endif // CI_LAUNCHER_S3
+
+/**
   The handoff itself: the OS-loader-equivalent point.  Called from the
   ReadyToBoot notification after every notification queued behind it has been
   dispatched, so the driver's own ReadyToBoot callback has finalised the
@@ -1948,6 +2064,15 @@ CiHandoff (
 
 #if CI_LAUNCHER_AP_PROOF
   CiApProof ();
+#endif
+
+#if CI_LAUNCHER_S3
+  //
+  // Before the AP-start arm: that arm starts a parked AP at the captured VV and
+  // changes the machine state this test is about (every AP parked under SVM).
+  // The S3 test suspends the machine, so nothing after it runs anyway.
+  //
+  CiS3Test ();
 #endif
 
 #if CI_LAUNCHER_VV_CASCADE && CI_LAUNCHER_AP_PROOF
@@ -2020,6 +2145,34 @@ CiLauncherEntry (
   mImageHandle = ImageHandle;
 
   CiMark ("DXE driver entry reached (driver protocol is installed)");
+
+#if CI_LAUNCHER_S3
+  //
+  // Reserve the page the real-mode resume blob will live in.  Below 1 MiB so
+  // its address is a real-mode wake vector, reserved so nothing (firmware or
+  // OS) can reuse it, and allocated HERE because ExitBootServices ends
+  // allocation.  The hypervisor driver already took its own S3 wake page at
+  // driver entry, so this is the next free page below 1 MiB.
+  //
+  mCiS3Page = 0xFFFFF;
+  {
+    EFI_STATUS  PageStatus = gBS->AllocatePages (
+                                    AllocateMaxAddress,
+                                    EfiReservedMemoryType,
+                                    1,
+                                    &mCiS3Page);
+    if (EFI_ERROR (PageStatus) || (mCiS3Page + 0x1000 > 0x100000)) {
+      CiPuts ("CI-LAUNCHER: S3 blob page allocation FAILED, status=");
+      CiPutHex ((UINT64)PageStatus);
+      CiPuts ("\n");
+      mCiS3Page = 0;
+    } else {
+      CiPuts ("CI-LAUNCHER: S3 blob page reserved at 0x");
+      CiPutHex ((UINT64)mCiS3Page);
+      CiPuts ("\n");
+    }
+  }
+#endif
 
   Event  = NULL;
   Status = gBS->CreateEventEx (

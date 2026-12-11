@@ -147,45 +147,38 @@
   #
 
   #
-  # Suspend-to-RAM support (v0.19.0, S3Resume.c).  TRUE: the driver
-  # registers a boot-script dispatch hook via EFI_S3_SAVE_STATE_PROTOCOL
-  # and lets S3-typed sleep writes through after a clean VMX teardown -
-  # during the S3 resume the firmware's boot script re-arms the
-  # hypervisor before the wake vector, so the OS wakes under VMX, and
-  # APs are re-parked in VMX via real-mode stubs.  FALSE (default): S3
-  # stays DISARMED - \_S3 is removed from the ACPI namespace and
-  # S3-typed writes are refused (the v0.18.0 safe behaviour).
+  # Suspend-to-RAM support (v0.19.0, S3Resume.c).
   #
-  # Default FALSE because the emulated test platform's own S3 resume is
-  # broken: OVMF-from-source (with PcdAcpiS3Enable=TRUE) crashes inside
-  # its PEI S3-resume path before reaching the wake vector - proven
-  # with a bare test app and NO hypervisor involved.  Arming S3 on such
-  # a platform would let the machine sleep into a dead resume.  Flip to
-  # TRUE only on firmware whose S3 resume completes (verify with
-  # S3PathTest.efi first).
+  # LEGACY / COMPATIBILITY ONLY - THIS PCD NO LONGER GATES ANYTHING.
+  # Since the "S3 with the hypervisor and all APs" round (2026-12-11, docs/
+  # S3_SVM_AP_RESUME.md) every build arms S3 whenever the platform can service
+  # it.  The user's directive: "if it works on the emulator, it is not optional,
+  # it will always be compiled in".  A guest offered an S3 the hypervisor cannot
+  # survive is the one outcome that must never happen, and refusing S3 on every
+  # machine is not an option; what decides whether S3 may sleep is now
+  # SERVICEABILITY (a FACS, a park that can be re-run, a resume hook), not a
+  # build flag.  The value is still declared because the release build scripts
+  # and the OVMF rig assert it, and a build with it FALSE behaves exactly like
+  # one with it TRUE.
+  #
+  # TRUE used to mean: register the PI boot-script dispatch and let S3-typed
+  # sleep writes through after a clean teardown; FALSE (the old default) kept
+  # S3 refused.  Ignored now.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE|BOOLEAN|0x00000004
 
   #
-  # S3 MULTI-vCPU TEST-ARM GATE (2026-12-01).  PcdSse42HvS3Enable above is the
-  # build-time "S3 may be armed at all" switch (FALSE here, TRUE in the S3
-  # profile builds); this PCD is the separate "and may the arm happen on a
-  # platform with more than one vCPU" gate.  It exists because a 2-vCPU S3
-  # resume is NOT something a shipped build may do by accident: real-hardware
-  # multi-vCPU resume is UNVALIDATED - see
-  # docs/S3_REAL_HARDWARE_UNVALIDATED.md, H-2.  (The 2-vCPU AP-loss defect
-  # measured on 2026-12-01 was fixed in V45; the rig is green with "CPU1 is up"
-  # + "WAKE-OK" - docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6.)
+  # S3 MULTI-vCPU GATE (2026-12-01) - LEGACY / COMPATIBILITY ONLY, like
+  # PcdSse42HvS3Enable above: no longer read by S3Resume.c.
   #
-  # FALSE (shipped default): S3ResumeInit refuses to arm on a multi-vCPU
-  # platform.  S3Armed stays FALSE, so Sse42HvAcpiApplyS3Policy removes \_S3
-  # and HandleIoInstruction drops an S3-typed SLP_EN write: the machine keeps
-  # running on every CPU instead of sleeping into a resume that is only
-  # validated on the rig.
-  #
-  # TRUE (rig builds only): the multi-vCPU arm is allowed, which is what lets
-  # the Clover 2-CPU S3 rig exercise suspend/resume at all - the regression
-  # test still runs where we can run it.  TEST-ONLY: never ship it TRUE.
+  # It used to refuse an S3 arm on a multi-vCPU platform unless a rig build set
+  # it TRUE, because real-hardware multi-vCPU resume is UNVALIDATED
+  # (docs/S3_REAL_HARDWARE_UNVALIDATED.md, H-2; the 2-vCPU AP-loss defect was
+  # fixed in V45 - docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6).  The arm now always
+  # allows multiple vCPUs and the resume RE-RUNS the AP park (each AP is parked
+  # before the sleep and re-parked after it, docs/S3_SVM_AP_RESUME.md §3.3);
+  # real-hardware multi-vCPU resume remains unvalidated but is no longer
+  # silently disarmed.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE|BOOLEAN|0x00000012
 
