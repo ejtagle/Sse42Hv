@@ -311,8 +311,11 @@ claim.  The two statements are reported here, not silently reconciled.
 
 The concrete goal is to run **Windows 11 25H2 x64** on a **2008-era Core 2 Duo
 (Wolfdale)** — the target board is an ASUS P5G41T-M LX (G41 + ICH7, AMI legacy
-BIOS, no UEFI) with a Wolfdale E8400/E8500/E8600-class part
-(`hw/docs/project/PRODUCTION_PLAN.md`).
+BIOS, no UEFI), and the board used for the hardware runs carries an **E7500**
+(Wolfdale-3M, 45 nm Penryn core, 2.93 GHz, a 2009 part).  E8400/E8500/E8600 are
+the same Wolfdale/45 nm class and are the parts
+`hw/docs/project/PRODUCTION_PLAN.md` names as the target; the E7500 is the CPU
+that was actually used.
 
 Windows 11 25H2 treats **POPCNT** and **SSE4.2** as hard requirements, and its
 loader also requires **XSAVE/OSXSAVE** and does not reach the kernel without

@@ -6,7 +6,7 @@ as a 16-bit `rel16`, corrected the Linux `trampoline_start64`/`VV` semantics,
 and added the self-referential Linux prologue).  Branch
 `task/ap-trampoline` at `7b78d5b` (base `origin/master` `624ded3`, the merge of
 `task/ap-park-phase-a`).  Linux source: kernel 6.10.14 files fetched from
-`gregkh/linux v6.10.14` into `E:\ap-trampoline\linux`.
+`gregkh/linux v6.10.14` into `G:\ap-trampoline\linux`.
 Windows: `ntoskrnl.exe` and `hal.dll` from the WinPE `BOOT.WIM`
 (`work\duet\winpe\SOURCES\BOOT.WIM`), SHA256 equal to
 `symbols/manifest.json`: ntoskrnl `1cc3b103...a102b`, hal
@@ -14,7 +14,7 @@ Windows: `ntoskrnl.exe` and `hal.dll` from the WinPE `BOOT.WIM`
 and the 18 survey builds were analysed offline; none is committed, copied into
 the repo, or retained as an asset — only hashes and conclusions are recorded
 (§4).  Bochs: the
-16-patch local build `E:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe`,
+16-patch local build `G:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe`,
 2,686,464 B, SHA256 `2A2B63534AE9B41FECEEA608D77AD40F3A1D6E0391BF8530B14D0741B53C3264`,
 `BX_SUPPORT_SVM=1`, `turion64_tyler`, 3 CPUs, `ips=1e9`.  No product code was
 changed; `SSE42HV_SVM_BACKEND` remains 0, the refusal is untouched, the shipped
@@ -742,9 +742,12 @@ added only to show the cached start with no second capture.
 
 `tools/ap-trampoline/apcache.asm` (5,341 B stage 2, loaded at `0x8000` by the
 same 16-sector boot sector as the DR7 rig), 1.44 MiB image
-`E:\ap-trampoline\rig\apcache.img` SHA256
+`tmp\ap-trampoline\rig\apcache.img` SHA256
 `8B4076E42B80CD130EBFC880E2AC0E1E823F98AC0224607F34F9224BC19F9B20`,
-Bochs as above.  Three CPUs:
+Bochs as above.  The image and its log stay under the workspace's `tmp\` on
+`C:`: Bochs is a child process and cannot open a path outside the workspace
+(`AGENTS.md`, "Environment traps"), even though the build tree itself belongs on
+`G:`.  Three CPUs:
 
 * CPU0: the OS, a 32-bit flat SVM guest (VMCB0, HLT intercepted only);
 * CPU1/CPU2: parked APs in real-mode VMCBs (INIT+HLT intercepted), entered by
@@ -884,14 +887,14 @@ the scanner plumbing only.
 ```powershell
 # stage 1 (boot.asm) + stage 2 (apcache.asm) -> 1.44 MiB floppy image
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\ap-trampoline\build.ps1 `
-    -Nasm E:\dr7-icr\nasm\nasm.exe
+    -Nasm G:\dr7-icr\nasm\nasm.exe
 # reproduces apcache.img
 #   SHA256 8B4076E42B80CD130EBFC880E2AC0E1E823F98AC0224607F34F9224BC19F9B20
 # and apcache.bin
 #   SHA256 64794605B9FD6ACEC7E6F29B7AD5D03411025D3829802F8DD7BCCB055529AF74
 # bochsrc: cpu count=3 model=turion64_tyler ips=1e9, floppy, nogui,
 # port_e9_hack=1, panic/error=report, log=<file>
-E:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe -q -f tools\ap-trampoline\apcache.bochsrc
+G:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe -q -f tools\ap-trampoline\apcache.bochsrc
 ```
 
 The rig's own source is `tools/ap-trampoline/apcache.asm`; the log is

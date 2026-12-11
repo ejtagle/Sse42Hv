@@ -552,9 +552,12 @@ python hw\release\verify_bootusb.py out\Sse42Hv_BootUSB.img --layout out\bootusb
 # 3) the emulator proof (see the probe section above)
 ```
 
-The DUET firmware volume is the one committed blob that is not rebuilt by CI:
-`GenFds` for edk2-stable201808 needs Python 2.7, VS2019 and NASM 3.02
-(`hw/duet/README.md`, `hw/toolchain/README.md`).  `mk_bootusb.py` verifies
-`Efildr20` against `hw/blobs/SHA256SUMS` before using it, so the image provably
-contains the firmware built from this repository's patch series rather than an
-arbitrary blob; `docs/CI.md` records the rebuild as an explicit gap.
+The DUET firmware volume is rebuilt by CI, not shipped as an unverified blob:
+the gating `duet-fv` job in `build.yml` runs `hw/duet/build_fv_ci.ps1`, the
+scripted form of the `GenFds` recipe edk2-stable201808 needs (Python 2.7, VS2019
+and NASM 3.02), and fails unless the rebuilt `DUETEFIMAINFV.Fv` matches that
+script's pinned `ExpectedFvSha256` (`hw/duet/README.md`,
+`hw/toolchain/README.md`).  `mk_bootusb.py` verifies `Efildr20` against
+`hw/blobs/SHA256SUMS` before using it, so the image provably contains the
+firmware built from this repository's patch series rather than an arbitrary
+blob; `docs/CI.md` records what the job does and does not prove.

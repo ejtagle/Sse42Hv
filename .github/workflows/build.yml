@@ -243,12 +243,13 @@ jobs:
   # and the rebuilt volume equalled E64FBF2E..., so this job gates.  It was
   # continue-on-error only until that first hosted green run.  Patch 0008
   # re-pinned it to 585DFC37... (the read-write INT13 re-land); the unified
-  # 0001-0013 series re-pins it to C9AC7280... (native USB on request, the
+  # 0001-0013 series re-pinned it to C9AC7280... (native USB on request, the
   # ATA/SCSI/NVMe stack with the one-BlockIo-per-medium rule, OHCI, and the
-  # PCI function-0 scan).  The unified FV is 1,048,576 B (16 blocks), the
-  # loader is 495,616 B after the page-table move, and the pure loader is
-  # 469,227 B (1,813 B under the 0x73000 table offset); the hosted job must
-  # confirm the new pin on its next run.
+  # PCI function-0 scan), and later patch-0010 fixes (no-media LUN handling)
+  # moved the pin on to 7E12BCDE... - the value build_fv_ci.ps1 carries and the
+  # job compares against on every run.  The unified FV is 1,048,576 B (16
+  # blocks), the loader is 495,616 B after the page-table move, and the pure
+  # loader is 469,290 B (1,750 B under the 0x73000 table offset).
   # ---------------------------------------------------------------------------
   duet-fv:
     name: DUET firmware volume from the thirteen-patch series

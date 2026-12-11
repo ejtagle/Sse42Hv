@@ -278,9 +278,10 @@ under the 0x78000 envelope.)  `build_usb_diag.ps1` therefore rewrites
 `EFI_PAGE_BASE_OFFSET_IN_LDR` and the three boot-stub immediates **in the
 scratch tree only** (`-PageTableOffset`, default `0x78000`) and passes the
 matching `-f`/`-b` pair to GenPage.  The diagnostic table sits at
-`0x98000..0x9E000` and `Efildr20` is 516,096 B.  The shipped volume
-(`C9AC7280...`) and its `Efildr20` blob (`C27A16BF...`) are **not** rebuilt or
-changed; do not apply the diagnostic offset to the shipped platform.
+`0x98000..0x9E000` and `Efildr20` is 516,096 B.  The then-shipped volume
+(`C9AC7280...`, the 0013-era pin, since re-pinned to `7E12BCDE...`) and its
+`Efildr20` blob (`C27A16BF...`) are **not** rebuilt or changed; do not apply
+the diagnostic offset to the shipped platform.
 
 Measured from a clean patched tree on 2026-12-10: the **v2** build was FV
 `CF8B726B...2E607174` (1,114,112 B, 50,856 B free), `Efildr20`

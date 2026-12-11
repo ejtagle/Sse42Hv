@@ -1,7 +1,7 @@
 # The ICR doorbell: a fixed IPI to force a sender exit
 
 Date: 2026-12-10.  Worktree `tmp/icr-doorbell/repo` (branch base `task/icr-window-clock`,
-`29992ed`).  Scratch `E:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
+`29992ed`).  Scratch `G:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
 `BX_SUPPORT_SVM=1`, `bochs-svm.exe` sha256
 `352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61`,
 `turion64_tyler`, 2 CPUs, `ips=1e9`.  No K8/K10 board was used.  The product
@@ -464,7 +464,7 @@ work adds only a test under `tools/` and this document.
 ## 7. Reproduction
 
 ```powershell
-$d = 'E:\icr-doorbell'
+$d = 'G:\icr-doorbell'
 # NASM 3.02 from a copy
 & $d\nasm\nasm.exe -f bin -o $d\img\doorbell.bin <repo>\tools\icr-doorbell\doorbell.asm
 & $d\nasm\nasm.exe -f bin -o $d\img\boot.bin    <repo>\tools\icr-readback\boot.asm

@@ -1,7 +1,7 @@
 # The SIPI vector from a DR7 data breakpoint on the ICR
 
 Date: 2026-12-10.  Worktree `tmp/dr7-icr/repo` (branch `task/dr7-icr`, from
-`task/icr-capture` `48084e0`).  Scratch `E:\dr7-icr`.  Everything below is a
+`task/icr-capture` `48084e0`).  Scratch `G:\dr7-icr`.  Everything below is a
 local patched Bochs 3.1.devel (`BX_SUPPORT_SVM=1`, `BX_X86_DEBUGGER=1`),
 `turion64_tyler`, 2 CPUs, `ips=1e9`; no K8/K10 board was used.
 
@@ -28,7 +28,7 @@ unsolved) and the final fallback remains the one-CPU pin.
 
 APM = *AMD64 Architecture Programmer's Manual, Volume 2: System Programming*,
 publication 24593, Rev. 3.46, October 2026 (the copy used here is
-`E:\apm\apm.txt`, extracted from the 3.46 PDF).
+`G:\apm\apm.txt`, extracted from the 3.46 PDF).
 
 ### 1.1 `DR7`, and what a data breakpoint compares
 
@@ -412,8 +412,8 @@ alive; it does not rescue this target.
 # the 16 patches; BX_SUPPORT_SVM=1 and BX_X86_DEBUGGER=1.)
 
 # NASM 3.02 from a copy
-& E:\dr7-icr\nasm\nasm.exe -f bin -o E:\dr7-icr\img\boot.bin    tools\dr7-icr\boot.asm
-& E:\dr7-icr\nasm\nasm.exe -f bin -o E:\dr7-icr\img\dr7chain.bin tools\dr7-icr\dr7chain.asm
+& G:\dr7-icr\nasm\nasm.exe -f bin -o G:\dr7-icr\img\boot.bin    tools\dr7-icr\boot.asm
+& G:\dr7-icr\nasm\nasm.exe -f bin -o G:\dr7-icr\img\dr7chain.bin tools\dr7-icr\dr7chain.asm
 # boot.bin at LBA 0, dr7chain.bin at LBA 1, 1.44 MiB image
 # bochsrc: cpu count=2 model=turion64_tyler ips=1e9, floppy, nogui,
 # port_e9_hack=1, panic/error=report, log=<file>

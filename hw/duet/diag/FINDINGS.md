@@ -326,8 +326,8 @@ Python 2.7.18, NASM 2.16.03, BaseTools `bt32`):
 `EFI_PAGE_BASE_OFFSET_IN_LDR` in `GenPage.c`, the two immediates in each of
 `St16_64.com`/`St32_64.com`/`Start64.com` (`0x98000` at offset 0x306, `0x78000`
 at 0x344), and the three `GenPage.exe` calls in `PostBuild.bat` (`-f 0x78000
--b 0x98000`).  The shipped FV (`C9AC7280...`) and its `C27A16BF...` loader are
-not touched.
+-b 0x98000`).  The then-shipped FV (`C9AC7280...`, the 0013-era pin, since
+re-pinned to `7E12BCDE...`) and its `C27A16BF...` loader are not touched.
 
 Reproducibility on this host: a build from a deleted `Build/` tree and a
 GenFds/PostBuild rerun on the completed tree both produced the same
@@ -456,8 +456,9 @@ The 3 distinct byte values are the painter's palette: `0x00` background,
 `0xAA` body (`DIAG_TEXT_ATTR` 0x07) and `0xFF` header (`DIAG_HEAD_ATTR` 0x0F).
 The diagnostic FV in that new test image is `D82150D3...` (1,114,112 B,
 48,008 B free) and its `Efildr20` is `8CE1EE8A...` (516,096 B); the old
-17-block image was FV `CF8B726B...` / loader `7A2E3AA3...`.  The **shipped**
-FV (`C9AC7280...`) and loader (`C27A16BF...`) are untouched.
+17-block image was FV `CF8B726B...` / loader `7A2E3AA3...`.  The
+**then-shipped** FV (`C9AC7280...`, the 0013-era pin) and loader
+(`C27A16BF...`) are untouched.
 
 **Conclusion for the operator:** the black screen is the **video mode**, not
 the instrument, not a BDS failure and not a hardware fault.  The new image

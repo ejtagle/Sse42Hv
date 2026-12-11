@@ -529,9 +529,9 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
 * **The assembler is part of the FV contract too.**  The same `IoFifo.iii`
   assembled by the pinned NASM 3.02 and by NASM 2.16.03 gives different
   421-byte objects (`C07CB7B6...` vs `82AB8C38...`), and a full build on this
-  host with 2.16.03 produced FV `6167ECA5...`, which the `C9AC7280...` gate
-  rejects.  That is why the CI installs NASM 3.02; no loader check depends on
-  the assembler version.
+  host with 2.16.03 produced FV `6167ECA5...`, which the 0013-era gate
+  (`C9AC7280...`) rejected.  That is why the CI installs NASM 3.02; no loader
+  check depends on the assembler version.
 
 The **FV hash is therefore the reproducibility contract**, and the loader is
 validated by **size and internal consistency**, never by hash.  `build_fv_ci.ps1`
@@ -969,8 +969,8 @@ the stock `DuetPkg/PostBuild.bat` printed `Error: Can not open input file` and
 `EfiLdrImage: ERROR 0001`, then **exited 0** because it had no `if errorlevel`
 between its steps and returned the status of its last command (`GenPage`).  It
 left `Efildr20Pure` = 36,970 B and an `Efildr20` padded to the shipped
-495,616 B; the old `build_fv_ci.ps1` accepted that pair (the FV was still
-`C9AC7280...`) and the only symptom on hardware was the 768-line
+495,616 B; the old `build_fv_ci.ps1` accepted that pair (the FV was still the
+0013-era `C9AC7280...`) and the only symptom on hardware was the 768-line
 `>>PANIC<< APIC write at unaligned address` stream from the truncated loader.
 Patch 0005 now makes `PostBuild.bat` exit 1 at the first failed step and name
 it (`LzmaCompress DxeMain.z (DxeCore.efi)` for this experiment); the guard

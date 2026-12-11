@@ -686,12 +686,13 @@ state.  The job uploads the FV, the loader and the build log as the
 It is a **gating** job.  Hosted run **47943729662** (commit `cf838a2`,
 2026-12-07) passed every step and reproduced the volume on `windows-2022`
 (`DUETEFIMAINFV.Fv` sha256 `E64FBF2E...`), so `continue-on-error` was removed
-after that run.  Patch 0008 changed the volume (`585DFC37...` at the time); the
-unified thirteen-patch series re-pins it to `C9AC7280...`.  The same script
-reproduced the unified volume byte-for-byte on the development host (VS2019
-14.29, two clean trees; the second build is the reproducibility proof in
-`hw/duet/README.md`), and the hosted job must confirm the new pin on its next
-run.
+after that run.  Patch 0008 changed the volume (`585DFC37...` at the time) and
+the unified thirteen-patch series re-pinned it to `C9AC7280...`; that is the
+**0013-era** volume, superseded by the pin above (`7E12BCDE...`, the value
+`build_fv_ci.ps1` carries and the job compares against on every run).  The same
+script reproduced the unified volume byte-for-byte on the development host
+(VS2019 14.29, two clean trees; the second build is the reproducibility proof in
+`hw/duet/README.md`).
 A failure here means the patch series, the toolchain paths or the pinned blob
 has drifted - the job prints the rebuilt hash and the log tail in its
 annotations.
