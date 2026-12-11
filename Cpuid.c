@@ -471,11 +471,13 @@ CpuidPlatformCoreCount (
     TSC_DEADLINE (24): withdrawn (2026-12-11).  It promises the per-CPU timer
     MSR 0x6E0, which this driver does not emulate; 0x6E0 falls inside the
     "plausibly present on Wolfdale" 0x600..0x6FF window of
-    MsrIsPlausiblyPresent(), so an MSR write there would be forwarded to real
-    silicon, where the MSR does not exist and the access #GPs in VMX root.
-    TSC_DEADLINE starts at Haswell (model 0x3C), which the CPU gate rejects,
-    so again this is unreachable today and only closes the hole for a future
-    host.
+    MsrIsPlausiblyPresent(), so a write there is forwarded to real silicon,
+    where the MSR does not exist: the host WRMSR #GPs, the recoverable-GP
+    wrapper catches it, and (V31, Msr.c) the guest is handed a #GP(0) on the
+    WRMSR - i.e. exactly the "CPU told me this register exists, then faulted"
+    divergence that a CPUID promise must never create.  TSC_DEADLINE starts at
+    Haswell (model 0x3C), which the CPU gate rejects, so again this is
+    unreachable today and only closes the hole for a future host.
 
     x2APIC (21): advertised ONLY when the virtual platform really is x2APIC
     (ApicX2ApicPlatformLocked(), i.e. PcdSse42HvForceX2ApicPlatform).  In the
