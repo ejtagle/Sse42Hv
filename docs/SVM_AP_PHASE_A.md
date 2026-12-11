@@ -255,8 +255,11 @@ park stub at 0x9E000 (SIPI vector 0x9E), canary at 0x9F000 (SIPI vector 0x9F), .
 
 The marker at `SvmAp.c:1025` is printed only after all three; reaching
 `[AP-PARKED]`/`[AP-RET]` and the launcher's COM1 lines therefore proves all
-three in this run.  Bochs corroborates the disposition at the model level in
-`bochs.log`:
+three in this run.  Why the drop is the architecture's answer and not an SVM
+workaround: there is no STARTUP/SIPI intercept, no SIPI vector in `EXITINFO1`
+and no `WAIT_FOR_SIPI` state to park in, so once the INIT is held pending the
+follow-up SIPI must be dropped (`docs/SVM_DESIGN.md` section 16.1.6).  Bochs
+corroborates the disposition at the model level in `bochs.log`:
 
 ```
 04622763520  Deliver INIT IPI        firmware EBS handshake (native AP: "Halting until SIPI")

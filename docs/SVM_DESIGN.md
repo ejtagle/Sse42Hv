@@ -105,7 +105,7 @@ this codebase.
 | Preemption timer (diagnostic RIP sampling) | none | The reason-52 sampler has no SVM twin; a diagnostic loss, not a functional one. |
 | `VMLOAD`/`VMSAVE`/`STGI`/`CLGI` | SVM-only | Not in the VT-x vocabulary. `VMLOAD`/`VMSAVE` move the FS/GS/KernelGS-base subset; `STGI`/`CLGI` own the GIF. These are new wrappers and new call sites. |
 | VMX S3 script (`VMXON`/`VMPTRLD`/`VMLAUNCH` byte sequences in the ACPI S3 script) | SVM S3 re-arm (restore `EFER.SVME`, rebuild HSAVE/VMCB) | The *shape* (a private page below 1 MiB, a stub that runs after wake) survives; every instruction in it is SVM. This is a separate debugging cycle. |
-| SIPI exit (reason 4), `WAIT_FOR_SIPI` activity state | **no SIPI intercept**; INIT intercept only; real-mode guests run natively | The VT-x `Sipi.c` interpreter exists because a UG-less VMX guest cannot run real mode. SVM can. The interpreter can eventually be deleted for the SVM backend, but the AP parking protocol must be redesigned around INIT + host-side launch instead of a "wait for SIPI" guest state. Do not port `Sipi.c` line by line. |
+| SIPI exit (reason 4), `WAIT_FOR_SIPI` activity state | **no SIPI intercept**; INIT intercept only; real-mode guests run natively (section 16.1.6) | The VT-x `Sipi.c` interpreter exists because a UG-less VMX guest cannot run real mode. SVM can. The interpreter can eventually be deleted for the SVM backend, but the AP parking protocol must be redesigned around INIT + host-side launch instead of a "wait for SIPI" guest state. Do not port `Sipi.c` line by line. |
 | VM86 thunk | native VM86/compatibility-mode guest | Same argument as SIPI: the thunk was a VT-x limitation. Available simplification, not required for the first launch. |
 | VMCS MSR store/load lists | VMCB fields / `VMLOAD`/`VMSAVE` | The `MSRExitStore/Load/EntryLoad` arrays disappear; EFER is automatic, FS/GS/KernelGS are `VMLOAD`/`VMSAVE` or VMCB fields. |
 
@@ -118,7 +118,7 @@ and asserts **every offset the driver uses**:
 |---|---|---|
 | intercept CR read/write | `0x000` / `0x002` | 16 bits each |
 | exception intercept | `0x008` | 32 bits, one bit per vector |
-| instruction intercept | `0x00C` | 64 bits: vector 1 in bits 0-31, vector 2 in 32-63 |
+| instruction intercept | `0x00C` | 64 bits: APM word `00Ch` (vector 3) in bits 0-31, word `010h` (vector 4) in bits 32-63; the `014h` word (vector 5) is not used (section 16.1.6) |
 | IOPM / MSRPM base | `0x040` / `0x048` | physical, page-aligned |
 | TSC offset | `0x050` | |
 | guest ASID | `0x058` | 0 is host, illegal for a guest |
@@ -2880,11 +2880,20 @@ case."  So an `INIT` IPI to a CPU that is executing one of our VMCBs can be
 turned into an exit.
 
 **16.1.2 SIPI: there is no intercept bit, no exit code, and no exit reason.**
-Table B-1 lists three intercept vectors (`00Ch`, `010h`, `014h`) and not one
-SIPI/STARTUP bit; Appendix C's `SVM` intercept-code table has no SIPI code
-(the INIT exit is `0x063`).  This is not an omission in one revision: the SIPI
-is an APIC message delivery, not a guest instruction, and no SVM control-area
-field names it.  KVM is the cross-reference the APM cannot provide: its
+Table B-1 lists three intercept vectors - `00Ch` (APM vector 3), `010h`
+(vector 4) and `014h` (vector 5) - and not one SIPI/STARTUP bit; Appendix C's
+`SVM` intercept-code table has no SIPI code (the INIT exit is `0x063`).  This
+is not an omission in one revision: the SIPI is an APIC message delivery, not
+a guest instruction, and no SVM control-area field names it.  No revision that
+defines a VMCB names one (APM 3.14, 3.23, 3.32, 3.34 and 3.46, and the Pacifica
+33047 reference manual of December 2005); the K8 BKDG (26094 Rev 3.30) does not
+enumerate intercept bits at all - it never mentions `SVM` - and the NPT Family
+0Fh BKDG (32559 Rev 3.08; the Family 10h BKDG is 31116) does not either (its
+"Intercept INIT" is `VM_CR.R_INIT`, the INIT-redirection bit at MSR
+`C001_0114h`[1], not a VMCB bit), so neither can add one.  There is therefore
+no SIPI vector in `EXITINFO1` either.  Section 16.1.6 does the arithmetic on
+the code that was misread as one.  KVM is the cross-reference the APM cannot
+provide: its
 `svm_exit_handlers[]` table (`arch/x86/kvm/svm/svm.c`) has `SVM_EXIT_INTR`,
 `SVM_EXIT_NMI`, `SVM_EXIT_SMI` - and no INIT or SIPI entry.  KVM handles an
 AP's INIT/SIPI as vCPU/APIC state (AVIC, the APIC-access page, or its own APIC
@@ -2948,6 +2957,59 @@ the VT-x xAPIC profile relies on.  The SVM VMCB has no activity-state field at
 all: Tables B-1 and B-2 (pp. 780-790) define the control area and the state-save
 area, and neither contains one.  SVM's HLT intercept stops a guest, but a later
 hardware SIPI to that guest produces no exit and cannot be observed.
+
+**16.1.6 The exit-code arithmetic, and the STARTUP claim that must not come
+back.**  A recent proposal claimed `INTERCEPT_STARTUP` at "bit 15 of VMCB
+offset `00Ch` / Intercept Vector 1" and `VMEXIT_STARTUP` (`0x076`) carrying the
+SIPI vector in `EXITINFO1`.  All of it is false, and "Intercept Vector 1" came
+from this repository: `hw/svm/Svm.h` numbered the low half of the 64-bit field
+"vector 1" while the APM numbers that offset vector 3.  The three words are
+`00Ch`/vector 3, `010h`/vector 4 and `014h`/vector 5 (Table B-1, pp. 780-782;
+Pacifica 33047, Table C-1, pp. 93-95), and no bit in any of them is a
+SIPI/STARTUP intercept in any revision inspected - so there is no SIPI #VMEXIT
+and no SIPI vector in `EXITINFO1`.
+
+The exit codes are a bit offset, and the arithmetic is checkable (Appendix C,
+Table C-1, pp. 801-802): `060h` + bit for `00Ch`, `080h` + bit for `010h`,
+`0A0h` + bit for `014h`.  `06Eh` = `060h` + 14 = `00Ch` bit 14 =
+`VMEXIT_RDTSC`; `06Fh` = 15 = bit 15 = `VMEXIT_RDPMC`; `076h` = 22 = bit 22 =
+**`VMEXIT_INVD`**.  Reading `0x076` as a STARTUP exit is reading the INVD exit
+- and as stated the claim did not fit its own code, because bit 15 of `00Ch`
+would exit as `06Fh` (`VMEXIT_RDPMC`), not `076h`.
+
+`EXITINFO1` carries no SIPI vector either: section 15.6 (p. 529) makes
+`EXITINFO1`/`EXITINFO2` undefined except where a section indicates their use,
+and none does for `VMEXIT_INIT` (section 15.13.4, p. 546 - the INIT stays
+pending until GIF is set).  The only exit whose `EXITINFO1` carries an ICR is
+`AVIC_INCOMPLETE_IPI` (`0x401`, section 15.29.9.1, p. 605, Table 15-25), which
+requires `CPUID Fn8000_000A_EDX[13]` - absent on K8 and K10.
+
+Nor is there a state to park in: VT-x's `WAIT_FOR_SIPI` activity state and its
+SIPI exit reason 4 have no SVM twin, and the VMCB control and state-save areas
+(Tables B-1/B-2, pp. 780-790) contain no activity-state field.  Hence the
+pending-INIT dilemma: take the intercepted INIT and the INIT reset clears
+`EFER` (Table 14-1, p. 504), so `EFER.SVME=0` and no VMCB runs; hold it pending
+with GIF=0 and the core is never in INIT state, so the SIPI is dropped (a
+STARTUP IPI is accepted only in INIT state, section 16.5, p. 675).  INIT
+redirection (`VM_CR.R_INIT`, section 15.21.8, pp. 558-559) converts the INIT to
+`#SX` but still never enters INIT state.  So Phase A's
+`[AP-INIT-63-SIPIDROP]` is the correct disposition, not a limitation: the INIT
+exit is observable, the SIPI is not, and only the sender's ICR (MSRPM/x2APIC,
+section 16.1.4) can yield the vector.
+
+**The VT-x contrast, stated once.**  VMX has the SIPI exit reason and
+`WAIT_FOR_SIPI`; SVM has neither, and the proposal was the VT-x design
+transplanted.  KVM (`svm_exit_handlers[]`, and the codes in
+`arch/x86/include/uapi/asm/svm.h`) and Xen (`VMEXIT_EXITCODE`,
+`GenericIntercept*bits` in `xen/arch/x86/hvm/svm/vmcb.h`) name the intercept
+bits and exit codes they implement and have no STARTUP/SIPI entry.  "Not in
+Bochs" proves less: Bochs' SVM header stops at `014h` bit 4 (`TLBSYNC`) yet
+still defines the `0A5h`/`0A6h` exit codes, so it is not a complete enumeration
+either.  The invariant across document generations is what settles it: `00Ch`
+bit 22 is INVD and `076h` is `VMEXIT_INVD` in Pacifica 33047 (December 2005),
+APM 3.14 and APM 3.46 alike.  `hw/svm/Svm.h` now records that its own
+`SVM_INTERCEPT_*` list is a truncated APM 3.32-era subset (it ends at `RDPRU`),
+so absence from that list is not evidence about the architecture either.
 
 ### 16.2 The VT-x path, and why it cannot be copied
 
@@ -3314,9 +3376,27 @@ rows; every number is from a run of the image named beside it.
 
 ## Appendix B: references
 
-* AMD64 Architecture Programmer's Manual, Volume 2: System Programming,
-  chapter 15 (SVM) and Appendix B (VMCB layout).
-* AMD64 APM Volume 3, Appendix C (`EXITCODE` values).
+* AMD64 Architecture Programmer's Manual, Volume 2: System Programming
+  (24593), chapter 15 (SVM), Appendix B (VMCB layout, Tables B-1/B-2) and
+  Appendix C (SVM intercept exit codes, Table C-1).  Revisions 3.14, 3.23,
+  3.32, 3.34 and 3.46 were checked for this document.
+* AMD Secure Virtual Machine Architecture Reference Manual (33047), Rev 3.02
+  (December 2005), Appendix C (VMCB layout, Table C-1) - the first published
+  form of the three intercept words.
+* BIOS and Kernel Developer's Guide for AMD Athlon 64 and AMD Opteron
+  Processors (26094), Rev 3.30: no SVM chapter, so it cannot enumerate
+  intercept bits.
+* BIOS and Kernel Developer's Guide for AMD NPT Family 0Fh Processors (32559),
+  Rev 3.08 (the Family 10h BKDG is 31116): its "Intercept INIT" is
+  `VM_CR.R_INIT`, not a VMCB intercept bit.
+* KVM at `17e6e84`: `arch/x86/include/uapi/asm/svm.h` (exit codes) and
+  `arch/x86/kvm/svm/svm.c` (`svm_exit_handlers[]`) -
+  <https://raw.githubusercontent.com/torvalds/linux/master/arch/x86/include/uapi/asm/svm.h>,
+  <https://raw.githubusercontent.com/torvalds/linux/master/arch/x86/kvm/svm/svm.c>.
+  Both name the bits/codes they implement and have no STARTUP/SIPI entry.
+* Xen: `xen/arch/x86/hvm/svm/vmcb.h` (`VMEXIT_EXITCODE`,
+  `GenericIntercept1/2/3bits`) -
+  <https://raw.githubusercontent.com/xen-project/xen/master/xen/arch/x86/hvm/svm/vmcb.h>.
 * QEMU `target/i386/svm.h` for the same offsets and exit codes, used as a
   cross-check: <https://raw.githubusercontent.com/qemu/qemu/master/target/i386/svm.h>.
 * KVM unit test for nested SVM `EFER.SVME` on VMRUN:
