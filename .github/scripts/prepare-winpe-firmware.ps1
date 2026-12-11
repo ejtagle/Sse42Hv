@@ -80,6 +80,20 @@ foreach ($ext in $exts) {
         Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
     }
 }
+#
+# The AMD-V backend lives in the repository's hw/svm/ tree.  EDK II modules are
+# flat and Sse42HvDxe.inf lists those files by bare name, so they have to be
+# flattened next to the root sources - the same copy build-profiles.ps1 and
+# prepare-ovmf.ps1 do.  Without it the build stops at
+# "File/directory not found in workspace ... Svm.c" before the driver (and so
+# any PCD) is compiled at all.
+#
+$svmSrc = Join-Path (Join-Path $RepoRoot "hw") "svm"
+if (Test-Path $svmSrc) {
+    Get-ChildItem $svmSrc -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
+    }
+}
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force
 }
