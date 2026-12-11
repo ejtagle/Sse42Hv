@@ -142,5 +142,3 @@ That closes the chain: ICR 0x0100068F -> VV=0x8F -> CS.Base 0x8F000 ->
 guest HLT at RIP 0x0D with RAX=0xBEEF.  The [AP-START] report is printed on a
 later sender exit (the launcher's own COM1 output), so it appears after the
 capture line rather than inside it.
-
-

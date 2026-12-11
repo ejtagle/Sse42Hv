@@ -317,4 +317,3 @@ delay_tsc:
     pop ebx
     ret
 guest_end:
-

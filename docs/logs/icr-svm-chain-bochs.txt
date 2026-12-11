@@ -3,15 +3,15 @@
             Bochs x86 Emulator 3.1.devel (local MSVC build)
                   Compiled on Dec 10 2026 at 15:14:03
 ========================================================================
-SVM ICR-CHAIN start
-Sap in guest
-1ap reported #VMEXIT(INIT)
-2X3results:
-  exit1=0x00000063  exit2=0x00000078
-  rax=0x0000BEEF  rip=0x00000003  csbase=0x00009000
-  icr=0x00000609  vv=0x00000009
-PASS
-SVM ICR-CHAIN end
+SVM ICR-CHAIN start
+Sap in guest
+1ap reported #VMEXIT(INIT)
+2X3results:
+  exit1=0x00000063  exit2=0x00000078
+  rax=0x0000BEEF  rip=0x00000003  csbase=0x00009000
+  icr=0x00000609  vv=0x00000009
+PASS
+SVM ICR-CHAIN end
 
 ----------------------------------------------------------------------
 Environment (this run)

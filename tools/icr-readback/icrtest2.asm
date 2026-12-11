@@ -596,4 +596,3 @@ tramp_pm32:
     mov word [MARKER+2], 0x7000
     hlt
 tramp_end:
-

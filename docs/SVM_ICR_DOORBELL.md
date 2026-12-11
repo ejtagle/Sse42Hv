@@ -500,4 +500,3 @@ The variants are the `-D` defines on `doorbell.asm`:
 * The VMCB segment `Attrib` word, the `prev_rip` PAUSE RIP and the
   `HSAVE_PA` behaviour are the same model caveats recorded in
   `docs/SVM_ICR_CLOCK.md` Â§9.
-

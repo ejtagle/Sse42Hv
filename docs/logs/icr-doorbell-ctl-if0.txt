@@ -13,4 +13,3 @@ FAIL - no doorbell (guest timed out)
   icr=0x00000000  vv=0x00000000
 
 FAIL - chain verdict
-

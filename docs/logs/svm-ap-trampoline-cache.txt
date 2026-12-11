@@ -3,21 +3,21 @@
             Bochs x86 Emulator 3.1.devel (local MSVC build)
                   Compiled on Dec 10 2026 at 19:16:43
 ========================================================================
-AP-TRAMPOLINE-CACHE start
-scan0=00000000/00000000
-scan1=00000001/0009E000
-scan2=00000002/0009D000
-scan1b=00000001/0009E000
-APs parked in their VMCBs
-entering the OS guest
+AP-TRAMPOLINE-CACHE start
+scan0=00000000/00000000
+scan1=00000001/0009E000
+scan2=00000002/0009D000
+scan1b=00000001/0009E000
+APs parked in their VMCBs
+entering the OS guest
 textconfig: notify callback called with event type 07d6
   exit=0x00000078  capture icr=0x0000068FX
 textconfig: notify callback called with event type 07d6
-  exit=0x00000078 X cache hit vv=0x0000008F
+  exit=0x00000078 X cache hit vv=0x0000008F
 textconfig: notify callback called with event type 07d6
-  exit=0x00000078  seq=0x00000063,00000078,00000078,00000063,00000078,00000078,00000078
-  icr1=0x0000068F  icr_reads=0x00000001  captures=0x00000001
-  vv1=0x0000008F  vv2=0x0000008F  ap_exits=0x00000063/00000078/00000063/00000078
-  marker=0x5A5A5A5A  appmark=0x000000A5  done=0x00000001/00000001
-PASS - one ICR capture, AP1 and AP2 at VV<<12, AP2 from cache
-AP-TRAMPOLINE-CACHE end
+  exit=0x00000078  seq=0x00000063,00000078,00000078,00000063,00000078,00000078,00000078
+  icr1=0x0000068F  icr_reads=0x00000001  captures=0x00000001
+  vv1=0x0000008F  vv2=0x0000008F  ap_exits=0x00000063/00000078/00000063/00000078
+  marker=0x5A5A5A5A  appmark=0x000000A5  done=0x00000001/00000001
+PASS - one ICR capture, AP1 and AP2 at VV<<12, AP2 from cache
+AP-TRAMPOLINE-CACHE end

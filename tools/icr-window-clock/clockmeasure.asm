@@ -447,5 +447,3 @@ delay_tsc:
 .d:
     ret
 guest_end:
-
-

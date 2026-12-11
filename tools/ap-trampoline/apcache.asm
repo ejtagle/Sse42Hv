@@ -1080,4 +1080,3 @@ stub1_end:
 stub2_start:
     APSTUB STUB2, VMCB2, HSAVE2, F_INIT2, F_EX1_2, F_EX2_2, F_DONE2, F_VV2, F_SEQ3, F_SEQ5
 stub2_end:
-

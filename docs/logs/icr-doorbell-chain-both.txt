@@ -22,4 +22,3 @@ P  armed PAUSE+RDTSC; pause exit 0x77
 PASS - doorbell exit, ICR captured, AP launched at VV<<12
 
 ICR-DOORBELL end
-

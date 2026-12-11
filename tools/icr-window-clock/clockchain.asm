@@ -767,4 +767,3 @@ stub_host2:
     cli
     hlt
 stub_end:
-

@@ -1145,5 +1145,3 @@ stub_bad:
     cli
     hlt
 stub_end:
-
-
