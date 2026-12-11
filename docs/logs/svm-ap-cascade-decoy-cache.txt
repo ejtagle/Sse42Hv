@@ -1,0 +1,55 @@
+# VV cascade proof 2/3 - decoy refusal, capture fallback, cache reuse, decoy never chosen
+#
+# Run 2026-12-11.  Bochs 3.1 local MSVC build, BX_SUPPORT_SVM=1 (16 patches),
+# cpu: count=3, model=turion64_tyler, ips=400000000, megs: 1024,
+# OVMF-ci-launcher.fd (prepare-ovmf.ps1 -Variant launcher -SvmLaunch)
+# sha256 82516D03C763892DE66F202AB8F6A9C42FB04BA0DB0804F108A464AB0AF85D7A
+# wall 41.6 s, stopped on the launcher's completion marker.
+# Excerpts: the launcher's COM1 lines, and the driver's COM2 stream from the
+# park onward (the single raw bytes are the AP stubs' own markers H/P/I/S/X/T).
+
+=== COM1 (launcher, 0x3F8) ===
+
+CI-LAUNCHER: guest MADT: enabled=1 of 3 processor entr(ies), bsp_id=0 ids=0E,1D,2D
+CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the SSE4.2 instructions it executed on that CPU were emulated
+CI-LAUNCHER: VV cascade mode 2
+CI-LAUNCHER: decoy at 0x9D000 (copy of 0x9C000); INIT AP 1
+CI-LAUNCHER: decoy: scan must refuse; falling through to the capture
+CI-LAUNCHER: decoy refusal + capture fallback - AP1 started at the captured VV PASS
+CI-LAUNCHER: decoy was not chosen - its marker stays zero PASS
+CI-LAUNCHER: cache tier: INIT AP 2 with no STARTUP
+CI-LAUNCHER: cache tier - AP2 started from the captured VV with no second ICR read and no second scan PASS
+CI-LAUNCHER: decoy was not chosen for AP2 - its marker stays zero PASS
+
+=== COM2 (driver, 0x2F8) ===
+
+[AP-VV-INVALIDATE] boot
+[AP-EBS]
+HP[AP-OK]HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET][Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2011 (cpuid=35 io=1966 msr=10 other=0), io bytes=1966, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
+I
+[AP-VV] source=Scan-Refused why=no-match count=0x00000000 win=0x00000000 lin=0x00000000 gate=0x00000001 scans=0x00000001
+[AP-ICR-ARM] via NMI doorbell
+[AP-ICR-NMI] doorbell takes=0x00000001
+ doorbell=0x00000001
+ real=0x00000000
+SX
+[AP-VV-DB] keep resolved=0x00000002 cpus=0x00000003
+[AP-ICR-CAPTURE] source=Icr icr=0x0100068F
+ vv=0x0000008F
+ exit=0x0000006E
+ rip=0x3ED53B22
+ tsc=0x30E878FA
+ scans=0x00000001
+ icr_reads=0x00000001
+ nmi=0x00000001
+[AP-START] vv=0x0000008F
+ exit=0x00000078
+ rax=0x0000BEEF
+ rip=0x0000000D
+ csbase=0x0008F000
+I takes=0x00000001
+ doorbell=0x00000001
+ real=0x00000000
+SX
+[AP-VV] source=Cache origin=Icr vv=0x0000008F ap=0x00000002 scans=0x00000001 icr_reads=0x00000001
+[AP-VV-DB] drop resolved=0x00000006 cpus=0x00000003
