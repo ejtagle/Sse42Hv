@@ -314,6 +314,13 @@ typedef struct {
 //   suppresses.  The same medium exposed twice yields one entry per loader;
 //   a loader that exists on two distinct media yields two entries.
 //
+//   Fallback for a BIOS whose EDD 3.0 answer carries no device path: a
+//   floppy-class drive (0x00-0x7F) and a hard-disk-class drive (0x80-0xFF)
+//   whose volume has the same first sector, size and partition number are the
+//   same medium mapped twice.  This is the board's 0x00 + 0x80 USB-stick case.
+//   The class restriction is deliberate: two sticks flashed with the same image
+//   are normally both hard-disk class, and they must stay two entries.
+//
 typedef struct {
   EFI_HANDLE         Handle;
   EFI_FILE_PROTOCOL  *Root;
@@ -322,7 +329,9 @@ typedef struct {
   UINT32             MediaId;
   UINT64             PathFingerprint;
   UINT64             MediumHash;
+  UINT64             ContentHash;
   UINT64             Partition;
+  UINT8              Drive;
   BOOLEAN            Int13;
 } MENU_VOLUME;
 
@@ -1344,13 +1353,14 @@ FileExists (
                      two drive numbers aliasing one stick answer the same path.
     MediaId          EFI_BLOCK_IO_MEDIA.MediaId, which the block driver bumps
                      when the medium behind the path changes.
+    ContentHash      first sector + size + partition, used ONLY by the
+                     cross-drive-class alias fallback in MENU_VOLUME when no
+                     EDD path is available.
 
   The medium identity (see MENU_VOLUME) is (MediumHash, Partition) for an INT13
   volume and (PathFingerprint, MediaId) for a native one.  It is explicitly not
-  the label and not the content: "SSE42HV" is the release stick's label, so a
-  label test would merge every stick flashed with the same image, and a content
-  test would merge two such sticks even when the firmware publishes them as two
-  genuine media.
+  the label: "SSE42HV" is the release stick's label, so a label test would merge
+  every stick flashed with the same image.
 
   Every read is optional: a volume whose BlockIo cannot be read still gets a
   usable "VOLn" label and a zero size.  An unknown identity never suppresses.
@@ -1365,12 +1375,15 @@ VolumeIdentity (
   OUT UINT32      *MediaId,
   OUT UINT64      *PathFingerprint,
   OUT UINT64      *MediumHash,
+  OUT UINT64      *ContentHash,
   OUT UINT64      *Partition,
+  OUT UINT8       *DriveOut,
   OUT BOOLEAN     *Int13
   )
 {
   EFI_BLOCK_IO_PROTOCOL     *BlockIo;
   EFI_DEVICE_PATH_PROTOCOL  *Node;
+  UINT64                    Fold[2];
   UINT8                     Drive;
   UINTN                     PartitionNumber;
   UINTN                     Cell;
@@ -1381,12 +1394,15 @@ VolumeIdentity (
   *MediaId         = 0;
   *PathFingerprint = 0;
   *MediumHash      = 0;
+  *ContentHash     = 0;
   *Partition       = 0;
+  *DriveOut        = 0;
   *Int13           = FALSE;
   PartitionNumber  = 0;
   Drive            = 0;
 
   *Int13 = MenuHandleIsInt13 (Handle, &Drive);
+  *DriveOut = Drive;
 
   Node = DevicePathFromHandle (Handle);
   if (Node != NULL) {
@@ -1432,6 +1448,17 @@ VolumeIdentity (
 
     ZeroMem (mSector, sizeof (mSector));
     if (!EFI_ERROR (MenuReadBlock (BlockIo, 0, mSector))) {
+      //
+      // Weak identity used only by the cross-drive-class alias fallback (see
+      // MENU_VOLUME): the volume's own first sector, size and partition.  It is
+      // deliberately not the label.  It is never consulted when the BIOS gave
+      // an EDD device path.
+      //
+      Fold[0]      = *Bytes;
+      Fold[1]      = *Partition;
+      *ContentHash = MenuHash (mSector, 512, 0);
+      *ContentHash = MenuHash (Fold, sizeof (Fold), *ContentHash);
+
       if ((mSector[510] == 0x55) && (mSector[511] == 0xAA) &&
           (CompareMem (&mSector[82], "FAT32   ", 8) == 0))
       {
@@ -1474,7 +1501,9 @@ VolumeInfo (
   UINT32   MediaId;
   UINT64   PathFingerprint;
   UINT64   MediumHash;
+  UINT64   ContentHash;
   UINT64   Partition;
+  UINT8    Drive;
   BOOLEAN  Int13;
 
   VolumeIdentity (
@@ -1485,7 +1514,9 @@ VolumeInfo (
     &MediaId,
     &PathFingerprint,
     &MediumHash,
+    &ContentHash,
     &Partition,
+    &Drive,
     &Int13
     );
 }
@@ -2163,7 +2194,9 @@ OpenVolumes (
       &Volume->MediaId,
       &Volume->PathFingerprint,
       &Volume->MediumHash,
+      &Volume->ContentHash,
       &Volume->Partition,
+      &Volume->Drive,
       &Volume->Int13
       );
 
@@ -2176,8 +2209,14 @@ OpenVolumes (
     // The first test is what collapses the board's two drive numbers aliasing
     // one stick: both answer the same EDD device path, and the partition
     // number says which volume on that medium.  It is deliberately not a
-    // label test (the release label is the same on every stick) and not a
-    // content test (two sticks flashed with the same image are two media).
+    // label test (the release label is the same on every stick).
+    //
+    // When this BIOS answered no EDD path, the fallback accepts identical
+    // volume content ONLY across drive classes (floppy-class 0x00-0x7F vs
+    // hard-disk-class 0x80-0xFF): that is one USB stick mapped as both, while
+    // two sticks flashed with the same image are normally both hard-disk class
+    // and stay two entries.
+    //
     // The second test catches duplicate SimpleFileSystem views of one native
     // block device (a re-bind, a second FAT driver).
     //
@@ -2188,6 +2227,17 @@ OpenVolumes (
       if ((Volume->MediumHash != 0) &&
           (mVolumes[Other].MediumHash == Volume->MediumHash) &&
           (mVolumes[Other].Partition == Volume->Partition))
+      {
+        Duplicate = TRUE;
+        break;
+      }
+
+      if ((Volume->MediumHash == 0) && (mVolumes[Other].MediumHash == 0) &&
+          Volume->Int13 && mVolumes[Other].Int13 &&
+          (Volume->ContentHash != 0) &&
+          (mVolumes[Other].ContentHash == Volume->ContentHash) &&
+          (mVolumes[Other].Partition == Volume->Partition) &&
+          ((Volume->Drive < 0x80) != (mVolumes[Other].Drive < 0x80)))
       {
         Duplicate = TRUE;
         break;
@@ -2207,12 +2257,15 @@ OpenVolumes (
       Root->Close (Root);
       LogLine (
         "SSE42HV-BOOTMENU: volume sfs%d SUPPRESSED - same medium as volume %d "
-        "(edd=0x%lx part=%d | pathfp=0x%lx mediaid=%d; label=%s bytes=%d); "
-        "one entry per medium",
+        "(edd=0x%lx part=%d | drv=%d/%d ch=0x%lx | pathfp=0x%lx mediaid=%d; "
+        "label=%s bytes=%d); one entry per medium",
         (UINT32) Index,
         (UINT32) Other,
         Volume->MediumHash,
         Volume->Partition,
+        (UINT32) Volume->Drive,
+        (UINT32) mVolumes[Other].Drive,
+        Volume->ContentHash,
         Volume->PathFingerprint,
         Volume->MediaId,
         Volume->Label,
@@ -2223,14 +2276,16 @@ OpenVolumes (
 
     LogLine (
       "SSE42HV-BOOTMENU: volume %d label=%s bytes=%d mediaid=%d part=%d "
-      "int13=%d edd=0x%lx pathfp=0x%lx",
+      "int13=%d drv=%d edd=0x%lx ch=0x%lx pathfp=0x%lx",
       (UINT32) mVolumeCount,
       Volume->Label,
       Volume->Bytes,
       Volume->MediaId,
       Volume->Partition,
       Volume->Int13 ? 1 : 0,
+      (UINT32) Volume->Drive,
       Volume->MediumHash,
+      Volume->ContentHash,
       Volume->PathFingerprint
       );
     mVolumeCount++;
