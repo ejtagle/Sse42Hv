@@ -416,6 +416,30 @@ CpuidHandle (
   );
 
 /**
+  The guest-visible CPUID.01H:ECX for a host answer and a guest CR4.  The ONE
+  implementation of the CPUID.01H:ECX overlay: the exit handler, the boot
+  evidence line and the self-tests all call it, so none of them can describe a
+  policy the handler does not apply.  See Cpuid.c for the per-bit policy and
+  why x2APIC is a platform claim rather than a host capability.
+**/
+UINT32
+CpuidGuestEcx (
+  IN UINT32  HostEcx,
+  IN UINT64  Cr4View
+  );
+
+/**
+  Boot evidence (one line per boot, ERROR level): log the CPUID.01H:ECX a guest
+  will read, next to the host's own answer.  Emitted from the point where the
+  x2APIC platform profile is decided, so a capture says "what the guest sees"
+  instead of leaving it to be reconstructed from the masking code.
+**/
+VOID
+CpuidLogGuestLeaf1 (
+  VOID
+  );
+
+/**
   V41/F: the CPUID topology model's core-level shift for a package holding
   Cpus threads (one thread per core): ceil(log2(Cpus)), 0 for one CPU.
   Exposed so the boot KAT can pin the table (1->0, 2->1, 3->2, 4->2, ...)

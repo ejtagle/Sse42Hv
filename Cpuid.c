@@ -75,8 +75,10 @@
 #define CPUID_FEATURE_VMX          BIT5          // Intel VT-x (VMX). Hidden from guest.
 #define CPUID_FEATURE_SSE41       BIT19
 #define CPUID_FEATURE_SSE42       BIT20
+#define CPUID_FEATURE_PCID        BIT17         // set by Nehalem+; never honoured here
 #define CPUID_FEATURE_MOVBE       BIT22
 #define CPUID_FEATURE_POPCNT      BIT23
+#define CPUID_FEATURE_TSC_DEADLINE BIT24        // set by Haswell+; no MSR 0x6E0 emulation
 #define CPUID_FEATURE_AESNI       BIT25
 #define CPUID_FEATURE_XSAVE       BIT26
 #define CPUID_FEATURE_OSXSAVE     BIT27
@@ -412,6 +414,204 @@ CpuidPlatformCoreCount (
   return CpuidTopologyCoreCount (CpuidPresentCpuCount ());
 }
 
+/**
+  The guest-visible CPUID.01H:ECX for a given host answer and guest CR4.
+
+  THIS IS THE ONE IMPLEMENTATION of the CPUID.01H:ECX overlay.  The VM-exit
+  handler below, the boot-time evidence line (CpuidLogGuestLeaf1) and the
+  self-tests all go through it, so no two of them can disagree about what a
+  guest sees.  It used to live inline in the handler, which is why the
+  guest-mode self-test could keep a hard-coded expectation that contradicted
+  the shipped xAPIC profile (DxeMain.c, fixed 2026-12-11).
+
+  The policy, and why each part of it exists:
+
+    VMX (bit 5): always cleared.  We run in VMX root; the guest must not try to
+    nest.  Windows 11 gates Hyper-V/VBS bring-up on this bit and would execute
+    VMXON, which exits with reason 20 into a path we do not support.
+
+    PDCM (bit 15): cleared.  It promises IA32_PERF_CAPABILITIES (0x345), which
+    this virtual CPU does not implement (V41/P2).  Leaf 0AH is zeroed for the
+    same reason - there is no PMU.
+
+    SSE4.1 (19) / SSE4.2 (20) / POPCNT (23): advertised.  SSE4.1 is native on
+    45 nm Core 2 and *emulated* on the 65 nm parts this driver also installs
+    on; the emulator implements the whole set and the boot KAT replays oracle
+    vectors for every one of them, so the bit is honest on both.  SSE4.2 and
+    POPCNT are the reason the driver exists.
+
+    XSAVE (26): advertised because Windows 11 25H2 treats it as a hard
+    prerequisite.  The promise is deliberately narrow and exactly what
+    CPUID.0DH enumerates: x87 + SSE state, XCR0 = 0x3, a 576-byte standard
+    area, XSAVEOPT.  XSETBV of XCR0 bit 2/3 raises #GP (Xsave.c).
+
+    OSXSAVE (27): NOT a capability bit - it reports the guest's own
+    CR4.OSXSAVE (SDM CPUID.01H:ECX[27]), so it is derived from the guest's CR4
+    view and never hard-coded.  The real bit is host-owned in
+    VMCS_CR4_GUEST_HOST_MASK, so the read shadow is the only place it exists.
+    A guest that sets CR4.OSXSAVE and cannot read it back here concludes the
+    XSAVE contract failed and disables XSAVE again.
+
+    AES-NI (25), PCLMULQDQ (1), AVX (28), AVX-512F (16), RDRAND (30), MOVBE
+    (22): withdrawn.  Their emulators stay in the tree as a safety net, but a
+    promised-but-incomplete emulation is a bugcheck in Windows' kernel (it
+    dispatches on these bits), whereas an unadvertised instruction is simply
+    never used on the hot path.
+
+    PCID (17): withdrawn (2026-12-11).  CPUID.01H:ECX[17] would let the guest
+    set CR4.PCIDE; the VM-entry repair clears CR4.PCIDE unconditionally
+    (VmxExit.c: "Cr4 &= ~CR4_PCIDE") and nothing else in the VMCS virtualizes
+    PCID, so a guest that trusted the bit would read back a CR4 that
+    contradicts CPUID - the same class of failure as an OSXSAVE bit that does
+    not follow CR4.  No accepted host reports it (PCID starts at Nehalem, and
+    every Nehalem-class part has SSE4.2 in hardware, so the CPU gate in
+    CpuGate.h never installs this driver there), so this is defence in depth,
+    not a behaviour change on any board this driver supports.
+
+    TSC_DEADLINE (24): withdrawn (2026-12-11).  It promises the per-CPU timer
+    MSR 0x6E0, which this driver does not emulate; 0x6E0 falls inside the
+    "plausibly present on Wolfdale" 0x600..0x6FF window of
+    MsrIsPlausiblyPresent(), so a write there is forwarded to real silicon,
+    where the MSR does not exist: the host WRMSR #GPs, the recoverable-GP
+    wrapper catches it, and (V31, Msr.c) the guest is handed a #GP(0) on the
+    WRMSR - i.e. exactly the "CPU told me this register exists, then faulted"
+    divergence that a CPUID promise must never create.  TSC_DEADLINE starts at
+    Haswell (model 0x3C), which the CPU gate rejects, so again this is
+    unreachable today and only closes the hole for a future host.
+
+    x2APIC (21): advertised ONLY when the virtual platform really is x2APIC
+    (ApicX2ApicPlatformLocked(), i.e. PcdSse42HvForceX2ApicPlatform).  In the
+    default profile the MADT keeps the firmware's type-0 (xAPIC) entries and
+    the guest drives the real 0xFEE00000 LAPIC page, so an x2APIC capability
+    bit would describe a platform that does not exist - and on a machine with
+    no VT-d / no interrupt remapping, Windows' HAL makes interrupt remapping
+    mandatory as soon as it sees a firmware-enabled x2APIC (IA32_APIC_BASE[10]
+    or type-9 MADT entries) and bugchecks 0x5C HAL_INITIALIZATION_FAILED with
+    "Iommu" (measured; hw/docs/project/WIN_IOMMU_5C_FIX.md).  The bit is
+    therefore a *platform* claim driven by the profile, NOT a capability that
+    leaks through from the host.
+
+    HYPERVISOR (31): always advertised.  The guest needs it to know it may ask
+    for leaf 0x40000000, where this driver reports its own vendor string and a
+    zero feature word - no Microsoft Hv#1 signature, no paravirtual interface.
+    That combination is what every past run measured: Windows identifies
+    "hypervisor present, unknown vendor", probes no enlightenment, and boots
+    (hw/docs/project/WIN_IOMMU_5C_FIX.md records WinPE 25H2 reaching user mode
+    with exactly these leaves).
+
+  @param[in] HostEcx  The host's own CPUID.01H:ECX, the answer to start from.
+  @param[in] Cr4View  The guest's CR4 as CPUID must report it (bit 27 only).
+
+  @return The ECX value the guest receives.
+**/
+UINT32
+CpuidGuestEcx (
+  IN UINT32  HostEcx,
+  IN UINT64  Cr4View
+  )
+{
+  UINT32  Ecx;
+
+  Ecx = HostEcx;
+
+  //
+  // Hidden, because this virtual CPU cannot honour them.
+  //
+  Ecx &= ~CPUID_FEATURE_VMX;
+  Ecx &= ~BIT15;                        // PDCM
+  Ecx &= ~CPUID_FEATURE_PCID;
+  Ecx &= ~CPUID_FEATURE_TSC_DEADLINE;
+
+  //
+  // Advertised: the emulated / native feature set the guest needs.
+  //
+  if (FeaturePcdGet (PcdSse42HvHideSse41)) {
+    Ecx &= ~CPUID_FEATURE_SSE41;
+  } else {
+    Ecx |= CPUID_FEATURE_SSE41;
+  }
+  Ecx |= CPUID_FEATURE_SSE42;
+  Ecx |= CPUID_FEATURE_POPCNT;
+  Ecx |= CPUID_FEATURE_XSAVE;
+
+  //
+  // OSXSAVE mirrors the guest's CR4, never a constant.
+  //
+  if ((Cr4View & CR4_OSXSAVE) != 0) {
+    Ecx |= CPUID_FEATURE_OSXSAVE;
+  } else {
+    Ecx &= ~CPUID_FEATURE_OSXSAVE;
+  }
+
+  //
+  // Withdrawn: emulators exist as a safety net, but no CPUID promise.
+  //
+  Ecx &= ~CPUID_FEATURE_AESNI;
+  Ecx &= ~CPUID_FEATURE_PCLMULQDQ;
+  Ecx &= ~BIT28;                        // AVX
+  Ecx &= ~BIT16;                        // AVX512F
+  Ecx &= ~BIT30;                        // RDRAND
+  Ecx &= ~CPUID_FEATURE_MOVBE;
+
+  //
+  // The platform claim: x2APIC exists only in the opt-in profile.
+  //
+  if (ApicX2ApicPlatformLocked ()) {
+    Ecx |= CPUID_FEATURE_X2APIC;
+  } else {
+    Ecx &= ~CPUID_FEATURE_X2APIC;
+  }
+
+  Ecx |= CPUID_FEATURE_HYPERVISOR;
+
+  return Ecx;
+}
+
+/**
+  Boot evidence: print the CPUID.01H:ECX a guest will read, next to the host's
+  own answer, at the moment the virtual platform is fixed.
+
+  This exists because the honest answer to "which CPUID did the board's guest
+  see?" had to be reconstructed from the code: the diagnostic page prints the
+  *host* word (it runs before any guest exists and reads CPUID.1 itself) and
+  the board image has no serial port, so the guest-visible value was never in
+  any capture.  One ERROR-level line fixes that: it goes through the same
+  CpuidGuestEcx() the exit handler uses, so it cannot describe a policy the
+  handler does not apply.
+
+  Called from ApicLockX2ApicPlatform(), i.e. once per boot at the point the
+  x2APIC profile is decided (driver entry in the x2APIC profile, OS handoff in
+  the default one).
+**/
+VOID
+CpuidLogGuestLeaf1 (
+  VOID
+  )
+{
+  UINT32  HostEax;
+  UINT32  HostEbx;
+  UINT32  HostEcx;
+  UINT32  HostEdx;
+  UINT32  GuestEcx;
+
+  AsmCpuid (1, &HostEax, &HostEbx, &HostEcx, &HostEdx);
+  GuestEcx = CpuidGuestEcx (HostEcx, CpuidGuestCr4View ());
+  DEBUG ((
+    DEBUG_ERROR,
+    "[Sse42Hv] guest CPUID.1:ECX=0x%08x (host 0x%08x): x2APIC=%d VMX=%d "
+    "SSE4.1=%d SSE4.2=%d POPCNT=%d XSAVE=%d OSXSAVE=%d HYPERVISOR=%d\n",
+    GuestEcx,
+    HostEcx,
+    (GuestEcx & CPUID_FEATURE_X2APIC) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_VMX) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_SSE41) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_SSE42) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_POPCNT) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_XSAVE) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_OSXSAVE) ? 1 : 0,
+    (GuestEcx & CPUID_FEATURE_HYPERVISOR) ? 1 : 0));
+}
+
 //
 // PUBLIC API.
 //
@@ -468,166 +668,13 @@ CpuidHandle (
 
     case 0x1:
       //
-      // Patch the feature flags.  This is the whole point of CPUID
-      // emulation: tell the guest the SSE4.2 / POPCNT / XSAVE state
-      // it needs to see to proceed past its early feature checks.
+      // CPUID.01H:ECX.  Which bits are forced on, which are withdrawn, which
+      // follow the guest's CR4 and which follow the platform profile is decided
+      // in ONE place - CpuidGuestEcx() above - so this handler, the boot
+      // evidence line and the self-tests cannot disagree about the answer.
+      // The long policy justification is on that function.
       //
-      // First, HIDE VT-x.  We are running in VMX root; the guest cannot
-      // nest on top of us.  If Windows 11 sees bit 5 set it will try to
-      // bring up Hyper-V / VBS, execute VMXON, and VM-exit with reason
-      // 20 - a path we explicitly do not support (we inject #UD there
-      // as defence-in-depth, but the right fix is to never let the
-      // guest believe VMX exists in the first place).  This matches
-      // what every production hypervisor does for non-nested guests.
-      //
-      Ecx &= ~CPUID_FEATURE_VMX;
-      //
-      // V41/P2: PDCM (bit 15) promises IA32_PERF_CAPABILITIES (MSR 0x345),
-      // which this virtual CPU does not implement (Linux's probe #GPs, Windows
-      // would read it only if PDCM is set).  Leaf 0AH is hidden for the same
-      // reason - there is no PMU here.
-      //
-      Ecx &= ~BIT15;
-      //
-      // V43 FIX: leaf 1 EBX keeps the HOST's package size and initial APIC
-      // ID.  V41/F overlaid EBX[23:16] = Cpus and EBX[31:24] =
-      // ApicCpuApicId(); each value is defensible, but the pair (together with
-      // the synthesized leaf 4) describes a package the host's own cache
-      // descriptors do not, and Windows 11 25H2 bugchecks
-      // IRQL_NOT_LESS_OR_EQUAL in ntoskrnl during AP bring-up (measured, V43
-      // bisect).  Every APIC-ID source Windows reads (leaf 0B EDX, MSR 0x802,
-      // the LAPIC) already agrees with the MADT; only the package-size claim
-      // is withdrawn.  Do not reintroduce the overlay without a Windows arm.
-      //
-      // V31 (C-4): SSE4.1 is a separate promise from SSE4.2.  It used to be
-      // advertised while the emulator implemented only a few of its opcodes,
-      // so every other SSE4.1 instruction raised #UD into code CPUID had told
-      // the guest was legal.  That gap is closed: the emulator implements the
-      // whole set (Emulator.c's 43-entry SSE4.1 table plus PCMPEQQ, PBLENDW,
-      // PINSRD/Q, PEXTRD/Q, PTEST and PMULLD; PCMPGTQ is SSE4.2), and the
-      // SSE41_KAT / SSE41_COVERAGE boot KATs replay oracle vectors for every
-      // one of them and pin the table size - so an advertised-but-unimplemented
-      // instruction now fails the boot instead of #UD-ing in a guest.  See the
-      // POLICY note below for why the bit is advertised at all.
-      //
-      // The hide knob remains for the boot-gate question "does 25H2 tolerate
-      // SSE4.2 = 1 with SSE4.1 = 0, a combination real silicon never offers?";
-      // answer it with a boot rather than by argument.  See the PCD's comment
-      // in the DEC.
-      //
-      if (FeaturePcdGet (PcdSse42HvHideSse41)) {
-        Ecx &= ~CPUID_FEATURE_SSE41;
-      } else {
-        Ecx |= CPUID_FEATURE_SSE41;
-      }
-      Ecx |= CPUID_FEATURE_SSE42;
-      Ecx |= CPUID_FEATURE_POPCNT;
-      //
-      // POLICY: advertise exactly what Windows 11 25H2 requires, and
-      // nothing else - SSE4.1, SSE4.2, POPCNT, and XSAVE/OSXSAVE.
-      //
-      // SSE4.1 is native on 45 nm Core 2 (Wolfdale/Penryn) but *not* on the
-      // 65 nm parts (Conroe/Kentsfield) this driver also installs on, where
-      // every SSE4.1 instruction raises #UD.  Advertising the bit is only
-      // honest because the emulator implements the whole set: the 41 opcodes
-      // in Emulator.c's SSE4.1 table plus PCMPEQQ, PBLENDW, PINSRD/Q,
-      // PEXTRD/Q, PTEST and PMULLD (PCMPGTQ is SSE4.2).  The boot-time KAT
-      // replays oracle-generated vectors for every one of them and pins the
-      // table size, so a missing handler fails the KAT instead of #UD-ing in
-      // a guest that CPUID told the instruction exists.
-      //
-      // XSAVE/OSXSAVE are advertised because 25H2 treats them as a hard
-      // prerequisite (its loader spins / #UD-loops without them).  The
-      // promise is limited to what the emulator can honour end to end:
-      // x87 + SSE state, XCR0 = 0x3, a 576-byte standard-format area and
-      // XSAVEOPT.  CPUID.0DH (below) describes exactly that set, the AVX
-      // enumeration bits are cleared, and XSETBV of XCR0 bit 2/3 (YMM/ZMM)
-      // raises #GP - so no guest is told a register file exists that does
-      // not.
-      //
-      // AES-NI, PCLMULQDQ, MOVBE and RDRAND/RDSEED are NOT advertised.
-      // Their emulators deliberately stay in the tree as a *safety net*:
-      // software that executes one of those instructions without checking
-      // CPUID still #UDs (the hardware lacks it), still traps, and is
-      // still emulated - it just no longer receives a CPUID promise that
-      // the instruction exists, so conforming software takes its own
-      // fallback path instead (faster, and better tested than our
-      // emulation).
-      //
-      // The reason to withdraw those claims is coverage, not capability:
-      // Windows' kernel and ntdll dispatch on these bits, so a promised
-      // but incomplete emulation is a bugcheck, whereas an unadvertised
-      // instruction is simply never used on the hot path.
-      //
-      Ecx |= CPUID_FEATURE_XSAVE;
-      //
-      // OSXSAVE is not a capability bit: it reports the guest's own
-      // CR4.OSXSAVE (SDM CPUID.01H:ECX[27]).  The guest's writes land in the
-      // CR4 read shadow (the real bit is host-owned and stays 0), so that is
-      // where the answer comes from.  A guest that sees CPUID.XSAVE=1 and
-      // then sets CR4.OSXSAVE must read the bit back here - otherwise it
-      // would conclude the OSXSAVE contract failed and disable XSAVE again.
-      //
-      if ((CpuidGuestCr4View () & CR4_OSXSAVE) != 0) {
-        Ecx |= CPUID_FEATURE_OSXSAVE;
-      } else {
-        Ecx &= ~CPUID_FEATURE_OSXSAVE;
-      }
-      Ecx &= ~CPUID_FEATURE_AESNI;
-      Ecx &= ~CPUID_FEATURE_PCLMULQDQ;
-      //
-      // v49 (audit 3.17a): the AVX / AVX-512 feature bits are cleared even
-      // though the supported parts lack them.  XCR0[2] (YMM) is rejected by
-      // XSETBV, so a host that DID report AVX (a future port) must not hand
-      // the guest a promise the XSAVE model cannot keep.  This is the same
-      // defence-in-depth rule as the leaf-7 masks below; on Wolfdale both
-      // bits are already 0 from the host, so the target guest sees no change.
-      //
-      Ecx &= ~BIT28;   // AVX
-      Ecx &= ~BIT16;   // AVX512F
-      //
-      // RDRAND/RDSEED: the fallback is a software DRBG, which is not an
-      // entropy source with the architectural guarantees; never advertise.
-      //
-      Ecx &= ~BIT30;
-      //
-      // MOVBE: trivial to emulate and retained as a safety net, but not
-      // advertised - nothing in the 25H2 boot path needs it.
-      //
-      Ecx &= ~CPUID_FEATURE_MOVBE;
-      //
-      // Hypervisor present.  Lets the guest know to query the
-      // 0x40000000 leaf (where we publish our vendor signature).
-      //
-      //
-      // x2APIC (audit A/I, adjudicated in v33): advertise the capability only
-      // when the virtual platform really IS x2APIC
-      // (ApicX2ApicPlatformLocked(), i.e. PcdSse42HvForceX2ApicPlatform).
-      //
-      // In the default profile the MADT keeps the firmware's type-0 (xAPIC)
-      // entries and the guest drives the real 0xFEE00000 LAPIC page, so an
-      // x2APIC capability bit describes a platform that does not exist.  This
-      // is safe for Windows: every Windows run in the v31/ab_* evidence sets
-      // (with the bit set) contains no "APIC_BASE <- ... (x2APIC enabled)"
-      // line and no guest x2APIC MSR access - the HAL already ignored the bit
-      // because the MADT has no type-9 entries.  The Linux x2APIC profile
-      // locks the platform at the OS handoff, so it keeps the bit and its
-      // try_to_enable_x2apic() path is unchanged.
-      //
-      // NOTE for the record: the audit's premise that "x2APIC=1 with
-      // CPUID.7:EDX[29] ARCH_CAPABILITIES=0 is impossible on real silicon" is
-      // false - Haswell/Zen report exactly that (measured on the lab's
-      // i7-4790: CPUID.1:ECX[21]=1, CPUID.7.0:EDX[29]=0).  What is incoherent
-      // is the capability bit disagreeing with the MADT, which this gate
-      // fixes; the ARCH_CAP bit stays tied to the same lock for a different
-      // reason (the MSR only reports ARCH_CAP_XAPIC_DISABLE in that profile).
-      //
-      if (ApicX2ApicPlatformLocked ()) {
-        Ecx |= CPUID_FEATURE_X2APIC;
-      } else {
-        Ecx &= ~CPUID_FEATURE_X2APIC;
-      }
-      Ecx |= CPUID_FEATURE_HYPERVISOR;
+      Ecx = CpuidGuestEcx (Ecx, CpuidGuestCr4View ());
       break;
 
     case 0xA:
