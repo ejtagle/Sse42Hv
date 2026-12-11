@@ -22,6 +22,7 @@
 **/
 
 #include "Apic.h"
+#include "Emulator.h"
 #include "Internal.h"
 #include "VmxExit.h"
 
@@ -505,6 +506,18 @@ ApicLockX2ApicPlatform (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=0, APIC_BASE[10]=0, "
               "MADT type-0 (xAPIC platform profile)\n"));
+      //
+      // The other half of the same decision, in the guest's own terms: the
+      // CPUID.1:ECX a guest reads.  Without this line the only CPUID word any
+      // capture contains is the host's own (DxeMain's "raw CPUID.1", and the
+      // [D] page, which runs before any guest exists), which is exactly the
+      // ambiguity that made a board report of "x2APIC advertised" impossible
+      // to check.  ERROR level, like the line above: it is compiled into every
+      // image, and only the serial *transport* is what an image can switch off
+      // (PcdSse42HvSerialLog), which is a property of that image's console,
+      // not of this evidence.
+      //
+      CpuidLogGuestLeaf1 ();
     }
     return;
   }
@@ -539,6 +552,7 @@ ApicLockX2ApicPlatform (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=1, APIC_BASE[10]=1, "
             "MADT type-9 (x2APIC platform profile)\n"));
+    CpuidLogGuestLeaf1 ();
   }
 }
 

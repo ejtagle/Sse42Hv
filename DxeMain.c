@@ -2569,7 +2569,8 @@ GuestModeSelfTest (
 
   //
   // (1) CPUID exit path.  The guest must see exactly the advertised
-  // set: SSE4.1 + SSE4.2 + POPCNT + MOVBE + HYPERVISOR set, VMX clear.
+  // set: SSE4.1 + SSE4.2 + POPCNT + XSAVE + HYPERVISOR set, VMX and MOVBE
+  // clear, and x2APIC following the platform profile (CpuidGuestEcx).
   //
   // Raw inline asm, NOT the AsmCpuid library function: capture the four
   // CPUID result registers immediately, with no helper function or
@@ -2607,15 +2608,23 @@ GuestModeSelfTest (
         (Rc & CPUID_FEATURE_POPCNT) != 0 &&
         (Rc & CPUID_FEATURE_XSAVE) != 0 &&
         (Rc & CPUID_FEATURE_OSXSAVE) == 0 &&   /* CR4.OSXSAVE is clear here */
-        (Rc & 0x00200000) != 0 &&          /* x2APIC (BIT21): advertised, MSRs forwarded */
+        //
+        // x2APIC is a PLATFORM claim, not a host capability: the default
+        // xAPIC profile clears CPUID.1:ECX[21] (Cpuid.c / CpuidGuestEcx), and
+        // the opt-in profile (PcdSse42HvForceX2ApicPlatform) sets it.  This
+        // check used to demand the bit unconditionally, so every Verbose build
+        // on the shipped profile printed "guest CPUID FAIL" - a false failure
+        // that blamed the CPUID handler for the test's own stale expectation.
+        //
+        (((Rc & 0x00200000) != 0) == (ApicX2ApicPlatformLocked () != FALSE)) &&
         (Rc & CPUID_FEATURE_MOVBE) == 0 && /* MOVBE stays hidden (safety net only) */
         (Rc & CPUID_FEATURE_HYPERVISOR) != 0 &&
         (Rc & CPUID_FEATURE_VMX) == 0) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] guest CPUID exit OK: ecx=0x%x "
-              "(SSE4.1|SSE4.2|POPCNT|XSAVE|x2APIC|HYPERVISOR set; "
-              "OSXSAVE follows CR4; VMX/MOVBE hidden)\n",
-              Rc));
+              "(SSE4.1|SSE4.2|POPCNT|XSAVE|HYPERVISOR set; x2APIC=%d follows "
+              "the platform profile; OSXSAVE follows CR4; VMX/MOVBE hidden)\n",
+              Rc, (Rc & 0x00200000) ? 1 : 0));
       Pass++;
     } else {
       DEBUG ((DEBUG_ERROR,
