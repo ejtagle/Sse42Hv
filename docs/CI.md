@@ -1692,6 +1692,16 @@ published guest word - it used to print `x2apic=faked` unconditionally, which is
 false in the shipped xAPIC profile and made a host word with bit 21 clear look
 like a contradiction.
 
+The decode itself was wrong as well, which is what produced the eight-name list
+in the first place: `MENU_DIAG_BIT.Bit` is a bit **number**, and `DiagFormatBits()`
+tested it as a **mask** (`Value & 5`), so almost every entry "matched" and the
+page printed the whole vocabulary for any nonzero word.  The host's
+`0x0408E3BD` decodes to `VMX SSE4.1 XSAVE`, not to eight capabilities; the
+function now shifts (`Value & (1u << Bit)`) and the boot capture shows the
+three-name line.  This is the mechanical cause of the misreading that cost an
+investigation - the labels above make the two words distinguishable, this makes
+each decode true.
+
 The check is a framebuffer read, not a log read:
 
 ```powershell

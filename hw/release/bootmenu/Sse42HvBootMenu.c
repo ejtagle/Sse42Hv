@@ -3748,6 +3748,16 @@ DiagLe64 (
 /**
   Render the set bits of Value as space-separated names, bounded by OutSize.
   An empty string means no known bit is set.
+
+  MENU_DIAG_BIT.Bit is the bit NUMBER (5 for VMX, 31 for HYPERVISOR), not a
+  mask.  This function used to test `Value & Bits[Index].Bit`, i.e. it used the
+  number as a mask: bit 5's mask is 0x20, but `Value & 5` is nonzero for almost
+  any word, so nearly every entry "matched" and the page printed the whole
+  vocabulary - `VMX SSE4.1 SSE4.2 x2APIC POPCNT XSAVE OSXSAVE HYPERVISOR` - for
+  the host's 0x0408E3BD, whose real decode is `VMX SSE4.1 XSAVE`.  That made a
+  policy-looking list sit next to a hex word that did not contain those bits,
+  and the resulting "x2APIC is advertised" reading was investigated as a hang
+  cause.  Shift the number; do not reintroduce the mask confusion.
 **/
 STATIC
 VOID
@@ -3771,7 +3781,7 @@ DiagFormatBits (
   Used   = 0;
 
   for (Index = 0; Index < Count; Index++) {
-    if ((Value & Bits[Index].Bit) == 0) {
+    if ((Value & ((UINT32)1u << Bits[Index].Bit)) == 0) {
       continue;
     }
 
