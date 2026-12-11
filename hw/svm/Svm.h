@@ -166,6 +166,15 @@
 
 #define SVM_VM_CR_LOCK               BIT3
 #define SVM_VM_CR_SVMDIS             BIT4
+//
+// VM_CR.R_INIT (APM Vol. 2 section 15.21.8, p. 558): when set, a pending INIT
+// that is taken while SVM is enabled is converted into a guest #SX (vector 30)
+// instead of resetting the core.  This is the disposition the AP-start path
+// needs: the parked AP already holds the OS's INIT, the VMM knows the SIPI
+// vector by then, and the #SX gate is steered at that vector.  Bit 1, not bit
+// 4 (bit 4 is SVMDIS); proved against Bochs in the ICR chain model.
+//
+#define SVM_VM_CR_R_INIT             BIT1
 
 //
 // CPUID.80000001H:ECX[2] - SVM present.
@@ -1910,6 +1919,74 @@ SvmApVerifyLaunchInvariant (
 
 BOOLEAN
 SvmApAllParked (
+  VOID
+  );
+
+/**
+  The ICR capture's state machine, entered from the launch guest's #VMEXIT
+  dispatcher (Svm.c) for every exit of the virtualized BSP.
+
+  SvmApIcrMaybeArm() is the "arm between the AP's intercepted INIT and the
+  first sample" half: it is called on every exit of the sender CPU; the first
+  one observed after a parked AP reports `InitSeen` arms PAUSE (bit 23) and
+  RDTSC (bit 14) in this CPU's VMCB.  VMRUN reloads the intercept vector, so
+  the very next VMRUN runs with both clock instructions intercepted.  It is a
+  no-op before the EBS park and after the capture is decided.
+
+  SvmApIcrHandleIntercept() owns a PAUSE/RDTSC exit while the capture is armed:
+  it reads the sender's ICR at 0xFEE00300, classifies a STARTUP (delivery mode
+  110b) whose physical destination is one of the parked APs, takes Vector[7:0]
+  as VV, masked to bits 19:0 and 31:24 (Bochs stores reserved bits where
+  silicon reads zero), publishes VV to that AP and disarms both bits.  A sample
+  that is not a STARTUP is counted, and the first one narrows the arming to
+  PAUSE only: the pre-SIPI Windows stall is an RDTSC loop, and leaving RDTSC
+  armed there would turn one 10 ms KeStallExecutionProcessor into a storm of
+  exits (measured: a Bochs #VMEXIT is ~200 us of host time).  The bound is a
+  maximum number of polled exits and a TSC window; on either the capture is
+  refused by name, both bits are disarmed, VV is never published and the API
+  stays parked - the guest keeps the one-CPU pin.
+
+  The intercepted instruction still executes architecturally: PAUSE is a no-op,
+  RDTSC returns the TSC in EDX:EAX.  Both advance RIP by the decoded length and
+  the dispatcher resumes the guest.
+
+  @param[in,out] Vmcb      This CPU's launch VMCB (control area is written).
+  @param[in]     CpuIndex  This CPU's index.
+
+  @retval TRUE   The capture is armed and this VMCB now intercepts PAUSE|RDTSC.
+**/
+BOOLEAN
+SvmApIcrMaybeArm (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     UINTN      CpuIndex
+  );
+
+/**
+  Handle one PAUSE/RDTSC exit while the capture is armed.
+
+  @param[in,out] Vmcb      This CPU's launch VMCB.
+  @param[in,out] Guest     The spilled guest state.
+  @param[in]     ExitCode  SVM_EXIT_PAUSE or SVM_EXIT_RDTSC.
+  @param[in]     CpuIndex  This CPU's index.
+
+  @retval TRUE   The exit was consumed (the instruction was emulated and RIP
+                 advanced); the dispatcher must resume the guest.
+  @retval FALSE  The capture is not armed; the caller must not swallow the
+                 exit (this cannot happen while the bits are armed).
+**/
+BOOLEAN
+SvmApIcrHandleIntercept (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     UINT64     ExitCode,
+  IN     UINT64     GuestRip,
+  IN     UINTN      CpuIndex
+  );
+
+/**
+  TRUE once the capture has published VV to a parked AP (evidence only).
+**/
+BOOLEAN
+SvmApIcrCaptured (
   VOID
   );
 

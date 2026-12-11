@@ -79,6 +79,17 @@
 #if SSE42HV_SVM_LAUNCH
 
 //
+// Phase B (this round): the parked AP is left halted *inside* its VMCB with the
+// INIT intercept armed, instead of being probed with a synthetic INIT and then
+// halted in host mode.  The OS's own INIT is therefore the #VMEXIT(INIT) that
+// publishes InitSeen and parks the stub in its bounded wait for VV.  The
+// synthetic-INIT/canary proof of Phase A is evidence for the old end state and
+// must not run here: it would consume the pending INIT and put the AP in host
+// mode, where a later INIT produces no exit at all.
+//
+#define SVM_AP_ICR_CAPTURE  1
+
+//
 // The per-AP status record the low-memory stub writes and the BSP polls.  The
 // offsets are pinned: the stub has no C compiler to generate them from this
 // declaration.
@@ -94,6 +105,15 @@ typedef struct {
   UINT32  Reserved;             ///< 0x1C
   EFI_STATUS  StageStatus;      ///< 0x20 stage-step result (host side only)
   UINT32  Staged;               ///< 0x28 stage-step reached SVM
+  UINT32  Vv;                   ///< 0x2C the SIPI vector captured from the ICR
+  UINT32  VvValid;              ///< 0x30 VV is published; the stub may start
+  UINT32  Starting;             ///< 0x34 1 = start VMRUN about to run, 2 = it returned
+  UINT32  StartExitCode;        ///< 0x38 exit code of the started guest
+  UINT32  StartRax;             ///< 0x3C guest RAX at that exit
+  UINT32  StartRip;             ///< 0x40 guest RIP at that exit
+  UINT32  StartCsBase;          ///< 0x44 CS.base = VV << 12
+  UINT32  StartTimeout;         ///< 0x48 the stub saw no VV within its bound
+  UINT32  Reserved2;            ///< 0x4C
 } SVM_AP_PARK_STATUS;
 
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, Entered) == 0x00, "Entered offset");
@@ -103,6 +123,14 @@ STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, InitSeen) == 0x0C, "InitSeen offse
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, EferSvme) == 0x10, "EferSvme offset");
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, VmrunCount) == 0x14, "VmrunCount offset");
 STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, ApicId) == 0x18, "ApicId offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, Vv) == 0x2C, "Vv offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, VvValid) == 0x30, "VvValid offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, Starting) == 0x34, "Starting offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartExitCode) == 0x38, "StartExitCode offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartRax) == 0x3C, "StartRax offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartRip) == 0x40, "StartRip offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartCsBase) == 0x44, "StartCsBase offset");
+STATIC_ASSERT (OFFSET_OF (SVM_AP_PARK_STATUS, StartTimeout) == 0x48, "StartTimeout offset");
 
 //
 // One parameter-table entry in the low page.  The stub matches on the APIC ID
@@ -184,6 +212,59 @@ STATIC EFI_PHYSICAL_ADDRESS  mSvmApStubPa;
 STATIC EFI_PHYSICAL_ADDRESS  mSvmApCanaryPa;
 STATIC UINT8      *mSvmApStub;
 STATIC UINT8      *mSvmApCanary;
+//
+// The AP status pages, indexed by logical CPU.  The exit path runs from the
+// relocated image copy, which has its own copy of these statics: the park
+// syncs them (SvmHostSyncScalar) after the APs are parked and before the
+// launcher's first guest-mode exit that can arm the ICR capture.  The pages
+// themselves are physical memory, so both copies read the same records.
+//
+STATIC EFI_PHYSICAL_ADDRESS  mSvmApStatusPa[SVM_MAX_VCPU];
+
+//
+// ICR capture bounds.  Both are deliberately small: the sample must be within
+// a few PAUSE/RDTSC exits of the STARTUP write, and a miss is a named refusal
+// (the AP stays parked, the one-CPU pin stands), never a half-started AP.
+//
+#define SVM_AP_ICR_MAX_POLLS      64u
+//
+// ~2 s at 2 GHz; in the Bochs rig the TSC advances one tick per nanosecond of
+// emulated time (ips=1e9), so the same number bounds emulated time there.
+//
+#define SVM_AP_ICR_TSC_WINDOW     4000000000ULL
+#define SVM_AP_ICR_ICR_LO         0xFEE00300ULL
+#define SVM_AP_ICR_ICR_HI         0xFEE00310ULL
+#define SVM_AP_ICR_DELIVERY_START 6u
+#define SVM_AP_ICR_MASK           ((UINT32)0x00FF0FFFFFu)  // bits 31:24 and 19:0
+
+//
+// TEST ONLY (the CI launcher's AP-start arm): the parked AP's APIC ID, learned
+// from MP services (the same value the park's own SIPI was addressed to), is
+// published at a fixed low page so the launcher does not have to guess it from
+// the firmware's MADT.  The launcher writes its real-mode payload over the
+// page after reading this record; nothing in the product path reads it.
+//
+#define SVM_AP_TEST_HINT_PAGE  0x0008F000u
+#define SVM_AP_TEST_HINT_MAGIC 0x53415054u   // 'SAPT'
+typedef struct {
+  UINT32  Magic;
+  UINT32  ApicId;
+  UINT32  Vector;
+  UINT32  Page;
+} SVM_AP_TEST_HINT;
+
+STATIC UINTN    mSvmApIcrArmedMask;    // per-CPU: this VMCB intercepts PAUSE|RDTSC
+STATIC BOOLEAN  mSvmApIcrDone;         // the capture was decided (success or refusal)
+STATIC BOOLEAN  mSvmApIcrSuccess;
+STATIC UINT64   mSvmApIcrArmTsc;
+STATIC UINT32   mSvmApIcrPolls;
+STATIC UINT32   mSvmApIcrNarrowed;
+STATIC UINT32   mSvmApIcrLastIcrLo;
+STATIC UINT32   mSvmApIcrLastIcrHi;
+STATIC UINT32   mSvmApIcrExitCode;
+STATIC UINT64   mSvmApIcrExitRip;
+STATIC UINT32   mSvmApIcrVv;
+STATIC BOOLEAN  mSvmApIcrReported;
 
 /**
   Return the status record for one CPU.  Vcpu->Data is the per-CPU data page
@@ -655,6 +736,7 @@ SvmApInstallStub (
     Entry->VmcbPa   = (UINT32)gSvmVcpu[Cpu].Published.VmcbPhysical;
     Entry->HsavePa  = (UINT32)gSvmVcpu[Cpu].Published.HsavedPhysical;
     Entry->StatusPa = (UINT32)gSvmVcpu[Cpu].Published.DataPhysical;
+    mSvmApStatusPa[Cpu] = gSvmVcpu[Cpu].Published.DataPhysical;
     if (ParkStatus == NULL) {
       return EFI_DEVICE_ERROR;
     }
@@ -983,6 +1065,7 @@ SvmApParkAfterEbs (
   // the stub, so no reset.  A SIPI afterwards must be dropped because the AP
   // is not in architectural INIT state; the canary page proves it.
   //
+#if !SVM_AP_ICR_CAPTURE
   for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
     Status = SvmApStatus (Cpu);
     if ((Status == NULL) || ((mSvmApParkedMask & ((UINTN)1 << Cpu)) == 0)) {
@@ -1021,6 +1104,18 @@ SvmApParkAfterEbs (
 
     SvmApSerial ("[AP-INIT-63-SIPIDROP]");
   }
+#else
+  //
+  // The AP is halted inside its VMCB.  Its first physical INIT - the OS's
+  // Init-Sipi-Sipi, or the CI launcher's stand-in - becomes #VMEXIT(INIT);
+  // the stub publishes InitSeen and waits for the sender's VMM to capture VV.
+  // Nothing is sent here: a synthetic INIT would consume the one pending INIT.
+  //
+  SvmApSerial ("[AP-INIT-INTERCEPT-ARMED]");
+#endif
+  (VOID)InitSeenBefore;
+  (VOID)CanaryBefore;
+  (VOID)CanaryVector;
 
   SvmApSerial ("[AP-PARKED]");
   //
@@ -1031,6 +1126,38 @@ SvmApParkAfterEbs (
   //
   SvmApSerialPort (0x3F8, "\r\n[AP-PARKED]\r\n");
   mSvmApAllParked = TRUE;
+
+  //
+  // TEST ONLY: publish the first parked AP's APIC ID where the CI launcher's
+  // AP-start arm reads it.  This is the ID the park's SIPI was addressed to,
+  // so the launcher does not depend on the firmware MADT's ID encoding.
+  //
+  if (mSvmApTableCount >= 1) {
+    SVM_AP_TEST_HINT  *Hint;
+
+    Hint = (SVM_AP_TEST_HINT *)(UINTN)SVM_AP_TEST_HINT_PAGE;
+    Hint->Magic  = SVM_AP_TEST_HINT_MAGIC;
+    Hint->ApicId = mSvmApApicId[1];
+    Hint->Vector = 0x8F;
+    Hint->Page   = SVM_AP_TEST_HINT_PAGE;
+    MemoryFence ();
+  }
+
+  //
+  // Publish the state the exit path needs into the relocated image copy.
+  // Everything here was written after SvmHostPrepare made the copy, and the
+  // exit path runs from that copy: without this sync it would read zeros and
+  // could never arm the capture.  The status pages themselves are physical
+  // memory shared by construction.
+  //
+  SvmHostSyncScalar (&mSvmApStatusPa, sizeof (mSvmApStatusPa));
+  SvmHostSyncScalar (&mSvmApApicId, sizeof (mSvmApApicId));
+  SvmHostSyncScalar (&mSvmApMachineCpus, sizeof (mSvmApMachineCpus));
+  SvmHostSyncScalar (&mSvmApStagedMask, sizeof (mSvmApStagedMask));
+  SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));
+  SvmHostSyncScalar (&mSvmApPrepared, sizeof (mSvmApPrepared));
+  SvmHostSyncScalar (&mSvmApAllParked, sizeof (mSvmApAllParked));
+
   SvmApSerial ("[AP-RET]");
 }
 
@@ -1107,6 +1234,380 @@ SvmApAllParked (
   )
 {
   return mSvmApAllParked;
+}
+
+// ===========================================================================
+// Phase B: the ICR capture - PAUSE/RDTSC armed between the AP's INIT and the
+// first STARTUP sample, VV published to the parked AP, the AP started at
+// VV << 12 through VM_CR.R_INIT -> #SX -> IVT[30].
+// ===========================================================================
+
+/**
+  Write one fixed string and one hex value to COM2 without DebugLib.
+
+  The exit path runs after ExitBootServices, from the relocated copy; the
+  firmware's DEBUG/serial stack is not a safe dependency there (the AP park
+  evidence made the same choice).  COM2 I/O from host mode reaches the real
+  16550 directly.
+**/
+STATIC
+CHAR8 *
+SvmApHex32 (
+  IN OUT CHAR8  *Cursor,
+  IN     UINT32  Value
+  )
+{
+  STATIC CONST CHAR8  Hex[] = "0123456789ABCDEF";
+  INTN                Shift;
+
+  *Cursor++ = '0';
+  *Cursor++ = 'x';
+  for (Shift = 28; Shift >= 0; Shift -= 4) {
+    *Cursor++ = Hex[(Value >> Shift) & 0xF];
+  }
+  return Cursor;
+}
+
+STATIC
+VOID
+SvmApSerialHex (
+  IN CONST CHAR8  *Label,
+  IN UINT32        Value
+  )
+{
+  CHAR8  Line[48];
+  CHAR8  *Cursor;
+
+  Cursor = Line;
+  while ((*Label != '\0') && (Cursor < &Line[sizeof (Line) - 12])) {
+    *Cursor++ = *Label++;
+  }
+  Cursor = SvmApHex32 (Cursor, Value);
+  *Cursor++ = '\r';
+  *Cursor++ = '\n';
+  *Cursor = '\0';
+  SvmApSerial (Line);
+}
+
+/**
+  Return the status record of a parked AP whose INIT is pending and whose stub
+  has not started yet, or NULL.
+
+  The exit path cannot use SvmApStatus() (that is gSvmVcpu[Cpu].Data in the
+  *original* image; this code runs from the copy).  It uses the physical pages
+  synced by SvmApParkAfterEbs instead.
+**/
+STATIC
+SVM_AP_PARK_STATUS *
+SvmApIcrFindAp (
+  IN UINT32  ApicId
+  )
+{
+  UINTN                Cpu;
+  SVM_AP_PARK_STATUS   *Status;
+
+  if ((mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return NULL;
+  }
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    if (mSvmApStatusPa[Cpu] == 0) {
+      continue;
+    }
+    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
+    if ((Status->ApicId == ApicId) &&
+        (Status->InitSeen == 1) &&
+        (Status->Starting == 0) &&
+        (Status->StartExitCode == 0) &&
+        (Status->StartTimeout == 0)) {
+      return Status;
+    }
+  }
+  return NULL;
+}
+
+STATIC
+SVM_AP_PARK_STATUS *
+SvmApIcrFirstPending (
+  VOID
+  )
+{
+  UINTN                Cpu;
+  SVM_AP_PARK_STATUS   *Status;
+
+  if ((mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return NULL;
+  }
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    if (mSvmApStatusPa[Cpu] == 0) {
+      continue;
+    }
+    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
+    if ((Status->InitSeen == 1) &&
+        (Status->Starting == 0) &&
+        (Status->StartExitCode == 0) &&
+        (Status->StartTimeout == 0)) {
+      return Status;
+    }
+  }
+  return NULL;
+}
+
+/**
+  Disarm the clock intercepts in this VMCB.  The bits take effect at the next
+  VMRUN, which is the one the dispatcher performs after this exit returns.
+**/
+STATIC
+VOID
+SvmApIcrDisarm (
+  IN OUT SVM_VMCB  *Vmcb
+  )
+{
+  Vmcb->Control.Intercept &= ~((UINT64)SVM_INTERCEPT_PAUSE |
+                               (UINT64)SVM_INTERCEPT_RDTSC);
+}
+
+/**
+  Report the started guest once, from the sender's exit path.  Evidence only:
+  the started AP's own HLT is recorded by the low-memory stub, and the CI
+  launcher independently observes the guest's memory marker.
+**/
+STATIC
+VOID
+SvmApIcrReportStart (
+  VOID
+  )
+{
+  UINTN                Cpu;
+  SVM_AP_PARK_STATUS   *Status;
+
+  if (!mSvmApIcrSuccess || mSvmApIcrReported ||
+      (mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
+    return;
+  }
+  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
+    if (mSvmApStatusPa[Cpu] == 0) {
+      continue;
+    }
+    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
+    if (Status->Starting != 2) {
+      continue;
+    }
+    mSvmApIcrReported = TRUE;
+    SvmApSerial ("\r\n[AP-START]");
+    SvmApSerialHex (" vv=", Status->Vv);
+    SvmApSerialHex (" exit=", Status->StartExitCode);
+    SvmApSerialHex (" rax=", Status->StartRax);
+    SvmApSerialHex (" rip=", Status->StartRip);
+    SvmApSerialHex (" csbase=", Status->StartCsBase);
+    SvmApSerial ("\r\n");
+  }
+}
+
+/**
+  The arming half.  Called on every #VMEXIT of the virtualized BSP.
+
+  The first exit this code sees after a parked AP reports InitSeen arms both
+  clock bits in the launch VMCB.  That is the "between the AP's intercepted
+  INIT and the first sample" point: the AP has already taken the sender's INIT
+  (InitSeen), and no STARTUP has been sampled yet.  The exit that triggers the
+  arm can be any intercepted event (in the CI rig it is the launcher's COM1
+  marker between its INIT and its STARTUP).  If no such exit occurs before the
+  STARTUP, the capture cannot be armed and the bounded refusal later in this
+  file keeps the one-CPU pin.
+
+  Only CPU0 can be the sender here: the deferred launch virtualizes the BSP,
+  and every AP is parked inside its own VMCB (it cannot issue an IPI).
+**/
+BOOLEAN
+SvmApIcrMaybeArm (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     UINTN      CpuIndex
+  )
+{
+  if ((Vmcb == NULL) || (CpuIndex != 0)) {
+    return FALSE;
+  }
+
+  //
+  // Report the started AP even after the capture is decided: the started
+  // guest's HLT exit and its RIP/RAX/CS.base are recorded on the AP and only
+  // the sender's later exits can print them.
+  //
+  SvmApIcrReportStart ();
+
+  if (!mSvmApPrepared || (mSvmApMachineCpus <= 1) ||
+      mSvmApIcrDone || (mSvmApIcrArmedMask != 0)) {
+    return FALSE;
+  }
+
+  if (SvmApIcrFirstPending () == NULL) {
+    return FALSE;
+  }
+
+  Vmcb->Control.Intercept |= ((UINT64)SVM_INTERCEPT_PAUSE |
+                              (UINT64)SVM_INTERCEPT_RDTSC);
+  mSvmApIcrArmedMask = (UINTN)1;
+  mSvmApIcrArmTsc    = AsmReadTsc ();
+  mSvmApIcrPolls     = 0;
+  mSvmApIcrNarrowed  = 0;
+  SvmApSerial ("\r\n[AP-ICR-ARM]");
+  return TRUE;
+}
+
+/**
+  The sample half.  Called for a PAUSE/RDTSC #VMEXIT of the sender.
+
+  Reads the sender's ICR (the local APIC page at 0xFEE00300), classifies it and
+  either publishes VV or refuses by name.  The intercepted instruction itself
+  is emulated by the dispatcher; this function only decides the capture.
+
+  @retval TRUE   The exit belongs to the armed capture (always true while the
+                 bits are armed); the caller must emulate and resume.
+  @retval FALSE  Not armed; the caller must not swallow PAUSE/RDTSC.
+**/
+BOOLEAN
+SvmApIcrHandleIntercept (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     UINT64     ExitCode,
+  IN     UINT64     GuestRip,
+  IN     UINTN      CpuIndex
+  )
+{
+  UINT32               IcrLo;
+  UINT32               IcrHi;
+  UINT32               DeliveryMode;
+  UINT32               Shorthand;
+  UINT32               DestinationMode;
+  UINT32               Vector;
+  UINT32               Target;
+  UINT32               Level;
+  UINT32               Trigger;
+  UINT64               Now;
+  SVM_AP_PARK_STATUS   *Status;
+  CONST CHAR8          *Why;
+
+  if ((Vmcb == NULL) || (CpuIndex != 0) ||
+      ((mSvmApIcrArmedMask & (UINTN)1) == 0)) {
+    return FALSE;
+  }
+
+  if (mSvmApIcrDone) {
+    //
+    // The bits are disarmed in the VMCB, but the VMRUN that carried them is
+    // still running: this exit was taken on the old entry.  Swallow it.
+    //
+    return TRUE;
+  }
+
+  mSvmApIcrPolls++;
+  mSvmApIcrExitCode = (UINT32)ExitCode;
+  mSvmApIcrExitRip  = GuestRip;
+
+  //
+  // The sender's local APIC.  xAPIC MMIO is the only ICR on a K8/K10 (there is
+  // no x2APIC), and the guest's APIC base is the reset value; a guest that
+  // relocated it or enabled x2APIC never reaches this path because the MSR
+  // policy refuses those writes (SvmHandleMsrExit's APIC_BASE row).
+  //
+  IcrLo = *(volatile UINT32 *)(UINTN)SVM_AP_ICR_ICR_LO;
+  IcrHi = *(volatile UINT32 *)(UINTN)SVM_AP_ICR_ICR_HI;
+  mSvmApIcrLastIcrLo = IcrLo;
+  mSvmApIcrLastIcrHi = IcrHi;
+
+  //
+  // Bochs stores reserved bits; silicon reads them as zero.  Compare through
+  // the architectural mask (bits 19:0 and 31:24 only) so the classifier does
+  // not depend on a model convenience.  The delivery mode is bits 10:8.
+  //
+  IcrLo        &= SVM_AP_ICR_MASK;
+  DeliveryMode  = (IcrLo >> 8) & 7u;
+  Shorthand     = (IcrLo >> 18) & 3u;
+  DestinationMode = (IcrLo >> 11) & 1u;
+  Level         = (IcrLo >> 14) & 1u;
+  Trigger       = (IcrLo >> 15) & 1u;
+  Vector        = IcrLo & 0xFFu;
+  Target        = (IcrHi >> 24) & 0xFFu;
+
+  if ((DeliveryMode == SVM_AP_ICR_DELIVERY_START) &&
+      (Vector != 0) &&
+      (Shorthand == 0) && (DestinationMode == 0) &&
+      (Level == 0) && (Trigger == 0)) {
+    Status = SvmApIcrFindAp (Target);
+    if (Status != NULL) {
+      //
+      // THE SAMPLE.  VV is the low eight bits of a STARTUP delivery - the
+      // only architectural meaning those bits have in this delivery mode.
+      // Publishing it is the start order for the parked AP's stub.
+      //
+      Status->Vv      = Vector;
+      Status->VvValid = 1;
+      MemoryFence ();
+      mSvmApIcrSuccess   = TRUE;
+      mSvmApIcrDone      = TRUE;
+      mSvmApIcrVv        = Vector;
+      SvmApIcrDisarm (Vmcb);
+      SvmApSerial ("\r\n[AP-ICR-CAPTURE]");
+      SvmApSerialHex (" icr=", IcrLo | (IcrHi & 0xFF000000u));
+      SvmApSerialHex (" vv=", Vector);
+      SvmApSerialHex (" exit=", (UINT32)ExitCode);
+      SvmApSerialHex (" rip=", (UINT32)GuestRip);
+      SvmApSerialHex (" tsc=", (UINT32)AsmReadTsc ());
+      SvmApSerial ("\r\n");
+      return TRUE;
+    }
+    //
+    // A STARTUP to some other AP (or shorthand/destination we do not own) is
+    // not this capture's sample; count it and keep looking, within bounds.
+    //
+    SvmApSerial ("\r\n[AP-ICR-OTHER-STARTUP]");
+    SvmApSerialHex (" icr=", IcrLo);
+  }
+
+  //
+  // First non-STARTUP sample: narrow the arming to PAUSE.  The Windows
+  // pre-SIPI stall is a pure RDTSC loop (KeStallExecutionProcessor); leaving
+  // RDTSC armed there would turn every iteration into a ~200 us host exit.
+  // PAUSE remains armed because the post-SIPI loop
+  // (HalpInterruptWaitForProcessorStartUp) executes it every 22 instructions,
+  // and Linux's delay_tsc has it too.  This is the measured cost lever; the
+  // report names it and the pure-RDTSC HAL (ReactOS) as the trade-off.
+  //
+  if (mSvmApIcrNarrowed == 0) {
+    Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_RDTSC;
+    mSvmApIcrNarrowed = 1;
+    SvmApSerial ("\r\n[AP-ICR-NARROW]");
+    SvmApSerialHex (" icr=", IcrLo | (IcrHi & 0xFF000000u));
+  }
+
+  Now  = AsmReadTsc ();
+  Why  = NULL;
+  if (mSvmApIcrPolls >= SVM_AP_ICR_MAX_POLLS) {
+    Why = "poll-limit";
+  } else if ((Now - mSvmApIcrArmTsc) > SVM_AP_ICR_TSC_WINDOW) {
+    Why = "window";
+  }
+  if (Why != NULL) {
+    SvmApIcrDisarm (Vmcb);
+    mSvmApIcrDone = TRUE;
+    SvmApSerial ("\r\n[AP-ICR-MISS]");
+    SvmApSerial (Why);
+    SvmApSerialHex (" polls=", mSvmApIcrPolls);
+    SvmApSerialHex (" icr=", IcrLo | (IcrHi & 0xFF000000u));
+    SvmApSerial ("\r\n");
+  }
+  return TRUE;
+}
+
+/**
+  TRUE once the capture published VV to a parked AP.  Evidence only; the
+  launcher observes the AP's own guest-mode marker.
+**/
+BOOLEAN
+SvmApIcrCaptured (
+  VOID
+  )
+{
+  return mSvmApIcrSuccess;
 }
 
 #endif // SSE42HV_SVM_LAUNCH

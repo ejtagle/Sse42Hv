@@ -2220,6 +2220,14 @@ typedef struct {
   UINT32      IoExitCode;        ///< the EXITCODE the I/O handler was entered for
   UINT64      FirstIoRip;        ///< the first I/O exit's guest RIP
   UINT64      LastIoRip;         ///< the last I/O exit's guest RIP
+
+  //
+  // Phase B: the ICR capture's clock exits.  Counted separately because the
+  // claim is "the sample was taken on a PAUSE/RDTSC exit of the sender", and
+  // the count is the cost evidence for the arming.
+  //
+  UINT32      PauseExits;        ///< EXITCODE 0x77
+  UINT32      RdtscExits;        ///< EXITCODE 0x6E
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
@@ -3956,12 +3964,77 @@ SvmExitDispatch (
   SvmLaunchNoteExit ((UINT32)ExitCode);
 
   //
+  // Phase B: arm the ICR capture on the first sender exit after a parked AP
+  // reports its INIT.  This is a no-op before the EBS park and after the
+  // capture is decided; it writes only the VMCB control area, which the next
+  // VMRUN reloads.
+  //
+  (VOID)SvmApIcrMaybeArm (Vmcb, CpuIndex);
+
+  //
   // An injected event is consumed by the VMRUN that follows this call.  Clear
   // the field first: real hardware is not required to clear VALID for software,
   // and a stale event must never be delivered on a later entry.
   //
   Vmcb->Control.EventInj          = 0;
   Vmcb->Control.EventInjErrorCode = 0;
+
+  if ((ExitCode == SVM_EXIT_PAUSE) || (ExitCode == SVM_EXIT_RDTSC)) {
+    SVM_DECODED_INSN  ClockInsn;
+    UINT64            ClockLinear;
+
+    //
+    // Phase B: these exits exist only while the ICR capture is armed.  The
+    // state machine decides the capture; the instruction still has to execute
+    // architecturally.  PAUSE is a hint and does nothing; RDTSC writes the
+    // TSC into EDX:EAX (TSC_OFFSET is zero, so the live TSC is the guest's).
+    //
+    if (!SvmApIcrHandleIntercept (Vmcb, ExitCode, Guest->OrigRip, CpuIndex)) {
+      Stats->OtherExits++;
+      if (Stats->OtherExits == 1) {
+        Stats->OtherExitCode = ExitCode;
+      }
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 1;
+    }
+
+    ClockLinear = Vmcb->Save.Cs.Base + Guest->OrigRip;
+    if (!SvmGuestIs64Bit (Vmcb)) {
+      ClockLinear &= 0xFFFFFFFFULL;
+    }
+    ZeroMem (&ClockInsn, sizeof (ClockInsn));
+    if (EFI_ERROR (SvmDecodeAtLinear (Vmcb, ClockLinear, &ClockInsn)) ||
+        (ClockInsn.Length == 0)) {
+      //
+      // Fail closed: advancing RIP by a guess would resume in the middle of an
+      // instruction.  This is a VMM bug, not a guest fault.
+      //
+      Stats->OtherExits++;
+      if (Stats->OtherExits == 1) {
+        Stats->OtherExitCode = ExitCode;
+      }
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 1;
+    }
+
+    if (ExitCode == SVM_EXIT_PAUSE) {
+      Stats->PauseExits++;
+    } else {
+      UINT64  Tsc;
+
+      Tsc = AsmReadTsc ();
+      //
+      // A 64-bit guest's `rdtsc` zero-extends EAX/EDX into RAX/RDX; the
+      // spilled state is 64-bit per register.
+      //
+      Guest->Rax = (UINT64)(UINT32)Tsc;
+      Guest->Rdx = (UINT64)(UINT32)(Tsc >> 32);
+      Stats->RdtscExits++;
+    }
+    Guest->OrigRip += ClockInsn.Length;
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 0;
+  }
 
   if (ExitCode == SVM_EXIT_HLT) {
     Stats->HltExits++;

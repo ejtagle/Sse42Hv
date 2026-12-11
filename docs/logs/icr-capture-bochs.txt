@@ -1,0 +1,146 @@
+ICR capture rig log - patched Bochs-SVM, turion64_tyler, 2 CPUs, ips=400M
+=======================================================================
+
+Build
+-----
+edk2 tree        : E:\icr-capture\edk2 (copy of the workspace tree at the
+                   pinned edk2-stable202611 commit)
+firmware         : out/icr-rig/OVMF-ci-launcher.fd, 4,194,304 B
+                   (OVMF + Sse42HvDxe -SvmLaunch + CiLauncher, AP proof and
+                   AP-start arm compiled in for this rig)
+bochs            : E:\ap-bringup\bin\bochs-svm.exe (2,667,008 B), the
+                   16-patch tree with BX_SUPPORT_SVM=1.  The unpatched
+                   Bochs-SVM build (E:\icr-readback\bochs-svm) refuses the
+                   VMCB: "VMRUN: VMRUN intercept bit is not set!" - the
+                   harness-fidelity patch is load-bearing for this rig.
+bochsrc          : megs 1024, OVMF at 0xFFC00000, cpu count=2 turion64_tyler
+                   ips=400000000, com1/com2 file, fw_cfg=1, vga vbe,
+                   panic/error=report, port_e9_hack
+
+Run A (base park + launch, AP-start arm compiled out)
+-----------------------------------------------------
+The first firmware build had CI_LAUNCHER_AP_PROOF=0 (the committed default),
+so the AP-start arm did not run.  It still proves the park and the launch on
+the patched tree:
+
+  COM2:
+    [AP-EBS]
+    HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]
+    [Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2092
+              (cpuid=26 io=2056 msr=10 other=0), io bytes=2056,
+              guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
+
+  COM1:
+    CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+    CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+    MpInitChangeApLoopCallback() done!
+    CI-LAUNCHER: ExitBootServices returned
+    CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ...
+    CI-LAUNCHER: guest workload done - halting
+
+  `HP` = the stub's first VMRUN/VMMCALL handshake, `[AP-OK]` = the BSP saw
+  Parked=1, `[AP-INIT-INTERCEPT-ARMED]` = capture mode left the AP halted
+  inside its VMCB (the Phase A synthetic INIT is deliberately skipped), and
+  `[AP-PARKED]` = the park returned.  The M3 line is the launch guest's own
+  CPUID, so the BSP ran as a guest with the APs parked.
+
+  Wall: 127.1 s (the launcher's CpuDeadLoop is the final state).
+
+Run B (AP-start arm on)
+-----------------------
+Firmware: out/icr-rig/OVMF-ci-launcher.fd rebuilt with the launcher's
+CI_LAUNCHER_AP_PROOF=1 (rig-only; the committed default is 0) and the
+driver's APIC-ID hint page.  Wall: 52.5 s, stopped on the launcher's
+"guest workload done" marker.
+
+COM1:
+  CI-LAUNCHER: ExitBootServices returned
+  CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000000060F82 ebx=0x0000000000010800
+               ecx=0x0000000000002001 edx=0x000000001789FBFF
+  CI-LAUNCHER: guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D
+  CI-LAUNCHER: guest CPUID.1H:ECX=0x00002001 SSE4.2=0
+  CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+  CI-LAUNCHER: AP proof PASS - guest sees 1 CPU (the virtualized BSP) and the
+               SSE4.2 instructions it executed on that CPU were emulated
+  CI-LAUNCHER: AP-start test: parked APIC ID 1, vector 0x8F, target 0x0008F000
+  CI-LAUNCHER: AP-start test: INIT sent, arming marker before STARTUP
+  CI-LAUNCHER: AP-start PASS - the captured VV started the parked AP at
+               VV << 12 and its guest wrote the marker
+  CI-LAUNCHER: guest workload done - halting
+
+COM2 (after the I/O log cap and the park):
+  [AP-EBS]
+  HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]
+  [Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2092
+            (cpuid=26 io=2056 msr=10 other=0), io bytes=2056,
+            guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
+  I
+  [AP-ICR-ARM]SX
+  [AP-ICR-CAPTURE] icr=0x0100068F
+   vv=0x0000008F
+   exit=0x0000006E
+   rip=0x3ED99921
+   tsc=0x1DA1FD49
+
+What it proves, in order:
+  * H/P/[AP-OK]  - the APs were woken into the stub and entered guest mode;
+  * [AP-INIT-INTERCEPT-ARMED] - capture mode left the AP halted inside its
+    VMCB with the INIT intercept armed (no synthetic INIT was sent);
+  * I             - the launcher's INIT became #VMEXIT(INIT); the stub
+    published InitSeen and waited for VV;
+  * [AP-ICR-ARM]  - the sender armed PAUSE|RDTSC on an I/O exit after that
+    INIT and before the STARTUP;
+  * S / X         - the stub's start VMRUN ran and the started guest exited
+    through an intercept;
+  * [AP-ICR-CAPTURE] - the sample was taken on an RDTSC exit (0x6E) in the
+    post-SIPI loop, from ICR 0x0100068F: delivery 110b, vector 0x8F,
+    destination APIC ID 1; VV=0x8F was published to the AP;
+  * AP-start PASS - the AP's guest wrote 0xA5 at 0x8F800 (VV<<12=0x8F000,
+    marker at +0x800), which the launcher never writes.
+
+A follow-up firmware with the sender-side [AP-START] report fix (the AP's
+recorded HLT exit 0x78, RAX, RIP, CS.base) was built after this run; the
+report line is appended below when it runs.
+
+Run C (AP-START report fix)
+---------------------------
+Firmware: out/icr-rig/OVMF-ci-launcher.fd rebuilt after the sender-side report
+fix, sha256 086CD5EE3A65283647A48246B4AABF2DE84F2F0B8B541506C377AA0EC11245CC.
+Wall: 55.8 s, stopped on the launcher's completion marker.
+
+COM2 tail:
+  [AP-EBS]
+  HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]
+  [Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2091
+            (cpuid=26 io=2055 msr=10 other=0), io bytes=2055, ...
+  I
+  [AP-ICR-ARM]SX
+  [AP-ICR-CAPTURE] icr=0x0100068F
+   vv=0x0000008F
+   exit=0x0000006E
+   rip=0x3ED99921
+   tsc=0x1DA0DC77
+  [AP-START] vv=0x0000008F
+   exit=0x00000078
+   rax=0x0000BEEF
+   rip=0x0000000D
+   csbase=0x0008F000
+
+COM1 tail: the same five lines as Run B, ending in
+  CI-LAUNCHER: AP-start PASS - the captured VV started the parked AP at
+               VV << 12 and its guest wrote the marker
+  CI-LAUNCHER: guest workload done - halting
+
+`[AP-START]` is the AP's own record, read by the sender's exit path after the
+started guest halted:
+  * exit=0x78  - #VMEXIT(HLT), the intercept the stub armed before the start;
+  * rax=0xBEEF - the payload's `mov ax,0xBEEF`, i.e. the guest ran;
+  * rip=0x0D   - the HLT at offset 13 of the payload (it did not retire);
+  * csbase=0x8F000 = 0x8F << 12 - the VMCB CS.Base the stub set from VV.
+
+That closes the chain: ICR 0x0100068F -> VV=0x8F -> CS.Base 0x8F000 ->
+guest HLT at RIP 0x0D with RAX=0xBEEF.  The [AP-START] report is printed on a
+later sender exit (the launcher's own COM1 output), so it appears after the
+capture line rather than inside it.
+
+

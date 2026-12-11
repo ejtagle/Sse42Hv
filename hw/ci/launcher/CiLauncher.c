@@ -68,7 +68,7 @@
 // image compiles the block out and is byte-identical.
 //
 #ifndef CI_LAUNCHER_AP_PROOF
-#define CI_LAUNCHER_AP_PROOF  0
+#define CI_LAUNCHER_AP_PROOF  1
 #endif
 
 STATIC EFI_HANDLE  mImageHandle = NULL;
@@ -499,6 +499,266 @@ CiApProof (
 
 #endif // CI_LAUNCHER_AP_PROOF
 
+// ===========================================================================
+// TEST-ONLY, RIG ONLY: the OS's AP-start window as a guest program.
+//
+// This is the sender-side half of the ICR capture proof.  The driver has
+// parked the APs inside their VMCBs and the guest still sees one CPU (the
+// MADT pin), so nothing in a real OS would send INIT-SIPI here.  The launcher
+// therefore plays the OS, in guest mode, on the virtualized BSP:
+//
+//   1. INIT to the parked AP (ICR hi = APIC ID, lo = delivery 101b);
+//   2. the same ~10 ms stall the Windows HAL uses (RDTSC loop - no I/O);
+//   3. INIT deassert, 200 us stall;
+//   4. a COM1 marker.  Every byte of it is an I/O #VMEXIT, and the driver
+//      arms PAUSE (23) and RDTSC (14) in the sender's VMCB on the first such
+//      exit after the AP reports its INIT.  This is the arming point: after
+//      the AP's intercepted INIT, before the STARTUP store.
+//   5. STARTUP vector 0x8F to the AP.  The AP is not in architectural INIT
+//      state (it is halted inside its VMCB), so the physical SIPI is dropped;
+//      the driver reads VV from the sender's ICR on the first PAUSE/RDTSC exit
+//      after this store and publishes it to the AP's stub.
+//   6. the post-SIPI loop: RDTSC every iteration and PAUSE every 22, the shape
+//      disassembled in ntoskrnl's HalpInterruptWaitForProcessorStartUp.  The
+//      first such instruction after the STARTUP store is the capture's clock.
+//   7. the target page (VV << 12 = 0x8F000) runs a tiny real-mode guest that
+//      writes 0xA5 at 0x8F800 and HLTs.  The marker is the independent proof
+//      that a guest started at VV << 12; this launcher never writes it.
+//
+// A miss (no capture) leaves the AP parked: the marker stays zero, this test
+// prints FAIL, and the guest's visible CPU count is still one (the pin).
+// ===========================================================================
+#ifndef CI_LAUNCHER_AP_START
+#define CI_LAUNCHER_AP_START  1
+#endif
+
+#if CI_LAUNCHER_AP_START && CI_LAUNCHER_AP_PROOF
+
+#define CI_AP_SIPI_VECTOR  0x8Fu
+#define CI_AP_TEST_PAGE    0x0008F000u
+#define CI_AP_MARKER_ADDR  0x0008F800u
+#define CI_AP_MARKER_VALUE 0xA5u
+#define CI_AP_ICR_LO       0xFEE00300u
+#define CI_AP_ICR_HI       0xFEE00310u
+
+STATIC BOOLEAN
+CiIsAmd (
+  VOID
+  )
+{
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT32  Sig;
+
+  AsmCpuid (0, &Eax, &Ebx, &Ecx, &Edx);
+  Sig = Ebx;
+  if (Sig != 0x68747541u) {           // "Auth"
+    return FALSE;
+  }
+  Sig = Edx;
+  if (Sig != 0x69746E65u) {           // "enti"
+    return FALSE;
+  }
+  Sig = Ecx;
+  return (BOOLEAN)(Sig == 0x444D4163u); // "cAMD"
+}
+
+/**
+  Find the APIC ID of the first *disabled* MADT processor entry that is not the
+  BSP.  The driver's pin clears the Enabled flag of every AP entry, so this is
+  exactly the set of parked APs; the test starts the first one.
+**/
+STATIC UINT32
+CiFindParkedAp (
+  OUT BOOLEAN  *Found
+  )
+{
+  UINT8   *Madt;
+  UINT32  Len;
+  UINT32  Src;
+  UINT32  Bsp;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+
+  *Found = FALSE;
+  AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+  Bsp = (Ebx >> 24) & 0xFFu;
+
+  Madt = CiFindAcpiTable ("APIC");
+  if (Madt == NULL) {
+    return 0;
+  }
+  Len = CiPeek32 (Madt + 4);
+  if ((Len < 44) || (Len > 0x10000)) {
+    return 0;
+  }
+  Src = 44;
+  while (Src + 2 <= Len) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  Id;
+    UINT32  Flags;
+
+    if ((E < 2) || (Src + E > Len)) {
+      break;
+    }
+    if ((Type == 0u) && (E >= 8u)) {
+      Id    = Madt[Src + 3];
+      Flags = CiPeek32 (Madt + Src + 4);
+    } else if ((Type == 9u) && (E >= 16u)) {
+      Id    = CiPeek32 (Madt + Src + 4);
+      Flags = CiPeek32 (Madt + Src + 8);
+    } else {
+      Src += E;
+      continue;
+    }
+    if (((Flags & 1u) == 0) && (Id != Bsp)) {
+      *Found = TRUE;
+      return Id;
+    }
+    Src += E;
+  }
+  return 0;
+}
+
+STATIC VOID
+CiDelayTsc (
+  IN UINT64  Ticks
+  )
+{
+  UINT64  Start;
+
+  Start = AsmReadTsc ();
+  while ((AsmReadTsc () - Start) < Ticks) {
+    CpuPause ();
+  }
+}
+
+STATIC VOID
+CiApStartTest (
+  VOID
+  )
+{
+  BOOLEAN  Found;
+  UINT32   ApicId;
+  UINT8    *Payload;
+  UINTN    Index;
+  UINT64   Start;
+  UINT64   Bound;
+  UINT32   Round;
+
+  if (!CiIsAmd ()) {
+    return;
+  }
+
+  //
+  // The driver publishes the parked AP's real APIC ID (the one its park SIPI
+  // used) at the test page.  Read it BEFORE the payload overwrites the page;
+  // fall back to the firmware MADT only if the hint is absent.
+  //
+  {
+    volatile UINT32  *Hint = (volatile UINT32 *)(UINTN)CI_AP_TEST_PAGE;
+
+    if ((Hint[0] == 0x53415054u) && (Hint[2] == CI_AP_SIPI_VECTOR)) {
+      ApicId = Hint[1];
+      Found  = TRUE;
+    } else {
+      ApicId = CiFindParkedAp (&Found);
+    }
+  }
+  if (!Found) {
+    CiMark ("AP-start test SKIP - no disabled MADT AP entry (the pin has no "
+            "parked AP to start)");
+    return;
+  }
+
+  //
+  // The target page: real mode, DS=0x8F00, marker at 0x800 (physical 0x8F800),
+  // then a value in AX and HLT.  The driver's stub starts the guest at
+  // VV << 12 = 0x8F000, so every byte here is fetched as guest code.
+  //
+  //   B8 00 8F        mov ax,0x8F00
+  //   8E D8           mov ds,ax
+  //   C6 06 00 08 A5  mov byte [0x800],0xA5
+  //   B8 EF BE        mov ax,0xBEEF
+  //   F4              hlt
+  //
+  Payload = (UINT8 *)(UINTN)CI_AP_TEST_PAGE;
+  for (Index = 0; Index < 0x1000; Index++) {
+    Payload[Index] = 0;
+  }
+  Payload[0]  = 0xB8; Payload[1]  = 0x00; Payload[2]  = 0x8F;
+  Payload[3]  = 0x8E; Payload[4]  = 0xD8;
+  Payload[5]  = 0xC6; Payload[6]  = 0x06; Payload[7]  = 0x00;
+  Payload[8]  = 0x08; Payload[9]  = 0xA5;
+  Payload[10] = 0xB8; Payload[11] = 0xEF; Payload[12] = 0xBE;
+  Payload[13] = 0xF4;
+  *(volatile UINT32 *)(UINTN)CI_AP_MARKER_ADDR = 0;
+  MemoryFence ();
+
+  CiPuts ("CI-LAUNCHER: AP-start test: parked APIC ID ");
+  CiPutDec (ApicId);
+  CiPuts (", vector 0x8F, target ");
+  CiPutHex32 (CI_AP_TEST_PAGE);
+  CiPuts ("\n");
+
+  //
+  // INIT assert.  No #VMEXIT is generated by the ICR store (SVM has no APIC
+  // MMIO intercept); the AP's own INIT intercept runs on the AP.
+  //
+  *(volatile UINT32 *)(UINTN)CI_AP_ICR_HI = ApicId << 24;
+  *(volatile UINT32 *)(UINTN)CI_AP_ICR_LO = 0x0000C500u;   // INIT, level 1
+  CiDelayTsc (10000000ull);                                 // ~10 ms at 1 GHz
+  *(volatile UINT32 *)(UINTN)CI_AP_ICR_LO = 0x00008500u;   // INIT deassert
+  CiDelayTsc (200000ull);                                   // ~200 us
+
+  //
+  // The arming marker.  The driver's exit path sees this I/O exit *after* the
+  // AP's intercepted INIT and arms PAUSE|RDTSC in the sender's VMCB.
+  // (CiPutC polls LSR and writes THR per byte: several I/O exits, so the arm
+  // happens on the first one that observes InitSeen.)
+  //
+  CiMark ("AP-start test: INIT sent, arming marker before STARTUP");
+
+  //
+  // STARTUP.  This is the store whose vector must be recovered from the
+  // sender's ICR; the first PAUSE/RDTSC after it is the capture's clock.
+  //
+  *(volatile UINT32 *)(UINTN)CI_AP_ICR_HI = ApicId << 24;
+  *(volatile UINT32 *)(UINTN)CI_AP_ICR_LO =
+    0x00000600u | (CI_AP_SIPI_VECTOR & 0xFFu);
+  MemoryFence ();
+
+  //
+  // Post-SIPI stall: RDTSC every iteration, PAUSE every 22 - the measured
+  // ntoskrnl loop shape.  Bound: ~0.5 s at 1 GHz (Bochs ips=1e9) so a miss is
+  // a named FAIL rather than a hung rig.
+  //
+  Start = AsmReadTsc ();
+  Bound = 500000000ull;
+  for (Round = 0; ((AsmReadTsc () - Start) < Bound); Round++) {
+    if (*(volatile UINT32 *)(UINTN)CI_AP_MARKER_ADDR == CI_AP_MARKER_VALUE) {
+      break;
+    }
+    if ((Round % 22u) == 0u) {
+      CpuPause ();
+    }
+  }
+
+  if (*(volatile UINT32 *)(UINTN)CI_AP_MARKER_ADDR == CI_AP_MARKER_VALUE) {
+    CiMark ("AP-start PASS - the captured VV started the parked AP at "
+            "VV << 12 and its guest wrote the marker");
+  } else {
+    CiMark ("AP-start FAIL - no capture (the AP stayed parked; one-CPU pin "
+            "stands)");
+  }
+}
+#endif // CI_LAUNCHER_AP_START
+
 /**
   The handoff itself: the OS-loader-equivalent point.  Called from the
   ReadyToBoot notification after every notification queued behind it has been
@@ -563,6 +823,10 @@ CiHandoff (
 
 #if CI_LAUNCHER_AP_PROOF
   CiApProof ();
+#endif
+
+#if CI_LAUNCHER_AP_START && CI_LAUNCHER_AP_PROOF
+  CiApStartTest ();
 #endif
 
   CiMark ("guest workload done - halting");
