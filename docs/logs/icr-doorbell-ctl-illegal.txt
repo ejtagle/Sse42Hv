@@ -1,0 +1,15 @@
+﻿
+ap in guest
+
+VTFAIL - no doorbell (guest timed out)
+
+  ap_init_exit=0x00000063  bsp_doorbell_exit=0x00000000  bsp_pause_exit=0x00000000  bsp_rdtsc_exit=0x00000000  ap_hlt_exit=0x00000000
+
+  doorbell_taken=0x00000000  ipi_sent=0x00000001  exits=0x00000001
+
+  rax=0x00000000  rip=0x00000000  csbase=0x00000000
+
+  icr=0x00000000  vv=0x00000000
+
+FAIL - chain verdict
+

@@ -1,0 +1,25 @@
+﻿
+ap in guest
+
+VB  doorbell exit 0x60
+
+DT  host took the IPI (host IDT, EOI)
+
+R  rdtsc exit 0x6e first; RDTSC disarmed
+
+P  armed PAUSE+RDTSC; pause exit 0x77
+
+ X icr_capture=0x00000609  vv=0x00000009  exit_rip=0x0000A083
+
+  ap_init_exit=0x00000063  bsp_doorbell_exit=0x00000060  bsp_pause_exit=0x00000077  bsp_rdtsc_exit=0x0000006E  ap_hlt_exit=0x00000078
+
+  doorbell_taken=0x00000001  ipi_sent=0x00000001  exits=0x00000003
+
+  rax=0x0000BEEF  rip=0x00000003  csbase=0x00009000
+
+  icr=0x00000609  vv=0x00000009
+
+PASS - doorbell exit, ICR captured, AP launched at VV<<12
+
+ICR-DOORBELL end
+
