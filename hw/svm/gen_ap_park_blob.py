@@ -104,7 +104,7 @@ def main():
         tramp_seg = find_offset(entries, "mov ax, 0x0000") + 1
         pm_far = label_offset(labels, "pm_far_off")
         pm_esp = find_offset(entries, "mov esp, 0x00000800") + 1
-        table_base = find_offset(entries, "mov esi, 0x00000320") + 1
+        table_base = find_offset(entries, "mov esi, 0x00000360") + 1
         table_count = find_offset(entries, "mov ecx, 16") + 1
         gdtdesc_base = label_offset(labels, "gdtdesc_base")
         canary_seg = find_offset(entries, "mov ax, 0x0000",

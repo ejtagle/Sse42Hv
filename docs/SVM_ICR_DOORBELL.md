@@ -26,6 +26,17 @@ deterministic**; the NMI variant (`0x61`, proved below even with `IF=0`) is the
 strongest surviving candidate but still needs a real-NMI policy and silicon.
 The deterministic source remains x2APIC/MSRPM.
 
+**Follow-up (same day).**  The NMI variant is implemented and measured in
+[`SVM_ICR_NMI.md`](SVM_ICR_NMI.md): the NMI intercept (vector 3 bit 1, exit
+`0x61`) is armed at launch, the AP rings from its INIT `#VMEXIT` with an xAPIC
+NMI, the sender host-takes the latched NMI, forwards a real one through
+`EVENTINJ` type 2 (there *is* an NMI injection type; the "SVM has no NMI
+EVENTINJ" sentence in section 5 below is wrong), and the chain reaches
+`VV<<12` in the product rig.  That round's verdict is still not deterministic:
+a real NMI that coalesces with the doorbell in the one-deep pending latch is
+indistinguishable from it on K8/K10.  The x2APIC/MSRPM fallback therefore
+stands unchanged.
+
 ---
 
 ## 1. The INTR intercept exists, and it fires for a cross-CPU fixed IPI

@@ -626,15 +626,23 @@ CiFindParkedAp (
 }
 
 STATIC VOID
-CiDelayTsc (
-  IN UINT64  Ticks
+CiDelaySpin (
+  IN UINT32  Iterations
   )
 {
-  UINT64  Start;
+  //
+  // A delay that executes neither RDTSC nor PAUSE.  After the AP's NMI
+  // doorbell arms the sender's clock intercepts, either instruction would be
+  // a #VMEXIT per iteration for the rest of the pre-SIPI stall - the exact
+  // exit storm the capture's narrowing exists to avoid.  The AP-start test
+  // therefore stalls without a clock instruction and leaves the first clock
+  // edge for the post-SIPI loop, after the STARTUP store.
+  //
+  volatile UINT32  Sink;
 
-  Start = AsmReadTsc ();
-  while ((AsmReadTsc () - Start) < Ticks) {
-    CpuPause ();
+  Sink = 0;
+  while (Sink < Iterations) {
+    Sink++;
   }
 }
 
@@ -712,17 +720,19 @@ CiApStartTest (
   //
   *(volatile UINT32 *)(UINTN)CI_AP_ICR_HI = ApicId << 24;
   *(volatile UINT32 *)(UINTN)CI_AP_ICR_LO = 0x0000C500u;   // INIT, level 1
-  CiDelayTsc (10000000ull);                                 // ~10 ms at 1 GHz
+  CiDelaySpin (2000000u);                                   // clock-free stall
   *(volatile UINT32 *)(UINTN)CI_AP_ICR_LO = 0x00008500u;   // INIT deassert
-  CiDelayTsc (200000ull);                                   // ~200 us
+  CiDelaySpin (100000u);                                    // ~200 us
 
   //
-  // The arming marker.  The driver's exit path sees this I/O exit *after* the
-  // AP's intercepted INIT and arms PAUSE|RDTSC in the sender's VMCB.
-  // (CiPutC polls LSR and writes THR per byte: several I/O exits, so the arm
-  // happens on the first one that observes InitSeen.)
+  // No arming marker here.  The parked AP rings the BSP with an NMI from its
+  // own INIT #VMEXIT handler; that #VMEXIT(0x61) is what arms PAUSE+RDTSC in
+  // the sender's VMCB.  An I/O marker between the INIT and the STARTUP would
+  // also take an exit and arm the capture opportunistically, which would hide
+  // whether the doorbell works.  CiDelaySpin executes neither RDTSC nor PAUSE,
+  // so it takes no exit after the arm; the first clock edge is the post-SIPI
+  // loop's RDTSC, after the STARTUP store.
   //
-  CiMark ("AP-start test: INIT sent, arming marker before STARTUP");
 
   //
   // STARTUP.  This is the store whose vector must be recovered from the

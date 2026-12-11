@@ -49,6 +49,7 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CpuLib.h>
 #include <Library/DebugLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -110,6 +111,19 @@ STATIC EFI_PHYSICAL_ADDRESS  mSvmPml4Physical = 0;
 STATIC UINT64                mSvmCr3BeforeLaunch = 0;
 STATIC UINT64                mSvmGuestCr3 = 0;
 STATIC BOOLEAN               mSvmDeferredArmed = FALSE;
+
+//
+// The NMI doorbell's host gate.  A 4 KiB IDT with vector 2 pointing at the
+// relocated AsmSvmHostNmiGate; every other gate points at the fail-closed
+// unexpected-event halt.  The copy installs it into IDTR before the launch
+// VMRUN, so #VMEXIT restores it as the host IDTR from the HSAVE page.
+// SvmHostTakePendingNmi() briefly sets GIF (STGI) after masking IF, and the
+// latched NMI is delivered to this gate.
+//
+STATIC UINT64                mSvmHostNmiIdt[512];      // 4 KiB, 256 gates
+STATIC IA32_DESCRIPTOR       mSvmHostNmiSavedIdtr;
+STATIC BOOLEAN               mSvmHostNmiReady = FALSE;
+volatile UINT64              mSvmHostNmiTakes = 0;
 
 //
 // Deferred-launch evidence.  The dispatcher (Svm.c) counts exits into
@@ -296,6 +310,139 @@ SvmHostCheckRelocatedCall (
     return EFI_DEVICE_ERROR;
   }
   return EFI_SUCCESS;
+}
+
+/**
+  Write one 64-bit interrupt gate into the host NMI IDT copy.
+**/
+STATIC
+VOID
+SvmHostWriteGate (
+  IN UINTN   Vector,
+  IN UINT64  Offset,
+  IN UINT16  Selector
+  )
+{
+  UINT64  *Gate;
+
+  Gate    = &mSvmHostNmiIdt[Vector * 2];
+  Gate[0] = (Offset & 0xFFFFULL) |
+            ((UINT64)Selector << 16) |
+            ((UINT64)0x8E00ULL << 32) |          // P=1, DPL=0, 64-bit interrupt gate
+            (((Offset >> 16) & 0xFFFFULL) << 48);
+  Gate[1] = (Offset >> 32);
+}
+
+/**
+  Install the host NMI gate.  The live IDT is replaced by a 4 KiB table whose
+  vector 2 is the relocated AsmSvmHostNmiGate and whose every other vector is
+  the fail-closed halt: the gate is only ever entered for the NMI handoff, and
+  a host exception inside it must stop the machine rather than run a firmware
+  handler with a half-switched context.
+
+  Called in the relocated copy from SvmDeferredLaunch before the launch VMRUN.
+  A failure leaves mSvmHostNmiReady FALSE: SvmApDoorbellArmAtLaunch() then does
+  not arm the NMI intercept and no AP rings.
+**/
+VOID
+SvmHostInstallNmiGate (
+  VOID
+  )
+{
+  IA32_DESCRIPTOR  Idtr;
+  UINT16           Cs;
+  UINTN            Vector;
+
+  if (mSvmHostNmiReady) {
+    return;
+  }
+
+  AsmReadIdtr (&Idtr);
+  if ((Idtr.Limit < 0x2Fu) || (Idtr.Limit > 0xFFFu)) {
+    //
+    // No vector 2 slot, or an IDT too large for the 4 KiB copy.  Fail the
+    // feature, not the launch: the capture keeps the opportunistic arm.
+    //
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] SVM: host IDT limit 0x%x cannot carry the NMI doorbell "
+            "gate - the doorbell stays off\n", (UINT32)Idtr.Limit));
+    return;
+  }
+
+  Cs = AsmReadCs ();
+  for (Vector = 0; Vector < 256; Vector++) {
+    SvmHostWriteGate (Vector, (UINT64)(UINTN)AsmSvmHostUnexpectedGate, Cs);
+  }
+  SvmHostWriteGate (2, (UINT64)(UINTN)AsmSvmHostNmiGate, Cs);
+
+  mSvmHostNmiSavedIdtr = Idtr;
+  Idtr.Base  = (UINT64)(UINTN)mSvmHostNmiIdt;
+  Idtr.Limit = 0xFFF;
+  AsmWriteIdtr (&Idtr);
+
+  mSvmHostNmiTakes = 0;
+  mSvmHostNmiReady = TRUE;
+}
+
+BOOLEAN
+SvmHostNmiGateReady (
+  VOID
+  )
+{
+  return mSvmHostNmiReady;
+}
+
+/**
+  Put the pre-launch IDTR back.  Called from the host-mode unwind, before any
+  STGI that would let a firmware-timer interrupt reach the halt gate.
+**/
+VOID
+SvmHostRestoreNmiGate (
+  VOID
+  )
+{
+  if (!mSvmHostNmiReady) {
+    return;
+  }
+  AsmWriteIdtr (&mSvmHostNmiSavedIdtr);
+  mSvmHostNmiReady = FALSE;
+}
+
+/**
+  Take every NMI the NMI intercept left latched.  With GIF=0 a pending NMI is
+  held (APM Vol. 2 Table 15-10/15-13); STGI releases it to the host IDT vector
+  2, whose gate counts the entry and IRETs.  IF is forced to 0 for the window so
+  only the NMI can be delivered, then restored.  CLGI re-masks before the exit
+  dispatcher continues; the next VMRUN sets GIF for the guest anyway.
+
+  The STGI/CLGI instructions are the existing wrappers, so the launch image's
+  SVM-instruction profile is unchanged (three VMRUN + VMMCALL + VMLOAD + VMSAVE
+  + STGI + CLGI = 8 in the launch profile, 0 in the shipped one).
+
+  @return The number of host NMI gate entries observed (0 = not installed).
+**/
+UINT32
+SvmHostTakePendingNmi (
+  VOID
+  )
+{
+  UINT64  Before;
+  UINT64  Flags;
+
+  if (!mSvmHostNmiReady) {
+    return 0;
+  }
+
+  Before = mSvmHostNmiTakes;
+  Flags  = AsmReadEflags ();
+  DisableInterrupts ();
+  AsmSvmStgi ();
+  CpuPause ();
+  AsmSvmClgi ();
+  if ((Flags & BIT9) != 0) {
+    EnableInterrupts ();
+  }
+  return (UINT32)(mSvmHostNmiTakes - Before);
 }
 
 /**
@@ -610,6 +757,13 @@ SvmArmDeferredLaunch (
     return Status;
   }
 
+  //
+  // The AP pre-staging ran in this (original) image; SvmLaunchGuestPrepare and
+  // the exit path run in the relocated copy.  Publish the doorbell decision and
+  // the status-page physical addresses before the copy can be entered.
+  //
+  SvmApSyncDoorbellState ();
+
   if (SvmHostCheckCopySync () != 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] SVM: copy-sync drift after arming - NOT arming the "
@@ -697,6 +851,16 @@ SvmLaunchGuestPrepare (
   Vmcb->Control.Intercept = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
                             SVM_INTERCEPT_IO | SVM_INTERCEPT_MSR |
                             SVM_INTERCEPT_CPUID;
+  //
+  // The NMI doorbell has to be armed at LAUNCH: the VMCB control area is
+  // latched at VMRUN, so a write from the AP's INIT handler to this VMCB is
+  // inert until this CPU re-enters.  The AP's NMI is what causes that
+  // re-entry; the intercept is left armed until SvmApIcrDisarm() closes the
+  // capture window (capture or named miss).
+  //
+  if (SvmApDoorbellArmAtLaunch ()) {
+    Vmcb->Control.Intercept |= SVM_INTERCEPT_NMI;
+  }
   Vmcb->Control.InterceptExceptions = BIT6;  // vector 6 = #UD -> emulator
   Vmcb->Control.IopmBasePa  = Vcpu->Published.IopmPhysical;
   Vmcb->Control.MsrpmBasePa = Vcpu->Published.MsrpmPhysical;
@@ -1109,6 +1273,14 @@ SvmDeferredLaunch (
   }
 
   //
+  // The NMI doorbell's host gate must be live before the launch VMCB is
+  // filled: SvmLaunchGuestPrepare() asks SvmHostNmiGateReady() before it sets
+  // SVM_INTERCEPT_NMI.  If the gate cannot be installed the launch proceeds
+  // without it (no doorbell; capture stays opportunistic).
+  //
+  SvmHostInstallNmiGate ();
+
+  //
   // The M2/M3a/M3b/M3c runs before this one left their exits in the counters.
   // The launch's evidence starts at VMRUN: clear them so the first guest I/O
   // exit is #1 and the M3 summary counts only the launch.
@@ -1137,6 +1309,7 @@ SvmDeferredLaunch (
   // HOST MODE: the guest stopped (HLT) or an exit could not be handled.  Leave
   // the machine as it was and let the ExitBootServices path continue natively.
   //
+  SvmHostRestoreNmiGate ();
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] SVM: deferred launch guest STOPPED (dispatcher=%lu) after "
           "%u exit(s); guest rip=0x%Lx cr3=0x%Lx, host CR3=0x%Lx\n",

@@ -1,0 +1,10 @@
+ap in guest
+VhT00000001A armed PAUSE+RDTSC
+hT00000001 real NMI
+FNC clock exit, ICR sampled
+  icr=0x0100068F  vv=0x0000008F  rip=0x0000A07F
+  ap_init_exit=0x00000063  bsp_nmi_exit1=0x00000061  bsp_nmi_exit2=0x00000061  bsp_capture_exit=0x0000006E  ap_hlt_exit=0x00000078
+  host_nmi_takes=0x00000002  guest_nmi_count=0x00000001  real_forwarded=0x00000001  nmi_exits=0x00000002  exits=0x00000003
+  icr=0x0100068F  vv=0x0000008F  csbase=0x0008F000  rax=0x0000BEEF  rip=0x0000000D
+  ap_marker=0x000000A5
+PASS - NMI doorbell chain: ICR captured, AP at VV<<12

@@ -58,7 +58,7 @@ tramp_seg_imm: equ $ - 2
     mov es, ax
     mov ss, ax
     mov sp, 0x0800
-    lgdt [0x318]
+    lgdt [0x358]
     mov eax, cr0
     or eax, 1
     mov cr0, eax
@@ -87,7 +87,7 @@ pm_esp_imm: equ $ - 4
     mov edi, ebx
     shr edi, 24
 
-    mov esi, 0x00000320
+    mov esi, 0x00000360
 table_base_imm: equ $ - 4
     mov ecx, 16
 table_count_imm: equ $ - 4
@@ -170,6 +170,36 @@ table_count_imm: equ $ - 4
     mov al, 'I'
     mov dx, 0x2F8
     out dx, al
+
+    ; ------------------------------------------------------------------
+    ; THE NMI DOORBELL (Phase B follow-up).
+    ;
+    ; The sender's VMCB control area is latched at its VMRUN, so nothing this
+    ; AP writes into it can arm the ICR capture: the sender needs an exit.
+    ; The one signal this CPU can send that is neither maskable by the
+    ; sender's RFLAGS.IF nor part of the timer stream is an NMI.  The flag is
+    ; written (with a fence) BEFORE the ICR store, so the sender's host can
+    ; tell this doorbell from a real NMI; it clears the flag when it handles
+    ; the exit.  The ICR MMIO store is a plain write: it works from host mode
+    ; with GIF=0 and RFLAGS.IF=0, because GIF gates taking events, not sending
+    ; them.
+    ; ------------------------------------------------------------------
+    mov eax, [ebp + 0x6C]           ; DoorbellEnable (sender's host gate up)
+    test eax, eax
+    jz .no_doorbell
+    ; The AP's own xAPIC must be able to send.  The firmware enabled it, but
+    ; this path must not depend on firmware state surviving the INIT/park.
+    mov dword [0xFEE000F0], 0x000001FF   ; SVR: enabled, spurious vector 0xFF
+    mov dword [0xFEE00080], 0            ; TPR 0
+    mov eax, [ebp + 0x54]           ; DoorbellSeq
+    inc eax
+    mov [ebp + 0x54], eax           ; the flag is set BEFORE the ring
+    mfence
+    mov edi, [ebp + 0x50]           ; BspApicId (8-bit xAPIC destination)
+    shl edi, 24
+    mov [0xFEE00310], edi           ; ICR hi
+    mov dword [0xFEE00300], 0x00000400   ; ICR lo: delivery mode 100b = NMI
+.no_doorbell:
 
     ;
     ; Wait for the sender's VMM to publish VV.  The loop is host-mode code
@@ -268,7 +298,7 @@ table_count_imm: equ $ - 4
     hlt
     jmp .halt
 
-times 0x300 - ($ - $$) db 0x90
+times 0x340 - ($ - $$) db 0x90
 gdt:
     dq 0
     dq 0x00CF9A000000FFFF           ; 0x08: flat 32-bit code
@@ -278,7 +308,7 @@ gdtdesc:
 gdtdesc_base:
     dd 0
 
-times 0x320 - ($ - $$) db 0
+times 0x360 - ($ - $$) db 0
 table:
     times 16 * 16 db 0
 

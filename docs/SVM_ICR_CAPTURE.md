@@ -1,4 +1,4 @@
-﻿# ICR capture with a real clock: PAUSE/RDTSC armed between the AP's INIT and the STARTUP sample
+# ICR capture with a real clock: PAUSE/RDTSC armed between the AP's INIT and the STARTUP sample
 
 Date: 2026-12-10.  Worktree `tmp/icr-capture/repo` (branch `task/icr-capture`,
 from `task/ap-park-phase-a` `867a446`: the EBS-wrapper park).  Scratch
@@ -26,6 +26,13 @@ With no such exit the capture is a bounded, named miss and the AP stays parked
 sibling round) proves the clock half independently: AP INIT exit `0x63` ->
 sender `PAUSE` exit `0x77` at RIP `0xA06F` -> ICR `0x609`/`VV=9` -> AP HLT exit
 `0x78`, `RAX=0xBEEF`, RIP 3, `CS.Base=0x9000`.
+
+**Follow-up (same day).**  [`SVM_ICR_NMI.md`](SVM_ICR_NMI.md) supplies that
+sender exit with an NMI doorbell from the parked AP's INIT handler: measured
+`AP 0x63 -> BSP 0x61 -> BSP 0x6E` and the AP at `VV<<12` in the standalone
+model and in the product rig.  It is not deterministic on K8/K10 (a real NMI
+can coalesce with the doorbell in the one-deep latch and be lost), so this
+document's "opportunistic accelerator" verdict is unchanged.
 
 ---
 

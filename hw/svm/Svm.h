@@ -227,6 +227,18 @@
 #define SVM_VMCB_CTRL_NESTED_CTL       0x090
 #define SVM_VMCB_CTRL_EVENTINJ         0x0A8
 #define SVM_VMCB_CTRL_EVENTINJ_ERR     0x0AC
+
+//
+// EVENTINJ encoding (APM Vol. 2 Figure 15-5 / Table 15-11): V is bit 31, TYPE
+// is bits 10:8.  Type 2 is NMI and its VECTOR field is ignored; type 0 is an
+// external/virtual interrupt and type 3 an exception.  The NMI doorbell uses
+// type 2 to forward a real NMI to the guest after the intercepted physical one
+// has been taken in the host.
+//
+#define SVM_EVENTINJ_VALID             BIT31
+#define SVM_EVENTINJ_TYPE_INTR         (0u << 8)
+#define SVM_EVENTINJ_TYPE_NMI          (2u << 8)
+#define SVM_EVENTINJ_TYPE_EXCEPTION    (3u << 8)
 #define SVM_VMCB_CTRL_NESTED_CR3       0x0B0
 #define SVM_VMCB_CTRL_LBR_CTL          0x0B8
 #define SVM_VMCB_CTRL_VMCB_CLEAN       0x0C0
@@ -1991,6 +2003,104 @@ SvmApIcrCaptured (
   );
 
 /**
+  The NMI doorbell (Phase B follow-up).
+
+  The window proves the VMRUN control-area latch: a write to the sender's VMCB
+  from another CPU is inert until the sender's next VMRUN, so the sender has to
+  be given an exit at the moment the AP's INIT lands.  The AP's INIT handler
+  cannot arm the sender, but it can ring it: an NMI sent through its own xAPIC
+  (delivery mode 100b) is not gated by RFLAGS.IF and is rare enough to leave
+  the NMI intercept (vector 3 bit 1, #VMEXIT 0x61) armed from launch until the
+  ICR is captured or the bounded window closes.
+
+  `SvmApDoorbellArmAtLaunch()` is the launch-time half: it answers TRUE only
+  when an AP was pre-staged, the below-1-MiB stub is installed and the host NMI
+  gate can be installed (the driver's 4 KiB IDT table).  The caller then sets
+  SVM_INTERCEPT_NMI in the launch VMCB.
+
+  `SvmApHandleNmi()` is the #VMEXIT(0x61) half.  The AP sets its status page's
+  DoorbellSeq before ringing; the sender's host takes the latched NMI(s) in the
+  host (STGI -> host IDT vector 2, CLGI), consumes exactly one when the AP's
+  sequence is outstanding, arms PAUSE+RDTSC, and forwards one remaining real
+  NMI to the guest through EVENTINJ type 2 (one event per VMRUN).  A 0x61 with
+  no outstanding doorbell is a real NMI: it is taken in the host and forwarded,
+  never swallowed and never delivered twice (the host-take consumes the
+  physical NMI that the intercept left pending; EVENTINJ delivers the guest
+  copy).
+
+  @param[in,out] Vmcb      This CPU's launch VMCB (control area is written).
+  @param[in]     CpuIndex  This CPU's index.
+  @param[out]    Forward   TRUE when the caller must set EVENTINJ type NMI.
+
+  @retval TRUE   This dispatcher owns 0x61 on this CPU.
+**/
+BOOLEAN
+SvmApDoorbellArmAtLaunch (
+  VOID
+  );
+
+/**
+  Mirror the pre-staging decision into the relocated copy (status-page physical
+  addresses, machine CPU count and the doorbell enable).  Called from
+  SvmArmDeferredLaunch after SvmApPrepareLaunch.
+**/
+VOID
+SvmApSyncDoorbellState (
+  VOID
+  );
+
+BOOLEAN
+SvmApHandleNmi (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     UINTN      CpuIndex,
+  OUT    BOOLEAN    *Forward
+  );
+
+/**
+  Close an armed capture window from a non-clock exit (the sender halted).  The
+  AP stays parked, VV is never published, and the one-CPU pin stands.
+**/
+VOID
+SvmApIcrSenderHalted (
+  IN OUT SVM_VMCB  *Vmcb
+  );
+
+/**
+  Take every pending NMI in the host: STGI releases the NMI that the NMI
+  intercept left latched (APM Vol. 2 Table 15-13/15-21.9), the host IDT vector
+  2 gate consumes it, CLGI re-masks.  Returns the number of host NMI handler
+  entries (0 when the gate is not installed).  Reuses the existing STGI/CLGI
+  wrappers so the launch profile still contains exactly the same SVM
+  instructions.
+**/
+UINT32
+SvmHostTakePendingNmi (
+  VOID
+  );
+
+BOOLEAN
+SvmHostNmiGateReady (
+  VOID
+  );
+
+VOID
+SvmHostInstallNmiGate (
+  VOID
+  );
+
+VOID
+SvmHostRestoreNmiGate (
+  VOID
+  );
+
+//
+// Written by the assembly NMI gate in SvmExitAsm.S; read by
+// SvmHostTakePendingNmi().  The gate is installed in the relocated copy, so
+// this variable is that copy's.
+//
+extern volatile UINT64  mSvmHostNmiTakes;
+
+/**
   Re-seed the guest-visible CR and MSR views from the VMCB.  Called after a VMCB
   is filled from live state, so every value the exit path answers a read from
   starts as the guest's launch state.
@@ -2264,6 +2374,14 @@ extern UINT64  gSvmVmrunRsp[SVM_MAX_VCPU];
   CPU actually used.
 **/
 extern UINT8  AsmSvmVmrunReturnPc[];
+
+//
+// The host NMI gate installed for the NMI doorbell (SvmExitAsm.S).  The vector
+// 2 gate counts host entries and IRETs; every other vector halts the host
+// (fail closed: the gate window is only open for the NMI handoff).
+//
+extern UINT8  AsmSvmHostNmiGate[];
+extern UINT8  AsmSvmHostUnexpectedGate[];
 #endif // SSE42HV_SVM_LAUNCH
 
 /**

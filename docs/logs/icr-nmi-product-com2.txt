@@ -1,0 +1,21 @@
+[AP-EBS]
+HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET][Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=2081 (cpuid=26 io=2045 msr=10 other=0), io bytes=2045, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
+I
+[AP-ICR-ARM] via NMI doorbell
+[AP-ICR-NMI] doorbell takes=0x00000001
+ doorbell=0x00000001
+ real=0x00000000
+
+SX
+[AP-ICR-CAPTURE] icr=0x0100068F
+ vv=0x0000008F
+ exit=0x0000006E
+ rip=0x3ED6E915
+ tsc=0x1E764256
+
+
+[AP-START] vv=0x0000008F
+ exit=0x00000078
+ rax=0x0000BEEF
+ rip=0x0000000D
+ csbase=0x0008F000

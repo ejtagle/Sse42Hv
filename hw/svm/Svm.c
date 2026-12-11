@@ -2228,6 +2228,8 @@ typedef struct {
   //
   UINT32      PauseExits;        ///< EXITCODE 0x77
   UINT32      RdtscExits;        ///< EXITCODE 0x6E
+  UINT32      NmiExits;          ///< EXITCODE 0x61 (NMI doorbell / real NMI)
+  UINT32      NmiForwarded;      ///< real NMIs injected through EVENTINJ type 2
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
@@ -3967,9 +3969,13 @@ SvmExitDispatch (
   // Phase B: arm the ICR capture on the first sender exit after a parked AP
   // reports its INIT.  This is a no-op before the EBS park and after the
   // capture is decided; it writes only the VMCB control area, which the next
-  // VMRUN reloads.
+  // VMRUN reloads.  The NMI exit is excluded on purpose: SvmApHandleNmi() is
+  // the doorbell's arming point and logs it as such; running the opportunistic
+  // arm first would arm on the same exit and report the wrong trigger.
   //
-  (VOID)SvmApIcrMaybeArm (Vmcb, CpuIndex);
+  if (ExitCode != SVM_EXIT_NMI) {
+    (VOID)SvmApIcrMaybeArm (Vmcb, CpuIndex);
+  }
 
   //
   // An injected event is consumed by the VMRUN that follows this call.  Clear
@@ -3978,6 +3984,53 @@ SvmExitDispatch (
   //
   Vmcb->Control.EventInj          = 0;
   Vmcb->Control.EventInjErrorCode = 0;
+
+  //
+  // Phase B follow-up: the NMI doorbell.  The AP's INIT handler rang this CPU
+  // through its own xAPIC (delivery mode 100b) because the VMCB control area
+  // is latched at VMRUN: that NMI is the only signal that can make this CPU
+  // re-enter and reload the intercepts the capture needs.  SvmApHandleNmi()
+  // takes the latched physical NMI in the host, distinguishes the doorbell
+  // from a real NMI with the AP's flag, arms PAUSE+RDTSC for the doorbell, and
+  // asks for EVENTINJ type NMI for a real one: the host-take is what keeps a
+  // forwarded NMI from being delivered twice.
+  //
+  if (ExitCode == SVM_EXIT_NMI) {
+    BOOLEAN  Forward;
+
+    Stats->NmiExits++;
+    Forward = FALSE;
+    if (SvmApHandleNmi (Vmcb, CpuIndex, &Forward)) {
+      if (Forward && SvmGuestHasIdt (Vmcb)) {
+        //
+        // APM Vol. 2 Figure 15-5 / Table 15-11: TYPE 2 is NMI and VECTOR is
+        // ignored.  EVENTINJ is one event: the physical NMI was consumed by
+        // the host-take, so this is the guest's single copy.
+        //
+        Vmcb->Control.EventInj = SVM_EVENTINJ_VALID | SVM_EVENTINJ_TYPE_NMI;
+        Stats->NmiForwarded++;
+      } else if (Forward) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u real NMI at RIP=0x%Lx but the guest has "
+                "no IDT - stopping rather than delivering it into a fault\n",
+                (UINT64)CpuIndex, Guest->OrigRip));
+        Stats->Status = EFI_DEVICE_ERROR;
+        SvmWriteBackGuest (Vmcb, Guest);
+        return 1;
+      }
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 0;
+    }
+
+    //
+    // No doorbell state on this CPU: the intercept was armed elsewhere or the
+    // feature was decided off after the launch.  Do not swallow: drop the
+    // intercept and let the guest take the pending NMI natively, exactly once.
+    //
+    Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_NMI;
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 0;
+  }
 
   if ((ExitCode == SVM_EXIT_PAUSE) || (ExitCode == SVM_EXIT_RDTSC)) {
     SVM_DECODED_INSN  ClockInsn;
@@ -4038,6 +4091,11 @@ SvmExitDispatch (
 
   if (ExitCode == SVM_EXIT_HLT) {
     Stats->HltExits++;
+    //
+    // A sender HLT with the capture armed means no STARTUP can arrive: close
+    // the window by name (the AP stays parked and the one-CPU pin stands).
+    //
+    SvmApIcrSenderHalted (Vmcb);
     SvmWriteBackGuest (Vmcb, Guest);
     return 1;
   }

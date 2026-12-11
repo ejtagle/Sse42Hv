@@ -452,4 +452,31 @@ ASM_PFX(AsmSvmLaunchReturnPc):
     mov    %r11, (%rsp)             # restore the return address slot
     ret                             # RAX = status, RSP = caller RSP
 
+# -----------------------------------------------------------------------------
+# The NMI doorbell's host gate (IDT vector 2, 64-bit interrupt gate).
+#
+# #VMEXIT leaves the intercepted NMI latched.  The exit path masks IF, sets GIF
+# (STGI), and the CPU delivers that NMI here: count the entry and IRET.  The
+# count is what tells the C side whether the host really consumed a physical
+# NMI before it injects the guest's copy through EVENTINJ type 2.
+#
+# Every other vector in the host IDT copy points at the unexpected-event halt:
+# the gate is only open for the NMI handoff, and a host exception must stop the
+# machine rather than run a firmware handler with a half-switched context.
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(AsmSvmHostNmiGate)
+ASM_PFX(AsmSvmHostNmiGate):
+    push   %rax
+    lea    ASM_PFX(mSvmHostNmiTakes)(%rip), %rax
+    incq   (%rax)
+    pop    %rax
+    iretq
+
+ASM_GLOBAL ASM_PFX(AsmSvmHostUnexpectedGate)
+ASM_PFX(AsmSvmHostUnexpectedGate):
+    cli
+1:
+    hlt
+    jmp    1b
+
 #endif // SSE42HV_SVM_LAUNCH
