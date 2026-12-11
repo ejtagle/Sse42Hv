@@ -1,0 +1,244 @@
+# AGENTS.md
+
+Working notes for an AI agent in this repository. Read this file, then
+`docs/CAPABILITIES.md`, before your first commit. Five minutes here is cheaper
+than a lost round.
+
+## Pre-flight
+
+1. `git fetch` first. A checkout here is routinely behind `origin/master`; the
+   task's starting commit is what `origin/master` is *after* the fetch.
+2. `git worktree list` and `git branch -a`. A path may already belong to another
+   task; never reuse, clean or remove a worktree you did not create.
+3. Decide which backend the machine that produced your symptom runs (§2). Most
+   wasted rounds are attribution errors, not code errors.
+4. `README.md` §8 ("Project status") and `docs/CAPABILITIES.md` are the current
+   state. Older `docs/V*.md`, `docs/SVM_*.md` and `hw/docs/project/*.md` are
+   history or design rationale, not status.
+
+## 1. What this is
+
+- A boot manager (`hw/release/bootmenu/`) and one X64 UEFI DXE driver
+  (`Sse42HvDxe.inf`, entry `Sse42HvDxeEntry`) that virtualizes the CPU and
+  emulates SSE4.1/SSE4.2/POPCNT/XSAVE so Windows 11 can boot on a 2008-era Core 2
+  that cannot execute those instructions natively.
+- Two backends behind one interface: **Intel VT-x** (shipping: VMCS,
+  `VMXON`/`VMLAUNCH`, EPT-less shadow paging) and **AMD-V/SVM** (K8/K10: VMCB,
+  `VMRUN`; in progress, not shipping). The emulator, KAT battery, CPUID/MSR
+  overlays, APIC/MADT/S3 policy and toolchain are shared; only the container
+  changes (`docs/SVM_DESIGN.md` §3).
+- The BSP stays native through the firmware boot. The guest is launched at the
+  loader's `ExitBootServices` through a wrapper on `gBS->ExitBootServices`
+  (`DxeMain.c`); the APs are virtualized at driver entry.
+- Every green result is Bochs 3.1. Nothing is proven on hardware: no CMOS write,
+  no `rdmsr` confirmation, no real flash read, no OS boot on the board. Do not
+  write a sentence that upgrades emulation evidence to hardware evidence.
+
+## 2. The machine it is tested on, and the trap that costs the most rounds
+
+- Tested board: **ASUS P5G41T-M LX, E7500 (Penryn core), G41 + ICH7, AMI legacy
+  BIOS, no UEFI, no serial port. This is the Intel VT-x board.**
+- On it: `SSE42HV_SVM_BACKEND=0` (`hw/svm/SvmBuildFlags.h`), the AMD gate is
+  false, the shipped profile contains **0 SVM instructions**, and
+  `SvmExitDispatch` is compiled inside the single `#if SSE42HV_SVM_LAUNCH` block
+  of `hw/svm/Svm.c` — so it **never executes there**.
+- Therefore **a real defect in SVM code cannot explain a symptom on that board.**
+  A whole round was lost to concluding exactly that about `HLT`
+  (`docs/SVM_HLT_RESUME.md` "Scope"; `docs/SVM_DESIGN.md` §18).
+- **Rule.** Before attributing a symptom to code, establish which backend ran on
+  the machine that showed it: board vs rig, profile, and the gate's own line in
+  the log. If the symptom came from the P5G41T-M LX, it is VT-x, shared code, or
+  the firmware chain — never the SVM dispatcher.
+
+## 3. Hardware facts that make "obvious" designs impossible here
+
+- **G41 has no IOMMU/VT-d.** Native x2APIC requires interrupt remapping, so
+  Windows needs one that is not there: measured `0x5C
+  HAL_INITIALIZATION_FAILED`, component `"Iommu"` (`Sse42HvDxe.dec`). The PCD
+  `PcdSse42HvForceX2ApicPlatform` defaults to FALSE; only the opt-in `x2` build
+  profile (`.github/scripts/build-profiles.ps1`) and the x2APIC rig arms set it
+  TRUE, and `prepare-winpe-firmware.ps1` pins it FALSE for WinPE. Do not turn it
+  on for a Windows target.
+- **First-generation VT-x: no EPT, no VPID, no Unrestricted Guest.** Guest
+  physical == host physical; guest memory is translated by walking the guest's
+  own page tables in software (`GuestMemory.c`, `FetchCache.c`).
+- **K8: no NPT (K10 only), no AVIC, no x2APIC, no `V_NMI`.** (`hw/svm/Svm.h`,
+  `docs/SVM_ICR_NMI.md`.)
+- **SVM has no SIPI/STARTUP intercept, no SIPI exit code, and no
+  `WAIT_FOR_SIPI` activity state.** `INIT` *is* interceptable (`00Ch` bit 3,
+  exit `0x63`). A core halted inside a VMCB is not in architectural INIT state,
+  so the follow-up SIPI is dropped; `[AP-INIT-63-SIPIDROP]` is the correct
+  behaviour, not a workaround. Do not "fix" it
+  (`docs/SVM_DESIGN.md` §16.1.2, §16.1.5, §16.1.6;
+  `docs/SVM_AP_PHASE_A.md` §4).
+- **`DR7` data breakpoints compare the guest LINEAR address, not physical.** A
+  kernel virtual address never matches `0xFEE00300`. Measured with an alias
+  control (`docs/SVM_DR7_ICR.md` §1.1, §2.3).
+- **INT13 and native USB are mutually exclusive by design.** `[U]` is a one-way
+  door: after it the BIOS USB emulation and the INT13 path to the stick stop
+  (`hw/release/bootmenu/Sse42HvBootMenu.c`; `hw/duet/README.md`).
+
+## 4. Methodology rules — the section that matters
+
+- **A test built from the same understanding as the code validates only that
+  understanding.** Write tests against artefacts you did not create: a
+  disassembly, a real binary, a control experiment.
+  - A `DR7`/trampoline scanner was validated against a synthetic page no real
+    Windows build has; it scores 0 on every surveyed real `ntoskrnl`
+    (`docs/SVM_AP_TRAMPOLINE.md` §3.3, §4.4).
+  - A `[D]` bit decoder used a bit **number** as a **mask**, so it printed the
+    whole vocabulary for any nonzero word (`docs/CI.md`, "The [D] visibility
+    check").
+  - The x2APIC self-test calls `ApicMsrRead/Write` directly and reports the
+    CPUID word the overlay itself installed; its own document records that the
+    VM-exit path — the one a guest actually takes — is not exercised
+    (`hw/docs/project/X2APIC.md`, "Verified" / "Not yet exercised").
+- **Every fix ships with its counterfactual** — the failing run, not just the
+  passing one (`docs/SVM_HLT_RESUME.md` §4.3 is the model).
+- **Bochs agreeing is not silicon agreeing.** The model is not a complete
+  enumeration of the architecture; several conclusions have already been
+  overturned by a real artefact (`docs/SVM_DR7_ICR.md` §1.3;
+  `docs/SVM_DESIGN.md` §16.1.6).
+- **When the board disagrees with the analysis, assume the analysis is wrong.**
+  Two software stacks have reached the board and neither reached an OS; that is
+  the only real data there is (`README.md` §8).
+- **A feature required to boot is a precondition, not an option.** Once it is
+  proved in the emulator, compile it in unconditionally: no PCD, no keypress, no
+  build flag a release can forget. `hw/duet/README.md` §0009 is the cautionary
+  case — a `FeaturePcd` whose default silently disabled the USB handoff, and
+  every module linked `BaseDebugLibNull`, so it failed silently.
+- **"Exactly one match, else refuse."** Any scan or identification must refuse
+  on ambiguity and fall back; never guess. A wrong jump executes arbitrary
+  memory as code (`docs/SVM_AP_TRAMPOLINE.md` §3.4; the BIOS analyser and the
+  SPI reader refuse by name for the same reason).
+- **Do not present an option as proven when its proof depends on a known
+  emulator gap.** Say which part is unprovable in the model, as the "Proved vs
+  inferred" tables do.
+
+## 5. Document-generation discipline (AMD APM)
+
+The APM is one book describing fifteen years of silicon; the K8 target predates
+most of it. **Check the family/BKDG table and the revision history, not just the
+current APM chapter.** Features that do **not** exist on the K8/K10 target even
+though they appear in current AMD documents:
+
+| claim seen in current documents | reality on this target |
+|---|---|
+| `INTERCEPT_STARTUP` / `VMEXIT_STARTUP` (`0x076`) | does not exist in any revision; `0x076` is `VMEXIT_INVD` (`docs/SVM_DESIGN.md` §16.1.6) |
+| `AVIC_INCOMPLETE_IPI` (`0x401`) | needs AVIC; K8/K10 have none (`docs/SVM_DESIGN.md` §16.1.6) |
+| `V_NMI` / `V_NMI_MASK` | not on K8/K10 (`docs/SVM_ICR_NMI.md`) |
+| NPT | K10 only (`hw/svm/Svm.h`) |
+| interrupt remapping | needs VT-d/IOMMU; absent on G41 (`Sse42HvDxe.dec`) |
+| `DR[0-3]_ADDR_MASK` | Family 16h (2013). Its MSR `C001_1020h` is **`LS_CFG`** on K8, so writing it pokes pipeline configuration. *Not restated anywhere in this tree — treat as APM/BKDG knowledge and re-verify before relying on it.* |
+
+## 6. Where things are
+
+| path | what |
+|---|---|
+| `hw/svm/` | AMD backend: `Svm.c` (dispatcher), `SvmHost.c` (launch/publish), `SvmAp.c` (AP park), `SvmDecode.c`, `SvmExitAsm.S`, `Svm.h` (VMCB layout + `STATIC_ASSERT`s) |
+| root `Vmx*.c`, `Vmx*Asm*.S` | VT-x backend and the exit trampoline |
+| `Cpuid.c`, `Msr.c`, `Apic.c`, `MadtX2Apic.c`, `Sipi.c`, `AcpiSleep.c`, `S3Resume.c`, `DxeMain.c` | shared CPUID/MSR/APIC policy, AP start, ACPI+S3, driver entry and the deferred launch |
+| `Emulator*.c/.h` | the instruction emulator, its KAT battery and the generated oracle tables |
+| `hw/duet/patches/` (13) + `hw/duet/README.md` | DUET FV/loader patches, the single-`BlockIo` rule, reproducibility |
+| `hw/bochs/patches/` (16) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |
+| `hw/release/bootmenu/` | boot manager, `[D]` diagnostics, `[V]`/`[U]` flows, installer entry points |
+| `hw/blobs/` + `hw/blobs/SHA256SUMS` | pinned FV/loader/boot-sector/hypervisor blobs — **the reproducibility contract** |
+| `hw/bios/` | ROM analyser and the read-only flash ladder |
+| `hw/install/` | GPT/ESP installer |
+| `docs/` | design and investigations; `docs/CI.md` is the gate reference, `docs/logs/` the committed runs |
+| `tools/` | host checks and build/rig scripts (workspace-level `tools/` holds the out-of-repo toolchain) |
+
+## 7. Build, test, release
+
+- **Gates:** `verify` (invariants, no build), `build` (five profiles + the DUET
+  FV rebuild), `rig` (Bochs/OVMF/SeaBIOS emulated boots), `svm-profiles` (both
+  AMD profiles, runs only when `hw/svm/**` or its wiring changes). `release`
+  consumes the first three and publishes only when all three are green for the
+  same commit (`.github/workflows/`).
+- **Local invariants**, all runnable without a build:
+  `python3 tools/bios/test_vtx_analyser.py` (analyser matrix),
+  `.github/scripts/check_manifest.py`, `tools/kat_registration.py`,
+  `tools/kat_row_counts.py`, `tools/asm_abi_check.py`,
+  `tools/loader_entry_check.py`, `tools/wiki_check.py`,
+  `.github/scripts/check_spdx.py`,
+  `python3 tools/fv_block_producers.py hw/blobs/duet/fv/DUETEFIMAINFV.Fv`, and
+  `git -c core.whitespace=cr-at-eol diff --check <base>..HEAD` (CRLF is the repo
+  convention; `*.patch` files are exempt).
+- **Profiles.** Shipped `SSE42HV_SVM_LAUNCH=0`: **0** SVM instructions. Launch
+  `=1`: **8** — three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`,
+  `clgi`. `.github/workflows/svm-profiles.yml` asserts 0 and "≥1 `vmrun`", not
+  the 8; assert the 8 yourself with `llvm-objdump -d` and report the counts.
+  Byte sizes are not fingerprints (the build id is embedded).
+- **The FV is the reproducibility contract; the loader is not.**
+  `DUETEFIMAINFV.Fv` is byte-reproducible at a different path; `Efildr20` is
+  path-dependent because its PE debug records embed absolute source paths
+  (`hw/duet/README.md`, "Reproducibility"). Never compare a loader hash across
+  build roots.
+- **Verify a built artifact against the release run's own bytes**, not a local
+  rebuild: the image is assembled by the release workflow from that commit's
+  driver/menu, and the local menu script is a different script
+  (`tools/build_bootmenu_local.ps1` vs `.github/scripts/build-bootmenu.ps1`).
+- **Release verification chain** (all in `.github/workflows/release.yml` unless
+  noted): image hash == asset == `.sha256`; `.zip` and `.xz` decompress to bytes
+  that hash to the image's sha256; the image's `EFILDR20` equals
+  `hw/blobs/SHA256SUMS`'s `Efildr20` (`.github/workflows/rig.yml`); the FV
+  embedded in that loader LZMA-decompresses to
+  `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` — the last one is a recorded measurement
+  (`docs/INT13_BOARD_PROBE.md` §1), not an automated gate, so re-check it
+  yourself if you touch the loader.
+
+## 8. Environment traps (measured on this host)
+
+- **`E:` is a mechanical HDD.** Use **`G:`** (NVMe) for scratch and build trees.
+- **Keep Bochs disk images under `tmp\…` on `C:`** inside the workspace. A
+  child process that cannot open a path outside it fails as
+  `>>PANIC<< could not open hard drive image file` — observed in this workspace,
+  not a repo fact. Watch free space: stop at ~2 GiB.
+- **`C:` had ~59 GiB free when measured**; treat ~2 GiB of new files as the cap
+  and check before you build an image.
+- **Only Windows PowerShell 5.1** is present (`powershell`); `pwsh` is absent.
+  Do not write scripts that assume 7.x.
+- **Pinned `nasm.exe` 3.02 lives outside the repo** (workspace-level
+  `tools/nasm-3.02`). Running it from its own directory can fail to create
+  output; copy it to scratch and run the copy.
+- **GenFds must run as `python -m GenFds.GenFds`** with the Python 2.7
+  interpreter, never as a frozen `GenFds.exe` (`hw/duet/build_fv_ci.ps1`).
+- **Delete `*.lock`** before a Bochs run; a stale lock silently refuses the run.
+- **Git push:** auth is fixed for this host; use the workspace-level
+  `tools/git-push.ps1` (bounded, masks the token) or set
+  `GIT_TERMINAL_PROMPT=0` + `GCM_INTERACTIVE=never`. See the workspace-level
+  `tools/README-git.md`. **Never force-push.**
+
+## 9. Known emulator gaps (do not mark anything "proved" across these)
+
+- Bochs' USB BOT model stalls, so the full `[U]` deep rescan cannot run there
+  (`hw/duet/README.md`; `docs/CAPABILITIES.md`, "the `usbswap` race").
+- Bochs' SMM/RSM VMX-restore path kills the USB boot path with an entry-time
+  launch; the same driver/image pass with an ATA disk (`README.md` §8).
+- Bochs stores reserved ICR bits where silicon reads them as zero
+  (`docs/SVM_ICR_READBACK.md`); mask before comparing.
+- Bochs 3.1 has no NVMe model, so NVMe is present in the FV but unproved
+  (`hw/duet/README.md`).
+- SeaBIOS always offers EDD, so the CHS `INT 13h` path is compiled but never
+  exercised (`hw/duet/README.md`).
+
+Each design doc names its own model limits; this list is the common ones.
+
+## 10. Housekeeping
+
+- **Never force-push.** Fetch immediately before pushing; rebase, do not
+  overwrite.
+- **One worktree per task**, created in the workspace's `tmp/<task>/repo` (a
+  sibling of this checkout, not inside it) and removed with
+  `git worktree remove` when done. Preserve dirty work as a patch or a pushed
+  branch — never delete someone's uncommitted changes to clean a tree.
+- **Add files; do not restructure someone else's area.** `hw/svm/`,
+  `hw/release/bootmenu/` and the S3 path are frequently owned by another task.
+- **No credentials in the repo.** No Microsoft binaries committed (analyse
+  locally, delete after). No ROMs beyond the existing Bochs SeaBIOS/VGABIOS.
+- **Do not leave stale copies** of images, blobs, logs or partial trees — the
+  next agent will treat them as current. If you quote a hash, quote the one in
+  `git show`/`hw/blobs/SHA256SUMS`, not one from a doc comment (several comments
+  still name superseded values).
+- **When you finish a change**, state which gate proves it and which part
+  remains emulator-only. "It boots" is not a result; the marker is.
