@@ -81,6 +81,36 @@ VmxThunkReturnToCaller (
   );
 
 //
+// S3 PI 16-bit FACS transfer: the RING-0 REAL-MODE VIEW.
+//
+// Forward declarations: HandleException and HandleCrAccess use these, and they
+// are defined with the rest of the S3 wake-guest code further down (next to
+// VmxEnterWakeVm86 / VmxLeaveWakeGuest, whose state machine they extend).
+//
+STATIC
+EFI_STATUS
+VmxEnterWakeReal (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  );
+
+STATIC
+EFI_STATUS
+VmxEnterWakeVm86Vector (
+  IN UINTN   CpuIndex,
+  IN UINT32  CsSelector,
+  IN UINT32  CsOffset,
+  IN BOOLEAN FromRing0View
+  );
+
+STATIC
+BOOLEAN
+VmxWakeRealModeGp (
+  VOID
+  );
+
+//
 // External-interrupt vector histogram (PcdSse42HvApicTrace).  On this platform
 // an external interrupt is the only way a device or the LAPIC timer reaches the
 // guest, so this histogram is what proves whether the timer interrupt is being
@@ -4358,6 +4388,23 @@ STATIC SSE42HV_EXIT_BATCH_STATS mBatchStats[SSE42HV_MAX_VCPU];
 
 STATIC UINT32             mVm86SkipCount;
 STATIC UINT32             mVm86SkipDetails;
+//
+// v64: RUNAWAY SKIP TRIPWIRE.
+//
+// The skip fallback exists for firmware thunks whose unemulated instruction is
+// individually harmless.  It is NOT progress, and the S3 PI defect proved what
+// happens when a control transfer lands in it: 721,800 consecutive one-byte
+// skips in 550 s, and the kernel executed nothing at all.  So count CONSECUTIVE
+// skips - the streak is reset by any exit that is not itself a skip - and halt
+// once it is longer than any legitimate thunk's.  The log then says "RUNAWAY",
+// not "still skipping", and the machine stops instead of pretending to advance.
+// The threshold is far above the largest measured legitimate run (800 skips of
+// a single BIOS instruction, before that instruction was emulated) so it can
+// only fire on a loop that is not progressing.
+//
+#define SSE42HV_VM86_SKIP_RUNAWAY  4096
+STATIC UINT32             mVm86SkipStreak[SSE42HV_MAX_VCPU];
+STATIC UINT8              mVm86SkipPending[SSE42HV_MAX_VCPU];
 // One-shot log for the S3 wake guest's VM86 HLT idle (the `hlt; jmp $` loop
 // re-faults once per iteration and must not print each time).
 STATIC UINT32             mWakeHltIdleLogged;
@@ -5899,6 +5946,137 @@ VmxGprBracketExpectWrites (
   IN GPR_BRACKET_PATH  Path
   );
 
+/**
+  A #GP taken inside the RING-0 REAL-MODE VIEW (VmxEnterWakeReal).
+
+  The only architectural event that faults in that view is a real-mode selector
+  operation protected mode cannot resolve: the transfer's own far jump to the
+  OS's 16-bit wake vector (`EA`/`9A` with 16-bit operands).  That is not a fault
+  on hardware - it is the handover to the OS - so it is emulated as a real-mode
+  far transfer.  From there the OS's real-mode prologue runs in the VM86 wake
+  guest (VmxEnterWakeVm86Vector), the construction the legacy FACS chain
+  proves with this same kernel.
+
+  Anything else in this view is a genuine fault in the firmware's transfer.  It
+  HALTS, with a marker of its own, instead of being skipped: the VM86 skip
+  policy exists for firmware thunks whose instructions are individually
+  optional, and it is exactly what turned this defect into a 721,800-fault
+  loop in which the kernel executed nothing.
+
+  @retval TRUE   the transfer was handed over; the guest is in VM86 now.
+  @retval FALSE  unhandled; the caller halts.
+**/
+STATIC
+BOOLEAN
+VmxWakeRealModeGp (
+  VOID
+  )
+{
+  UINTN    Cpu = VmxExitCpuIndex ();
+  UINT64   Rip;
+  UINT64   CsBase = 0;
+  UINT64   Lin;
+  UINT64   Offset = 0;
+  UINT8    Bytes[16];
+  UINTN    k = 0;
+  UINTN    OpAt;
+  UINTN    i;
+  UINTN    OffSize;
+  UINT8    Op;
+  UINT32   Sel;
+  BOOLEAN  OpSize32 = FALSE;
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return FALSE;
+  }
+  Rip = (UINT64)gGuestCurrent->OrigRip;
+  if (VmxRead (VMCS_GUEST_CS_BASE, &CsBase) != EFI_SUCCESS) {
+    return FALSE;
+  }
+  Lin = CsBase + Rip;
+  if (!GetGuestBytes (Lin, Bytes, sizeof (Bytes), TRUE, NULL)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: REFUSED - the transfer's instruction bytes at "
+            "linear 0x%lx are unreadable; halting instead of skipping\n", Lin));
+    return FALSE;
+  }
+  while (k < sizeof (Bytes)) {
+    UINT8  B = Bytes[k];
+
+    if (B == 0x66) {                     // operand-size override
+      OpSize32 = TRUE;
+      k++;
+      continue;
+    }
+    if ((B == 0x67) || (B == 0x2E) || (B == 0x36) || (B == 0x3E) ||
+        (B == 0x26) || (B == 0x64) || (B == 0x65) ||
+        (B == 0xF0) || (B == 0xF2) || (B == 0xF3)) {
+      k++;
+      continue;
+    }
+    break;
+  }
+  OpAt = k;
+  if (OpAt >= sizeof (Bytes)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: REFUSED - prefix-only instruction stream at "
+            "linear 0x%lx; halting instead of skipping\n", Lin));
+    return FALSE;
+  }
+  Op = Bytes[OpAt];
+  if ((Op != 0xEA) && (Op != 0x9A)) {    // jmp far / call far
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: REFUSED - #GP in the ring-0 real-mode transfer "
+            "at linear 0x%lx is not a real-mode far transfer "
+            "(opcode 0x%02x, bytes %02x %02x %02x %02x %02x %02x); halting "
+            "instead of skipping\n",
+            Lin, (UINTN)Op, (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2],
+            (UINTN)Bytes[3], (UINTN)Bytes[4], (UINTN)Bytes[5]));
+    return FALSE;
+  }
+  OffSize = OpSize32 ? 4 : 2;
+  if ((OpAt + 1 + OffSize + 2) > sizeof (Bytes)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: REFUSED - truncated far transfer at linear "
+            "0x%lx; halting instead of skipping\n", Lin));
+    return FALSE;
+  }
+  for (i = 0; i < OffSize; i++) {
+    Offset |= (UINT64)Bytes[OpAt + 1 + i] << (8 * i);
+  }
+  Sel = (UINT32)Bytes[OpAt + 1 + OffSize] |
+        ((UINT32)Bytes[OpAt + 2 + OffSize] << 8);
+  //
+  // In real mode the whole 16-bit value is the segment: selector 0x991D means
+  // "base 0x991D0", and bit 2 (the protected-mode LDT/TI bit) has no meaning.
+  // The real-mode wake vector must therefore NOT be rejected for having it set:
+  // measured OVMF transfer `EA 00 00 1D 99` -> segment 0x991D, and the first
+  // version of this decoder refused it as an "LDT selector".
+  //
+  // What IS checked is that base+offset is representable in the 1 MiB+64K
+  // real-mode window, which VmxEnterWakeVm86Vector validates.
+  //
+  if (Offset > 0xFFFF) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: REFUSED - far transfer offset 0x%lx does not "
+            "fit a 16-bit real-mode IP; halting instead of skipping\n", Offset));
+    return FALSE;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 WAKE: ring-0 real-mode transfer: far %a at rip=0x%lx "
+          "-> %04x:%04x - handing over to the VM86 wake guest (the legacy "
+          "chain's construction)\n",
+          (Op == 0xEA) ? "jmp" : "call", Rip, Sel, (UINT32)Offset));
+  if (EFI_ERROR (VmxEnterWakeVm86Vector (Cpu, Sel, (UINT32)Offset, TRUE))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: REFUSED - the VM86 wake-guest entry at "
+            "%04x:%04x failed; halting instead of skipping\n", Sel, (UINT32)Offset));
+    return FALSE;
+  }
+  return TRUE;
+}
+
 STATIC
 EXIT_ACTION
 HandleException (
@@ -5950,6 +6128,23 @@ HandleException (
     VmxSampleRip ((UINT32)Vector, (UINT64)gGuestCurrent->OrigRip);
   }
   DumpExceptionFault ((UINT32)Vector, ExitIntrInfo);
+
+    //
+    // S3 PI 16-bit transfer: a #GP inside the RING-0 REAL-MODE VIEW is the
+    // guest's real-mode far transfer (protected mode resolves the selector
+    // through the GDT VmxEnterWakeReal deliberately emptied).  Hand it to the
+    // wake guest's VM86 entry at the vector itself, or halt.  It is never
+    // "skipped": a skipped byte inside a control transfer is a fabricated
+    // instruction stream - the measured defect skipped 721,800 of them and the
+    // kernel executed nothing.
+    //
+    if (Vector == 13 && gVmxContext[VmxExitCpuIndex ()].WakeRealMode) {
+      if (VmxWakeRealModeGp ()) {
+        VmxGprBracketExpectWrites (GprBracketPathVm86);
+        return ExitActionResume;
+      }
+      return ExitActionHalt;
+    }
 
     //
     // A #GP from a VM86 guest means a privileged instruction: emulate it.
@@ -6183,6 +6378,35 @@ HandleException (
         // dispatcher's generic RIP/RFLAGS/RSP write-back is skipped while any
         // of the VM86 flags is set, so write the VMCS explicitly.
         //
+        {
+          UINTN  StreakCpu = VmxExitCpuIndex ();
+
+          if (StreakCpu < SSE42HV_MAX_VCPU) {
+            mVm86SkipStreak[StreakCpu]++;
+            mVm86SkipPending[StreakCpu] = 1;
+            if (mVm86SkipStreak[StreakCpu] > SSE42HV_VM86_SKIP_RUNAWAY) {
+              UINTN  RunRflags = 0;
+              UINTN  RunCr0 = 0;
+              UINTN  RunCpu = StreakCpu;
+
+              (VOID)VmxRead (VMCS_GUEST_RFLAGS, &RunRflags);
+              (VOID)VmxRead (VMCS_GUEST_CR0, &RunCr0);
+              DEBUG ((DEBUG_ERROR,
+                      "[Sse42Hv] VM86: *** RUNAWAY SKIP LOOP - %lu CONSECUTIVE "
+                      "unemulated #GP skips (last rip=0x%lx, rflags=0x%lx "
+                      "cr0=0x%lx, efer=0x%lx, vm86=%u/%u/%u) - halting: a skip "
+                      "loop is not progress ***\n",
+                      (UINT64)mVm86SkipStreak[StreakCpu],
+                      (UINT64)gGuestCurrent->OrigRip, (UINT64)RunRflags,
+                      (UINT64)RunCr0,
+                      (UINT64)gVmxContext[RunCpu].GuestEfer,
+                      (UINT32)(gVmxContext[RunCpu].GuestVm86Mode ? 1 : 0),
+                      (UINT32)(gVmxContext[RunCpu].SipiVm86Guest ? 1 : 0),
+                      (UINT32)(gVmxContext[RunCpu].WakeVm86Phase ? 1 : 0)));
+              return ExitActionHalt;
+            }
+          }
+        }
         gGuestCurrent->OrigRip += SkipLen;
         (VOID)VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
         VmxGprBracketExpectWrites (GprBracketPathVm86);
@@ -11742,22 +11966,13 @@ VmxEnterWakeVm86 (
   IN UINT64  RipAfterMov
   )
 {
-  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
-  UINT64            Cr0Fixed0 = AsmReadMsr64 (0x486);
-  UINT64            Cr0Fixed1 = AsmReadMsr64 (0x487);
-  UINT64            Cr4Fixed0 = AsmReadMsr64 (0x488);
-  UINT64            Cr4Fixed1 = AsmReadMsr64 (0x489);
-  UINT64            GuestCr0;
-  UINT64            GuestCr4;
-  UINT64            Pdpt;
-  UINTN             CsBase = 0;
-  UINTN             Rsp = 0;
-  UINTN             EntryCtls = 0;
-  UINTN             Bitmap = 0;
-  UINT32            CsSel;
+  UINTN   CsBase = 0;
+  UINT32  CsSel;
 
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
   (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
-  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
 
   CsSel = (UINT32)((CsBase >> 4) & 0xFFFF);
   if ((UINT64)(CsSel << 4) != (UINT64)CsBase) {
@@ -11766,6 +11981,83 @@ VmxEnterWakeVm86 (
             "cannot re-enter VM86\n", (UINT64)CsBase));
     return EFI_DEVICE_ERROR;
   }
+  return VmxEnterWakeVm86Vector (CpuIndex, CsSel,
+                                 (UINT32)(RipAfterMov & 0xFFFF), FALSE);
+}
+
+/**
+  The ONE VM86 wake-guest entry, at an explicit real-mode CS:IP.
+
+  Both entries into the OS's real-mode wake code share this construction, so
+  their guest state cannot drift apart:
+
+    * the LEGACY FACS chain (S3WakeChainEntry) hands the OS vector to
+      VmxEnterWakeVm86 above, which derives the selector from the guest's own
+      CS base;
+    * the PI chain's 16-bit transfer reaches the OS vector through
+      VmxWakeRealModeGp when the firmware's far jump - a real-mode transfer that
+      protected mode cannot resolve - raises #GP inside the ring-0 real-mode
+      view.  It passes the selector and offset from the far jump itself.
+
+  VM86 is correct for THIS phase and only this phase: the OS's real-mode code
+  is exactly what VM86 models (segment base = selector << 4, 64 KiB segments,
+  a real-mode IVT, and the privileged instructions it does use - LGDT/LIDT,
+  `mov cr0`, CLI/STI, POPF - are the ones the #GP handler already emulates and
+  the legacy chain has been proving with a real Linux kernel).  It is NOT
+  correct for the firmware's ring-0 transfer that precedes it, which is why
+  that part runs in VmxEnterWakeReal instead).
+
+  @param[in] CpuIndex       CPU taking the exit.
+  @param[in] CsSelector     Real-mode CS value (base = CsSelector << 4).
+  @param[in] CsOffset       Instruction pointer inside that segment.
+  @param[in] FromRing0View  TRUE when the ring-0 real-mode view handed over;
+                            clears WakeRealMode and logs the handoff.
+
+  @retval EFI_SUCCESS  the guest now runs in VM86 at CsSelector:CsOffset.
+**/
+STATIC
+EFI_STATUS
+VmxEnterWakeVm86Vector (
+  IN UINTN   CpuIndex,
+  IN UINT32  CsSelector,
+  IN UINT32  CsOffset,
+  IN BOOLEAN FromRing0View
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+  UINT64            Cr0Fixed0 = AsmReadMsr64 (0x486);
+  UINT64            Cr0Fixed1 = AsmReadMsr64 (0x487);
+  UINT64            Cr4Fixed0 = AsmReadMsr64 (0x488);
+  UINT64            Cr4Fixed1 = AsmReadMsr64 (0x489);
+  UINT64            GuestCr0;
+  UINT64            GuestCr4;
+  UINT64            Pdpt;
+  UINT64            CsBase;
+  UINTN             Rsp = 0;
+  UINTN             EntryCtls = 0;
+  UINTN             Bitmap = 0;
+  UINT32            CsSel;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+  if ((CsSelector > 0xFFFF) || (CsOffset > 0xFFFF)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: real-mode vector %x:%x is not representable in "
+            "VM86 - refusing\n", CsSelector, CsOffset));
+    return EFI_DEVICE_ERROR;
+  }
+  CsBase = (UINT64)CsSelector << 4;
+  if ((CsBase + CsOffset) > 0x10FFEF) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: real-mode vector %04x:%04x (linear 0x%lx) is "
+            "outside the 1 MiB+64K real-mode space - refusing\n",
+            CsSelector, CsOffset, CsBase + CsOffset));
+    return EFI_DEVICE_ERROR;
+  }
+  CsSel = CsSelector;
+
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
 
   GuestCr0 = (SSE42HV_S3_WAKE_REAL_CR0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
   GuestCr0 &= ~((UINT64)(BIT30 | BIT29));
@@ -11819,7 +12111,7 @@ VmxEnterWakeVm86 (
   (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
 
   (VOID)VmxWrite (VMCS_GUEST_RFLAGS, 0x20002);            // VM=1, IF=0, bit1
-  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)(RipAfterMov & 0xFFFF));
+  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)CsOffset);
   (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFF));
   (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
   (VOID)VmxWrite (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0);
@@ -11835,15 +12127,258 @@ VmxEnterWakeVm86 (
   }
 
   gGuestCurrent->OrigRflags = 0x20002;
-  gGuestCurrent->OrigRip    = (UINT64)(RipAfterMov & 0xFFFF);
+  gGuestCurrent->OrigRip    = (UINT64)CsOffset;
   gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFF);
   Ctx->WakeVm86Phase = TRUE;
+  if (FromRing0View) {
+    //
+    // The transfer's own far jump handed over: this is the ONE place where the
+    // two S3 wake chains converge on the same entry construction.
+    //
+    Ctx->WakeRealMode = FALSE;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 WAKE: ring-0 real-mode transfer -> VM86 wake guest at "
+            "%04x:%04x (linear 0x%lx), cr0=0x%lx cr3=0x%lx\n",
+            CsSel, CsOffset, CsBase + CsOffset, GuestCr0, Pdpt));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 WAKE: CR0.PE=0 -> back to VM86 at %04x:%04x "
+            "(linear 0x%lx), cr0=0x%lx cr3=0x%lx\n",
+            CsSel, CsOffset, CsBase + CsOffset, GuestCr0, Pdpt));
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Enter the RING-0 REAL-MODE VIEW for a 16-bit OS waking-vector transfer.
+
+  WHY THIS EXISTS (the defect it fixes)
+  =====================================
+  Un-virtualized, a firmware's transfer to a FACS FirmwareWakingVector is
+  ordinary ring-0 real mode.  BootScriptExecutorDxe's AsmTransferControl clears
+  CR0.PE and then executes
+
+      mov ecx,0xC0000080 / rdmsr / and ah,~1 / wrmsr   (EFER.LME <- 0)
+      mov cr4, ebx                                     (PAE <- 0)
+
+  before its `jmp <vector>`.  On hardware those are legal: clearing PE returns
+  the CPU to real mode, and real mode is CPL 0.  A VM86 guest is CPL 3, so the
+  same instructions #GP there.  Routing this transfer through the firmware-thunk
+  VM86 entry (VmxEnterVm86RealMode) did exactly that and was measured on the
+  real Linux guest: 721,800 #GP skips in 550 s, each one a single byte of
+  OVMF's own transfer, and the kernel never executed a wake instruction.
+
+  So the transfer is NOT put in VM86.  It runs in the same 16-bit protected-mode
+  guest VmxLeaveWakeGuest already builds for the OTHER direction (PE=1), used
+  here with a PE=0 read shadow:
+
+    * real CR0 = RequestedCr0 | PE | PG | CR0_FIXED0 - VM entry needs PE|PG on a
+      part without Unrestricted Guest,
+    * CR0 read shadow = exactly what the guest wrote (PE=0, PG=0), so its own
+      `mov r,cr0` returns the architectural real-mode value,
+    * real CR4 keeps PAE (the 32-bit identity tables are PAE), CR3 is the
+      identity PDPT, and the guest's own CR3 waits in ShadowCr3 - the same
+      "paging is off" illusion the thunk and SIPI paths use,
+    * CS is left exactly as the guest had it: the S3Resume GDT's 0x28
+      descriptor is 16-bit code at CPL 0 (base 0, limit 4 GiB), so the transfer
+      continues at its own linear RIP and its privileged instructions run in
+      ring 0 with the CPU's own privilege rules.
+
+  What this state cannot model is a real-mode SELECTOR: protected mode resolves
+  one through the GDT, which is deliberately emptied below.  The guest's far
+  transfer to the wake vector therefore #GPs, and VmxWakeRealModeGp() hands it
+  to VmxEnterWakeVm86Vector - the same VM86 wake-guest construction, proven with
+  this kernel by the legacy FACS chain - at the vector itself.  Nothing is
+  skipped.
+
+  @param[in] CpuIndex     CPU taking the exit.
+  @param[in] RipAfterMov  Guest linear RIP to resume at (after `mov cr0`).
+  @param[in] RequestedCr0 Exactly what the guest wrote to CR0 (PE=0, PG=0).
+
+  @retval EFI_SUCCESS  the guest now runs ring-0 real mode.
+**/
+STATIC
+EFI_STATUS
+VmxEnterWakeReal (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINT64            Cr0Fixed0;
+  UINT64            Cr0Fixed1;
+  UINT64            Cr4Fixed0;
+  UINT64            Cr4Fixed1;
+  UINT64            GuestCr0;
+  UINT64            GuestCr4;
+  UINT64            Cr3;
+  UINT64            Pdpt;
+  UINT64            Rflags;
+  UINTN             Rsp = 0;
+  UINTN             CsAr = 0;
+  UINTN             CsBase = 0;
+  UINTN             EntryCtls = 0;
+  UINTN             Bitmap = 0;
+  UINTN             Cr4Mask = 0;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+
+  //
+  // This view only makes sense for 16-bit code at CPL 0 - that is what "real
+  // mode" means to the instructions the transfer executes.  Refuse anything
+  // else loudly rather than run a 32/64-bit guest under a PE=0 read shadow it
+  // never asked for.
+  //
+  (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr);
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  if (((CsAr & 0x2000) != 0) ||                    // L: not 64-bit
+      (((CsAr >> 5) & 3) != 0) ||                  // DPL 0
+      ((CsAr & 0x18) != 0x18)) {                   // S=1, code, accessed/readable
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: the 16-bit transfer would run with cs.ar=0x%lx "
+            "(cs.base=0x%lx) - that is not 16-bit CPL-0 code, refusing\n",
+            (UINT64)CsAr, (UINT64)CsBase));
+    return EFI_DEVICE_ERROR;
+  }
+
+  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+
+  Pdpt = (Ctx->S3WakePdpt32Phys != 0) ? Ctx->S3WakePdpt32Phys
+                                      : gVmxHostBlock.Pdpt32Phys;
+  if (Pdpt == 0) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  GuestCr0 = (RequestedCr0 | Cr0Fixed0 | (UINT64)(CR0_PE | BIT31)) & Cr0Fixed1;
+  GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
+
+  if (VmxRead (VMCS_GUEST_CR4, &GuestCr4) != EFI_SUCCESS) {
+    return EFI_DEVICE_ERROR;
+  }
+  GuestCr4 = (GuestCr4 | Cr4Fixed0 | (UINT64)BIT5 /*PAE*/) & Cr4Fixed1;
+
+  //
+  // The guest believes paging is off from here, so it must keep running on the
+  // identity tables; its own CR3 waits in ShadowCr3 until it sets PG again -
+  // exactly the rule VmxLeaveWakeGuest and the firmware-thunk path use.
+  //
+  if (!Ctx->ShadowPaging) {
+    if (VmxRead (VMCS_GUEST_CR3, &Cr3) == EFI_SUCCESS) {
+      Ctx->ShadowCr3 = Cr3;
+    }
+    Ctx->ShadowPaging = TRUE;
+  }
+  //
+  // Own CR4.PAE while the illusion is armed: the transfer's own `mov cr4`
+  // clears PAE, which must not reach the real CR4 (PG=1 with PAE=0 is an
+  // invalid paging state and the next instruction would triple fault).  With
+  // PAE in the guest/host mask the write exits, HandleCrAccess keeps the real
+  // bit, and the read shadow still reports the guest's own value.  Same rule,
+  // and the same measured failure, as the S3/OVMF shadow-paging block in
+  // HandleCrAccess.
+  //
+  if (VmxRead (VMCS_CR4_GUEST_HOST_MASK, &Cr4Mask) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CR4_GUEST_HOST_MASK, (UINTN)(Cr4Mask | (UINTN)BIT5));
+  }
+
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, (UINTN)GuestCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, (UINTN)GuestCr4)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (UINTN)Pdpt)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, (UINTN)RequestedCr0))) {
+    return EFI_DEVICE_ERROR;
+  }
+  //
+  // CR4 read shadow: leave the guest's own view alone.  The transfer read CR4
+  // into a GPR before its `mov cr0`; that value is what it writes back a few
+  // instructions later.
+  //
+
+  //
+  // No descriptor table, so a real-mode selector operation cannot silently
+  // resolve as a protected-mode one: every segment load / far transfer #GPs
+  // into VmxWakeRealModeGp.  Between this `mov cr0` and the transfer's far jump
+  // the guest executes register-only instructions (rdmsr/wrmsr/mov cr4), so an
+  // empty GDT changes nothing it needs.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_GDTR_BASE, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0))) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // RFLAGS: real-mode view (VM=0), RF cleared (we are past the `mov cr0`, not
+  // retrying it), bit 1 set.  IF is forced to 0: this window hands control to a
+  // 16-bit OS wake vector, which the platform enters with interrupts disabled,
+  // and real-mode vectoring through the IVT is not modelled here (a native
+  // interrupt would be taken through the 64-bit firmware IDT).  Linux's
+  // wakeup_start opens with `cli`.
+  //
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+  Rflags = (UINT64)gGuestCurrent->OrigRflags;
+  if ((Rflags & BIT9) != 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 WAKE: the 16-bit transfer ran with IF=1; the ring-0 "
+            "view enters it with IF=0 (IVT delivery is not modelled here)\n"));
+  }
+  Rflags &= ~((UINT64)(BIT17 | BIT9 | BIT16));
+  Rflags |= BIT1;
+
+  gGuestCurrent->OrigRip    = RipAfterMov;
+  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFF);
+  gGuestCurrent->OrigRflags = Rflags;
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_RIP, (UINTN)RipAfterMov)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Rflags)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFF))) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0))) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // Not in long mode.  The transfer's own read-modify-write of EFER.LME lands
+  // on exactly the state hardware reaches; presenting LME=0 here is the same
+  // choice the thunk and wake-VM86 entries make (no Unrestricted Guest means
+  // the real CR0.PG cannot be 0, so the long-mode entry control has to be off
+  // while the guest's view says "not paged").  See the "known gaps" note in
+  // docs/S3_WAKE_CHAIN_DESIGN.md.
+  //
+  if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_ENTRY, (UINT32)EntryCtls & ~VM_ENTRY_LONG_MODE);
+  }
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));
+
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                    (UINT32)(Bitmap | EXCEPTION_BITMAP_GP));
+  }
+
+  //
+  // Reprogramming CR0/CR3/CR4 here is a paging-mode change the fetch cache
+  // cannot see as a guest CR write (same reason as the thunk entry).
+  //
+  VmxFetchCacheFlushAll ();
+
+  Ctx->WakeRealMode  = TRUE;
+  Ctx->WakeGuestMode = TRUE;    // from here on this is a wake guest: a PE=1
+                                // write must continue FORWARD
+                                // (VmxLeaveWakeGuest), not restore a snapshot
+  Ctx->WakeVm86Phase = FALSE;   // ... and it is not in VM86
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 WAKE: CR0.PE=0 -> back to VM86 at %04x:%04x "
-          "(linear 0x%lx), cr0=0x%lx cr3=0x%lx\n",
-          CsSel, (UINT32)(RipAfterMov & 0xFFFF),
-          (UINT64)(CsBase + (RipAfterMov & 0xFFFF)), GuestCr0, Pdpt));
+          "[Sse42Hv] S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view at "
+          "cs.base=0x%lx rip=0x%lx: cr0.real=0x%lx cr0.view=0x%lx "
+          "cr4.real=0x%lx cr3=0x%lx (guest cr3 0x%lx deferred) efer=0x%lx - "
+          "rdmsr/wrmsr/mov cr4 run at CPL 0, as on hardware\n",
+          (UINT64)CsBase, RipAfterMov, GuestCr0, RequestedCr0, GuestCr4,
+          Pdpt, (UINT64)Ctx->ShadowCr3, Ctx->GuestEfer));
   return EFI_SUCCESS;
 }
 
@@ -11980,6 +12515,63 @@ HandleCrAccess (
         UINT64  HostOwned0 = CR0_CD | CR0_NW;
 
       NewCr0 = X86GetGpr64 ((X86_GPR)SrcReg);
+      //
+      // S3 PI 16-bit FACS transfer (VmxEnterWakeReal / Internal.h).
+      //
+      // The ring-0 real-mode view is ARMED by the PI re-arm and ENTERED by the
+      // first CR0 write after it that clears PE: that write is
+      // BootScriptExecutorDxe's AsmTransferControl, whose rdmsr/wrmsr/mov cr4
+      // are ring-0 instructions in real mode and must not be turned into a
+      // CPL-3 VM86 guest.  The flag is consumed by this first write either way,
+      // so a 32/64-bit transfer (which keeps PE=1) cannot leave it set for a
+      // later firmware thunk.
+      //
+      if (gVmxContext[VmxExitCpuIndex ()].S3WakeTransferArmed &&
+          !gVmxContext[VmxExitCpuIndex ()].WakeGuestMode &&
+          ((NewCr0 & CR0_PE) == 0)) {
+        UINTN   TrCpu = VmxExitCpuIndex ();
+        UINT64  TrRip = gGuestCurrent->OrigRip;
+        UINTN   TrLen = 0;
+
+        gVmxContext[TrCpu].S3WakeTransferArmed = FALSE;
+        if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &TrLen) == EFI_SUCCESS &&
+            TrLen != 0 && TrLen <= 15) {
+          TrRip += TrLen;
+        } else {
+          TrRip += 3;                     // mov cr0, r32
+        }
+        if (EFI_ERROR (VmxEnterWakeReal (TrCpu, TrRip, NewCr0))) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] S3 WAKE: the ring-0 real-mode transfer state could "
+                  "not be built - halting (never run the OS bare)\n"));
+          return ExitActionHalt;
+        }
+        return ExitActionResume;
+      }
+      gVmxContext[VmxExitCpuIndex ()].S3WakeTransferArmed = FALSE;
+      //
+      // The ring-0 real-mode view returns to protected mode: PE=1 continues
+      // FORWARD exactly as the wake guest does when it leaves VM86 - keep the
+      // guest's own CS base and RIP, give it a legal 16-bit CPL-0 code segment,
+      // keep the identity tables (its view still says PG=0) and let it build
+      // its own protected mode, page tables and long mode from there.
+      //
+      if (gVmxContext[VmxExitCpuIndex ()].WakeRealMode &&
+          ((NewCr0 & CR0_PE) != 0)) {
+        UINTN   PeCpu = VmxExitCpuIndex ();
+        UINT64  PeRip = gGuestCurrent->OrigRip;
+        UINTN   PeLen = 0;
+
+        if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &PeLen) == EFI_SUCCESS &&
+            PeLen != 0 && PeLen <= 15) {
+          PeRip += PeLen;
+        } else {
+          PeRip += 3;
+        }
+        gVmxContext[PeCpu].WakeRealMode = FALSE;
+        VmxLeaveWakeGuest (PeCpu, PeRip, NewCr0);
+        return ExitActionResume;
+      }
       //
       // Nested protected mode inside a firmware thunk
       // (PcdSse42HvThunkNestedPm): while the thunk guest is in its protected
@@ -14301,6 +14893,8 @@ VmxExitResetDiagnostics (
   mGuestFaultForced[CpuIndex]    = FALSE;
   mEntryFailPost[CpuIndex]       = 0;
   mEntryFailField[CpuIndex]      = 0;
+  mVm86SkipStreak[CpuIndex]      = 0;
+  mVm86SkipPending[CpuIndex]     = 0;
   ZeroMem (mFaultDumpPerVector[CpuIndex], sizeof (mFaultDumpPerVector[CpuIndex]));
   mFaultDumpTotal[CpuIndex]      = 0;
   ZeroMem (mRipSamples[CpuIndex], sizeof (mRipSamples[CpuIndex]));
@@ -15864,6 +16458,16 @@ VmxExitDispatch (
     if (CpuIndex >= SSE42HV_MAX_VCPU) {
       VmxFatalSink (0xE2, 1, 0);
       return ExitActionHalt;
+    }
+    //
+    // v64: the runaway-skip tripwire counts CONSECUTIVE skips.  A skip sets the
+    // pending byte; any other exit clears the streak.  Two load/stores per
+    // exit, and they are the only new state on the hot path.
+    //
+    if (mVm86SkipPending[CpuIndex] != 0) {
+      mVm86SkipPending[CpuIndex] = 0;
+    } else {
+      mVm86SkipStreak[CpuIndex] = 0;
     }
     //
     // v48 (audit H-01): an AP whose launch was refused after it had already

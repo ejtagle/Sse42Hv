@@ -182,6 +182,27 @@ Also rig-only: the PI variant needs the 32-bit blob (see section 2); the
 wrong mode, which is a property of the entry mode OVMF selects, not a driver
 defect.
 
+5. **The 16-bit FACS transfer (2026-12-12, a real OS).**  The launcher above
+   publishes `X_FirmwareWakingVector`, so OVMF takes the 32-bit
+   `AsmDisablePaging64` path and never exercises `AsmTransferControl`.  A real
+   Linux guest publishes only `FirmwareWakingVector`, and OVMF's 16-bit
+   transfer runs `rdmsr`/`wrmsr`/`mov cr4` at ring 0 in real mode - which the
+   hypervisor used to turn into a CPL-3 VM86 guest, where they `#GP` and were
+   skipped (721,800 times in 550 s; the kernel executed nothing).  It now runs
+   in a **ring-0 real-mode view** built from the same 16-bit protected-mode
+   state `VmxLeaveWakeGuest` uses, and its real-mode far jump hands over to the
+   one VM86 wake-guest entry both chains share.  Measured with the real
+   kernel: `S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1`, `GUEST: DONE`; the
+   same round found and fixed the AP park page being reused by OVMF's S3
+   wakeup buffer (`S3RepublishParkSlots`, plus a dummy reservation of the top page
+   below 1 MiB).  What is NOT fixed: OVMF's S3-resume PEI SIPIs the APs itself,
+   and the hypervisor launches that firmware SIPI as an OS trampoline, so the AP
+   triple-faults in firmware code and never comes back (`CPU1 failed to report
+   alive state`).  The `boot-linux-s3` arm therefore stays `continue-on-error`.
+   Full record, including the audit of this defect class:
+   [`docs/S3_PI_16BIT_TRANSFER.md`](S3_PI_16BIT_TRANSFER.md).
+
+
 ---
 
 ## 6. Proved, inferred, and what a real board/OS must still confirm

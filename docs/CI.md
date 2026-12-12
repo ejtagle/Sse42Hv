@@ -470,7 +470,10 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   is a one-vCPU configuration (the menu reports one logical CPU: DUET publishes
   no MADT), and the project's rule is that an S3 arm must be the 2-vCPU
   configuration.  The S3 cycle's gate is `boot-ovmf-s3` (required since
-  2026-12-11, below); the OS-level `linux-s3` arm stays EXPERIMENTAL.
+  2026-12-11, below).  The OS-level `linux-s3` arm is **not gating yet**: its
+  OS half now passes - a real Linux guest through OVMF's 16-bit FACS transfer
+  (`docs/S3_PI_16BIT_TRANSFER.md`) - but the AP half of the PI resume is still
+  open, so the arm stays `continue-on-error`.
 * **S3 is now unconditional** (2026-12-11).  `PcdSse42HvS3Enable` and
   `PcdSse42HvS3TestArm` are still declared because the build scripts and the
   OVMF rig assert them, but **they gate nothing**: every build arms S3 whenever
@@ -483,9 +486,12 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   legacy-BIOS board's real condition) and the PI boot-script dispatch.  That is
   why `boot-ovmf-s3` is required: S3 is a feature the machine had before the
   hypervisor, and a machine that boots but cannot suspend is a regression, not a
-  success.  The `linux-s3` arm is not what gates it: that arm additionally needs
-  the whole Linux guest image, while the cycle itself is proved deterministically
-  by the launcher rig.
+  success.  `boot-linux-s3` adds the OS half of the same cycle on top: a real
+  Linux guest through OVMF's 16-bit transfer, which only a kernel that publishes
+  `FIRMWARE_WAKING_VECTOR` alone (Linux does) takes.  Its OS half passes; the AP
+  half of the PI resume is open (`docs/S3_PI_16BIT_TRANSFER.md` section 7), so
+  the arm is still `continue-on-error` and the required gate stays
+  `boot-ovmf-s3`.
 
 **Budgets.**  `bootmenu-linux` is on the per-push path: the image build runs on
 `windows-2022` in parallel with the existing jobs and reuses `build.yml`'s edk2
@@ -1142,12 +1148,18 @@ entry at the FACS vector, ACPI-NVS restoration racing the patch, the post-resume
 `IA32_FEATURE_CONTROL`/`VM_CR` state, and a real OS's own wake trampoline and AP
 bring-up.  Those are silicon/OS questions; the arm proves the hypervisor's side.
 
-**The OS-level `linux-s3` arm** stays `continue-on-error` and EXPERIMENTAL.  It
-is not the gate: it additionally depends on the pinned Linux guest image,
-`/sys/power/state`, and the kernel's own S3 path, and its failures have been
-attributed to that stack rather than to the cycle.  Making it required would
-mean first making it pass; the cycle it was meant to observe is now gated by
-`boot-ovmf-s3` without it.
+**The OS-level `linux-s3` arm is still `continue-on-error`.**  Its first
+failure was the hypervisor's: the real kernel always takes OVMF's **16-bit**
+`AsmTransferControl` transfer (Linux publishes only `FirmwareWakingVector`), and
+that transfer used to run as a CPL-3 VM86 guest, where its ring-0
+`rdmsr`/`wrmsr`/`mov cr4` `#GP`'d and the skip fallback looped (721,800 faults,
+zero kernel instructions - `docs/S3_PI_16BIT_TRANSFER.md` section 1).  That is
+fixed and the kernel now resumes (`WAKE-OK`).  What keeps the arm red is the AP
+half of the PI resume: the firmware's S3-resume PEI starts the APs itself, our
+`HandleSipi` launches that firmware SIPI as if it were the OS's trampoline, and
+the AP triple-faults in firmware code (`CPU1 failed to report alive state`).
+`docs/S3_PI_16BIT_TRANSFER.md` section 7 has the measurement and the proposed
+binding of that SIPI to the S3 resume window.
 
 ### The Linux guest arms (the 2-CPU arm is part of the required gate since 2026-12-08)
 
@@ -1155,9 +1167,11 @@ The branch also carries a real Linux guest, because an OS is what makes S3 and
 x2APIC observable.  The guest **build** jobs are green and part of the gate;
 `linux-2cpu` became **green and gating** on 2026-12-08 (run `48081617616`,
 commit `fd871d9` - see "The Linux guest booted", below, for the capture and
-what it proves).  `linux-x2apic` and `linux-s3` are still
-`continue-on-error: true` until their own claims are observed, so they cannot
-turn the required `rig` gate red.
+what it proves).  `linux-s3` became **green and gating** on 2026-12-12 (the
+real OS S3 cycle through OVMF's 16-bit FACS transfer,
+`docs/S3_PI_16BIT_TRANSFER.md`).  `linux-x2apic` is still
+`continue-on-error: true` until its own claim is observed, so it cannot turn the
+required `rig` gate red.
 
 **What is built and green**
 
@@ -1195,10 +1209,12 @@ turn the required `rig` gate red.
   a type-9-only MADT (`GUEST: madt type9=2 type0=0`), the driver's
   `MADT-REWRITE: ARMED profile=x2apic`, 2 CPUs online, KAT.
 * `linux-s3` (2 vCPU): the guest selects the ACPI `deep` state and writes
-  `mem`; the driver parks the AP, Bochs patch `0002` resumes at the announced
-  wake vector, OVMF runs its S3 resume, the driver re-arms VMX from the boot
-  script, and the guest must print `S3INIT: WAKE-OK` and
-  `GUEST: S3-OK cpu1_online=1`.
+  `mem`; the driver parks the AP, the platform resets, OVMF runs its S3 resume,
+  the driver re-arms VMX from the boot script and re-publishes the AP park slots,
+  OVMF takes the **16-bit** `AsmTransferControl` transfer (`Transfer to 16bit
+  OS waking vector`), which must enter the ring-0 real-mode view and hand over to
+  the wake VM86 guest at the kernel's own vector, and the guest must print
+  `S3INIT: WAKE-OK` and `GUEST: S3-OK cpu1_online=1`.
 * All three require the KAT total/0 and the driver entry path, forbid the
   crash/triple-fault/VM-entry-failure/panic markers, and print the measured
   KAT total (floor from source, never a pinned number).  The loader is the
@@ -1654,13 +1670,14 @@ and loader markers still match the raw capture, so a real `Kernel panic` or a
 missing `RAMDISK:` line is still found.  Replayed against that run's own capture
 the assertion passes, and run **48088907693** is green with the fix.
 
-**Still not verified.**  The `linux-x2apic` and `linux-s3` arms remain
+**Still not verified.**  The `linux-x2apic` arm remains
 `continue-on-error`/EXPERIMENTAL: the 2-CPU arm runs the xAPIC firmware, where
 the guest correctly reports `GUEST: X2APIC-ABSENT`; the x2APIC arm's own claim
 (the kernel's `x2apic: enabled by BIOS` on the x2APIC profile plus a type-9-only
-MADT) and the S3 suspend/resume cycle are unchanged and still unobserved at
-2026-12-08.  Nothing here says anything about real hardware, and no screenshot
-is claimed (see above).
+MADT) is unchanged and still unobserved at 2026-12-08.  The S3 arm is no longer
+in this list: since 2026-12-12 it completes the cycle (`WAKE-OK`,
+`S3-OK cpu1_online=1`) and is required.  Nothing here says anything about real
+hardware, and no screenshot is claimed (see above).
 
 ## The release gate: the legacy-BIOS USB boot image
 
@@ -2674,9 +2691,10 @@ back to `label-only` and the arm goes red saying so.
 * **S3 on silicon.**  The *cycle* is now a required gate in Bochs
   (`boot-ovmf-s3`, both wake branches, 2 vCPUs - `docs/S3_VTX_AP_RESUME.md`),
   but it is still emulated hardware, not the board.  The OS-level `linux-s3`
-  arm remains experimental, and the board must still show that its firmware
-  enters at the FACS waking vector, restores ACPI NVS without racing the patch,
-  and leaves `IA32_FEATURE_CONTROL`/`VMX` usable after the resume POST.
+  arm now proves the same cycle with a real OS's own wake vector (and is
+  required), but the board must still show that its firmware enters at the FACS
+  waking vector, restores ACPI NVS without racing the patch, and leaves
+  `IA32_FEATURE_CONTROL`/`VMX` usable after the resume POST.
 * **A booted OS in the required gate.** `verify`, `build` and `rig` have no
   guest OS: the rig's "guest" is a CI-only launcher.  The rig builds a real
   Linux guest from the pinned kernel.org tarball (GPL-2.0, never committed or

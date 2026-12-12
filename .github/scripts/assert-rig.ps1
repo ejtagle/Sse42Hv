@@ -357,11 +357,26 @@ if ($launcherMode -or $s3LaunchMode) {
         Need "guest resumed"              $com1Guest 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
         Need "firmware S3 resume dispatch" $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
         Need "BSP re-launched as guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
+        # -------------------------------------------------------------------
+        # The PI 16-bit FACS transfer.  This arm is a real Linux guest, whose
+        # FACS carries only FIRMWARE_WAKING_VECTOR, so OVMF takes
+        # AsmTransferControl: it clears CR0.PE and then runs rdmsr/wrmsr/mov cr4
+        # at ring 0 in real mode.  Those must run in the RING-0 real-mode view
+        # (not as a CPL-3 VM86 guest, which #GP'd them and skipped 721,800
+        # bytes), and the transfer's real-mode far jump must hand over to the
+        # VM86 wake guest at the OS's own vector.
+        # -------------------------------------------------------------------
+        Need "16-bit transfer detected"   $com2 'S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view'
+        Need "far jump handed to wake guest" $com2 'S3 WAKE: ring-0 real-mode transfer: far jmp at rip=0x[0-9A-Fa-f]+ -> [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}'
+        Need "VM86 wake guest entered"    $com2 'S3 WAKE: ring-0 real-mode transfer -> VM86 wake guest at [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), cr0=0x[0-9A-Fa-f]+ cr3=0x[0-9A-Fa-f]+'
+        Need "AP park slot re-published"  $com2 'S3 park: re-published \d+ AP slot\(s\) after the reset'
         Need "guest cpu1 back online"     $com1Guest 'GUEST: S3-OK cpu1_online=1'
         Forbid "S3 refused"               $com2 'S3 refused'
         Forbid "S3 wake/re-arm failure"   $com2 'S3 wake/re-arm failed'
         Forbid "S3 sleep did not take"    $com2 'S3 sleep did not take'
         Forbid "S3 not armed"             $com2 'S3 resume support not armed'
+        Forbid "transfer refused"         $com2 'S3 WAKE: REFUSED'
+        Forbid "runaway #GP skip loop"    $com2 'RUNAWAY SKIP LOOP'
         Forbid "guest S3 failure"         $com1Guest 'GUEST: S3-FAIL'
         Forbid "guest S3INIT failure"     $com1Guest 'S3INIT: FAIL'
     }
