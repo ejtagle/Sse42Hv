@@ -281,9 +281,9 @@ After, both models:
 | `core2_penryn_t9600` | **269 passed, 0 failed** | `124 emulated forms each have a passing vector` | `84 SSE4.1 high-register rows match the Bochs oracle` | `CI-LAUNCHER: guest workload done - halting` | `[Sse42Hv] exit-summary why=ebs total=190 ...` |
 | `core2_duo_merom_t7700` | **269 passed, 0 failed** | `124 emulated forms each have a passing vector` | `84 SSE4.1 high-register rows match the Bochs oracle` | `CI-LAUNCHER: guest workload done - halting` | `[Sse42Hv] exit-summary why=ebs total=212 ...` |
 
-All 55 new labels appear as `[KAT] PASS` in both COM2 captures (53
-hand-written plus `SSE41_HIGH_REGS` and `FORM_COVERAGE`; the 84 generated
-rows are one label).  Both captures also reach the guest workload through
+All 54 new labels appear as `[KAT] PASS` in both COM2 captures (53
+hand-written plus `SSE41_HIGH_REGS`; the 84 generated rows are one label,
+and `FORM_COVERAGE` is the pre-existing structural check).  Both captures also reach the guest workload through
 the deferred `VMLAUNCH`, and the guest's own emulated
 `popcnt(0x12345678)=13` / `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` lines
 are unchanged.  The `AP proof FAIL` line is the 1-CPU rig reporting the
