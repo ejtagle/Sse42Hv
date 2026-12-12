@@ -129,14 +129,18 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **H2** a full Windows 11 installation | setup from Windows media onto a GPT disk and OOBE under the chain | furthest result is WinPE 25H2 user mode (`winpe.yml`; `docs/CI.md` "The Windows guest"); no setup, driver store, servicing stack or desktop; no board | WinPE 25H2 (not a full install) | core2_penryn_t9600 + OVMF; no board | not tested |
 | **H3** a real Windows-created ESP (Windows setup / `MBR2GPT`) | install/repair on an ESP produced by Windows rather than by `mkgptdisk.py` | `hw/install/README.md` "What is measured, and what is not" lists it as **not measured**; the rig ESP is built by `mkgptdisk.py` from the same layout rules; no board | none | none | not tested |
 
-**A note on the `[D]` pager ("five pages").**  `MENU_DIAG_PAGE_ROWS` is 21 and
-`Pages` is computed from the line count, so the operator sees 3-5 pages
-depending on how many media rows exist.  The source has **four content
-sections** in this order: (1) hypervisor verdict/refusal + CPUID/policy +
-MSR 3Ah + VT NVRAM, (2) media/VOLDIAG/per-driver/PciIo/`1d`/`same=`, (3) the
-INT13 live probe, (4) the USB controllers.  The 2026-12-08 test-only capture
-logged `pages=3 lines=60` before the USB-controller block; "five pages" is a
-page count, not a fifth data source.
+**`[D]` is three pages.**  `MENU_DIAG_PAGE_ROWS` is 21 and `Pages` is
+`(mDiagLineCount + 20) / 21`, so the number is derived from the line count and
+not a constant - but on every build measured it is **3**.  The 2026-12-12
+`bootmenu-features` `screens` arm logs `diag screen begin pages=3 lines=55` and
+pages through all three; both stored 2026-12-08/10 test-only captures log
+`diag-autotest PASS pages=3 lines=60` (the v4 build `lines=62`).  The content,
+in order, is (1) the hypervisor verdict/refusal plus CPUID/MSR/policy, (2) the
+virtualization NVRAM report, (3) `MEDIA` - `VOLDIAG`, per-driver counts,
+`PciIo`, the `1d` mask and the `same=` rows, (4) the `BIOS INT13` live probe and
+(5) `USB CONTROLLERS`.  Those five blocks are packed by the pager into three
+pages; an earlier revision of this note called the result "five pages", which
+was the block count mistaken for a page count.
 
 ## The Install answer, explicitly
 

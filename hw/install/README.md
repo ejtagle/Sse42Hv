@@ -392,7 +392,7 @@ Each refusal is one line on screen and on COM1, with the value that caused it.
    * `\SSE42HV\backup\sector0-33.bin` - the first **34 sectors** (17,408 B);
    * `\SSE42HV\backup\esp-vbr.bin` - the ESP's boot sector;
    * `\SSE42HV\backup\files\<name>` - each of the three files that already exists
-     and will be replaced;
+     **on the target** and will be replaced, copied from the target itself;
 2. **stage 1** into `LBA 0, bytes 0..445` (446 B) - read-modify-write, then
    read-back and compare both halves;
 3. **the ESP's boot sector** (`LBA <ESP start>, sector 0`, 512 B) - DUET's pinned
@@ -420,6 +420,23 @@ changed legitimately and restoring it is the one way this feature could destroy
 a partition table; the ESP's **original boot sector**, but only while the
 current one is this build's; and the **files** from `\SSE42HV\backup\files`.
 It refuses when there is no backup.
+
+**The backup is the target's bytes, and that is what makes `[U]` an undo.**  The
+file backup used to be taken from the volume the menu booted from (the stick),
+on the assumption that it was "the only copy that exists before the install".
+On a disk that already boots Windows it is not: `\EFI\BOOT\BOOTX64.EFI` there
+is the Windows Boot Manager, so the backup held *this project's* menu and `[U]`
+put our loader back instead of the file the install displaced - an uninstall
+that undoes nothing.  The backup is now a copy of the target's own file
+(`BackupBeforeWrite()`, `Sse42HvInstall.c`), taken before anything is written and
+write-once.  A target that does not carry the file gets no backup for it, which
+is the pre-existing contract: restore only puts back what was there.
+
+Proved by the operator rig in a two-disk configuration - the menu booted from the
+stick, the target carrying a `\EFI\BOOT\BOOTX64.EFI` that differs from the
+stick's copy: after `[I]` the backup equals the target's original bytes (not the
+stick's), and after `[U]` those original bytes are back on the target
+(`tools/install_operator_rig.py --two-disk`, `docs/logs/install-operator-rig.txt`).
 
 ### The UI
 
