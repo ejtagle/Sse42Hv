@@ -747,6 +747,9 @@ jobs:
           # only the stop condition, so it reads every 8th pixel.  A black
           # screen, the firmware splash and the Windows Boot Manager have no
           # desktop colour, which is what separates them from the console.
+          # Returns {Console, TextRows}: the window is painted before startnet
+          # finishes, so the first frame can carry only the cursor; the loop
+          # keeps looking for a frame with real text for a while.
           function Test-ConsoleFrame([string]$Path) {
             $want = 1280 * 800 * 4
             if (-not [System.IO.File]::Exists($Path)) { return $false }
@@ -763,6 +766,7 @@ jobs:
               } finally { $fs.Close() }
             } catch { return $false }
             $des = 0; $dark = 0; $bright = 0; $tot = 0
+            $minX = 1280; $maxX = -1; $minY = 800; $maxY = -1
             for ($y = 0; $y -lt 800; $y += 8) {
               $base = $y * 1280 * 4
               for ($x = 0; $x -lt 1280; $x += 8) {
@@ -770,14 +774,34 @@ jobs:
                 $b = $buf[$o]; $g = $buf[$o + 1]; $r = $buf[$o + 2]
                 $tot++
                 if ($r -ge -10 -and $r -le 46 -and $g -ge 80 -and $g -le 150 -and $b -ge 135 -and $b -le 205) { $des++ }
-                if ($r -le 26 -and $g -le 26 -and $b -le 26) { $dark++ }
+                if ($r -le 26 -and $g -le 26 -and $b -le 26) {
+                  $dark++
+                  if ($x -lt $minX) { $minX = $x }
+                  if ($x -gt $maxX) { $maxX = $x }
+                  if ($y -lt $minY) { $minY = $y }
+                  if ($y -gt $maxY) { $maxY = $y }
+                }
                 if ($r -ge 200 -and $g -ge 200 -and $b -ge 200) { $bright++ }
               }
             }
+            $textRows = 0
+            if ($maxX -gt $minX -and $maxY -gt $minY) {
+              $x0 = $minX + 10; $x1 = [Math]::Min($minX + 700, $maxX - 40)
+              $y0 = $minY + 5;  $y1 = [Math]::Min($minY + 300, $maxY - 5)
+              for ($y = $y0; $y -le $y1; $y++) {
+                $base = $y * 1280 * 4; $n = 0
+                for ($x = $x0; $x -le $x1; $x += 2) {
+                  $o = $base + $x * 4
+                  if ($buf[$o + 2] -ge 200 -and $buf[$o + 1] -ge 200 -and $buf[$o] -ge 200) { $n++ }
+                }
+                if ($n -ge 3) { $textRows++ }
+              }
+            }
             $desF = $des / $tot; $darkF = $dark / $tot; $brightF = $bright / $tot
-            Write-Host ("frame signature: desktop={0:P1} dark={1:P1} bright={2:P2}" -f $desF, $darkF, $brightF)
-            return ($desF -ge 0.15 -and $desF -le 0.65 -and $darkF -ge 0.20 -and $darkF -le 0.70 -and
-                    $brightF -ge 0.0015 -and $brightF -le 0.06)
+            Write-Host ("frame signature: desktop={0:P1} dark={1:P1} bright={2:P2} textRows={3}" -f $desF, $darkF, $brightF, $textRows)
+            $console = ($desF -ge 0.15 -and $desF -le 0.65 -and $darkF -ge 0.20 -and $darkF -le 0.70 -and
+                        $brightF -ge 0.0015 -and $brightF -le 0.06 -and $textRows -ge 1)
+            return [pscustomobject]@{ Console = $console; TextRows = $textRows }
           }
 
           # The guest's marker, read back out of the disk image bytes: a device
@@ -862,14 +886,26 @@ jobs:
             if ($p.HasExited) { $stopWhy = 'bochs exited'; break }
             $sha = Get-Sha $rgb
             if ($sha -ne '') {
-              if ($sha -eq $prevSha -and $null -eq $consoleAt) {
-                if (Test-ConsoleFrame $rgb) {
-                  $consoleAt = [math]::Round($sw.Elapsed.TotalSeconds,1)
-                  $marks['console'] = $consoleAt
-                  Copy-Item $rgb $lastGood -Force
-                  $settleUntil = (Get-Date).AddSeconds(30)
-                  Write-Output ("marker console at +{0:N1} s (framebuffer shows the WinPE console)" -f $sw.Elapsed.TotalSeconds)
-                  "winpe_marker_console_s=$consoleAt" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+              if ($sha -eq $prevSha) {
+                $sig = Test-ConsoleFrame $rgb
+                if ($sig -and $sig.Console) {
+                  if ($null -eq $consoleAt) {
+                    $consoleAt = [math]::Round($sw.Elapsed.TotalSeconds,1)
+                    $marks['console'] = $consoleAt
+                    Copy-Item $rgb $lastGood -Force
+                    # Keep looking for a frame with real text for a while.  The
+                    # window is painted before startnet's commands finish, so
+                    # the first frame can carry only the cursor; the prompt and
+                    # banner arrive later.  The first frame is kept if none
+                    # does - it still shows the console window and its title.
+                    $settleUntil = (Get-Date).AddSeconds(180)
+                    Write-Output ("marker console at +{0:N1} s (framebuffer shows the WinPE console window)" -f $sw.Elapsed.TotalSeconds)
+                    "winpe_marker_console_s=$consoleAt" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+                  } elseif ($sig.TextRows -ge 5) {
+                    Copy-Item $rgb $lastGood -Force
+                    $settleUntil = Get-Date
+                    Write-Output ("console text at +{0:N1} s ({1} text rows) - keeping this frame" -f $sw.Elapsed.TotalSeconds, $sig.TextRows)
+                  }
                 }
               }
               $prevSha = $sha

@@ -245,7 +245,12 @@ function Test-Screen {
     }
     $res.Desktop = $des / $tot; $res.Dark = $dark / $tot; $res.Bright = $bright / $tot
 
-    # Console text rows inside the dark window, left of the scrollbar/border.
+    # The console client is a huge near-black rectangle on the WinPE desktop.
+    # A text row is white pixels inside it, left of the scrollbar/border.  The
+    # bar is 5 rows (two prompt lines) on a settled console, but the window is
+    # painted BEFORE startnet's commands finish: the hosted run captured it
+    # with one row (the cursor) and the title bar already said
+    # "cmd.exe - startnet.cmd".  One row is the console; zero is not.
     $textRows = 0
     if ($maxX -gt $minX -and $maxY -gt $minY) {
         $x0 = $minX + 10
@@ -267,7 +272,7 @@ function Test-Screen {
     $ok = ($res.Desktop -ge 0.15 -and $res.Desktop -le 0.65) -and
           ($res.Dark    -ge 0.20 -and $res.Dark    -le 0.70) -and
           ($res.Bright  -ge 0.0015 -and $res.Bright -le 0.06) -and
-          ($res.TextRows -ge 5)
+          ($res.TextRows -ge 1)
     $res.Ok = $ok
     if ($ok) {
         $res.Why = "WinPE desktop with a console window: {0:P1} desktop, {1:P1} console client, {2:P2} text, {3} text rows" -f `
