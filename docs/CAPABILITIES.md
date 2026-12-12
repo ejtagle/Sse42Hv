@@ -109,7 +109,7 @@ the per-track status; every cell names its evidence class.
 | **CPUID overlay** | **proved on hardware**.  The board's own `CPUID.1:ECX` word (`0x0408E3BD`) is recorded from the `[D]` page; its set bits include `VMX`, `PDCM`, `CX16`, `SSE4.1` and `XSAVE`, while SSE4.2 and POPCNT are clear.  The driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`Cpuid.c`, commits `d0509aa`, `4667135`).  That the guest word was observed on the board is board-observed (†). | **Bochs only**.  The guest word is measured through a real VM exit (`docs/CI.md`), never on silicon. |
 | **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture; see "Not verified" in `README.md` §8. | **never attempted**.  No OS has booted under SVM; the guest-side proof is a synthetic launcher (`docs/SVM_DESIGN.md` §16). |
 | **APs under the hypervisor** | **VT-x park path**.  The APs are brought up and parked in VMX non-root at driver entry, and the OS's own INIT-SIPI bring-up runs through the SIPI emulation (`README.md` §4.4, `docs/V40_CPU1_ONLINE.md`).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade**.  Scan -> cache -> capture -> pin, all four tiers proved in Bochs/OVMF, including a decoy the scan must reject (`docs/SVM_AP_CASCADE.md` §4, `docs/logs/svm-ap-cascade-*.txt`). |
-| **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm (`docs/S3_SVM_AP_RESUME.md` §2-§3.5; `docs/CI.md`, 2026-12-11).  **The VT-x cycle is being proved now** and is not in this tree.  No real-hardware S3 on any backend. | **full cycle proved in Bochs**: suspend, platform reset, `VM_CR`/`EFER.SVME`/`HSAVE` rebuild, AP re-park, `VMRUN` at the guest's stashed vector (`docs/S3_SVM_AP_RESUME.md` §4, `docs/logs/s3-svm-ap-resume-*.txt`). |
+| **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm (`docs/S3_SVM_AP_RESUME.md` §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job (`docs/S3_VTX_AP_RESUME.md`; `docs/CI.md`, "The VT-x S3 cycle is a required gate").  No real-hardware S3 on any backend. | **full cycle proved in Bochs**: suspend, platform reset, `VM_CR`/`EFER.SVME`/`HSAVE` rebuild, AP re-park, `VMRUN` at the guest's stashed vector (`docs/S3_SVM_AP_RESUME.md` §4, `docs/logs/s3-svm-ap-resume-*.txt`). |
 | **native USB** | **produced block devices**.  The board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind - `BlockSize=0` on the no-media LUN - and that is fixed (commit `2a56b09`); **no file system yet** (`part` unchanged, no `SimpleFileSystem`; `docs/USB_NATIVE_HARVEST.md`, `docs/USB_NATIVE_RELEASE_NOTES.md`). | **the same code**.  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
 
 **† Board-observed, not yet captured.**  Seen on the P5G41T-M LX in a board
@@ -166,7 +166,7 @@ column says what is still open.
 | 6 | **4** | **AVX**, `01H:ECX[28]`/`07H:EBX[5]`, and **AVX-512**, `01H:ECX[16]` plus the leaf-7 EBX family and AMX bits | `Cpuid.c`, `Xsave.c` | XCR0 is `0x3` (x87+SSE), the XSAVE area is 576 B and `XSETBV` of bit 2/3 raises #GP.  Promising AVX would promise YMM/ZMM state the emulator cannot hold.  Not offered by the board. | YMM/ZMM state in `gGuestCurrent`, an XSAVE area for it, XCR0 mask and `CPUID.0DH` components, and an exit budget a hot path can afford. | justified (tier 4, absent) |
 | 7 | **2** | **AES-NI** `01H:ECX[25]`, **PCLMULQDQ** `01H:ECX[1]` | `Cpuid.c` (`EmulatorCrypto.c` keeps the emulation) | **Performance, not a collision.**  The OS does not require either and applications bring their own implementations (their AES and GHASH/CRC libraries), so publishing the bits would make them dispatch to this driver's emulation - one VM exit per instruction - while their own software runs natively, with no exit.  The emulation stays anyway as a **safety net** for software that executes `AESENC`/`AESDEC`/`PCLMULQDQ` **without checking CPUID first**, which would otherwise `#UD`.  The bits are cleared in `CpuidGuestEcx()`; the instructions stay decoded and KAT-covered (`AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST`, `AESIMC`, `AESKEYGENASSIST` including a full AES-128 round-key expansion, and five `PCLMULQDQ` vectors).  The board's word `0x0408E3BD` has bits 25 and 1 clear; that is consistent with the hide, but the reason is the cost of the **emulated** path, not the absence of the bits on this particular silicon. | A path with **no per-instruction exit**, not a fix: native execution on a host that has the feature, an architectural or hardware assist, or a VMM mechanism that lets the instruction through.  Faster emulation alone cannot qualify, because the exit stays on the path; a silicon measurement would quantify the gap, not remove it.  Nothing about correctness blocks it: every listed instruction is implemented and has a KAT. | decided - tier 2 (performance); rationale recorded 2026-12-11 |
 | 8 | **2** (RDRAND) / **3** (RDSEED) | **RDRAND** `01H:ECX[30]`, **RDSEED** `07H:EBX[18]` | `Cpuid.c` | Two different reasons in one pair.  **RDRAND is tier 2**: the OS does not require it and applications seed their own DRBGs, so publishing it would route them onto the emulated DRBG (a VM exit per call) where their own source is faster and needs no exit; it is emulated from an HMAC-SHA-256 DRBG seeded from `EFI_RNG_PROTOCOL`, kept as the safety net, and KAT-covered behaviourally (`RDRAND_EAX_behavioral`: CF=1 and two reads differ - a random output cannot be oracle-pinned).  **RDSEED is tier 3**: it is architecturally an entropy source and this DRBG is not one, so the promise cannot be honoured; that is a correctness collision, and it is the one tier-3 hide here that would fail silently rather than fault.  Neither bit is set in the board's `0x0408E3BD`. | RDRAND: a path with **no per-instruction exit** - native execution on a host that has the feature, an architectural or hardware assist, or a VMM pass-through - not a faster emulator.  RDSEED: a trusted architectural entropy source behind it. | decided - RDRAND tier 2 (performance); RDSEED tier 3 (semantic collision: cannot be honoured) |
-| 9 | **2** | **MOVBE**, `01H:ECX[22]` | `Cpuid.c` (emulated in `EmulatorCrypto.c`) | **Performance, not a collision.**  Applications that byte-swap already use their own `bswap`/builtin paths; publishing the bit would move them onto the emulator, which is slower by at least one VM exit per instruction (see the arithmetic above).  The emulation is kept as a **safety net** for code that executes MOVBE without checking CPUID, and is KAT-covered for the 32-bit load and store (`MOVBE_load32`, `MOVBE_store32`); the 16- and 64-bit forms are emulated but not yet KAT-pinned (see the coverage note below).  The board's word has bit 22 clear, which is consistent but not the reason. | A path with **no per-instruction exit** (native execution, an architectural/hardware assist, or a VMM pass-through), read together with the form-level KAT note below: the 16- and 64-bit forms must be pinned before the emulation can be called complete. | decided - tier 2 (performance); rationale recorded 2026-12-11 |
+| 9 | **2** | **MOVBE**, `01H:ECX[22]` | `Cpuid.c` (emulated in `EmulatorCrypto.c`) | **Performance, not a collision.**  Applications that byte-swap already use their own `bswap`/builtin paths; publishing the bit would move them onto the emulator, which is slower by at least one VM exit per instruction (see the arithmetic above).  The emulation is kept as a **safety net** for code that executes MOVBE without checking CPUID, and is KAT-covered for all six forms - `MOVBE_load32`/`_store32` plus `KatMovbeWidths` (`MOVBE_LOAD16`/`_STORE16`/`_LOAD64`/`_STORE64`), every one of them in `EmulatorKATForms.h` (`tools/kat_form_coverage.py`).  The board's word has bit 22 clear, which is consistent but not the reason. | A path with **no per-instruction exit** (native execution, an architectural/hardware assist, or a VMM pass-through).  The form set is complete and pinned: `EmulatorKATForms.h` has 72 rows and every audited form has a passing vector. | decided - tier 2 (performance); rationale recorded 2026-12-11 |
 | 10 | **3** | **APERF/MPERF**, `CPUID.06H:ECX[0..1]` | `Cpuid.c` | The MSRs are not implemented (reads are synthesised as 0) and do not exist on the Wolfdale platform this virtual CPU claims; on the x2APIC-only Clover rig this was a measured livelock - 4 exits per tick, half of them the two APERF/MPERF RDMSRs (`Cpuid.c` leaf `06H` comment; the "PM: RTC time" storm is also described in `DxeMain.c`).  **No design doc records this measurement** - a gap in this table's sourcing, not in the hide.  This is a measured **reliability** collision, not a discretionary performance hide: leaving the bit set does not merely cost speed, it keeps the machine from making progress. | Real APERF/MPERF counts and an exit budget. | justified (tier 3, measured collision - a livelock, not a preference) |
 | 11 | **3** | **PMU**, leaf `0AH` | `Cpuid.c` | No architectural PMU is implemented. | A PMU model. | justified (tier 3) |
 | 12 | **4** | **XSAVE state components 2..63**, `XSAVEC`/`XGETBV(1)`/`XSAVES`, leaf `0DH` | `Cpuid.c`, `Xsave.c` | XCR0 `0x3`; those instructions are not emulated and must keep `#UD`-ing rather than be promised. | Emulation of those instructions and components. | justified (tier 4, absent beyond XCR0 `0x3`) |
@@ -199,31 +199,27 @@ bug.
 ### Does any tier-2 feature lack KAT coverage?
 
 No tier-2 **feature** does.  Each has a boot KAT registered in the battery that
-prints `174 passed, 0 failed`, and registration is enforced by
+prints `215 passed, 0 failed` (static floor 211 `KAT_PASS` sites), and
+registration is enforced by
 `tools/kat_registration.py` (a defined-but-uncalled test would report green
 forever): `KatAesenc`, `KatAesenclast`, `KatAesdec`, `KatAesdeclast`,
 `KatAesimc`, `KatAeskeygenassist` and `KatAeskeygenassistExpand` (AES-NI); five
-`KatPclmulqdq_*` vectors (PCLMULQDQ); `KatMovbe_load32` and `KatMovbe_store32`
-(MOVBE); `KatRdrand` (RDRAND).  The former "gap to review" was a missing
+`KatPclmulqdq_*` vectors (PCLMULQDQ); `KatMovbe_load32`/`KatMovbe_store32` plus
+`KatMovbeWidths` (the `MOVBE_LOAD16`/`_STORE16`/`_LOAD64`/`_STORE64` forms);
+`KatRdrand` (RDRAND).  The former "gap to review" was a missing
 **rationale**, not missing coverage - and the rationale was already recorded
 outside the hide table, in [`docs/wiki/Limitations.md`](wiki/Limitations.md) §3:
 "emulated but **not advertised** - a safety net for software that skips CPUID".
 
-Two **form-level** holes remain, and they are the real KAT gap in this set:
-
-* `EmuMovbe` implements 16-, 32- and 64-bit load and store
-  (`EmulatorCrypto.c`), but the battery pins only the 32-bit forms; the `66`
-  and `REX.W` variants are emulated but covered by no KAT.  This is the one to close
-  first - it is the only tier-2 feature whose remaining forms are ordinary
-  operand-size variants with fully predictable answers.
-* `RDRAND`/`RDSEED` implement 16/32/64-bit destinations and the KATs exercise
-  only `EAX`; the AES and `PCLMULQDQ` vectors use register operands (Mod=11),
-  so their `m128` memory form has no crypto vector of its own (the shared
-  operand path is covered elsewhere, but not for these opcodes).
-
-Neither hole makes the hides wrong and neither is a silicon claim; they are
-named so that "the emulation is complete" cannot be said before they are
-closed.
+No **form-level** hole remains either.  The v61 audit found **41** missing
+form-level vectors (MOVBE's 16/64-bit forms, RDRAND's and RDSEED's 16/64-bit
+destinations, CRC32's REX.W/memory forms, the AES and `PCLMULQDQ` `m128` forms,
+the SSE4.1 memory forms, `XSAVEOPT`, and the Mod=3 fault encodings); all 41 are
+closed and pinned by `EmulatorKATForms.h` (72 manifest rows, 70 audited forms),
+and made structural by two checks: `KatFormCoverage()` fails the boot battery
+if any manifest label did not pass, and `tools/kat_form_coverage.py` fails the
+`verify` gate if a handler's opcode or operand form has no registered vector
+(see [`docs/V61_KAT_FORM_COVERAGE.md`](V61_KAT_FORM_COVERAGE.md) §2-§3).
 
 ## 1. By platform
 
