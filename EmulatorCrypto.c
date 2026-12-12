@@ -1,9 +1,10 @@
 /** @file
   AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE instruction emulator.
 
-  These instructions are advertised in CPUID (see Cpuid.c) but not
-  present on a Core 2 host.  When the guest executes one of them, it
-  #UDs and the VM-exit dispatcher routes it here via EmulateOne ->
+  These instructions are not advertised in CPUID (see Cpuid.c, which clears
+  every one of these bits) and are not present on a Core 2 host.  They are
+  emulated only as a safety net: when software executes one without checking
+  CPUID, it #UDs and the VM-exit dispatcher routes it here via EmulateOne.
 
   Algorithm correctness is verified against FIPS-197 known-answer
   tests and carryless-multiply KATs in scripts/verify_crypto.py
