@@ -1245,14 +1245,17 @@ static int run_sweep(UINT32 rc, int sup, int bits)
 // Form: 0 = two-XMM register, 1 = memory source, 2 = memory destination,
 //       3 = GPR source, 4 = GPR destination.
 //
-static void encode_insn(InsnId id, UINT8 *out, UINT8 *len, UINT8 *form, bool rexw, UINT8 imm)
+static void encode_insn(InsnId id, UINT8 *out, UINT8 *len, UINT8 *form, bool rexw, UINT8 imm,
+                        UINT8 rex = 0)
 {
   const InsnMeta &m = g_meta[id];
   unsigned n = 0;
 
   out[n++] = 0x66;
-  if (rexw)
+  if (rexw && !rex)
     out[n++] = 0x48;             // REX.W
+  if (rex)
+    out[n++] = rex;              // REX.R / REX.B (high-register variant)
   out[n++] = 0x0F;
   if (m.map == 2) {
     // 66 [REX] 0F C4/C5 /r ib
@@ -1279,6 +1282,13 @@ static void encode_insn(InsnId id, UINT8 *out, UINT8 *len, UINT8 *form, bool rex
       *form = mem ? 1 : 0;
       break;
   }
+  //
+  // The high-register variants carry REX.R / REX.B.  Those bits extend the
+  // ModR/M reg/rm fields to four bits; the ModR/M byte itself is unchanged.
+  // The oracle result does not depend on the register numbers, so the
+  // expectation is the base row's; the REX byte and the register indices are
+  // what these rows add.
+  //
   out[n++] = modrm;
   if (m.map == 4 || m.map == 2)
     out[n++] = imm;
@@ -1299,6 +1309,14 @@ struct KatRow {
   UINT64  OutGpr;
   UINT32  Flags;
   UINT8   MemBytes;
+  //
+  // Per-opcode high-register variants (V62).  Rex is 0 for the main table and
+  // 0x44/0x41 for the REX.R / REX.B rows; Reg and Rm are the XMM/GPR indices
+  // the in-guest runner must prime and read.
+  //
+  UINT8   Rex;
+  UINT8   Reg;
+  UINT8   Rm;
 };
 
 static int emit_kat(const char *path)
@@ -1495,6 +1513,39 @@ static int emit_kat(const char *path)
   }
 
   //
+  // V62: one REX.R and one REX.B register-form row per opcode, from the same
+  // oracle inputs and expectation as a base row.  Register numbers do not
+  // change the arithmetic, so the oracle result is the base row's; what these
+  // rows add is proof that the emulator honours REX.R/REX.B for *every*
+  // opcode, not only the representative vectors the v61 audit picked.
+  //
+  {
+    static const UINT8 rexes[2] = { 0x44, 0x41 };   // REX.R, REX.B
+    for (int id = 0; id < I_COUNT; id++) {
+      InsnId insn = (InsnId)id;
+      const InsnMeta &m = g_meta[id];
+      if (insn == I_MOVNTDQA)
+        continue;                                   // memory form only
+      const KatRow *base = NULL;
+      for (unsigned i = 0; i < row_count; i++) {
+        if (rows[i].id == insn && rows[i].Form != 1 && rows[i].Form != 2 &&
+            !rows[i].RexW) { base = &rows[i]; break; }
+      }
+      if (base == NULL)
+        continue;
+      UINT8 base_reg = 1;
+      UINT8 base_rm  = (m.shape == S_PINSR || m.shape == S_EXTRACT) ? 3 : 2;
+      for (int k = 0; k < 2; k++) {
+        KatRow *h = &rows[row_count++];
+        *h = *base;
+        h->Rex = rexes[k];
+        h->Reg = (UINT8)(base_reg + ((h->Rex & 0x04) ? 8 : 0));
+        h->Rm  = (UINT8)(base_rm  + ((h->Rex & 0x01) ? 8 : 0));
+      }
+    }
+  }
+
+  //
   // Self-check before emitting: every row's bytes must decode back to the
   // instruction and operands the row was generated for, the Form must agree
   // with the ModR/M mod field, and the stored expectation must be exactly what
@@ -1511,15 +1562,17 @@ static int emit_kat(const char *path)
       UINT8 len = 0;
       UINT8 form = r->Form;
       memset(insn, 0, sizeof(insn));
-      encode_insn(r->id, insn, &len, &form, r->RexW, r->Imm);
+      encode_insn(r->id, insn, &len, &form, r->RexW, r->Imm, r->Rex);
 
       // Decode the emitted bytes independently of encode_insn.
       unsigned at = 0;
       bool ok = true;
       if (insn[at++] != 0x66) ok = false;
+      UINT8 rexbyte = 0;
       bool rexw = false;
-      if (ok && (insn[at] & 0xF8) == 0x48) {
-        rexw = (insn[at] & 0x08) != 0;
+      if (ok && (insn[at] & 0xF0) == 0x40) {
+        rexbyte = insn[at];
+        rexw = (rexbyte & 0x08) != 0;
         at++;
       }
       if (ok && insn[at++] != 0x0F) ok = false;
@@ -1534,6 +1587,14 @@ static int emit_kat(const char *path)
       if (ok && (map != m.map || opcode != m.opcode)) ok = false;
       if (ok && has_imm && (imm != r->Imm)) ok = false;
       if (ok && rexw != r->RexW) ok = false;
+      if (ok && rexbyte != r->Rex) ok = false;
+      // REX.R/REX.B extend ModR/M.reg/rm, so the register indices the runner
+      // uses must be the decoded ones: (modrm.reg | REX.R<<3) and
+      // (modrm.rm | REX.B<<3).  Only the high-register rows carry them.
+      if (ok && r->Rex != 0) {
+        if ((((modrm >> 3) & 7) + ((r->Rex & 0x04) ? 8 : 0)) != r->Reg) ok = false;
+        if (((modrm & 7) + ((r->Rex & 0x01) ? 8 : 0)) != r->Rm) ok = false;
+      }
       // Form vs ModR/M mod: 0/3 are register forms (mod = 11), 1/2 memory.
       bool mem = (modrm >> 6) != 3;
       bool expect_mem = (r->Form == 1) || (r->Form == 2);
@@ -1576,8 +1637,13 @@ static int emit_kat(const char *path)
       if (!ok) {
         bad++;
         if (bad <= 5)
-          printf("KAT self-check FAIL row %u id=%s form=%u imm=%02x\n",
-                 i, m.name, r->Form, r->Imm);
+          printf("KAT self-check FAIL row %u id=%s form=%u imm=%02x "
+                 "bytes=%02x%02x%02x%02x%02x%02x rex=%02x want=%02x "
+                 "modrm=%02x reg=%u/%u rm=%u/%u\n",
+                 i, m.name, r->Form, r->Imm,
+                 insn[0], insn[1], insn[2], insn[3], insn[4], insn[5],
+                 rexbyte, r->Rex, modrm, r->Reg, r->Rm,
+                 (unsigned)((modrm >> 3) & 7), (unsigned)(modrm & 7));
       }
     }
     printf("KAT self-check: %u rows checked, %u bad\n", checked, bad);
@@ -1615,34 +1681,58 @@ static int emit_kat(const char *path)
     "  UINT64  OutGpr;\n"
     "  UINT32  Flags;\n"
     "  UINT8   MemBytes;\n"
+    "  UINT8   Rex;         // 0 main table, 0x44 REX.R row, 0x41 REX.B row\n"
+    "  UINT8   Reg;         // XMM/GPR index in ModR/M.reg\n"
+    "  UINT8   Rm;          // XMM/GPR index in ModR/M.rm\n"
     "} SSE41_KAT_ROW;\n\n");
 
-  fprintf(f, "#define SSE41_KAT_COUNT  %u\n\n", row_count);
-  fprintf(f, "STATIC CONST SSE41_KAT_ROW  mSse41Kat[SSE41_KAT_COUNT] = {\n");
-
+  unsigned main_rows = 0, high_rows = 0;
   for (unsigned i = 0; i < row_count; i++) {
-    KatRow *r = &rows[i];
-    UINT8 insn[8];
-    UINT8 len = 0;
-    UINT8 form = r->Form;
-    memset(insn, 0, sizeof(insn));
-    encode_insn(r->id, insn, &len, &form, r->RexW, r->Imm);
-
-    fprintf(f, "  { {");
-    for (unsigned b = 0; b < 8; b++) fprintf(f, "%s0x%02x", b ? "," : "", b < len ? insn[b] : 0);
-    fprintf(f, "}, %u, %u, 0x%02x, 0x%05x,\n    {", (unsigned)len, (unsigned)form,
-            r->Imm, r->Mxcsr);
-    for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->A.u.bytes[b]);
-    fprintf(f, " },\n    {");
-    for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->B.u.bytes[b]);
-    fprintf(f, " },\n    {");
-    for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->Mask.u.bytes[b]);
-    fprintf(f, " },\n    0x%016llxull,\n    {", (unsigned long long)r->Gpr);
-    for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->OutXmm.u.bytes[b]);
-    fprintf(f, " },\n    0x%016llxull, 0x%02x, %u },\n",
-            (unsigned long long)r->OutGpr, r->Flags, (unsigned)r->MemBytes);
+    if (rows[i].Rex == 0) main_rows++; else high_rows++;
   }
-  fprintf(f, "};\n\n#endif\n");
+  fprintf(f, "#define SSE41_KAT_COUNT  %u\n", main_rows);
+  fprintf(f, "#define SSE41_HIGH_KAT_COUNT  %u\n\n", high_rows);
+
+  auto emit_table = [&](const char *name, const char *macro, bool high) {
+    fprintf(f, "STATIC CONST SSE41_KAT_ROW  %s[%s] = {\n", name, macro);
+    for (unsigned i = 0; i < row_count; i++) {
+      KatRow *r = &rows[i];
+      if ((r->Rex != 0) != high)
+        continue;
+      UINT8 insn[8];
+      UINT8 len = 0;
+      UINT8 form = r->Form;
+      memset(insn, 0, sizeof(insn));
+      encode_insn(r->id, insn, &len, &form, r->RexW, r->Imm, r->Rex);
+
+      fprintf(f, "  { {");
+      for (unsigned b = 0; b < 8; b++) fprintf(f, "%s0x%02x", b ? "," : "", b < len ? insn[b] : 0);
+      fprintf(f, "}, %u, %u, 0x%02x, 0x%05x,\n    {", (unsigned)len, (unsigned)form,
+              r->Imm, r->Mxcsr);
+      for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->A.u.bytes[b]);
+      fprintf(f, " },\n    {");
+      for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->B.u.bytes[b]);
+      fprintf(f, " },\n    {");
+      for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->Mask.u.bytes[b]);
+      fprintf(f, " },\n    0x%016llxull,\n    {", (unsigned long long)r->Gpr);
+      for (int b = 0; b < 16; b++) fprintf(f, "%s0x%02x", b ? "," : "", r->OutXmm.u.bytes[b]);
+      fprintf(f, " },\n    0x%016llxull, 0x%02x, %u, 0x%02x, %u, %u },\n",
+              (unsigned long long)r->OutGpr, r->Flags, (unsigned)r->MemBytes,
+              (unsigned)r->Rex, (unsigned)r->Reg, (unsigned)r->Rm);
+    }
+    fprintf(f, "};\n\n");
+  };
+
+  emit_table("mSse41Kat", "SSE41_KAT_COUNT", false);
+  fprintf(f,
+    "//\n"
+    "// One REX.R and one REX.B register-form row per opcode (V62).  Emitted\n"
+    "// from the same Bochs oracle inputs as the base row: register numbers do\n"
+    "// not change the arithmetic, so Out/OutGpr/Flags are the base row's, and\n"
+    "// Reg/Rm name the high registers the in-guest runner must prime and read.\n"
+    "//\n");
+  emit_table("mSse41HighKat", "SSE41_HIGH_KAT_COUNT", true);
+  fprintf(f, "#endif\n");
   fclose(f);
   printf("wrote %s: %u rows\n", path, row_count);
   return 0;

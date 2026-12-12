@@ -70,6 +70,17 @@ int main(void)
     /* Mod!=3 forms of the register-only opcodes. */
     static const unsigned char rdrand_mem[]  = {0x0F,0xC7,0x33,0xC3};
     static const unsigned char rdseed_mem[]  = {0x0F,0xC7,0x3B,0xC3};
+    /* RDRAND/RDSEED do not accept the F2/F3 mandatory prefixes. */
+    static const unsigned char rdrand_f3[]   = {0xF3,0x0F,0xC7,0xF0,0xC3};
+    static const unsigned char rdseed_f2[]   = {0xF2,0x0F,0xC7,0xF8,0xC3};
+
+    /* REX.W variants of the same Mod=3 encodings.  REX.W is a prefix the
+     * decoder honours on every opcode; it does not make an unassigned Mod=3
+     * encoding assigned, and it does not turn LFENCE/MFENCE into anything
+     * else.  These must classify exactly like the REX.W=0 bytes. */
+    static const unsigned char xsave_eax_rexw[]   = {0x48,0x0F,0xAE,0xE0,0xC3};
+    static const unsigned char xsaveopt_eax_rexw[]= {0x48,0x0F,0xAE,0xF0,0xC3};
+    static const unsigned char xrstor_eax_rexw[]  = {0x48,0x0F,0xAE,0xE8,0xC3};
 
     run("CONTROL xsave [rbx]", ok_xsave, sizeof(ok_xsave));
     run("CONTROL xrstor [rbx]", ok_xrstor, sizeof(ok_xrstor));
@@ -83,5 +94,11 @@ int main(void)
     run("movbe eax,ebx (Mod=3)", movbe_rr, sizeof(movbe_rr));
     run("rdrand [rbx] (Mod!=3)", rdrand_mem, sizeof(rdrand_mem));
     run("rdseed [rbx] (Mod!=3)", rdseed_mem, sizeof(rdseed_mem));
+    run("F3 rdrand eax", rdrand_f3, sizeof(rdrand_f3));
+    run("F2 rdseed eax", rdseed_f2, sizeof(rdseed_f2));
+
+    run("REX.W xsave eax (Mod=3)", xsave_eax_rexw, sizeof(xsave_eax_rexw));
+    run("REX.W xsaveopt eax (Mod=3)", xsaveopt_eax_rexw, sizeof(xsaveopt_eax_rexw));
+    run("REX.W xrstor eax (Mod=3)", xrstor_eax_rexw, sizeof(xrstor_eax_rexw));
     return 0;
 }

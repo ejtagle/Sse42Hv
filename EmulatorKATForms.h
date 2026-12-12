@@ -159,6 +159,82 @@ STATIC CONST EMULATOR_KAT_FORM_ENTRY  mKatForms[] = {
   { "XSAVE",    "Mod=3 (unassigned, #UD)", "XSAVE_REG_OPERAND_UD", "XSAVE_REG_OPERAND_UD" },
   { "XRSTOR",   "Mod=3 (LFENCE encoding)", "XRSTOR_REG_OPERAND_NOT_LFENCE", "XRSTOR_REG_OPERAND_UD" },
   { "XSAVEOPT", "Mod=3 (MFENCE encoding)", "XSAVEOPT_REG_OPERAND_NOT_MFENCE", "XSAVEOPT_REG_OPERAND_UD" },
+
+  //
+  // v62 residuals.
+  //
+  // MOVBE in a 16-bit code segment: default operand size 16, 66 raises it to
+  // 32 (the opposite of long mode), 16-bit [bx] addressing with the DS base.
+  // Oracle: nasm 3.02 `bits 16` / ndisasm -b 16 for the encodings, SDM Vol. 1
+  // 3.6 for the operand-size rule, Haswell probe for the byte-swap.
+  //
+  { "MOVBE", "r16, m16 (16-bit CS, no 66)", "MOVBE_CS16_LOAD16",  "MOVBE_CS16_LOAD16"  },
+  { "MOVBE", "m16, r16 (16-bit CS, no 66)", "MOVBE_CS16_STORE16", "MOVBE_CS16_STORE16" },
+  { "MOVBE", "r32, m32 (16-bit CS, 66)",    "MOVBE_CS16_LOAD32",  "MOVBE_CS16_LOAD32"  },
+  { "MOVBE", "m32, r32 (16-bit CS, 66)",    "MOVBE_CS16_STORE32", "MOVBE_CS16_STORE32" },
+  //
+  // REX.W variants of the Mod=3 fault forms.  The Haswell fault probe
+  // classifies 48 0F AE E0 as #UD and 48 0F AE E8 / F0 as LFENCE/MFENCE.
+  //
+  { "XSAVE",    "Mod=3 (unassigned, REX.W, #UD)", "XSAVE_REG_OPERAND_REXW_UD", "XSAVE_REG_OPERAND_REXW_UD" },
+  { "XRSTOR",   "Mod=3 (LFENCE encoding, REX.W)", "XRSTOR_REG_OPERAND_REXW_NOT_LFENCE", "XRSTOR_REG_OPERAND_REXW_UD" },
+  { "XSAVEOPT", "Mod=3 (MFENCE encoding, REX.W)", "XSAVEOPT_REG_OPERAND_REXW_NOT_MFENCE", "XSAVEOPT_REG_OPERAND_REXW_UD" },
+  //
+  // 67 address-size forms: 32-bit effective address [eax] in 64-bit mode.
+  // Encodings from nasm/ndisasm; values from the Haswell probe.
+  //
+  { "MOVBE",    "r16, m16 (67 address-size)", "MOVBE_LOAD16_ADDR32",   "MOVBE_LOAD16_ADDR32"   },
+  { "MOVBE",    "r64, m64 (67 address-size)", "MOVBE_LOAD64_ADDR32",   "MOVBE_LOAD64_ADDR32"   },
+  { "MOVBE",    "m16, r16 (67 address-size)", "MOVBE_STORE16_ADDR32",  "MOVBE_STORE16_ADDR32"  },
+  { "MOVBE",    "m64, r64 (67 address-size)", "MOVBE_STORE64_ADDR32",  "MOVBE_STORE64_ADDR32"  },
+  { "CRC32",    "r64, r/m8 (67 address-size)",  "CRC32_R64_BYTE_ADDR32", "CRC32_R64_BYTE_ADDR32" },
+  { "CRC32",    "r64, r/m64 (67 address-size)", "CRC32_R64_MEM_ADDR32",  "CRC32_R64_MEM_ADDR32"  },
+  { "AESENC",   "xmm, m128 (67 address-size)",  "AESENC_MEM_ADDR32",     "AESENC_MEM_ADDR32"     },
+  { "PCLMULQDQ","xmm, m128 (67 address-size)",  "PCLMULQDQ_MEM_ADDR32",  "PCLMULQDQ_MEM_ADDR32"  },
+  { "PCMPGTQ",  "xmm, m128 (67 address-size)",  "PCMPGTQ_MEM_ADDR32",    "PCMPGTQ_MEM_ADDR32"    },
+  { "PINSRQ",   "xmm, m64, imm8 (67 address-size)", "PINSRQ_MEM_ADDR32", "PINSRQ_MEM_ADDR32"     },
+  { "PEXTRQ",   "m64, xmm, imm8 (67 address-size)", "PEXTRQ_MEM_ADDR32", "PEXTRQ_MEM_ADDR32"     },
+  { "PCMPISTRI","xmm, m128, imm8 (67 address-size)", "PCMPISTRI_MEM_ADDR32", "PCMPISTRI_MEM_ADDR32" },
+  //
+  // Per-opcode high-register forms.  The 43 SSE4.1 table opcodes are covered
+  // by the generated mSse41HighKat table (one REX.R and one REX.B row per
+  // opcode, checked by tools/kat_form_coverage.py); these are the instructions
+  // the emulator implements outside that table.  XGETBV/XSETBV have no
+  // ModR/M operand, so a register-extension row is not meaningful for them.
+  //
+  { "MOVBE",    "r32, m32 (REX.R destination)", "HIGH_MOVBE_REXR",       "MOVBE_LOAD32_REX_R8"   },
+  { "MOVBE",    "m32, r32 (REX.R source)",      "HIGH_MOVBE_REXR_STORE", "MOVBE_STORE32_REX_R9"  },
+  { "MOVBE",    "r32, m32 (REX.B base)",        "HIGH_MOVBE_ADDRB",      "MOVBE_LOAD32_REX_B_R11" },
+  { "CRC32",    "r32, m32 (REX.R destination)", "HIGH_CRC32_REXR",  "CRC32_R8_MEM"          },
+  { "CRC32",    "r32, m32 (REX.B base)",        "HIGH_CRC32_REXB",  "CRC32_MEM_R11"         },
+  { "RDRAND",   "r32 (REX.B destination)",      "HIGH_RDRAND_REXB", "RDRAND_R8D"            },
+  { "RDSEED",   "r32 (REX.B destination)",      "HIGH_RDSEED_REXB", "RDSEED_R8D"            },
+  { "RDRAND",   "m32 (Mod!=3, #UD)",            "RDRAND_MEM_UD",    "RDRAND_MEM_UD"         },
+  { "RDSEED",   "m32 (Mod!=3, #UD)",            "RDSEED_MEM_UD",    "RDSEED_MEM_UD"         },
+  { "AESENC",          "xmm, xmm (REX.R destination)", "HIGH_AESENC_REXR",          "AESENC_REXR_XMM8"      },
+  { "AESENC",          "xmm, xmm (REX.B source)",      "HIGH_AESENC_REXB",          "AESENC_REXB_XMM9"      },
+  { "AESENCLAST",      "xmm, xmm (REX.R destination)", "HIGH_AESENCLAST_REXR",      "AESENCLAST_REXR_XMM8"  },
+  { "AESDEC",          "xmm, xmm (REX.R destination)", "HIGH_AESDEC_REXR",          "AESDEC_REXR_XMM8"      },
+  { "AESDECLAST",      "xmm, xmm (REX.R destination)", "HIGH_AESDECLAST_REXR",      "AESDECLAST_REXR_XMM8"  },
+  { "AESIMC",          "xmm, xmm (REX.R destination)", "HIGH_AESIMC_REXR",          "AESIMC_REXR_XMM8"      },
+  { "AESKEYGENASSIST", "xmm, xmm, imm8 (REX.R destination)", "HIGH_AESKEYGENASSIST_REXR", "AESKEYGEN_REXR_XMM8" },
+  { "PCLMULQDQ",       "xmm, xmm (REX.R destination)", "HIGH_PCLMULQDQ_REXR",       "PCLMULQDQ_REXR_XMM8"   },
+  { "PCMPEQQ",         "xmm, xmm (REX.B source)",      "HIGH_PCMPEQQ_REXB",         "PCMPEQQ_REXB_XMM9"     },
+  { "PCMPGTQ",         "xmm, xmm (REX.R destination)", "HIGH_PCMPGTQ_REXR",         "PCMPGTQ_REXR_XMM8"     },
+  { "PTEST",           "xmm, xmm (REX.R destination)", "HIGH_PTEST_REXR",           "PTEST_REXR_XMM8"       },
+  { "PMULLD",          "xmm, xmm (REX.R destination)", "HIGH_PMULLD_REXR",          "PMULLD_REXR_XMM8"      },
+  { "PBLENDW",         "xmm, xmm, imm8 (REX.R destination)", "HIGH_PBLENDW_REXR",   "PBLENDW_REXR_XMM8"     },
+  { "PINSRD",          "xmm, r32, imm8 (REX.R destination)", "HIGH_PINSRD_REXR",    "PINSRD_REXR_XMM8"      },
+  { "PINSRQ",          "xmm, r64, imm8 (REX.R destination)", "HIGH_PINSRQ_REXR",    "PINSRQ_REXR_XMM8"      },
+  { "PEXTRD",          "r32, xmm, imm8 (REX.R source)",      "HIGH_PEXTRD_REXR",    "PEXTRD_REXR_XMM8"      },
+  { "PEXTRQ",          "r64, xmm, imm8 (REX.R source)",      "HIGH_PEXTRQ_REXR",    "PEXTRQ_REXR_XMM8"      },
+  { "PCMPISTRI",       "xmm, xmm, imm8 (REX.R destination)", "HIGH_PCMPISTRI_REXR", "PCMPISTRI_REXR_XMM8"   },
+  { "PCMPISTRM",       "xmm, xmm, imm8 (REX.R destination)", "HIGH_PCMPISTRM_REXR", "PCMPISTRM_REXR_XMM8"   },
+  { "PCMPESTRI",       "xmm, xmm, imm8 (REX.R destination)", "HIGH_PCMPESTRI_REXR", "PCMPESTRI_REXR_XMM9"   },
+  { "PCMPESTRM",       "xmm, xmm, imm8 (REX.R destination)", "HIGH_PCMPESTRM_REXR", "PCMPESTRM_REXR_XMM9"   },
+  { "XSAVE",           "m576 (REX.B base)",    "HIGH_XSAVE_REXB",    "XSAVE_REXB_R11"        },
+  { "XSAVEOPT",        "m576 (REX.B base)",    "HIGH_XSAVEOPT_REXB", "XSAVEOPT_REXB_R11"     },
+  { "XRSTOR",          "m576 (REX.B base)",    "HIGH_XRSTOR_REXB",   "XRSTOR_REXB_R11"       },
 };
 
 #define EMULATOR_KAT_FORM_COUNT  \
