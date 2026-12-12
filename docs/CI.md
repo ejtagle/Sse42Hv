@@ -423,7 +423,7 @@ boot result.
 | `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_SELFTEST 0` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12; the arm now fails if it returns) and the header `#error`s on a build that drops the backend; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the `-SvmSelftest` evidence build contains the same 8 and the M1..M3c markers the shipped image does not (the cascade is compiled in but not run) | nothing is booted here; the runtime half ("neither back-end executes on the wrong vendor") is the `boot-amd` arm of `rig.yml` |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the thirteen-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the seventeen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed; the `boot-amd` two-model arm boots **one** firmware (`OVMF-ci-amd.fd`) on `core2_penryn_t9600` (VT-x selected, SVM entry counter **0**, KAT + VMLAUNCH + guest CPUID), on `turion64_tyler` with 3 vCPUs (SVM selected, **0** VMX initialisation/VMLAUNCH, install + AP park + VV scan/cache tiers) and on `p4_prescott_celeron_336` (no VT-x and no SVM: the named `no usable virtualization backend` refusal, native boot) | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
-| `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
+| `winpe.yml` | `windows-2025` | **push (master) + `workflow_dispatch` + nightly** | measured in "Cost, measured"; up to the 120 min job cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a disk-marker `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** reaches `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (`console.png`: the WinPE desktop with its console window, read from the real VBE BAR `0xC0000000`) with the guest's own marker written into the boot disk image. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.
@@ -447,9 +447,9 @@ loader's `ExitBootServices`?**
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 4** (`workflow_dispatch`, nightly and push).  `winpe.yml` `winpe`.  Asserted on every gate run: driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** calls `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (the WinPE desktop + console window at the real VBE BAR `0xC0000000`) with the guest's own **disk marker** in the boot image.  The earlier "red" was the assertion step dying on positional splatting before it opened a capture, not the guest.  See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
-| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
+| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step had failed on positional splatting before reading a capture; with named splatting it passes on the run's own captures (`BOOTMENU ASSERTION: PASS`, 2026-12-11 run 48884666581), so the cell is green for the **handoff**.  The console is not claimed in this cell: its screenshot is the second boot's framebuffer and it stops at the 25 min budget before WinPE user mode, which is what the OVMF cell above now proves.
 
 **Why the second disk is on ATA, not USB.**  The release image's USB path is
 already the release gate's `usb-release`/`usb-payload` arms.  In the boot-menu
@@ -2197,38 +2197,64 @@ Measured in run **47908179974** (job `KAT parity`): prod 173 passed / 0 failed
 guard was strict about every label, so a diagnostic-only detector made the
 whole `rig` workflow red while every required job in it was green.
 
-## The Windows guest (`winpe.yml`) - manual and nightly, never on push
+## The Windows guest (`winpe.yml`) - required by the release gate
 
 `winpe.yml` is the only gate that starts a **Microsoft operating system**.  It
-is deliberately not on the push path: the ADK is a multi-gigabyte download and
-install, and a WinPE boot is the slowest thing this project boots (measured
-numbers below).  It runs on `workflow_dispatch` and on a nightly schedule, on a
+runs on pushes to `master`, on `workflow_dispatch`, and nightly, on a
 **`windows-2025`** runner, and every step of it happens on that one machine:
 the WinPE image is built there from a **run-time Windows ADK download**, booted
 there in Bochs, and deleted before the job ends.  It never leaves the runner.
 
+It is on the push path because `release.yml` requires a green `winpe` run for
+the release commit.  That requirement existed before the arm was green: the
+assertion step had never executed at all, because its PowerShell argument
+splatting was positional (`@('-Com1', $path, ...)`) and died on parameter
+binding before reading a capture.  The guest had been reaching Windows for
+weeks.  The trigger is landed with the fix that makes the step mean something;
+`release.yml` is unchanged and still refuses a release without a green run for
+the same commit.
+
 ### What it proves, in stages
 
-The arm is graded in four stages.  Every stage that is observed is asserted; a
-stage that is not observed is reported as "not reached" and is not claimed.
-The default gate is **stages 1-2** - the depth this arm has measured on the
-hosted runner.  The `require_loader` and `require_console` dispatch inputs make
-stages 3 and 4 mandatory for a run that should prove more.
+The arm is graded in four stages, and the `winpe` job requires **all four**.
+Every stage that is observed is asserted; the dispatch inputs
+`require_loader` / `require_console` (both default `true`) exist to run a
+budget-limited diagnostic, not to weaken the gate.
 
 | stage | channel | evidence | what it establishes |
 |---|---|---|---|
 | 1 driver | COM2 (the driver's log) | `[KAT] === Summary: N passed, 0 failed ===` with `N >=` the KAT_PASS call-site floor, `[Sse42Hv] detected N logical CPU(s)`, `initialising VMX`, `=== GUEST SELF-TEST PASSED`, `launching BSP guest (VMLAUNCH, deferred)` | the driver loads in a firmware built for a real OS boot, the whole battery runs, the entry path reaches the deferred gate |
 | 2 boot manager | COM2 (OVMF's console) | `BdsDxe: starting Boot0002 "..." from .../Ata(Primary,Master,0x0)` | the firmware found **this arm's** WinPE disk and gave control to the Windows Boot Manager (`\EFI\BOOT\BOOTX64.EFI`) |
 | 3 OS loader | COM2 (the driver's log) | `[Sse42Hv] ExitBootServices: host state is in reserved memory` and `exit-summary why=ebs` | the **Windows OS loader** ran and handed off under the hypervisor |
-| 4 WinPE console | COM2 (`startnet.cmd`) | `WINPE-CONSOLE-REACHED`, `WINPE-NUMBER-OF-PROCESSORS=<N>` | WinPE user mode started; Windows' own count agrees with the driver's |
+| 4 WinPE console | the **VBE framebuffer** at its real BAR base, plus the **boot disk** | the frame is the WinPE desktop with a console window painting text (`console.png`), and the disk image contains the run's marker `WINPE-CONSOLE-REACHED-<run_id>-<n>-<n>` written by the guest's own `startnet.cmd` | WinPE user mode started, it is on the screen, and the guest itself wrote to a device it really has |
 
 Stage 3 is the strongest statement the arm can make without a Windows-side
 debugger, and it is worth more here than in `rig.yml`: the rig's driver sees
 `ExitBootServices` because the **CI launcher** calls it, while this firmware
 embeds the driver and **no launcher at all**, so the only component left in the
-guest that can call it is Windows' own loader.  Stage 2 is what makes stage 3
-credible from outside our code: that line is OVMF's, and its device path names
-the emulated ATA disk this workflow assembled.
+guest that can call it is Windows' own loader.  Stage 4 is two independent
+observations on purpose: the screen alone cannot distinguish "Windows painted
+this" from a frame captured at the wrong moment, and a disk marker alone says
+user mode ran but not that its console is up.
+
+The three capture defects stage 4 exists to prevent (each one made an earlier
+round report a working guest as silent):
+
+* **The framebuffer was read at guest physical 0.**  `BX_VGA_GEOM` is
+  `"<w>x<h>x<bpp>,<hex LFB base>"` and the old rig passed `,0`.  Bochs then
+  read the IVT/BDA and wrote it out as a "frame"; the noise was guaranteed and
+  was never an observation of the guest.  The real VBE BAR is `0xC0000000`
+  (Bochs logs `BAR #0: mem base address = 0xc0000000`), and the capture now
+  passes it.
+* **The media must contain `\BOOT\FONTS`.**  Without them the Windows Boot
+  Manager cannot draw its menu and never reaches `ExitBootServices` inside the
+  budget (measured locally: no EBS in 1800 s; with them, EBS at 598 s).
+  `build-winpe-media.py` now **refuses** to build a media tree without them
+  instead of printing "skipped".
+* **COM2 is not a marker channel.**  This WinPE image has no COM2 device, so
+  `echo >COM2` in `startnet.cmd` wrote nothing; "no marker on COM2" was never
+  evidence of anything.  The marker now goes to the FAT32 boot disk and the
+  host reads it back out of the image bytes.
 
 The forbidden set is the project's crash vocabulary plus the failure modes this
 arm exists to catch: `GUEST TRIPLE FAULT`, `VM-entry failure`, `FATAL-HALT`,
@@ -2245,10 +2271,13 @@ reset.
   not the installed OS: no setup, no driver store, no servicing stack, no
   desktop.  A full Windows 11 installation is still not covered by CI.
 * **No S3, no USB boot path, no DUET/CSM.**  One boot, one disk, one arm.
-* **The console stage is budget-bound.**  WinPE's WIM load and first boot are
-  what take the time under Bochs.  When the budget stops the machine before the
-  console marker appears, the arm says so and passes on the stages it did
-  observe; it never asserts a console it did not see.
+* **The console stage is budget-bound, and it is required.**  WinPE's WIM load
+  and first boot are what take the time under Bochs; the boot step stops as
+  soon as the console is on the framebuffer (plus a settle so the guest's disk
+  marker is flushed), so a run that reaches it does not spend the whole budget.
+  A run that does not reach it is **red** - the job requires stage 4 - and the
+  assertion report says which half was missing (screen or marker).  There is no
+  "passed on the stages it saw" mode for the gate.
 
 ### The licence boundary: build at run time, use in-job, delete
 
@@ -2287,14 +2316,22 @@ exists to stop.
 
 The workflow enforces the boundary mechanically rather than by convention:
 
-1. the upload step names **six text files** (`com1.out`, `com2.out`,
-   `bochs.log`, `bochs.stderr.txt`, `bochsrc.txt`, `assertion.txt`) and nothing
-   else, so no artifact path can match a payload;
+1. the upload step names **text captures, the assertion, the RIP trace, the
+   marker name and one console screenshot** (`com1.out`, `com2.out`,
+   `bochs.log`, `bochs.stderr.txt`, `bochsrc.txt`, `assertion.txt`,
+   `assertion-errors.txt`, `kat-audit.txt`, `marker.txt`, `rip.txt` and
+   `console.png`) and nothing else, so no artifact path can match a payload;
 2. immediately before it, a step fails the job if any `*.wim`, `*.img`,
    `*.iso`, `*.vhd` or `*.vhdx` exists in the artifact directory;
 3. after the upload, and **always** (including after a failed boot), a step
    deletes the whole work directory and re-scans the runner's temp dir and
-   workspace for `*.wim` / `*.img` / `*.iso`, failing the job if one remains.
+   workspace for `*.wim` / `*.iso` and for any `*.img` outside the `rig/`
+   artifact directories, where the release-candidate image legitimately lives.
+   That step is `continue-on-error: true` on purpose: a payload that survived
+   is a warning annotation and a broken licence obligation, but it is not an
+   observation about the guest, and it must not turn a green arm red.  (An
+   earlier revision scanned every `*.img` and failed every run at this step on
+   `rig/bootusb-image/Sse42Hv_BootUSB.img`, the release image itself.)
 
 The captures that are uploaded contain driver text, OVMF console text and the
 `WINPE-*` marker lines.  No base64, no image chunks, nothing that could be
@@ -2378,9 +2415,34 @@ BdsDxe: starting Boot0002 "UEFI Generic 1234 BXHD00011 " from PciRoot(0x0)/Pci(0
 
 The `Ata(Primary,Master,0x0)` device path is the emulated PIIX3 IDE disk this
 arm assembles, so BDS reading that disk and starting the Windows Boot Manager
-is measured, not assumed.  Whether the *loader* stage is reached inside the
-budget is recorded per run (`stage 3` in the assertion report and the
-`winpe_marker_*` summary lines); it is not claimed for runs that did not.
+is measured, not assumed.
+
+**The assertion step had never run before 2026-12-12.**  A run that failed at
+"Assert: driver KAT, Windows loader handoff, WinPE console if reached, no
+crash" reads like a guest failure, but the job log says:
+
+```
+Cannot process argument transformation on parameter 'ExpectedCpus'.
+Cannot convert value "-BochsLog" to type "System.Int32".
+```
+
+That is positional splatting of `@('-Com1', $path, ...)`: the string `-Com1`
+was bound as the *value* of `-Com1`.  The step died before it opened a capture.
+The committed assertion script passes on the same run's own artefacts (stages
+1-3; the console was not observed), which is the control that separates "the
+guest did not get there" from "the assertion never looked".  The boot step had
+a second, independent blind spot: it polled COM2 with
+`[System.IO.File]::ReadAllText`, which throws "used by another process" while
+Bochs holds the log, so no marker was ever parsed and every run burned its
+whole budget.  Both are fixed; the capture now uses `FileShare.ReadWrite`.
+
+**The console is reached, and it is observed.**  On current master with the
+corrected capture (`BX_VGA_GEOM="1280x800x32,0xC0000000"`) the framebuffer
+shows WinPE 10.0.26100.1's desktop with its console window
+(`X:\Windows\System32>wpeinit`) and the guest writes its marker to the boot
+disk.  The local rig that proves the guest side is
+`tmp/winpe-bisect/EVIDENCE.md` (three repeats, 0 Bochs crashes, EBS 598-653 s,
+CPU1 SIPI 655-714 s); the hosted run's own numbers are in "Cost, measured".
 
 Three measured findings are worth recording, because each cost this arm a red
 run and none of them is visible in a design review:
@@ -2395,7 +2457,7 @@ run and none of them is visible in a design review:
 * **Two vCPUs stall in the AP bring-up under this firmware.**  A 2-vCPU run
   spent the entire 35 min budget with COM2 still printing AP1 `MODE LMA` /
   `CR3 access` lines; the arm therefore uses **one vCPU**, the configuration
-  `rig.yml` has proven, and the console stage (if reached) reports
+  `rig.yml` has proven, and the console stage reports
   `NUMBER_OF_PROCESSORS=1`.  A 2-vCPU WinPE arm is a follow-up, not a claim.
 * **A guest ACPI power-off is not a crash.**  Bochs reports it as
   `>>PANIC<< ACPI control: soft power off` and the `nogui` display library

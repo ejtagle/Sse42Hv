@@ -14,20 +14,37 @@
 #                     why=ebs.  In this guest the only component that can call
 #                     it is Windows' own OS loader (winload.efi) - there is no
 #                     CI launcher and the firmware never calls it.
-#   stage 4 console   WinPE user mode writes WINPE-CONSOLE-REACHED and its own
-#                     processor count to COM2 from startnet.cmd.
+#   stage 4 console   WinPE user mode is on the screen AND has written a marker
+#                     to the boot disk it was started from.
 #
-# The gate is stages 1-2 by default, which is what this arm has measured on the
-# hosted runner.  -RequireLoader makes stage 3 mandatory and -RequireConsole
-# makes stage 4 mandatory; the workflow exposes both as dispatch inputs.  Every
-# stage that is observed is asserted (a console marker without the processor
-# count fails), and a stage that is not observed is reported as "not reached"
-# rather than asserted.  Nothing here is claimed unless it is in the capture.
+# Stage 4 is two independent observations, because the two channels this arm
+# used before were both blind:
+#
+#   * the *screen* is read from the VBE linear framebuffer at its real PCI BAR
+#     base (BX_VGA_GEOM="1280x800x32,0xC0000000").  The old rig passed ",0" and
+#     the capture then read guest physical 0 - the IVT - so every "frame" was
+#     noise and never an observation of the guest.  The signature is the WinPE
+#     desktop colour with a large console window on it and console text rows
+#     inside that window; a black boot screen, the Windows Boot Manager or the
+#     firmware splash do not have it (see -Framebuffer).
+#   * the *marker* is written by the guest's own startnet.cmd to the FAT32
+#     volume the firmware booted from, with a per-run prefix and cmd's %RANDOM%
+#     suffix.  The host reads the bytes back out of the disk image.  This is a
+#     device that really exists in this guest (the ATA disk), unlike the old
+#     COM2 channel: WinPE has no COM2 device, so "no marker on COM2" never
+#     meant anything.
+#
+# The gate is all four stages when the workflow passes -RequireLoader
+# -RequireConsole (the winpe job does).  A stage that is not observed is
+# reported as "not reached" and fails if it was required; nothing here is
+# claimed unless it is in the capture.
 #
 #   powershell -File .github\scripts\assert-winpe.ps1 `
 #       -Com1 out\winpe\com1.out -Com2 out\winpe\com2.out `
 #       -BochsLog out\winpe\bochs.log -KatAudit out\winpe\kat-audit.txt `
-#       -ExpectedCpus 1 [-RequireLoader] [-RequireConsole]
+#       -Framebuffer out\winpe\console.rgb -Png out\winpe\console.png `
+#       -DiskImage out\winpe\winpe.img -MarkerPrefix WINPE-CONSOLE-REACHED-123 `
+#       -ExpectedCpus 1 -RequireLoader -RequireConsole
 
 param(
     [Parameter(Mandatory = $true)][string]$Com1,
@@ -37,10 +54,34 @@ param(
     [int]$ExpectedCpus = 0,
     [switch]$RequireLoader,
     [switch]$RequireConsole,
-    [int]$BudgetSeconds = 0
+    [int]$BudgetSeconds = 0,
+    # The corrected framebuffer capture (VBE LFB at its real base) and its PNG.
+    [string]$Framebuffer = "",
+    [string]$Png = "",
+    [string]$ScreenGeom = "1280x800x32",
+    # The guest-written marker: prefix plus cmd's two %RANDOM% suffixes.
+    [string]$DiskImage = "",
+    [string]$MarkerPrefix = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+# Any exception is a red arm with a reason on the wire, never a bare crash:
+# write the detail next to the captures (the artifact step uploads it).
+trap {
+    $detail = "assert-winpe.ps1 EXCEPTION: " + $_.Exception.GetType().Name + ": " +
+        $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber +
+        ": " + (($_.InvocationInfo.Line -replace "\s+", " ").Trim())
+    try {
+        $dir = [System.IO.Path]::GetDirectoryName($Com2)
+        if ([string]::IsNullOrEmpty($dir)) { $dir = "." }
+        [System.IO.File]::WriteAllText((Join-Path $dir "assertion-errors.txt"), $detail)
+    } catch {
+    }
+    Write-Output $detail
+    Write-Output "WINPE ASSERTION: FAILED"
+    exit 1
+}
 
 $errors    = New-Object System.Collections.Generic.List[string]
 $forbidden = New-Object System.Collections.Generic.List[string]
@@ -91,7 +132,7 @@ if ($floor -le 0) {
     Write-Output "WARNING: KAT floor not read from '$KatAudit'; using 1"
     $floor = 1
 }
-if ($katTotal -lt $floor) {
+if ($katMatch.Success -and $katTotal -lt $floor) {
     $errors.Add("KAT SHORT: run reported $katTotal passes, the source has $floor KAT_PASS call sites")
 }
 $katOk = $katMatch.Success -and ($katMatch.Groups[2].Value -eq '0') -and ($katTotal -ge $floor)
@@ -132,33 +173,182 @@ if (-not $stage2) {
 # ---------------------------------------------------------------------------
 # stage 3: the Windows OS loader called ExitBootServices.
 # ---------------------------------------------------------------------------
-# These are reported, not gated: stage 3 is optional unless -RequireLoader is
-# passed (the arm's measured depth is stages 1-2).
 $ebsLine  = $com2 -match '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
 $ebsWhy   = $com2 -match 'exit-summary why=ebs'
 $launchOk = $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
 $stage3 = $stage1 -and $stage2 -and $ebsLine -and $ebsWhy -and $launchOk
 
 # ---------------------------------------------------------------------------
-# stage 4: WinPE user mode.  startnet.cmd writes both markers to COM2; the
-# processor count is WinPE's NUMBER_OF_PROCESSORS, which Windows derives from
-# KeNumberProcessors - the guest's own view of the machine, not the driver's.
+# stage 4a: the screen.  Read the corrected framebuffer and decide whether it
+# is the WinPE desktop with a console window painting text - not the boot
+# manager, not a black screen, not a read of guest physical 0.  The numbers are
+# reported either way so a red arm says what the screen actually was.
 # ---------------------------------------------------------------------------
-$consoleSeen = $com2 -match 'WINPE-CONSOLE-REACHED'
-$ppMatch     = [regex]::Match($com2, 'WINPE-NUMBER-OF-PROCESSORS=(\d+)')
-$ppCount     = if ($ppMatch.Success) { [int]$ppMatch.Groups[1].Value } else { -1 }
+function Test-Screen {
+    param([string]$Path, [string]$Geom)
+    $res = [pscustomobject]@{
+        Ok = $false; Why = "not measured"; Bytes = 0
+        Width = 0; Height = 0; Bpp = 0
+        Desktop = 0.0; Dark = 0.0; Bright = 0.0; TextRows = 0
+    }
+    $m = [regex]::Match($Geom, '^(\d+)x(\d+)x(\d+)$')
+    if (-not $m.Success) { $res.Why = "bad -ScreenGeom '$Geom'"; return $res }
+    $res.Width = [int]$m.Groups[1].Value
+    $res.Height = [int]$m.Groups[2].Value
+    $res.Bpp = [int]$m.Groups[3].Value
+    if ($res.Bpp -ne 32) { $res.Why = "only 32 bpp captures are understood (got $($res.Bpp))"; return $res }
+    if (-not [System.IO.File]::Exists($Path)) { $res.Why = "no framebuffer file at '$Path'"; return $res }
+    $w = $res.Width; $h = $res.Height
+    $want = $w * $h * 4
+    $buf = $null
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                 [System.IO.FileAccess]::Read,
+                                 [System.IO.FileShare]::ReadWrite)
+    try {
+        $res.Bytes = [int]$fs.Length
+        if ($res.Bytes -ne $want) {
+            $res.Why = "framebuffer is $($res.Bytes) B, expected $want B for $Geom"
+            return $res
+        }
+        $buf = New-Object byte[] $want
+        $read = 0
+        while ($read -lt $want) {
+            $n = $fs.Read($buf, $read, $want - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        if ($read -ne $want) { $res.Why = "short read $read/$want B"; return $res }
+    } finally {
+        $fs.Close()
+    }
 
-if ($consoleSeen) {
-    if (-not $ppMatch.Success) {
-        $errors.Add("MISSING: 'WINPE-NUMBER-OF-PROCESSORS=<N>' - the WinPE console marker arrived without the processor count")
-    } elseif ($ExpectedCpus -gt 0 -and $ppCount -ne $ExpectedCpus) {
-        $errors.Add("WINPE CPU COUNT: WinPE reports NUMBER_OF_PROCESSORS=$ppCount, the arm configures $ExpectedCpus")
+    # Colour classes of the WinPE 26100 boot desktop: the wallpaper teal, the
+    # console client's near-black, the console's white text.
+    $des = 0; $dark = 0; $bright = 0; $tot = 0
+    $minX = $w; $maxX = -1; $minY = $h; $maxY = -1
+    for ($y = 0; $y -lt $h; $y += 3) {
+        $base = $y * $w * 4
+        for ($x = 0; $x -lt $w; $x += 3) {
+            $o = $base + $x * 4
+            $b = $buf[$o]; $g = $buf[$o + 1]; $r = $buf[$o + 2]
+            $tot++
+            if ($r -ge -10 -and $r -le 46 -and $g -ge 80 -and $g -le 150 -and $b -ge 135 -and $b -le 205) { $des++ }
+            if ($r -le 26 -and $g -le 26 -and $b -le 26) {
+                $dark++
+                if ($x -lt $minX) { $minX = $x }
+                if ($x -gt $maxX) { $maxX = $x }
+                if ($y -lt $minY) { $minY = $y }
+                if ($y -gt $maxY) { $maxY = $y }
+            }
+            if ($r -ge 200 -and $g -ge 200 -and $b -ge 200) { $bright++ }
+        }
     }
-    if ($detectedCpus -gt 0 -and $ppCount -gt 0 -and $ppCount -ne $detectedCpus) {
-        $errors.Add("CPU COUNT MISMATCH: the driver saw $detectedCpus CPU(s), WinPE reports $ppCount")
+    $res.Desktop = $des / $tot; $res.Dark = $dark / $tot; $res.Bright = $bright / $tot
+
+    # Console text rows inside the dark window, left of the scrollbar/border.
+    $textRows = 0
+    if ($maxX -gt $minX -and $maxY -gt $minY) {
+        $x0 = $minX + 10
+        $x1 = [Math]::Min($minX + 700, $maxX - 40)
+        $y0 = $minY + 5
+        $y1 = [Math]::Min($minY + 300, $maxY - 5)
+        for ($y = $y0; $y -le $y1; $y++) {
+            $base = $y * $w * 4
+            $n = 0
+            for ($x = $x0; $x -le $x1; $x += 2) {
+                $o = $base + $x * 4
+                if ($buf[$o + 2] -ge 200 -and $buf[$o + 1] -ge 200 -and $buf[$o] -ge 200) { $n++ }
+            }
+            if ($n -ge 3) { $textRows++ }
+        }
     }
+    $res.TextRows = $textRows
+
+    $ok = ($res.Desktop -ge 0.15 -and $res.Desktop -le 0.65) -and
+          ($res.Dark    -ge 0.20 -and $res.Dark    -le 0.70) -and
+          ($res.Bright  -ge 0.0015 -and $res.Bright -le 0.06) -and
+          ($res.TextRows -ge 5)
+    $res.Ok = $ok
+    if ($ok) {
+        $res.Why = "WinPE desktop with a console window: {0:P1} desktop, {1:P1} console client, {2:P2} text, {3} text rows" -f `
+            $res.Desktop, $res.Dark, $res.Bright, $res.TextRows
+    } else {
+        $res.Why = ("not the WinPE console: {0:P1} desktop, {1:P1} dark, {2:P2} bright, {3} text rows" -f `
+            $res.Desktop, $res.Dark, $res.Bright, $res.TextRows)
+    }
+    return $res
 }
-$stage4 = $consoleSeen -and $ppMatch.Success
+
+$screen = $null
+if ($Framebuffer -ne "") {
+    $screen = Test-Screen -Path $Framebuffer -Geom $ScreenGeom
+    Write-Output ("stage 4 screen    : {0}  ({1})" -f $(if ($screen.Ok) { "PASS" } else { "FAIL" }), $screen.Why)
+} else {
+    Write-Output "stage 4 screen    : not measured (no -Framebuffer)"
+}
+
+# ---------------------------------------------------------------------------
+# stage 4b: the guest's own marker, read back out of the disk image bytes.
+# startnet.cmd writes "<prefix>-<n>-<n>" to every volume it has a letter for,
+# so the file is on the FAT32 volume this firmware booted from.  The prefix is
+# per run (the run id) and the suffix is cmd's %RANDOM%, which is not known to
+# the host: the string can only be there because the guest wrote it.
+# ---------------------------------------------------------------------------
+function Find-DiskMarker {
+    param([string]$Path, [string]$Prefix)
+    $res = [pscustomobject]@{ Found = $false; Marker = ""; Bytes = 0; Why = "" }
+    if ($Prefix -eq "") { $res.Why = "no -MarkerPrefix given"; return $res }
+    if (-not [System.IO.File]::Exists($Path)) { $res.Why = "no disk image at '$Path'"; return $res }
+    $pattern = [regex]::Escape($Prefix) + '-\d{1,5}-\d{1,5}'
+    $chunk = 4MB
+    $overlap = 128
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                 [System.IO.FileAccess]::Read,
+                                 [System.IO.FileShare]::ReadWrite)
+    try {
+        $res.Bytes = [int]$fs.Length
+        $buf = New-Object byte[] ($chunk + $overlap)
+        $carry = 0
+        while ($true) {
+            $n = $fs.Read($buf, $carry, $chunk)
+            if ($n -le 0) { break }
+            $len = $carry + $n
+            $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
+            $m = [regex]::Match($text, $pattern)
+            if ($m.Success) {
+                $res.Found = $true
+                $res.Marker = $m.Value
+                return $res
+            }
+            # Keep the tail in case the marker straddles a chunk boundary.
+            if ($len -gt $overlap) {
+                [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                $carry = $overlap
+            } else {
+                $carry = $len
+            }
+        }
+    } finally {
+        $fs.Close()
+    }
+    $res.Why = "the marker '$Prefix-<n>-<n>' is not in the $([math]::Round($res.Bytes/1MB,1)) MB disk image"
+    return $res
+}
+
+$marker = $null
+if ($DiskImage -ne "" -or $MarkerPrefix -ne "") {
+    $marker = Find-DiskMarker -Path $DiskImage -Prefix $MarkerPrefix
+    Write-Output ("stage 4 marker    : {0}  ({1})" -f $(if ($marker.Found) { "PASS" } else { "FAIL" }),
+        $(if ($marker.Found) { $marker.Marker } else { $marker.Why }))
+} else {
+    Write-Output "stage 4 marker    : not measured (no -DiskImage/-MarkerPrefix)"
+}
+
+$consoleSeen = ($screen -ne $null) -and $screen.Ok -and ($marker -ne $null) -and $marker.Found
+$stage4 = $consoleSeen
+if ($RequireConsole -and $Png -ne "" -and -not [System.IO.File]::Exists($Png)) {
+    $errors.Add("MISSING: the console PNG '$Png' - the framebuffer was never rendered")
+}
 
 # ---------------------------------------------------------------------------
 # Forbidden: every marker the project treats as a failed boot, plus the failure
@@ -202,7 +392,12 @@ if ($RequireLoader -and -not $stage3) {
     $gateFailed = $true
 }
 if ($RequireConsole -and -not $stage4) {
-    $errors.Add("MISSING: stage 4 (WinPE console marker) - -RequireConsole was passed")
+    $why = @()
+    if ($screen -eq $null) { $why += "no framebuffer was captured" }
+    elseif (-not $screen.Ok) { $why += "the screen is not the WinPE console ($($screen.Why))" }
+    if ($marker -eq $null) { $why += "no disk marker was looked for" }
+    elseif (-not $marker.Found) { $why += "the guest did not write its marker ($($marker.Why))" }
+    $errors.Add("MISSING: stage 4 (WinPE console) - -RequireConsole was passed, " + ($why -join "; "))
     $gateFailed = $true
 }
 
@@ -220,8 +415,8 @@ Write-Output ("stage 3 loader    : {0}  ({1})" -f `
     $(if ($stage3) { "PASS" } else { "not reached" }), `
     $(if ($stage3) { "ExitBootServices reached by the Windows OS loader, why=ebs" } else { "no ExitBootServices from the Windows OS loader" }))
 Write-Output ("stage 4 console   : {0}  ({1})" -f `
-    $(if ($stage4) { "PASS" } else { "not reached" }), `
-    $(if ($ppMatch.Success) { "NUMBER_OF_PROCESSORS=$ppCount" } else { "no WinPE marker on COM2" }))
+    $(if ($stage4) { "PASS" } else { "FAIL" }), `
+    $(if ($stage4) { "screen shows the console and the guest wrote its disk marker" } else { "screen and/or disk marker did not show the console" }))
 Write-Output ("required now      : stage 1-2{0}{1}" -f `
     $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }))
 if ($BudgetSeconds -gt 0) { Write-Output ("boot budget       : {0} s" -f $BudgetSeconds) }
@@ -237,8 +432,8 @@ if ($gateFailed) {
 }
 
 Write-Output ""
-$deepest = if ($stage4) { "the WinPE console started and reports $ppCount processor(s)" }
+$deepest = if ($stage4) { "the WinPE console is on the corrected framebuffer and the guest wrote its disk marker" }
            elseif ($stage3) { "the Windows OS loader reached ExitBootServices (why=ebs); the console stage is out of the boot budget" }
-           else { "the Windows Boot Manager was started from the WinPE disk; the loader/console stages are out of the boot budget (see docs/CI.md: stages 3-4 are budget-bound and are not claimed here)" }
+           else { "the Windows Boot Manager was started from the WinPE disk; the loader/console stages are out of the boot budget" }
 Write-Output "WINPE ASSERTION: PASS - KAT $katTotal/0 and driver entry path; $deepest; no crash, panic or reset marker"
 exit 0
