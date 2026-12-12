@@ -3,12 +3,12 @@
 # Source: local headless Bochs 3.1.devel built from the pinned baseline +
 #   hw/bochs/patches/0001..0016 with BX_SUPPORT_SVM=1 (Windows/MSVC,
 #   2026-12-12).  OVMF rig firmware OVMF-ci-amd.fd (launcher variant with
-#   -DCI_LAUNCHER_VV_CASCADE=1), sha256 
+#   -DCI_LAUNCHER_VV_CASCADE=1), sha256
 48DB4FBA35AE50D1961A651E8A409ADFF83D0A8C85ECB5CA8E5E85F649B68FDA
 ,
 #   4194304 B - the SAME file used for all three runs.
 #   The driver is the one-image driver built from this tree.
-# CPU model: 
+# CPU model:
 turion64_tyler
 , count=
 3
