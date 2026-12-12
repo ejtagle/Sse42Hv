@@ -129,9 +129,7 @@ if ($Profile -ne "base") {
     # 2026-12-04: hardware profile arms S3 (both switches).  Every rig profile
     # keeps the v56 values so the six-rig regression is comparable.
     $armVal  = $(if ($Profile -in @("s3test", "hw", "panic")) { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
     $s3Val   = $(if ($Profile -in @("s3test", "hw", "panic")) { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3Enable\|)(TRUE|FALSE)", "`${1}$s3Val")
     # Only the Bochs rig reads the 0x4FA..0x4FD announce ports; real hardware
     # must never touch them.  hw keeps FALSE.
     $wakePortsVal = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })

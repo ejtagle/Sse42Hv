@@ -1,5 +1,11 @@
 # The ICR doorbell: a fixed IPI to force a sender exit
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-10.  Worktree `tmp/icr-doorbell/repo` (branch base `task/icr-window-clock`,
 `29992ed`).  Scratch `G:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
 `BX_SUPPORT_SVM=1`, `bochs-svm.exe` sha256

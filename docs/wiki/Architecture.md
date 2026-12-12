@@ -260,12 +260,14 @@ host-integrity exposure is documented and accepted on this CPU class
 ## 9. ACPI and S3
 
 The FADT is parsed at driver entry and the PM1a_CNT port is placed in the I/O
-bitmap, so a sleep write traps.  With S3 disarmed
-(`PcdSse42HvS3Enable=FALSE`, the committed DSC default) the driver removes
-`\_S3` from the DSDT/SSDTs and drops the SLP_EN write.  With S3 armed it
-registers a PI S3 boot-script dispatch entry that points at `S3VmxReArm` **in the
-relocated image**, re-enables VMX and re-launches the boot-script executor
-before the wake vector, and parks the APs in the stub described in §7.  On
+bitmap, so a sleep write traps.  **S3 has no build switch**: the driver arms it
+whenever the platform can service it, and the only inputs are the platform's own
+facts - a FACS, a park slot that can be re-run, a resume hook.  When the platform
+cannot service S3 the driver removes `\_S3` from the DSDT/SSDTs and drops the
+SLP_EN write.  When it can, it registers a PI S3 boot-script dispatch entry that
+points at `S3VmxReArm` **in the relocated image**, re-enables VMX and
+re-launches the boot-script executor before the wake vector, and parks the APs in
+the stub described in §7.  On
 firmware without the PI S3 stack it takes over the FACS wake vector instead
 (`PcdSse42HvS3WakeChain`) ([`AcpiSleep.c`](https://github.com/ejtagle/Sse42Hv/blob/master/AcpiSleep.c),
 [`S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/S3Resume.c)).  The
@@ -273,10 +275,10 @@ reason is simple: an OS that resumes on bare metal executes emulated instruction
 on hardware that raises `#UD` for them, so resume has to happen under VMX or not
 at all.
 
-Multi-vCPU S3 is not a shipped default: the committed DSC sets
-`PcdSse42HvS3TestArm=FALSE` and `S3ResumeInit` refuses to arm S3 on a multi-vCPU
-platform.  The rigs and the hardware profile set it TRUE; real-hardware resume
-is unvalidated either way
+Multi-vCPU S3 is armed like any other configuration: the resume re-parks every
+AP, so the arm does not depend on the vCPU count and there is no separate PCD for
+it (both legacy S3 PCDs were deleted on 2026-12-12).  Real-hardware multi-vCPU
+resume is still unvalidated - the 2-CPU cycle is proved in Bochs only
 ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)).
 
 ## 10. The KAT gates: fail closed, refuse to launch

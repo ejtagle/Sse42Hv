@@ -147,40 +147,34 @@
   #
 
   #
-  # Suspend-to-RAM support (v0.19.0, S3Resume.c).
+  # S3 HAS NO BUILD SWITCH (2026-12-12).
   #
-  # LEGACY / COMPATIBILITY ONLY - THIS PCD NO LONGER GATES ANYTHING.
-  # Since the "S3 with the hypervisor and all APs" round (2026-12-11, docs/
-  # S3_SVM_AP_RESUME.md) every build arms S3 whenever the platform can service
-  # it.  The user's directive: "if it works on the emulator, it is not optional,
-  # it will always be compiled in".  A guest offered an S3 the hypervisor cannot
-  # survive is the one outcome that must never happen, and refusing S3 on every
-  # machine is not an option; what decides whether S3 may sleep is now
-  # SERVICEABILITY (a FACS, a park that can be re-run, a resume hook), not a
-  # build flag.  The value is still declared because the release build scripts
-  # and the OVMF rig assert it, and a build with it FALSE behaves exactly like
-  # one with it TRUE.
+  # Two PCDs used to be declared here and were DELETED because neither gated
+  # anything:
   #
-  # TRUE used to mean: register the PI boot-script dispatch and let S3-typed
-  # sleep writes through after a clean teardown; FALSE (the old default) kept
-  # S3 refused.  Ignored now.
+  #   PcdSse42HvS3Enable   (token 0x00000004) - "may S3 be armed at all"
+  #   PcdSse42HvS3TestArm  (token 0x00000012) - "may a multi-vCPU platform arm"
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE|BOOLEAN|0x00000004
-
+  # Since the "S3 with the hypervisor and all APs" round (2026-12-11,
+  # docs/S3_SVM_AP_RESUME.md) every build arms S3 whenever the platform can
+  # service it, and the arm allows multiple vCPUs because the resume RE-RUNS the
+  # AP park (each AP is parked before the sleep and re-parked after it).  A
+  # build with either PCD FALSE behaved exactly like one with it TRUE: since
+  # that round S3Resume.c read them only to print them.  The project's rule is
+  # the user's directive - "if it works on the emulator, it is not optional, it
+  # will always be compiled in" - so a switch that cannot turn the feature off
+  # is not an option; it only lets a release believe an untested S3 is
+  # "disabled".
   #
-  # S3 MULTI-vCPU GATE (2026-12-01) - LEGACY / COMPATIBILITY ONLY, like
-  # PcdSse42HvS3Enable above: no longer read by S3Resume.c.
+  # What decides whether S3 may sleep is SERVICEABILITY (S3Resume.c): a FACS, a
+  # park slot that can be re-run, and a resume hook.  When any of them is
+  # missing, S3Armed stays FALSE, \_S3 is removed from the ACPI namespace and an
+  # S3-typed SLP_EN write is dropped.  Both resume mechanisms are proved in
+  # Bochs (docs/S3_VTX_AP_RESUME.md, docs/S3_SVM_AP_RESUME.md); no board S3
+  # cycle exists.
   #
-  # It used to refuse an S3 arm on a multi-vCPU platform unless a rig build set
-  # it TRUE, because real-hardware multi-vCPU resume is UNVALIDATED
-  # (docs/S3_REAL_HARDWARE_UNVALIDATED.md, H-2; the 2-vCPU AP-loss defect was
-  # fixed in V45 - docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6).  The arm now always
-  # allows multiple vCPUs and the resume RE-RUNS the AP park (each AP is parked
-  # before the sleep and re-parked after it, docs/S3_SVM_AP_RESUME.md §3.3);
-  # real-hardware multi-vCPU resume remains unvalidated but is no longer
-  # silently disarmed.
+  # The two tokens (0x00000004, 0x00000012) are RETIRED - do not reuse them.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE|BOOLEAN|0x00000012
 
   #
   # SERIAL-LOG TRANSPORT (2026-12-04).  TRUE (shipped default, every rig): the
@@ -258,15 +252,24 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE|BOOLEAN|0x0000002B
   #
   # Graphics-mode panic screen (audit N-2).  PcdSse42HvPanicGfx compiles the
-  # VBE/GOP framebuffer blitter into the panic path; PcdSse42HvPanicGfxProbe
-  # additionally allows the bounded write/read/restore probe of the cached
-  # framebuffer base (default FALSE: a stale base can point into RAM).
+  # VBE/GOP framebuffer blitter into the panic path.
+  #
+  # PcdSse42HvPanicGfxProbe (token 0x0000002D) was DELETED on 2026-12-12.  This
+  # comment used to describe it as "the bounded write/read/restore probe of the
+  # cached framebuffer base", but no translation unit ever read the switch: git
+  # grep found it only in the DEC, the DSC, the INF, README.md and two header
+  # comments.  The probe was never implemented, so a stale cached base is never
+  # written to - the panic path uses the VBE query and the GOP mode cached at
+  # entry/ReadyToBoot, and falls through to the VGA text screen.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx|TRUE|BOOLEAN|0x0000002C
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfxProbe|FALSE|BOOLEAN|0x0000002D
 
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
-gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
+  #
+  # PcdSse42HvTestVmxonAtReadyToBoot (token 0x00000007) was DELETED on
+  # 2026-12-12 for the same reason: declared here and listed in the INF, but no
+  # source file read it, so flipping it changed nothing.
+  #
   #
   # v48 (audit H-01) TEST-ONLY: force the post-AP launch-refusal path so the
   # AP VMXOFF teardown + POST-halt behaviour can be exercised deliberately.

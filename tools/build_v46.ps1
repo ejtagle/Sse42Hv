@@ -105,13 +105,11 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
     $armVal  = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
     #
     # V38A/P2-4: the SHIPPED DSC default is FALSE (the DEC default).  The rig
     # that actually exercises the S3 cycle re-arms it in its private build.
     #
     $s3Val   = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3Enable\|)(TRUE|FALSE)", "`${1}$s3Val")
     #
     # V46 (audit): the wake-vector announce ports (0x4FA..0x4FD) default FALSE
     # in the shipped image.  Only the Bochs rig reads the wake vector from

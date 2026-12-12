@@ -14,9 +14,10 @@
       'SSE4' | hv_size | kernel_size | initrd_size | <hv> <kernel> <initrd>
 
   The kernel is started from a ReadyToBoot callback on purpose: VMX has to be in
-  operation first (PcdSse42HvTestVmxonAtReadyToBoot arms it at ReadyToBoot), so
-  the kernel runs as a VMX guest.  StartImage would never reach
-  ExitBootServices, where production arms VMX.
+  operation first, so the kernel runs as a VMX guest.  StartImage would never
+  reach ExitBootServices, where production arms VMX.  (This comment used to say
+  PcdSse42HvTestVmxonAtReadyToBoot armed it; no source file ever read that PCD,
+  and it was deleted on 2026-12-12.)
 
   Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>

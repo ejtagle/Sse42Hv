@@ -73,7 +73,7 @@ if (Test-Path $err) { "stderr: " + (Get-Content $err | Select-Object -First 2) }
 
 "--- markers ---"
 $rows = [ordered]@{
-  "com2 S3 enable PCD"   = @($com2, "S3ResumeInit: PcdSse42HvS3Enable runtime value = 1")
+  "com2 S3 unconditional arm" = @($com2, "S3: unconditional arm (no S3 build switch exists)")
   "com2 S3 ARMED"        = @($com2, "S3 ARMED: dispatch hook registered")
   "com2 ACPI ARMED"      = @($com2, "ACPI S3 policy: ARMED")
   "com2 S3 NOT FOUND"    = @($com2, "no EFI_S3_SAVE_STATE_PROTOCOL")

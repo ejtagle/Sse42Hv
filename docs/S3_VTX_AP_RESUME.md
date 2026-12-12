@@ -1,5 +1,11 @@
 # S3 on VT-x with every AP: the FACS wake chain and the PI boot-script dispatch
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-11.  Task: prove the VT-x S3 cycle in Bochs to the standard of the
 AMD-V proof (`docs/S3_SVM_AP_RESUME.md`), cover both wake branches, and make the
 cycle a required CI gate.  Base `origin/master` **`ae8779f`**.  Scope: the VT-x

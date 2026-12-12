@@ -1,4 +1,4 @@
-﻿# PRIVATE Clover S3 verification rig (run_y.ps1).
+# PRIVATE Clover S3 verification rig (run_y.ps1).
 #
 #   boots bochstest/clover_s3b.img (new boot7 with S3SaveStateDxe in
 #   DUETEFIMAINFVX64 + released CLOVERX64.efi tree + SelfTest.efi harness) on
@@ -86,7 +86,7 @@ $res = [ordered]@{
   s3_policy = $s3Policy; s3_armed = $armed; s3_not_found = $notFound
   reached_init = $reachedInit
   com2_bytes = $c2.Length; com1_bytes = $c1.Length
-  pcd_line = ([regex]::Match($c2, 'S3ResumeInit: PcdSse42HvS3Enable runtime value = \d+')).Value
+  pcd_line = ([regex]::Match($c2, 'S3: unconditional arm \(no S3 build switch exists\)')).Value
   kat_summary = ([regex]::Match($c2, '=== Summary: [^=]*===')).Value
   check_cr0 = ([regex]::Match($c2, 'check_CR0[^\r\n]*')).Value
   resets = ([regex]::Match($c2, 'resets[^\r\n]{0,40}')).Value

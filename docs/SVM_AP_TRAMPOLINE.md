@@ -1,5 +1,11 @@
 # The AP trampoline address: per-boot constant, and findable at the INIT exit?
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-10, revised after the 18-build Windows survey in §4 and a
 second, independent Windows/Linux survey (which re-decoded the offset-0 jump
 as a 16-bit `rel16`, corrected the Linux `trampoline_start64`/`VV` semantics,

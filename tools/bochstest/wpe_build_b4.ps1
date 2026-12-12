@@ -67,7 +67,6 @@ if (-not $SkipBuild) {
   $v = $(if ($VerboseOut) { "TRUE" } else { "FALSE" })
   $txt = [regex]::Replace($txt, "(PcdSse42HvVerbose\|)(TRUE|FALSE)", "`${1}$v")
   $s = $(if ($S3 -eq "on") { "TRUE" } else { "FALSE" })
-  $txt = [regex]::Replace($txt, "(PcdSse42HvS3Enable\|)(TRUE|FALSE)", "`${1}$s")
   $l = $(if ($LinuxDropIoApic -eq "on") { "TRUE" } else { "FALSE" })
   $txt = [regex]::Replace($txt, "(PcdSse42HvLinuxDropIoApic\|)(TRUE|FALSE)", "`${1}$l")
   [System.IO.File]::WriteAllText($dsc, $txt)

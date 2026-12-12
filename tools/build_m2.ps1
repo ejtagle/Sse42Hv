@@ -12,7 +12,8 @@
 #             stats / hot-path trace OFF, LinuxDropIoApic=FALSE.
 #   lin     : prod + LinuxDropIoApic=TRUE (the Linux rigs).
 #   x2      : lin + PcdSse42HvForceX2ApicPlatform=TRUE (the x2APIC profile).
-#   s3test  : lin + PcdSse42HvS3TestArm=TRUE (multi-vCPU S3 experiment only).
+#   s3test  : lin + the rig-only S3 wake-vector port channel (S3 itself is
+#             unconditional, so this profile no longer configures S3 at all).
 #   diag    : prod PCDs plus ERROR|INFO and ExitStats + HotPathTrace TRUE.
 #
 # Profiles (JOB 2 - A1/A2 isolation); see docs/MERGE_V32_V33.md:
@@ -116,7 +117,6 @@ $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE'
 $txt = [regex]::Replace($txt, "(PcdSse42HvTestTriggerS3\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
-$txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
 if ($txt -match 'PcdSse42HvVm86OnlyIntrArming\|') {
     $txt = [regex]::Replace($txt, "(PcdSse42HvVm86OnlyIntrArming\|)(TRUE|FALSE)", "`${1}$a1Val")
 } elseif (-not $a1) {

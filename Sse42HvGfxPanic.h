@@ -14,11 +14,14 @@
        This is the only source that describes the mode the OS actually set.
     2. The GOP mode cached at driver entry (framebuffer base, width, height,
        PixelsPerScanLine, pixel format), validated against absurd values.
-    3. PcdSse42HvPanicGfxProbe (default FALSE): a bounded write/read/restore
-       probe of the cached base.  Off by default because a stale base can point
-       into RAM; the probe is a last resort, not part of the shipped posture.
-    4. Nothing here works: the caller keeps the VGA text screen and the POST
+    3. Nothing here works: the caller keeps the VGA text screen and the POST
        code toggle.
+
+  There is no write/read/restore probe of the cached base.  This header used to
+  describe one behind `PcdSse42HvPanicGfxProbe`, but no translation unit ever
+  read that switch: it was declared, listed in the INF and documented, and the
+  probe was never implemented.  The PCD was deleted on 2026-12-12 (token
+  0x0000002D retired), so a stale cached base is never written to.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
