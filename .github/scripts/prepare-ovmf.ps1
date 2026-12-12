@@ -97,6 +97,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+#
+# PcdSse42HvS3WakeChain is the master switch the S3 code refuses on; the
+# platform DSC pins it FALSE and every rig variant but `linuxlegacy` keeps it.
+#
+$S3WakeChain = $false
 
 $OnWindows = ($env:OS -eq "Windows_NT")
 if ($PythonCommand -eq "") {
@@ -183,15 +188,23 @@ switch ($Variant) {
     }
     "linuxlegacy" {
         # The AMD-V S3 arm: the `linux` platform shape (xAPIC, S3 armed, the
-        # wake-chain port channel) with PcdSse42HvS3ForceWakeChain=TRUE.  The
+        # wake-chain port channel) with PcdSse42HvS3WakeChain=TRUE.  The
         # AMD backend has no PI boot-script re-arm - SvmS3.c rebuilds SVM from
         # the reset state at the FACS wake chain - so this is the only firmware
         # on which the SVM S3 cycle can run.  On a Penryn the same firmware is
         # the Intel control: one firmware, two back-ends.
+        #
+        # PcdSse42HvS3WakeChain, not only the port channel and the FORCE: the
+        # platform DSC pins it FALSE, and S3Resume.c refuses the whole wake
+        # chain on it ("S3: wake chain DISABLED by PcdSse42HvS3WakeChain - S3
+        # stays REFUSED").  Measured on the AMD S3 arm's own firmware: with
+        # only the two PCDs this block used to set, the arm disarmed itself at
+        # driver entry and no SLP_EN trap, FACS stash or SVM re-arm ever ran.
         $ForceX2Apic        = $false
         $LinuxDropIoApic    = $true
         $S3Enable           = $true
         $S3TestArm          = $true
+        $S3WakeChain        = $true
         $S3WakeChainPorts   = $true
         $S3ForceWakeChain   = $true
         $Verbose            = $false
@@ -422,6 +435,7 @@ $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|" + $(if ($LinuxDropIoApic) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|" + $(if ($S3Enable) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|" + $(if ($S3TestArm) { "TRUE" } else { "FALSE" })) $nl
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain|" + $(if ($S3WakeChain) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|" + $(if ($S3WakeChainPorts) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain|" + $(if ($S3ForceWakeChain) { "TRUE" } else { "FALSE" })) $nl
 if ($null -ne $Verbose) {
@@ -465,7 +479,7 @@ if ($dsc -notmatch '-Wno-maybe-uninitialized') {
 Write-Output "patched ${dscPath}: variant $Variant PCDs + DEBUG_INFO + serial base 0x2F8"
 foreach ($probe in @(
     'PcdSse42HvForceX2ApicPlatform', 'PcdSse42HvLinuxDropIoApic', 'PcdSse42HvS3Enable',
-    'PcdSse42HvS3TestArm', 'PcdSse42HvS3WakeChainPorts', 'PcdSse42HvVerbose',
+    'PcdSse42HvS3TestArm', 'PcdSse42HvS3WakeChain', 'PcdSse42HvS3WakeChainPorts', 'PcdSse42HvVerbose',
     'PcdSse42HvS3ForceWakeChain', 'PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable')) {
     Select-String -Path $dscPath -Pattern $probe | ForEach-Object {
         Write-Output ("PCD {0}: {1}" -f $probe, $_.Line.Trim())
@@ -713,6 +727,7 @@ Assert-AutogenPcd $autogenText 'PcdSse42HvLinuxDropIoApic' ([int]$LinuxDropIoApi
 Assert-AutogenPcd $autogenText 'PcdSse42HvExitDiag' ([int]$ExitDiag) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3Enable' ([int]$S3Enable) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3TestArm' ([int]$S3TestArm) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvS3WakeChain' ([int]$S3WakeChain)
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3WakeChainPorts' ([int]$S3WakeChainPorts) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3ForceWakeChain' ([int]$S3ForceWakeChain) $autogen.FullName
 if ($null -ne $Verbose) {

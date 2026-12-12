@@ -957,6 +957,26 @@ SvmLaunchGuestPrepare (
   Vcpu->MsrInterceptsOn = TRUE;
   Vcpu->IoInterceptsOn  = TRUE;
   SvmVcpuViewsFromVmcb (Vcpu);
+  //
+  // PDPTR investigation: the guest-visible EFER/CR views this VMCB seeds, and
+  // the intercepts that will be active at VMRUN.  A guest that reads EFER from a
+  // stale shadow writes a stale value straight back into the VMCB's EFER field,
+  // so the seed is the first thing to rule out.
+  //
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: launch views - Save.Efer=0x%Lx (lme=%u lma=%u) "
+          "MsrEferView=0x%Lx (lme=%u) | Save.Cr0=0x%Lx (pg=%u) "
+          "GuestCr0View=0x%Lx ShadowPaging=%u | Save.Cr4=0x%Lx pae=%u | "
+          "intercept=0x%Lx msrpm=0x%Lx cs.attrib=0x%x\n",
+          Vmcb->Save.Efer,
+          (UINT32)((Vmcb->Save.Efer & SVM_EFER_LME) != 0),
+          (UINT32)((Vmcb->Save.Efer & SVM_EFER_LMA) != 0),
+          Vcpu->MsrEferView, (UINT32)((Vcpu->MsrEferView & SVM_EFER_LME) != 0),
+          Vmcb->Save.Cr0, (UINT32)((Vmcb->Save.Cr0 & BIT31) != 0),
+          Vcpu->GuestCr0View, Vcpu->ShadowPaging ? 1 : 0,
+          Vmcb->Save.Cr4, (UINT32)((Vmcb->Save.Cr4 & BIT5) != 0),
+          Vmcb->Control.Intercept, Vmcb->Control.MsrpmBasePa,
+          (UINT32)Vmcb->Save.Cs.Attrib));
 
   //
   // Section 18: this is the OS-facing guest, so its HLT is an idle and not the
