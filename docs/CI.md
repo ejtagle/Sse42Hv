@@ -965,12 +965,22 @@ on a non-AMD CPU (`CiVvIsAmd`) - three times:
 | `cpu: model=` | vCPU | what runs | what the log must show |
 |---|---|---|---|
 | `core2_penryn_t9600` | 1 | the VT-x path | `backend: gate SELECTED=VMX`, `backend: launch SELECTED=VMX`, `SVM-entry-calls=0`, KAT complete, `initialising VMX`, deferred `VMLAUNCH`, the post-launch guest CPUID and `guest workload done`; **no `[Sse42Hv] SVM` line at all** |
-| `turion64_tyler` | 3 | the AMD-V path | `backend: gate SELECTED=SVM`, `VMX-entry-calls=0`, `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM: deferred launch returned SUCCESS`, `[AP-PARKED]`, `[AP-VV] source=Scan`, `[AP-VV] source=Cache`, `[AP-VV-DB] drop`, both launcher tiers `PASS`; **no `initialising VMX` / `VMLAUNCH` / `VmxInitialize` line** |
+| `turion64_tyler` | 3 | the AMD-V path | `backend: gate SELECTED=SVM`, `VMX-entry-calls=0`, `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached`, `[AP-PARKED]`, `[AP-VV] source=Scan`, `[AP-VV] source=Cache`, `[AP-VV-DB] drop`, both launcher tiers `PASS`, `guest workload done`; **no `initialising VMX` / `VMLAUNCH` / `VmxInitialize` line** |
 | `p4_prescott_celeron_336` | 1 | neither | the named `CPUID.1H:ECX.VMX=0` refusal, then the `no usable virtualization backend` summary; no VMX init, no SVM install, no launch, and the guest workload never runs |
 
 Three vCPUs on the AMD model, not two: the cache tier is the **second** parked
 AP's proof (`CiVvParkedAp(1)`); with two vCPUs it is skipped and the arm would
 claim a tier it never ran.
+
+**The AMD row's launch evidence is the M3 line, not `SVM: deferred launch
+returned SUCCESS`.** On the AMD path the guest *is* the launcher:
+`hw/ci/launcher/CiLauncher.c` prints `guest workload done - halting` and then
+`CpuDeadLoop()`s, and the arm kills Bochs at that marker, so `VMRUN` never
+returns to `DxeMain.c` and its post-launch success line is unreachable by
+design. The M3 line comes from the `CPUID.40000000H` `#VMEXIT` handler while the
+guest is running (`hw/svm/Svm.c`), so it is positive evidence that the launch
+reached the payload. The assertion in `rig.yml` carries the same note; do not
+re-add the unreachable marker.
 
 **Local measurement (2026-12-12, Bochs 3.1.devel with `BX_SUPPORT_SVM=1`,
 driver built from this tree, one firmware file sha256

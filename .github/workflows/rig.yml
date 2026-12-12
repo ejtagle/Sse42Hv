@@ -1225,7 +1225,16 @@ jobs:
           Need $a2 'AMD: deferred launch armed'         'SVM: deferred launch ARMED'
           Need $a2 'AMD: host identity map proved'      'SVM identity map: PASS'
           Need $a2 'AMD: ExitBootServices handoff'      'SVM: ExitBootServices handoff'
-          Need $a2 'AMD: VMRUN succeeded'               'SVM: deferred launch returned SUCCESS'
+          # WHY NOT "SVM: deferred launch returned SUCCESS": on the AMD path the
+          # guest IS the launcher.  hw/ci/launcher/CiLauncher.c prints "guest
+          # workload done - halting" and then CpuDeadLoop()s, and this arm kills
+          # Bochs at that marker, so VMRUN never returns to DxeMain.c and its
+          # post-LaunchFn success line (DxeMain.c:6667) is unreachable BY DESIGN -
+          # do not re-add it.  The M3 line is printed from the CPUID(40000000H)
+          # #VMEXIT handler while the guest runs (hw/svm/Svm.c), so it is the
+          # positive proof that VMRUN took the guest to the payload; $a1's
+          # "guest workload done" (asserted below) is the guest's own finish.
+          Need $a2 'AMD: VMRUN succeeded - guest reached payload' '\[Sse42Hv\] SVM M3: payload CPUID\.40000000H reached - launch exits=[1-9][0-9]*'
           Need $a2 'AMD: APs parked'                    '\[AP-PARKED\]'
           Need $a2 'AMD: VV scan tier'                  '\[AP-VV\] source=Scan'
           Need $a2 'AMD: VV cache tier'                 '\[AP-VV\] source=Cache'
