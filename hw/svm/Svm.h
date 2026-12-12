@@ -1877,6 +1877,31 @@ SvmDeferredLaunch (
   );
 
 /**
+  TRUE once SvmDeferredLaunch has entered the guest.  The exit dispatcher uses
+  it to keep the OS-facing launch's HLT an idle even if the per-VCPU BOOLEAN is
+  not visible from the image the dispatcher runs from.  This is the same
+  cross-image rule the EFER read follows: the answer must not depend on which
+  copy of a software flag is live.
+**/
+BOOLEAN
+SvmHostLaunchGuestActive (
+  VOID
+  );
+
+/**
+  The launch stop refusal, called by AsmSvmLaunchGuest's unwind with RSP on the
+  VMM-owned host stack AFTER the guest has run.  It never returns: it names the
+  stop, restores EFER from the VMM-owned saved value, and halts.  Returning to
+  the caller's frame is impossible by construction - that frame is guest stack
+  once the first #VMEXIT has happened.
+**/
+VOID
+EFIAPI
+SvmHostStopRefuse (
+  IN UINTN  Status
+  );
+
+/**
   The signature the ExitBootServices wrapper calls through a relocated address.
 **/
 typedef

@@ -4438,7 +4438,7 @@ SvmExitDispatch (
   // gated on the same per-VCPU policy that makes the 0x78 case resumable; the
   // M1/M2/M3 VMCBs keep byte-identical control areas from VMRUN to VMRUN.
   //
-  if (gSvmVcpu[CpuIndex].HltResumable) {
+  if (gSvmVcpu[CpuIndex].HltResumable || SvmHostLaunchGuestActive ()) {
     Vmcb->Control.Intercept |= SVM_INTERCEPT_HLT;
   }
 
@@ -4554,7 +4554,14 @@ SvmExitDispatch (
     //
     SvmApIcrSenderHalted (Vmcb);
 
-    if (!gSvmVcpu[CpuIndex].HltResumable) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u HLT exit at rip=0x%Lx hltresumable=%u "
+            "launchactive=%u\n",
+            (UINT64)CpuIndex, Guest->OrigRip,
+            (UINT32)gSvmVcpu[CpuIndex].HltResumable,
+            (UINT32)SvmHostLaunchGuestActive ()));
+
+    if (!gSvmVcpu[CpuIndex].HltResumable && !SvmHostLaunchGuestActive ()) {
       //
       // A synthetic test guest's HLT is the run's completion signal: write the
       // guest back and end the run, exactly as every M1/M2/M3 test expects.
@@ -4676,7 +4683,23 @@ SvmExitDispatch (
     Stats->UdExits++;
     Stats->LastUdRip = Guest->OrigRip;
     if (Stats->UdExits == 1) {
+      UINT8   UdBytes[4];
+      UINT64  UdLinear;
+
       Stats->FirstUdRip = Guest->OrigRip;
+      UdLinear = Vmcb->Save.Cs.Base + Guest->OrigRip;
+      if (!SvmGuestIs64Bit (Vmcb)) {
+        UdLinear &= 0xFFFFFFFFULL;
+      }
+      ZeroMem (UdBytes, sizeof (UdBytes));
+      (VOID)SvmReadGuestLinear (Vmcb, UdLinear, UdBytes, sizeof (UdBytes),
+                                TRUE, NULL, NULL);
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u first #UD after the launch at rip=0x%Lx "
+              "bytes=%02x %02x %02x %02x launchactive=%u\n",
+              (UINT64)CpuIndex, Guest->OrigRip, (UINT32)UdBytes[0],
+              (UINT32)UdBytes[1], (UINT32)UdBytes[2], (UINT32)UdBytes[3],
+              (UINT32)SvmHostLaunchGuestActive ()));
     } else if (Stats->UdExits == 2) {
       Stats->SecondUdRip = Guest->OrigRip;
     }
