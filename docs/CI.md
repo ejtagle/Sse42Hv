@@ -1265,6 +1265,29 @@ double fault - so `/init` never runs and Linux never writes `mem` to
 re-arm or entry at the guest vector executes.  The arm stops before the cycle,
 not inside it; none of the S3 assertions fired.
 
+**Two evidence defects the CI run exposed (one fixed, one open).**  The AMD
+entry point returned before the VT-x machine model emitted
+`[Sse42Hv] detected N logical CPU(s)` and ran the KAT, so the required
+`svm-linux` assertion reported a missing CPU line and `KAT SHORT` before it
+reached the guest markers.  The CPU line is now emitted on the AMD path (an
+MP-services query).  Running `EmulatorKAT()` there was tried and **reverted**:
+the arm's Bochs step was still running at t=13 min where the same arm without
+the call stopped at t=26 s, so the harness is not safe before the SVM launch.
+The AMD KAT assertion therefore remains an open evidence gap, separate from the
+guest-state model gap; the arm cannot be green until either the harness is made
+SVM-safe or the arm stops requiring it.
+
+**A base-branch regression the same run exposed.**  `s3legacy` did not set
+`PcdSse42HvS3WakeChain` (the global default is FALSE and only `linuxlegacy` set
+it), so the required VT-x S3 legacy leg printed `S3: wake chain DISABLED ...
+S3 stays REFUSED` and every S3 assertion was missing.  `prepare-ovmf.ps1` now
+sets it for `s3legacy` too; `s3launcher` keeps it FALSE because the PI boot-script
+path does not use the wake chain.  This is independent of the AMD back-end.
+The run at `8c84d63` confirms the fix: both VT-x S3 legs pass (`armed=1`, 1/1 AP
+parked and re-parked, the real OUT, the guest entered at its vector).  The same
+run's AMD arm now has the CPU-detection line and still stops at the model ring
+transition; the KAT short is the arm's second red reason.
+
 **Not proven.** A user-space program on AMD (the kernel reaches `Run /init`; the
 first ring transition double-faults in the model, and the guest's `GUEST: DONE`
 is not printed), the S3 cycle end to end, two CPUs on AMD (D14), WinPE on AMD
