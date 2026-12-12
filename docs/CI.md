@@ -3011,7 +3011,7 @@ text, not a screenshot.
 | `screens` | `s`, space Ã— pages, `d`, space Ã— pages, `r`, `c`, `3`, Enter, Enter | the **first** key proves the countdown reset (`timer reset to N s ... by key scan=0x0 char=0x73`); `[S]` opens and every page footer `Page k of N` and its `support line=` content is painted; `[D]` pages through **every** page the build reports (`diag screen page=k of=N`, 3 pages / 55 lines measured on 2026-12-12) and the page text carries `VOLDIAG: BlockIo=`, `VOLDIAG: blockio int13=`, the `same=` media comparison, `BIOS INT13 - live per-drive probe`, `USB CONTROLLERS - PCI config reads only` and the INT13 census/producer lines; `[R]` runs both halves and reports `rescan done ... refused=0 failed=0`, `entries=N after rescan`, `countdown armed after rescan`; `[C]` saves `Timeout=3` through `ConfigSave` (`config: saved ... timeout=3 default=`, `SAVED to \SSE42HV\BOOTMENU.CFG`); the final Enter starts the listed entry (`boot path=\shellx64.efi`) and the **payload's own** marker `SSE42HV-PROBE-PAYLOAD: started` appears.  The timeout path is forbidden, so the boot cannot be the timer's. |
 | `config` | `c`, `3`, Enter on boot 1; nothing on boot 2 | the same medium is booted twice; boot 2 must print `config: loaded ... BOOTMENU.CFG (N bytes)` and `config: Timeout=3 s`, and the settings screen must open with `settings begin timeout=3`.  Persistence is asserted across a cold boot, not "a screen said saved". |
 | `install` | `a`, `v`, `i` | `[A]` opens the read-only table (`begin (read-only scan)`, `disks=2`), names the boot disk as `not installable` and the GPT target as `stage 1 missing`, prints the write set (`Writes: 446 bytes at LBA 0, the ESP boot sector, four files`); `[V]` verifies the selected disk (`verify-only verdict=`, `contents bytes=`); `[I]` on the boot disk is **refused by name** and `install begin disk=` is forbidden.  The target image is then re-parsed off-line with `mkgptdisk.py --verify --require absent`, so a hidden write would fail the arm. |
-| `install-write` | `a`, `\D`, `\U`, `\N`, `\P`, `\D`, `i`, `INSTALL`, Enter, space, `r` | the **operator write path**, driven only by keys.  Each cursor key is asserted against the on-screen `Selected : disk N` row in the capture *after* that key (the row repaints, so a whole-file match would pass on the first paint).  It then asserts the typed confirmation reached `install begin disk=1` (**never** `disk=0`, the stick), `install status=Success verified=1`, `detail=... 2 written ... read-back verified`, and the re-scan row `Verdict : healthy`.  After the guest is killed the target is re-parsed **offline**: stage 1 in LBA 0 equals the committed stage-1 bytes, the protective MBR table is unchanged, the ESP boot sector is this build's GPT VBR with `BPB_HiddSec == ESP StartLBA`, the four ESP files equal the stick's bytes (`\EFIVAR.BIN` keeps its pre-install bytes), and the three `\SSE42HV\backup` byte ranges equal the pre-install bytes. |
+| `install-write` | `a`, `\D`, `\U`, `\N`, `\P`, `\D`, `i`, `INSTALL`, Enter, space, `r` | the **operator write path**, driven only by keys.  Each cursor key is asserted against the on-screen `Selected : disk N` row in the capture *after* that key (the row repaints, so a whole-file match would pass on the first paint).  It then asserts the typed confirmation reached `install begin disk=1` (**never** `disk=0`, the stick), `install status=Success verified=1`, `detail=... 2 written ... read-back verified`, and the re-scan row `Verdict : healthy`.  After the guest is killed the target is re-parsed **offline**: stage 1 in LBA 0 equals the committed stage-1 bytes, the protective MBR table is unchanged, the ESP boot sector is this build's GPT VBR with `BPB_HiddSec == ESP StartLBA`, the four ESP files equal the stick's bytes (`\EFIVAR.BIN` keeps its pre-install bytes), the sector-0-33 and ESP-VBR backups equal the pre-install bytes, and `\SSE42HV\backup\files\{Sse42HvDxe.efi,BOOTX64.EFI}` hold the **target's** pre-install bytes - the fixture's target carries this build plus a trailing `STALE`, so a copy taken from the stick is a different hash and cannot pass. |
 | `uninstall` | `a`, `\D`, `u`, `UNINSTALL`, Enter, space, `r` | `[U]` restores the pre-install bytes: `uninstall begin disk=1`, `uninstall status=Success verified=1`, `restored MBR yes`, `restored boot sector yes`, `restored files 2`, then `Verdict : stage 1 missing` on the re-scan.  Offline: the MBR code area is zeroes again, the table/VBR/four files equal the pristine input, and `mkgptdisk.py --verify --require absent` passes. |
 | `verify-only` | `a`, `\D`, `v` | `[V]` verifies the selected disk (`verify-only disk=1`, `contents bytes=N ... compared=1 differ=0`), prints `VERIFY ONLY (no write was performed)`, and no `install begin`/`uninstall begin` appears.  Offline: the whole target image's sha256 is unchanged (the workflow re-checks it with `sha256sum`, and `mkgptdisk --require absent`). |
 | `install-badword` | `a`, `\D`, `i`, `INSTALLX`, Enter, Esc | the guard rejects the word it did not ask for (`confirmation word did not match`), `install begin` is **forbidden**, `confirmation cancelled` records the cancel.  Offline: the whole image sha256 is unchanged and `mkgptdisk --require absent` passes - the must-fail case proves the guard works rather than merely existing. |
@@ -3035,18 +3035,26 @@ through the test-only entry point and covers the repair and content-mismatch
 variants.  The two are complementary - one proves the engine, the other proves
 the operator path.
 
-**Measured backup semantics (2026-12-12).**  `BackupBeforeWrite()` copies each
-file it is about to replace from the **volume the menu booted from** (the
-stick), not from the target: its comment says that is "the only copy that
-exists before the install".  So `[U]` restores this build's copy of
-`\EFILDR20`, `\Sse42HvDxe.efi` and `\EFI\BOOT\BOOTX64.EFI`; it does **not**
-put back a foreign loader (for example `bootmgfw.efi`) that the disk carried
-before.  The probe asserts the implemented behaviour and its offline check
-names it, so a future change to "back up the target's bytes" will fail
-`install-write`'s `\SSE42HV\backup\files\...` assertions and have to update the
-documented contract deliberately.  This is a property of the installer, not of
-the keyboard rig; it is called out because "uninstall" on a disk that carried
-another boot manager is not a full undo.
+**Backup semantics: the target's bytes, and the defect this arm found
+(2026-12-12).**  `BackupBeforeWrite()` used to copy each file it was about to
+replace from the **volume the menu booted from** (the stick), on the comment's
+assumption that it was "the only copy that exists before the install".  On a
+disk that already boots Windows it is not: `\EFI\BOOT\BOOTX64.EFI` there is the
+Windows Boot Manager, so the backup held *this project's* menu and `[U]` put our
+loader back instead of the file the install displaced - an uninstall that undoes
+nothing.  The installer now copies the **target's** own file (still write-once;
+a target without the file still gets no backup).
+
+The first hosted run of this arm **measured the defect and recorded it as the
+contract**: `probe_menu_features.py` asserted `backup == the stick's bytes`, so
+the arm was green precisely because the bug was there, and `docs/CI.md` said so
+in this paragraph.  The arm now asserts `backup == the target's pre-install
+bytes`, which the fixture makes distinguishable (its target files are this build
+plus a trailing `STALE`).  Against the fixed installer the old assertion fails,
+and that red is the counterfactual: run **49014522130**, job **150763041393**
+(`OFFLINE \SSE42HV\backup\files\BOOTX64.EFI holds the backed-up source bytes`).
+A regression back to copying from the boot volume fails the same two
+assertions.
 
 **The USB keyboard.**  `usb-kbd` is the only arm that does not use the 8042 for
 the menu keys.  Bochs' `usb_kbd` model registers itself with the device

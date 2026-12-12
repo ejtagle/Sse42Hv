@@ -867,21 +867,24 @@ def assert_installed(run: Run, path: str, source: dict, before: dict) -> None:
             got == want,
             "got=%s" % ("absent" if got is None else str(len(got)) + " B"),
         )
-    # The two files the install replaced were backed up first.  Note what the
-    # installer backs up: BackupBeforeWrite() copies each replaced file from
-    # the volume this build booted from (the stick), not from the target - its
-    # comment says that is "the only copy that exists before the install".
-    # So the backup bytes are the SOURCE build's, and that is what the
-    # assertion pins; a target that carried a foreign loader is not restored
-    # by [U], which is reported separately (docs/CI.md).
+    # The two files the install replaced were backed up first, and the backup
+    # is a copy of the TARGET's own file (BackupBeforeWrite()), not of the copy
+    # on the volume the menu booted from.  This scenario is exactly the case
+    # that tells them apart: the target's driver and menu are this build plus a
+    # trailing "STALE", so a backup taken from the stick would hold the stick's
+    # bytes.  The assertion pins the TARGET's pre-install bytes - the property
+    # that makes [U] an undo.  An earlier revision of this probe pinned the
+    # stick's bytes instead, so it recorded the defect rather than catching it;
+    # the red run 49014522130 (job 150763041393) is what that looked like once
+    # the installer was fixed.
     for path, leaf in (("Sse42HvDxe.efi", "Sse42HvDxe.efi"),
                        ("EFI/BOOT/BOOTX64.EFI", "BOOTX64.EFI")):
         got = find_backup(disk["files"], "files/" + leaf)
-        want = find_file(source, path)
+        want = find_file(before["files"], path)
         run.offline(
-            "\\SSE42HV\\backup\\files\\%s holds the backed-up source bytes" % leaf,
+            "\\SSE42HV\\backup\\files\\%s holds the TARGET's pre-install bytes" % leaf,
             got is not None and want is not None and got == want,
-            "backup=%s source=%s" % (
+            "backup=%s target=%s" % (
                 "absent" if got is None else hashlib.sha256(got).hexdigest()[:16],
                 "absent" if want is None else hashlib.sha256(want).hexdigest()[:16],
             ),
@@ -911,13 +914,16 @@ def assert_restored(run: Run, path: str, before: dict, source: dict) -> None:
     for name in ESP_FILES:
         got = find_file(disk["files"], name)
         #
-        # The backup this build restores is the source build's copy for the
-        # files it replaced; \EFIVAR.BIN is never replaced, so it keeps the
-        # target's pre-install bytes.
+        # [U] restores from \SSE42HV\backup\files, which now holds the TARGET's
+        # own pre-install bytes for every file the install replaced, and
+        # \EFIVAR.BIN was never replaced, so every one of the four must come
+        # back as `before`.  `source` (the stick's copies) is deliberately not
+        # accepted here: a restore that produced the stick's bytes would be the
+        # old defect - our loader put back instead of the file it displaced.
         #
-        want = find_file(before["files"], name) if name == "EFIVAR.BIN" else find_file(source, name)
+        want = find_file(before["files"], name)
         run.offline(
-            "%s was restored to the backed-up bytes" % name,
+            "%s was restored to the target's pre-install bytes" % name,
             got is not None and want is not None and got == want,
             "esp=%s want=%s" % (
                 "absent" if got is None else hashlib.sha256(got).hexdigest()[:16],

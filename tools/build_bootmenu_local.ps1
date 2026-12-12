@@ -22,7 +22,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$OutDir = Join-Path $RepoRoot $OutDir
+#
+# -OutDir may be absolute (tools/capture_screens.py passes an absolute path) or
+# relative to the repo root (the default).  Join-Path does NOT handle an
+# absolute child: it concatenates, producing "C:\repo\C:\repo\out\..." and
+# New-Item then fails with "the provided path format is not supported" - which
+# is how the first operator-rig run of the two-disk arm failed.
+#
+if ($OutDir -notmatch '^[A-Za-z]:[\\/]|^\\\\|^/') {
+    $OutDir = Join-Path $RepoRoot $OutDir
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $pkg = Join-Path $EdkRoot $PackageName

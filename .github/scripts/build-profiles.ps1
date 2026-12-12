@@ -50,7 +50,15 @@ $ErrorActionPreference = "Stop"
 
 $EdkRoot  = (Resolve-Path $EdkRoot).Path
 $RepoRoot = (Resolve-Path $RepoRoot).Path
-$OutDir   = Join-Path $RepoRoot $OutDir
+#
+# -OutDir may be absolute (tools/capture_screens.py and the operator rig pass an
+# absolute path) or relative to the repo root (the workflow's default).  Join-Path
+# does not handle an absolute child: it concatenates into "C:\repo\C:\repo\out"
+# and New-Item then fails with "the provided path format is not supported".
+#
+if ($OutDir -notmatch '^[A-Za-z]:[\\/]|^\\\\|^/') {
+    $OutDir = Join-Path $RepoRoot $OutDir
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $profiles = @($Profiles | Where-Object { $_ })
