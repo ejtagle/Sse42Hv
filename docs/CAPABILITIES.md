@@ -11,8 +11,10 @@ re-arm, the 864 -> 810 fix and the VT-x APIC-identity fix) is unchanged; the
 Phoenix/TrustedCore material remains at analysis version 5 (`15c523a`) and the
 date of the last release it names.  Every number below names the file or run
 that measured it.  Refreshed again on 2026-12-11: the design contract, the
-two-track status and the hide table are new, and the board results that exist
-are labelled as such instead of being folded into the emulation evidence.
+two-track status and the hide table are new, the hides are classified by the
+four-state taxonomy (publish / hide-for-performance / hide-for-conflict /
+absent), and the board results that exist are labelled as such instead of being
+folded into the emulation evidence.
 
 ## The contract the project is built on
 
@@ -32,7 +34,36 @@ Read as a contract, it has **three tiers**, each with its own check:
 |---|---|---|
 | **1. Add** | What the OS requires and the hardware lacks: SSE4.2, POPCNT and XSAVE/OSXSAVE everywhere, SSE4.1 on 65 nm parts. | The boot KAT replays oracle-pinned vectors for every emulated instruction (the SSE4.1 and PCMPxSTRx tables are generated from a separate model and audited against hardware), the guest self-test runs in VMX non-root, and then an OS accepts the CPUID bits and boots.  A bit is advertised only when the mechanism behind it exists - see the "withdrawn" list in `Cpuid.c`. |
 | **2. Preserve** | Everything the machine already had: S3, every CPU, USB, the BIOS's INT13 path, the ACPI tables (MADT/DSDT/SSDT/FACS), SMBIOS, the ACPI MCFG/IOMMU surface (none on this platform), device enumeration. | The feature still works **with the hypervisor active**: the same marker, log line or screen as the bare machine produced, with the backend named.  The observable for each one is named in §2 and in the two-track table below. |
-| **3. Hide** | Only what collides with booting or reliability, and only with the collision written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy: that is why PCID and TSC_DEADLINE were withdrawn (masked) on 2026-12-11 rather than left advertised-but-unhonoured. |
+| **3. Hide** | The machine's own features that collide with booting or reliability, plus the emulated extras deliberately not published for performance (the four-state taxonomy below separates the two); each with its reason written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy: that is why PCID and TSC_DEADLINE were withdrawn (masked) on 2026-12-11 rather than left advertised-but-unhonoured. |
+
+### The four states of a CPUID bit
+
+The three tiers above are what the project owes the machine.  The state of a
+**single CPUID bit** is a separate question with four possible answers, and the
+answer is not bookkeeping: it fixes the reversal condition.  In particular, a
+hide is not automatically a collision - a performance hide must not be filed as
+a conflict, because it never needs a fix, only a measurement.
+
+| State | Why the bit is where it is | Which bits | What would change it |
+|---|---|---|---|
+| **1. Publish** | The OS **requires** it and cannot substitute for it. | SSE4.1/4.2, POPCNT, XSAVE/OSXSAVE. | Nothing - there is no choice; the mechanism behind each is checked instead (KAT, guest self-test, OS boot). |
+| **2. Hide for performance, and still emulate** | The OS does **not** require it and applications carry **their own** implementations, assumed faster than the emulated path, so advertising it would steer them onto the driver's emulated path.  The emulation stays in the tree as a **safety net** for software that executes the instruction without checking CPUID first, which would otherwise `#UD`. | AES-NI, PCLMULQDQ, MOVBE, RDRAND. | A **performance** decision, not a correctness one, so it is **reversible**: expose it once *"the emulation is measured fast enough that advertising it does not cost performance"*.  That is a **silicon** measurement; Bochs is not a performance model, so it cannot decide it. |
+| **3. Hide for conflict** | Exposing it would break the OS or the machine - a **named** collision, architectural or measured - or break the promise the bit itself makes (RDSEED's entropy contract). | VMX (no nesting), PDCM (MSR `0x345` absent), x2APIC (no IOMMU; measured `0x5C`), PCID and TSC_DEADLINE (promised, then contradicted or `#GP`), plus RDSEED (an entropy promise the DRBG cannot keep). | Remove the named collision: nesting; MSR `0x345` and a PMU; a virtual IOMMU; CR4.PCID and VPID; MSR `0x6E0`; a real entropy source. |
+| **4. Absent** | The silicon does not have it and no mechanism exists behind it. | V_NMI, AVIC, AVX/AVX-512 beyond XCR0 `0x3`. | A CPU/board that has it **and** a backend or emulator that can hold its state. |
+
+Tiers 2 and 3 are not interchangeable.  A tier-3 hide is a **correctness** claim:
+publishing the bit without removing its collision is a bug, and that is why PCID
+and TSC_DEADLINE were withdrawn rather than left advertised.  A tier-2 hide is a
+**performance** bet: publishing it is not wrong, only (assumed) slower, and the
+reversal needs a measurement rather than a fix.  Neither is "we could not do
+it" - that is tier 4, and the section below requires evidence for it.
+
+What has **not** been measured is the premise of tier 2.  The exit-cost figure
+the tree records is ~204 µs per emulated `PCMPISTRI` exit under Bochs
+([`docs/V35_EXIT_PROFILE.md`](V35_EXIT_PROFILE.md)), which the tree itself says
+is an emulator instruction-count measurement, not silicon performance.  That the
+emulated path is slower than an application's own software is therefore an
+**assumption**, stated as one here, and it has not been measured on silicon.
 
 The hides actually in force, their collisions and what would expose each one are
 tabulated in "The hides, and why" below.
@@ -103,29 +134,60 @@ by itself.
 
 ## The hides, and why
 
-Every deliberate CPUID hide in `Cpuid.c` (plus the two that are not hides but
-are often mistaken for them).  A hide is a tier-3 decision: it is allowed only
-with a collision or an impossibility, and the last column says what is still
+Every deliberate CPUID state in `Cpuid.c` (plus the entries that are not hides
+but are often mistaken for them).  Each row carries its tier from the four-state
+taxonomy above: a tier-3 hide is allowed only with a **named collision**, a
+tier-2 hide only as a **performance decision** with the emulation kept, and a
+tier-4 bit is **absent** rather than hidden.  The last column says what is still
 open.
 
-| # | Hidden | Where | Why (collision / impossibility) | What would need to be true to expose it | Review |
-|---|---|---|---|---|---|
-| 1 | **VMX**, `CPUID.01H:ECX[5]` | `Cpuid.c`, `CpuidGuestEcx()` | No nesting.  A guest that sees VMX executes `VMXON`, which exits with reason 20 and has no handler; Windows 11 gates Hyper-V/VBS on the bit and would try.  The silicon **does** offer it: the board's own word `0x0408E3BD` sets bit 5. | A nested-VMX implementation (VMXON intercept + a software VMCS) proved with a guest that actually uses it.  First-generation VT-x has no EPT/VPID/UG, so this is a project, not a flag. | justified (tier 3, collision recorded) |
-| 2 | **PDCM**, `CPUID.01H:ECX[15]`, and leaf `0AH` zeroed | `Cpuid.c` | Promises `IA32_PERF_CAPABILITIES` (MSR `0x345`), which this virtual CPU does not implement; leaf `0AH` is zeroed for the same reason (no PMU).  The board **does** offer it (bit 15 set in `0x0408E3BD`). | MSR `0x345` plus a PMU model (leaf `0AH` and the counters it advertises), KAT-covered. | justified |
-| 3 | **PCID**, `CPUID.01H:ECX[17]` | `Cpuid.c` (2026-12-11) | CR4.PCIDE is cleared unconditionally by the VM-entry repair, so a guest that trusted the bit would read back a CR4 that contradicts CPUID - the "OS told it exists, then it did not" class of bug.  Not offered by the board (PCID starts at Nehalem, and the gate rejects every part that has SSE4.2 in hardware). | CR4.PCIDE virtualization *and* the TLB tagging it promises; there is no VPID, so every CR3 write already exits. | justified; defence in depth (no accepted host reports it) |
-| 4 | **TSC_DEADLINE**, `CPUID.01H:ECX[24]` | `Cpuid.c` (2026-12-11) | Promises MSR `0x6E0`, which is not emulated; `0x6E0` sits inside the `0x600..0x6FF` pass-through window, so the write reaches real silicon, #GPs, and the guest is handed a #GP on a register CPUID said existed.  Not offered by the board (Haswell+). | MSR `0x6E0` emulated per vCPU, with the timer path proved. | justified; defence in depth |
-| 5 | **x2APIC**, `CPUID.01H:ECX[21]` | `Cpuid.c`, `Apic.c`, `Sse42HvDxe.dec` | It is a **platform** claim, not a capability.  The shipped profile keeps the firmware's type-0 MADT and drives the real `0xFEE00000` LAPIC page, so bit 21 is clear.  On G41 (no VT-d, no IOMMU) a Windows HAL that sees native x2APIC makes interrupt remapping mandatory and bugchecks `0x5C` `HAL_INITIALIZATION_FAILED`, component `"Iommu"` (measured in 25H2 with the production PDB).  The CPU does not report x2APIC on this board; the opt-in `x2` profile claims it for the Linux rigs, with the KVM-compat vendor string. | A virtual IOMMU / interrupt-remapping unit for a Windows guest, or a target OS that does not require remapping for x2APIC (the Linux `x2` profile is that case and stays opt-in). | justified; exposing it to Windows on this board is blocked by the HAL's rule, not by a missing emulation |
-| 6 | **AVX**, `01H:ECX[28]`/`07H:EBX[5]`, and **AVX-512**, `01H:ECX[16]` plus the leaf-7 EBX family and AMX bits | `Cpuid.c`, `Xsave.c` | XCR0 is `0x3` (x87+SSE), the XSAVE area is 576 B and `XSETBV` of bit 2/3 raises #GP.  Promising AVX would promise YMM/ZMM state the emulator cannot hold.  Not offered by the board. | YMM/ZMM state in `gGuestCurrent`, an XSAVE area for it, XCR0 mask and `CPUID.0DH` components, and an exit budget a hot path can afford. | justified |
-| 7 | **AES-NI** `01H:ECX[25]`, **PCLMULQDQ** `01H:ECX[1]` | `Cpuid.c` (`EmulatorCrypto.c` keeps the emulation) | **Not a preserve-tier hide**: the silicon never offered them.  They are emulated and crypto-KAT-covered but not advertised, on the rule that an unadvertised instruction is never used on a hot path, whereas a promised one is a VM exit per use.  The stated reason - "a promised-but-incomplete emulation is a bugcheck" - does **not name which part is incomplete**. | A complete, oracle-pinned emulation plus a measured exit cost.  If it is complete, the contract's "add, do not remove" argues for exposing it. | **gap to review** (rationale is generic) |
-| 8 | **RDRAND** `01H:ECX[30]`, **RDSEED** `07H:EBX[18]` | `Cpuid.c` | Not offered by the board.  Both are emulated from an HMAC-SHA-256 DRBG seeded from `EFI_RNG_PROTOCOL`; RDSEED is architecturally an entropy source and the fallback is not one, so no promise. | A trusted architectural entropy source.  RDRAND alone could be exposed with a measured exit cost. | justified (RDSEED semantics cannot be honoured); RDRAND is a **review** item |
-| 9 | **MOVBE**, `01H:ECX[22]` | `Cpuid.c` (emulated in `EmulatorCrypto.c`) | Not offered by the board; emulated.  Same generic rationale as AES/PCLMUL - the specific incompleteness is not named anywhere in the tree. | A complete emulation and a measured exit cost. | **gap to review** |
-| 10 | **APERF/MPERF**, `CPUID.06H:ECX[0..1]` | `Cpuid.c` | The MSRs are not implemented (reads are synthesised as 0) and do not exist on the Wolfdale platform this virtual CPU claims; on the x2APIC-only Clover rig this was a measured livelock - 4 exits per tick, half of them the two APERF/MPERF RDMSRs (`Cpuid.c` leaf `06H` comment; the "PM: RTC time" storm is also described in `DxeMain.c`).  **No design doc records this measurement** - a gap in this table's sourcing, not in the hide. | Real APERF/MPERF counts and an exit budget. | justified (measured collision) |
-| 11 | **PMU**, leaf `0AH` | `Cpuid.c` | No architectural PMU is implemented. | A PMU model. | justified |
-| 12 | **XSAVE state components 2..63**, `XSAVEC`/`XGETBV(1)`/`XSAVES`, leaf `0DH` | `Cpuid.c`, `Xsave.c` | XCR0 `0x3`; those instructions are not emulated and must keep `#UD`-ing rather than be promised. | Emulation of those instructions and components. | justified |
-| 13 | **Leaf `0CH`** (reserved) and out-of-range leaves | `Cpuid.c` | Intel leaves above the host's max echo the highest leaf's data; the handler answers zero so the OS sees "absent", not garbage.  Not a hardware feature. | n/a | justified |
-| 14 | **SSE4.1**, `01H:ECX[19]` | `Cpuid.c` via `PcdSse42HvHideSse41` | **Not a policy hide**: a diagnostic A/B (SSE4.2 without SSE4.1).  Default `FALSE`, and every build script forces `FALSE`. | Already exposed in every shipped build. | n/a (test-only) |
-| 15 | **V_NMI / AVIC** | `hw/svm/Svm.h`, `docs/SVM_ICR_NMI.md` | **Not a hide**: K8/K10 have neither AVIC nor `V_NMI`, so there is nothing to hide or expose. | A CPU/board that implements them and a backend that virtualizes them. | absent on the target |
-| 16 | hypervisor leaf `0x40000001` feature word = 0 | `Cpuid.c` | **Not a hide of hardware**: the driver has no paravirtual interface, and claiming one would send the guest down a path that does not exist. | Implementing a PV interface. | n/a (honesty) |
+| # | Tier | Hidden | Where | Why (collision / impossibility / performance) | What would need to be true to expose it | Review |
+|---|---|---|---|---|---|---|
+| 1 | **3** | **VMX**, `CPUID.01H:ECX[5]` | `Cpuid.c`, `CpuidGuestEcx()` | No nesting.  A guest that sees VMX executes `VMXON`, which exits with reason 20 and has no handler; Windows 11 gates Hyper-V/VBS on the bit and would try.  The silicon **does** offer it: the board's own word `0x0408E3BD` sets bit 5. | A nested-VMX implementation (VMXON intercept + a software VMCS) proved with a guest that actually uses it.  First-generation VT-x has no EPT/VPID/UG, so this is a project, not a flag. | justified (tier 3, collision recorded) |
+| 2 | **3** | **PDCM**, `CPUID.01H:ECX[15]`, and leaf `0AH` zeroed | `Cpuid.c` | Promises `IA32_PERF_CAPABILITIES` (MSR `0x345`), which this virtual CPU does not implement; leaf `0AH` is zeroed for the same reason (no PMU).  The board **does** offer it (bit 15 set in `0x0408E3BD`). | MSR `0x345` plus a PMU model (leaf `0AH` and the counters it advertises), KAT-covered. | justified (tier 3, collision recorded) |
+| 3 | **3** | **PCID**, `CPUID.01H:ECX[17]` | `Cpuid.c` (2026-12-11) | CR4.PCIDE is cleared unconditionally by the VM-entry repair, so a guest that trusted the bit would read back a CR4 that contradicts CPUID - the "OS told it exists, then it did not" class of bug.  Not offered by the board (PCID starts at Nehalem, and the gate rejects every part that has SSE4.2 in hardware). | CR4.PCIDE virtualization *and* the TLB tagging it promises; there is no VPID, so every CR3 write already exits. | justified (tier 3); defence in depth (no accepted host reports it) |
+| 4 | **3** | **TSC_DEADLINE**, `CPUID.01H:ECX[24]` | `Cpuid.c` (2026-12-11) | Promises MSR `0x6E0`, which is not emulated; `0x6E0` sits inside the `0x600..0x6FF` pass-through window, so the write reaches real silicon, #GPs, and the guest is handed a #GP on a register CPUID said existed.  Not offered by the board (Haswell+). | MSR `0x6E0` emulated per vCPU, with the timer path proved. | justified (tier 3); defence in depth |
+| 5 | **3** (published only in the opt-in `x2` profile) | **x2APIC**, `CPUID.01H:ECX[21]` | `Cpuid.c`, `Apic.c`, `Sse42HvDxe.dec` | It is a **platform** claim, not a capability.  The shipped profile keeps the firmware's type-0 MADT and drives the real `0xFEE00000` LAPIC page, so bit 21 is clear.  On G41 (no VT-d, no IOMMU) a Windows HAL that sees native x2APIC makes interrupt remapping mandatory and bugchecks `0x5C` `HAL_INITIALIZATION_FAILED`, component `"Iommu"` (measured in 25H2 with the production PDB).  The CPU does not report x2APIC on this board; the opt-in `x2` profile claims it for the Linux rigs, with the KVM-compat vendor string. | A virtual IOMMU / interrupt-remapping unit for a Windows guest, or a target OS that does not require remapping for x2APIC (the Linux `x2` profile is that case and stays opt-in). | justified (tier 3); exposing it to Windows on this board is blocked by the HAL's rule, not by a missing emulation |
+| 6 | **4** | **AVX**, `01H:ECX[28]`/`07H:EBX[5]`, and **AVX-512**, `01H:ECX[16]` plus the leaf-7 EBX family and AMX bits | `Cpuid.c`, `Xsave.c` | XCR0 is `0x3` (x87+SSE), the XSAVE area is 576 B and `XSETBV` of bit 2/3 raises #GP.  Promising AVX would promise YMM/ZMM state the emulator cannot hold.  Not offered by the board. | YMM/ZMM state in `gGuestCurrent`, an XSAVE area for it, XCR0 mask and `CPUID.0DH` components, and an exit budget a hot path can afford. | justified (tier 4, absent) |
+| 7 | **2** | **AES-NI** `01H:ECX[25]`, **PCLMULQDQ** `01H:ECX[1]` | `Cpuid.c` (`EmulatorCrypto.c` keeps the emulation) | **Performance, not a collision.**  The OS does not require either and applications bring their own implementations (their AES and GHASH/CRC libraries), so publishing the bits would make them dispatch to this driver's emulation - one VM exit per instruction - where their own software is assumed faster.  The emulation stays anyway as a **safety net** for software that executes `AESENC`/`AESDEC`/`PCLMULQDQ` **without checking CPUID first**, which would otherwise `#UD`.  The bits are cleared in `CpuidGuestEcx()`; the instructions stay decoded and KAT-covered (`AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST`, `AESIMC`, `AESKEYGENASSIST` including a full AES-128 round-key expansion, and five `PCLMULQDQ` vectors).  The board's word `0x0408E3BD` has bits 25 and 1 clear; that is consistent with the hide, but the reason is the cost of the **emulated** path, not the absence of the bits on this particular silicon. | The **tier-2 measurement**, not a fix: the emulation measured fast enough that advertising it does not cost performance - a **silicon** measurement of the exit path.  Bochs is not a performance model, so it cannot decide this.  Nothing about correctness blocks it: every listed instruction is implemented and has a KAT. | decided - tier 2 (performance); rationale recorded 2026-12-11 |
+| 8 | **2** (RDRAND) / **3** (RDSEED) | **RDRAND** `01H:ECX[30]`, **RDSEED** `07H:EBX[18]` | `Cpuid.c` | Two different reasons in one pair.  **RDRAND is tier 2**: the OS does not require it and applications seed their own DRBGs, so publishing it would route them onto the emulated DRBG (a VM exit per call) where their own source is assumed faster; it is emulated from an HMAC-SHA-256 DRBG seeded from `EFI_RNG_PROTOCOL`, kept as the safety net, and KAT-covered behaviourally (`RDRAND_EAX_behavioral`: CF=1 and two reads differ - a random output cannot be oracle-pinned).  **RDSEED is tier 3**: it is architecturally an entropy source and this DRBG is not one, so the promise cannot be honoured; that is a correctness collision, and it is the one tier-3 hide here that would fail silently rather than fault.  Neither bit is set in the board's `0x0408E3BD`. | RDRAND: the **tier-2 measurement** above (silicon).  RDSEED: a trusted architectural entropy source behind it. | decided - RDRAND tier 2 (performance); RDSEED tier 3 (semantic collision: cannot be honoured) |
+| 9 | **2** | **MOVBE**, `01H:ECX[22]` | `Cpuid.c` (emulated in `EmulatorCrypto.c`) | **Performance, not a collision.**  Applications that byte-swap already use their own `bswap`/builtin paths; publishing the bit would move them onto the emulator (one VM exit per instruction), which the tree assumes is slower.  The emulation is kept as a **safety net** for code that executes MOVBE without checking CPUID, and is KAT-covered for the 32-bit load and store (`MOVBE_load32`, `MOVBE_store32`); the 16- and 64-bit forms are emulated but not yet KAT-pinned (see the coverage note below).  The board's word has bit 22 clear, which is consistent but not the reason. | The **tier-2 measurement** above (silicon), read together with the form-level KAT note below: the 16- and 64-bit forms must be pinned before the emulation can be called complete. | decided - tier 2 (performance); rationale recorded 2026-12-11 |
+| 10 | **3** | **APERF/MPERF**, `CPUID.06H:ECX[0..1]` | `Cpuid.c` | The MSRs are not implemented (reads are synthesised as 0) and do not exist on the Wolfdale platform this virtual CPU claims; on the x2APIC-only Clover rig this was a measured livelock - 4 exits per tick, half of them the two APERF/MPERF RDMSRs (`Cpuid.c` leaf `06H` comment; the "PM: RTC time" storm is also described in `DxeMain.c`).  **No design doc records this measurement** - a gap in this table's sourcing, not in the hide.  This is a measured **reliability** collision, not a discretionary performance hide: leaving the bit set does not merely cost speed, it keeps the machine from making progress. | Real APERF/MPERF counts and an exit budget. | justified (tier 3, measured collision - a livelock, not a preference) |
+| 11 | **3** | **PMU**, leaf `0AH` | `Cpuid.c` | No architectural PMU is implemented. | A PMU model. | justified (tier 3) |
+| 12 | **4** | **XSAVE state components 2..63**, `XSAVEC`/`XGETBV(1)`/`XSAVES`, leaf `0DH` | `Cpuid.c`, `Xsave.c` | XCR0 `0x3`; those instructions are not emulated and must keep `#UD`-ing rather than be promised. | Emulation of those instructions and components. | justified (tier 4, absent beyond XCR0 `0x3`) |
+| 13 | **n/a** (not a feature) | **Leaf `0CH`** (reserved) and out-of-range leaves | `Cpuid.c` | Intel leaves above the host's max echo the highest leaf's data; the handler answers zero so the OS sees "absent", not garbage.  Not a hardware feature. | n/a | justified |
+| 14 | **1** (published; test-only toggle) | **SSE4.1**, `01H:ECX[19]` | `Cpuid.c` via `PcdSse42HvHideSse41` | **Not a policy hide**: a diagnostic A/B (SSE4.2 without SSE4.1).  Default `FALSE`, and every build script forces `FALSE`. | Already exposed in every shipped build. | n/a (test-only) |
+| 15 | **4** | **V_NMI / AVIC** | `hw/svm/Svm.h`, `docs/SVM_ICR_NMI.md` | **Not a hide**: K8/K10 have neither AVIC nor `V_NMI`, so there is nothing to hide or expose. | A CPU/board that implements them and a backend that virtualizes them. | absent on the target (tier 4) |
+| 16 | **n/a** (not a hardware feature) | hypervisor leaf `0x40000001` feature word = 0 | `Cpuid.c` | **Not a hide of hardware**: the driver has no paravirtual interface, and claiming one would send the guest down a path that does not exist. | Implementing a PV interface. | n/a (honesty) |
+
+### Does any tier-2 feature lack KAT coverage?
+
+No tier-2 **feature** does.  Each has a boot KAT registered in the battery that
+prints `174 passed, 0 failed`, and registration is enforced by
+`tools/kat_registration.py` (a defined-but-uncalled test would report green
+forever): `KatAesenc`, `KatAesenclast`, `KatAesdec`, `KatAesdeclast`,
+`KatAesimc`, `KatAeskeygenassist` and `KatAeskeygenassistExpand` (AES-NI); five
+`KatPclmulqdq_*` vectors (PCLMULQDQ); `KatMovbe_load32` and `KatMovbe_store32`
+(MOVBE); `KatRdrand` (RDRAND).  The former "gap to review" was a missing
+**rationale**, not missing coverage - and the rationale was already recorded
+outside the hide table, in [`docs/wiki/Limitations.md`](wiki/Limitations.md) §3:
+"emulated but **not advertised** - a safety net for software that skips CPUID".
+
+Two **form-level** holes remain, and they are the real KAT gap in this set:
+
+* `EmuMovbe` implements 16-, 32- and 64-bit load and store
+  (`EmulatorCrypto.c`), but the battery pins only the 32-bit forms; the `66`
+  and `REX.W` variants are emulated but covered by no KAT.  This is the one to close
+  first - it is the only tier-2 feature whose remaining forms are ordinary
+  operand-size variants with fully predictable answers.
+* `RDRAND`/`RDSEED` implement 16/32/64-bit destinations and the KATs exercise
+  only `EAX`; the AES and `PCLMULQDQ` vectors use register operands (Mod=11),
+  so their `m128` memory form has no crypto vector of its own (the shared
+  operand path is covered elsewhere, but not for these opcodes).
+
+Neither hole makes the hides wrong and neither is a silicon claim; they are
+named so that "the emulation is complete" cannot be said before they are
+closed.
 
 ## 1. By platform
 
@@ -262,7 +324,8 @@ next round of edits.
 * [Project status](../README.md#8-project-status) - the authoritative
   "verified / not verified" tables, and the two-track status.
 * [The design contract](../README.md#the-design-contract-add-preserve-hide) -
-  the same three tiers, in the front page's words.
+  the same three tiers and the same four-state CPUID taxonomy, in the front
+  page's words.
 * [The VT-x ROM analyser](VTX_ROM_ANALYSER.md) -the derivation and every
   refusal.
 * [Phoenix/TrustedCore: the fourth core](TRUSTEDCORE_VTX_ANALYSIS.md) - what the
