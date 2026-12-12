@@ -238,6 +238,7 @@ switch ($Variant) {
         $LinuxDropIoApic    = $false
         $S3Enable           = $true
         $S3TestArm          = $true
+        $S3WakeChain        = $true
         $S3WakeChainPorts   = $true
         $S3ForceWakeChain   = $true
         $Verbose            = $false
