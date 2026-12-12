@@ -730,6 +730,127 @@ jobs:
           done
 
   # ---------------------------------------------------------------------------
+  # S3 RIG FIRMWARE: the two VT-x resume mechanisms, built from the same pinned
+  # edk2 tree and cache as the `ovmf` job.  Separate from it so the required
+  # gate does not grow by two firmware builds:
+  #   s3legacy   : PiDxeS3BootScript stays in the firmware, but the rig-only
+  #                PcdSse42HvS3ForceWakeChain (default FALSE in every shipped
+  #                build) makes the driver take the FACS wake-chain branch - the
+  #                branch the legacy-BIOS board actually takes.
+  #   s3launcher : the PI boot-script branch (OVMF replays the script and calls
+  #                S3VmxReArm via EFI_BOOT_SCRIPT_DISPATCH_OPCODE).
+  # Both embed CiLauncher built with CI_LAUNCHER_S3: the launcher publishes its
+  # own FACS waking vector and writes SLP_TYP=S3|SLP_EN, exactly like an OS.
+  # ---------------------------------------------------------------------------
+  ovmf-s3:
+    name: build the VT-x S3 rig firmware (legacy FACS wake chain + PI boot script)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Install the EDK II build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential uuid-dev nasm acpica-tools python3 clang lld llvm
+
+      - name: Restore edk2, BaseTools, submodules and the OVMF object cache
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          # Same key as the `ovmf` job: one edk2/BaseTools/object cache per
+          # prepare-ovmf.ps1 revision.
+          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v6-${{ hashFiles('.github/scripts/prepare-ovmf.ps1') }}
+
+      - name: Fetch edk2 ${{ env.EDK2_SHA }}
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init -q edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch -q --depth 1 origin "$EDK2_SHA"
+          git -C edk2 checkout -q FETCH_HEAD
+          test "$(git -C edk2 rev-parse HEAD)" = "$EDK2_SHA"
+
+      - name: Ensure the edk2 submodules the build parses
+        run: |
+          set -euo pipefail
+          subs=(
+            "BaseTools/Source/C/BrotliCompress/brotli|edk2/BaseTools/Source/C/BrotliCompress/brotli/c/common/constants.h"
+            "MdePkg/Library/MipiSysTLib/mipisyst|edk2/MdePkg/Library/MipiSysTLib/mipisyst/library/include"
+            "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli|edk2/MdeModulePkg/Library/BrotliCustomDecompressLib/brotli/c/include"
+            "CryptoPkg/Library/OpensslLib/openssl|edk2/CryptoPkg/Library/OpensslLib/openssl/crypto"
+            "CryptoPkg/Library/MbedTlsLib/mbedtls|edk2/CryptoPkg/Library/MbedTlsLib/mbedtls/include"
+            "SecurityPkg/DeviceSecurity/SpdmLib/libspdm|edk2/SecurityPkg/DeviceSecurity/SpdmLib/libspdm/include"
+          )
+          for entry in "${subs[@]}"; do
+            path="${entry%%|*}"
+            probe="${entry##*|}"
+            if [ ! -e "$probe" ]; then
+              git -C edk2 submodule update --init --depth 1 "$path" || \
+                git -C edk2 submodule update --init "$path"
+              test -e "$probe" || { echo "submodule missing: $path"; exit 1; }
+            fi
+          done
+
+      - name: Build EDK II BaseTools (native, Linux)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          make -C edk2/BaseTools -j"$(nproc)"
+          mkdir -p edk2/Conf
+          for t in target tools_def build_rule; do
+            if [ ! -f "edk2/Conf/$t.txt" ]; then
+              cp "edk2/BaseTools/Conf/$t.template" "edk2/Conf/$t.txt"
+            fi
+          done
+          test -x edk2/BaseTools/BinWrappers/PosixLike/GenFw
+
+      - name: Build the legacy and PI S3 firmware variants
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci-s3
+          for variant in s3legacy s3launcher; do
+            echo "=== $variant ==="
+            rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/FV"
+            rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
+            if ! pwsh -NoProfile -File .github/scripts/prepare-ovmf.ps1 \
+                   -EdkRoot "$PWD/edk2" \
+                   -RepoRoot "$PWD" \
+                   -OutDir out/ci-s3 \
+                   -Variant "$variant" \
+                   -Toolchain CLANGPDB \
+                   -PythonCommand python3 \
+                   -Threads 4 2>&1 | tee "out/ci-s3/prepare_$variant.log"; then
+              details="$(grep -E 'Exception|error:|Error|FAILED|does not|missing|compiled as|throw' "out/ci-s3/prepare_$variant.log" 2>/dev/null | tail -5 | tr '\n' ' ' | cut -c1-1800 || true)"
+              echo "::error title=OVMF $variant BUILD FAILED::${details:-unknown}"
+              exit 1
+            fi
+            fv="edk2/Build/OvmfX64/DEBUG_CLANGPDB/FV/DXEFV.Fv"
+            test -f "$fv" || { echo "::error title=OVMF $variant: NO DXEFV"; exit 1; }
+            grep -a -q 'CiLauncher' "$fv" || {
+              echo "::error title=OVMF $variant: CiLauncher NOT IN DXEFV"; exit 1; }
+            test -f "out/ci-s3/OVMF-ci-$variant.fd"
+            echo "S3 firmware $variant: CiLauncher present in DXEFV"
+          done
+          cat out/ci-s3/OVMF-ci-*.sha256
+          for f in out/ci-s3/OVMF-ci-s3legacy.fd out/ci-s3/OVMF-ci-s3launcher.fd; do
+            echo "::notice title=OVMF $(basename "$f")::$(stat -c%s "$f") bytes sha256=$(sha256sum "$f" | cut -d' ' -f1)"
+          done
+
+      - name: Upload the S3 rig firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovmf-ci-s3
+          path: out/ci-s3/
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
   # Boot: the original no-OS launcher arm.  No disk, no guest OS, one vCPU.
   # ---------------------------------------------------------------------------
   boot:
@@ -1586,6 +1707,127 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rig-output-linux-s3
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # THE VT-x S3 CYCLE - REQUIRED.  Both resume mechanisms the driver implements,
+  # against the AMD-V proof's standard (docs/S3_VTX_AP_RESUME.md):
+  #   * the guest (CiLauncher with the test-only CI_LAUNCHER_S3 block) publishes
+  #     its OWN FACS waking vector and writes SLP_TYP=S3|SLP_EN;
+  #   * the PM1_CNT trap parks every AP, stashes and overwrites both FACS
+  #     fields (legacy branch only - the PI branch leaves the FACS to the OS),
+  #     executes the REAL OUT and never resumes the exit;
+  #   * the platform resets;
+  #   * the wake chain rebuilds VMX, re-parks the APs and enters the guest at
+  #     its own stashed vector, where it runs under the hypervisor and idles;
+  #   * the PI branch does the same through OVMF's S3 boot script and the
+  #     registered EFI_BOOT_SCRIPT_DISPATCH_OPCODE entry (S3VmxReArm).
+  # S3 is a feature the machine had before the hypervisor, so a regression here
+  # is a required-gate failure, not an experiment.
+  # ---------------------------------------------------------------------------
+  boot-ovmf-s3:
+    name: boot VT-x 2-vCPU S3 - FACS wake chain + PI boot script (required)
+    needs: [bochs, ovmf-s3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the S3 rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-s3
+          path: rig/ovmf-s3
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: Run the LEGACY FACS wake-chain S3 cycle
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          mkdir -p rig/ovmf rig/legacy
+          cp rig/ovmf-s3/OVMF-ci-s3legacy.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode launcher \
+            --marker "M334E4753" --timeout 480 2>&1 | tee rig/run-legacy.log
+          for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
+            [ -f "rig/$f" ] && mv "rig/$f" "rig/legacy/$f"
+          done
+          cat rig/legacy/run-status.txt
+
+      - name: Run the PI boot-script S3 cycle
+        run: |
+          set -euo pipefail
+          mkdir -p rig/pi
+          cp rig/ovmf-s3/OVMF-ci-s3launcher.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode launcher \
+            --marker "M334E4753" --timeout 480 2>&1 | tee rig/run-pi.log
+          for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
+            [ -f "rig/$f" ] && mv "rig/$f" "rig/pi/$f"
+          done
+          cat rig/pi/run-status.txt
+
+      - name: "Assert: S3 trapped, AP parked, reset, wake chain, AP re-park, guest entered at its vector"
+        if: always()
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/legacy/com1.out -Com2 rig/legacy/com2.out `
+            -BochsLog rig/legacy/bochs.log -KatAudit rig/kat-audit.txt `
+            -Mode vtx-s3-legacy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/pi/com1.out -Com2 rig/pi/com2.out `
+            -BochsLog rig/pi/bochs.log -KatAudit rig/kat-audit.txt `
+            -Mode vtx-s3-pi
+          exit $LASTEXITCODE
+
+      - name: Publish the assertion result as annotations
+        if: always()
+        shell: bash
+        run: |
+          failed=0
+          for arm in legacy pi; do
+            if [ -s "rig/$arm/assertion-errors.txt" ]; then
+              while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::error title=RIG ASSERTION ($arm)::$line"; failed=1; fi
+              done < "rig/$arm/assertion-errors.txt"
+            elif [ -f "rig/$arm/assertion-errors.txt" ]; then
+              echo "::notice title=RIG ASSERTION ($arm)::clean (no missing or forbidden marker)"
+            else
+              echo "::error title=RIG ASSERTION ($arm)::assert-rig.ps1 wrote no result"
+              failed=1
+            fi
+            if [ -s "rig/$arm/assertion-evidence.txt" ]; then
+              echo "::notice title=RIG EVIDENCE ($arm)::$(tr '\n' ' ' < "rig/$arm/assertion-evidence.txt" | cut -c1-1900)"
+            fi
+          done
+          for run in legacy pi; do
+            if [ -f "rig/run-$run.log" ]; then
+              m="$(grep -E 'marker_seen|elapsed_s' "rig/$run/run-status.txt" 2>/dev/null | tr '\n' ' ' || true)"
+              echo "::notice title=S3 RUN ($run)::$m"
+            fi
+          done
+          exit $failed
+
+      - name: Upload the S3 captures and Bochs logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-ovmf-s3
           path: rig/
           if-no-files-found: warn
           retention-days: 14

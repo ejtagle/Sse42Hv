@@ -469,14 +469,23 @@ it refuses a boot file that is not an x86-64 EFI PE image.
 * **S3 is deliberately absent from the boot-menu cells.**  The boot-menu image
   is a one-vCPU configuration (the menu reports one logical CPU: DUET publishes
   no MADT), and the project's rule is that an S3 arm must be the 2-vCPU
-  configuration.  S3 remains the OVMF `linux-s3` arm's business, which is red
-  and EXPERIMENTAL.
+  configuration.  The S3 cycle's gate is `boot-ovmf-s3` (required since
+  2026-12-11, below); the OS-level `linux-s3` arm stays EXPERIMENTAL.
 * **S3 is now unconditional** (2026-12-11).  `PcdSse42HvS3Enable` and
   `PcdSse42HvS3TestArm` are still declared because the build scripts and the
   OVMF rig assert them, but **they gate nothing**: every build arms S3 whenever
   the platform can service it, and the arm allows multiple vCPUs because the
   resume re-parks every AP (`docs/S3_SVM_AP_RESUME.md`).  A reader who knows
   only the old PCDs would assume the opposite.
+* **The unconditional arm is justified by a measured VT-x cycle, not by an
+  intention** (`docs/S3_VTX_AP_RESUME.md`).  Both resume mechanisms the driver
+  implements were measured end to end in Bochs: the FACS wake chain (the
+  legacy-BIOS board's real condition) and the PI boot-script dispatch.  That is
+  why `boot-ovmf-s3` is required: S3 is a feature the machine had before the
+  hypervisor, and a machine that boots but cannot suspend is a regression, not a
+  success.  The `linux-s3` arm is not what gates it: that arm additionally needs
+  the whole Linux guest image, while the cycle itself is proved deterministically
+  by the launcher rig.
 
 **Budgets.**  `bootmenu-linux` is on the per-push path: the image build runs on
 `windows-2022` in parallel with the existing jobs and reuses `build.yml`'s edk2
@@ -987,6 +996,67 @@ parameter - and the dump is the flash.  Neither proves real ICH7 silicon
 behaves the same way; the register facts remain unverified on the board and
 the reader's first hardware execution is still on the board.  The contract
 both sides honour is in `hw/bochs/README.md`, patch 0009.
+### The VT-x S3 cycle is a required gate (2026-12-11)
+
+`boot-ovmf-s3` is a **required** `rig` job.  It boots two firmware variants in
+Bochs (2 vCPUs, OVMF/CLANGPDB, the pinned patch series) and asserts the whole
+suspend/resume cycle on the Intel backend.  The proof and its milestone table
+are in [`S3_VTX_AP_RESUME.md`](S3_VTX_AP_RESUME.md); this section is the gate.
+
+**Why required and not an experiment.**  The machine had S3 before the
+hypervisor.  A build that boots but cannot suspend has removed a feature, which
+the project forbids unless supporting it is *proved* impossible.  The emulator
+now shows the cycle completing on both mechanisms, so S3 is a precondition, not
+an option — and the unconditional arm (`S3ResumePrepare` no longer reads the two
+legacy PCDs) is justified by that measurement.
+
+**The two firmware variants** (`ovmf-s3` job, `prepare-ovmf.ps1`):
+
+| variant | firmware | driver path |
+|---|---|---|
+| `s3legacy` | OVMF with its PI S3 stack, plus the **rig-only** `PcdSse42HvS3ForceWakeChain=TRUE` | the FACS wake chain — the branch the legacy-BIOS board takes (its firmware has no `EFI_S3_SAVE_STATE_PROTOCOL`).  The PCD defaults FALSE in every shipped build and only selects which proved mechanism a rig models. |
+| `s3launcher` | OVMF with its PI S3 stack (PCD FALSE) | `EFI_BOOT_SCRIPT_DISPATCH_OPCODE` → `S3VmxReArm` during OVMF's S3 resume. |
+
+Both embed `CiLauncher` built with the test-only `CI_LAUNCHER_S3` block: after
+`ExitBootServices`, as the hypervisor's guest, it copies its own resume blob to a
+reserved page below 1 MiB, writes that address into **both** FACS waking-vector
+fields and writes `SLP_TYP=S3|SLP_EN` to the FADT's PM1a_CNT port.  The PI
+variant uses a 32-bit blob (`CiS3Resume32.nasm`) because OVMF's `S3ResumeBootOs`
+takes the 32-bit protected-mode transfer (`AsmDisablePaging64`) when
+`X_FIRMWARE_WAKING_VECTOR` is non-zero; the legacy network enters the same 32-bit
+vector field in VM86 from the driver's own stub.
+
+**What the arm asserts** (failing any is a red required job):
+
+* the SLP_EN write is classified as S3 with `armed=1 class=1`, every AP is
+  parked *before* the BSP teardown, and the **real** OUT is issued;
+* the platform suspends (Bochs log `ACPI control: suspend to ram`) and the exit
+  is **not** resumed (no "wake chain refused", no "platform did not suspend");
+* legacy: both FACS fields are stashed and overwritten, the stub's breadcrumbs
+  (`A M G 4 P E C 3 L K`) appear after the reset, VMX is rebuilt, **1/1 AP is
+  re-parked**, the guest is entered at its own vector in VM86, and its VM86 `HLT`
+  is retired as an idle (the old skip policy re-faulted once per iteration and
+  failed the arm on the resulting #GP flood);
+* PI: OVMF's boot script reaches the dispatch entry, `S3VmxReArm` re-arms VMX,
+  re-parks 1/1 AP, re-launches the BSP, and OVMF transfers to the guest's own
+  FACS vector, where the blob's `CPUID.40000000H` vendor leaf proves it runs
+  under the hypervisor;
+* in both: the blob prints `RV<Sse42HvDxe vendor>M<S3GN magic>` on COM1, the KAT
+  reports 0 failures (floor from source), and no crash/triple-fault/VM-entry
+  failure marker appears.
+
+**What it does not prove** (stated in the proof doc too): real firmware/chipset
+entry at the FACS vector, ACPI-NVS restoration racing the patch, the post-resume
+`IA32_FEATURE_CONTROL`/`VM_CR` state, and a real OS's own wake trampoline and AP
+bring-up.  Those are silicon/OS questions; the arm proves the hypervisor's side.
+
+**The OS-level `linux-s3` arm** stays `continue-on-error` and EXPERIMENTAL.  It
+is not the gate: it additionally depends on the pinned Linux guest image,
+`/sys/power/state`, and the kernel's own S3 path, and its failures have been
+attributed to that stack rather than to the cycle.  Making it required would
+mean first making it pass; the cycle it was meant to observe is now gated by
+`boot-ovmf-s3` without it.
+
 ### The Linux guest arms (the 2-CPU arm is part of the required gate since 2026-12-08)
 
 The branch also carries a real Linux guest, because an OS is what makes S3 and
@@ -2503,10 +2573,12 @@ back to `label-only` and the arm goes red saying so.
   local rig work only (`hw/duet`, `hw/docs`); no CI job boots Clover, and this
   round did not add one (the release-candidate cell is the legacy-BIOS cell
   that matters).
-* **S3 on silicon.** The Linux S3 arm is experimental and currently blocked
-  by the driver's deferred launch gate (see above); even when it is green it
-  is emulated hardware, not the board, and the rig performs one boot that
-  never suspends unless the guest asks for it.
+* **S3 on silicon.**  The *cycle* is now a required gate in Bochs
+  (`boot-ovmf-s3`, both wake branches, 2 vCPUs - `docs/S3_VTX_AP_RESUME.md`),
+  but it is still emulated hardware, not the board.  The OS-level `linux-s3`
+  arm remains experimental, and the board must still show that its firmware
+  enters at the FACS waking vector, restores ACPI NVS without racing the patch,
+  and leaves `IA32_FEATURE_CONTROL`/`VMX` usable after the resume POST.
 * **A booted OS in the required gate.** `verify`, `build` and `rig` have no
   guest OS: the rig's "guest" is a CI-only launcher.  The rig builds a real
   Linux guest from the pinned kernel.org tarball (GPL-2.0, never committed or

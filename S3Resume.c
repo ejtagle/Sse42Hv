@@ -1849,8 +1849,22 @@ S3GetArmState (
   VMX_CPU_CONTEXT  *Ctx = &gVmxContext[0];
 
   ZeroMem (State, sizeof (*State));
-  State->WakePagePa    = (UINT64)mS3WakePage;
-  State->Pml4Pa        = gVmxHostBlock.Pml4Phys;
+  //
+  // Read the wake page/PML4 from the per-CPU CONTEXT, not from this file's
+  // statics.  The SLP_EN trap runs from the RELOCATED IMAGE COPY, where the
+  // file-scope mS3WakePage is still zero (nothing publishes a static into the
+  // copy); only the context array is published.  Measured on the VT-x legacy
+  // wake chain: the trap classified the write as armed chain=1 with
+  // facs=0x3FBFB000 but reported "no FACS ... or no wake page (0x0)" and
+  // refused the sleep.  The original image (arming time) has the context
+  // fields set by S3ResumePrepare, so the fallback is only for a caller that
+  // runs before that.
+  //
+  State->WakePagePa    = (Ctx->S3WakePagePhys != 0)
+                           ? (UINT64)Ctx->S3WakePagePhys : (UINT64)mS3WakePage;
+  State->Pml4Pa        = (Ctx->S3WakePml4Phys != 0)
+                           ? (UINT64)Ctx->S3WakePml4Phys
+                           : gVmxHostBlock.Pml4Phys;
   State->FacsPa        = Ctx->S3FacsPhys;
   State->FacsLength    = Ctx->S3FacsLength;
   State->FacsVersion   = (UINT32)Ctx->S3FacsVersion;
@@ -2242,7 +2256,7 @@ S3WakeChainPublish (
   return S3WakeChainPublishEx (
            &State,
            S3_WAKE_BACKEND_VMX,
-           gVmxHostBlock.Pml4Phys,
+           State.Pml4Pa,
            Cr0,
            Cr4,
            (UINTN)VmxHostCopyOf ((VOID *)S3WakeChainEntry)
@@ -3274,6 +3288,7 @@ S3ResumePrepare (
   EFI_STATUS  Status;
   UINTN       i;
   BOOLEAN     SvmBackend;
+  BOOLEAN     ForceWakeChain;
 
   ZeroMem (&mS3Plan, sizeof (mS3Plan));
 
@@ -3336,6 +3351,20 @@ S3ResumePrepare (
             "[Sse42Hv] S3: the AMD-V backend owns the launch - using the FACS "
             "wake chain (the PI boot-script path cannot re-arm VMRUN)\n"));
   }
+  //
+  // Rig-only: model a firmware with no PI S3 stack (the legacy-BIOS board's
+  // condition) while keeping OVMF's own S3 modules in the firmware.  The
+  // shipped default is FALSE, so this changes no released behaviour; it is how
+  // the FACS wake-chain branch - the branch the shipping board takes - is
+  // measured in the emulator at all.
+  //
+  ForceWakeChain = (BOOLEAN)FeaturePcdGet (PcdSse42HvS3ForceWakeChain);
+  if (ForceWakeChain && !SvmBackend) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3: RIG - PcdSse42HvS3ForceWakeChain=TRUE: treating this "
+            "firmware as one with no PI S3 stack, so the FACS wake-chain branch "
+            "is the resume mechanism measured\n"));
+  }
 
   //
   // The firmware's S3 stack: without the save-state protocol there is
@@ -3358,7 +3387,7 @@ S3ResumePrepare (
   // WARN line never reaches the log - which is exactly how this reason stayed
   // invisible for three batches.  Report it once, at the level that survives.
   //
-  if (!SvmBackend) {
+  if (!SvmBackend && !ForceWakeChain) {
     Status = gBS->LocateProtocol (
                     &gEfiS3SaveStateProtocolGuid,
                     NULL,
@@ -3366,9 +3395,11 @@ S3ResumePrepare (
                     );
   } else {
     //
-    // Force the wake-chain branch below.  The AMD-V stub replaces the
+    // Force the wake-chain branch below.  On AMD-V the stub replaces the
     // firmware's waking vector anyway, so a PI boot-script dispatch entry would
-    // be a hook that never runs (and there is no VMRUN re-arm to put in it).
+    // be a hook that never runs (and there is no VMRUN re-arm to put in it);
+    // on the rig the whole point is to exercise the branch a firmware without
+    // the PI stack takes.
     //
     mS3Plan.SaveState = NULL;
     Status            = EFI_NOT_FOUND;
@@ -3381,10 +3412,17 @@ S3ResumePrepare (
     // S3WakeChainPrepare() (called by DxeMain right after this) caches the FACS
     // and decides whether the chain is serviceable at all.
     //
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) - this firmware "
-            "has no PI S3 boot-script stack, so the PI resume path cannot re-arm "
-            "the hypervisor; trying the FACS wake chain instead\n", Status));
+    if (ForceWakeChain && !SvmBackend) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3: rig-forced wake chain - the PI resume path is not "
+              "used even though this firmware publishes the protocol; trying the "
+              "FACS wake chain\n"));
+    } else {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) - this firmware "
+              "has no PI S3 boot-script stack, so the PI resume path cannot re-arm "
+              "the hypervisor; trying the FACS wake chain instead\n", Status));
+    }
     if (!FeaturePcdGet (PcdSse42HvS3WakeChain)) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] S3: wake chain DISABLED by PcdSse42HvS3WakeChain - "

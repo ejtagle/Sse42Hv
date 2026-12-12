@@ -138,7 +138,11 @@ from the relocated copy, after the platform reset.  Order:
 The VT-x wake chain keeps its proven shape (`VMXON`, `VMCLEAR`/`VMPTRLD`,
 `VMLAUNCH` into a VM86 guest).  It now also receives the stashed 64-bit vector
 in the block and reads the backend tag, but the VT-x path's behaviour is the
-same; the FACS patch is shared.
+same; the FACS patch is shared.  The VT-x cycle itself was measured end to end
+on 2026-12-11 - both the legacy FACS wake chain and the PI boot-script dispatch,
+with 2 vCPUs - in `docs/S3_VTX_AP_RESUME.md`; that document also records the
+three VT-x-only defects the measurement found (the relocated-copy arm state,
+`CR4.PAE` during the PG=0 illusion, and the VM86 HLT idle).
 
 ### 3.3 All APs: the park has to re-run
 

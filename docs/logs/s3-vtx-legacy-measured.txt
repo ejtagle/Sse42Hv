@@ -1,0 +1,43 @@
+# VT-x S3 - legacy FACS wake chain (2 vCPUs)
+
+Local Bochs 3.1.devel run, OVMF/CLANGPDB, Intel VT-x, 2 vCPUs, 1 GiB,
+no disk.  Firmware `OVMF-ci-s3legacy.fd` 4,194,304 B
+sha256 `5BD2A7390F51E5458E7B49C801DF74DD8416894133B0A2C30E3F86450FFA7D30`.  Driver built from the same sources as this
+commit (AE8779F base + the S3 VT-x change); see docs/S3_VTX_AP_RESUME.md.
+
+## COM1 - the guest's own stream
+
+CI-LAUNCHER: S3 test - blob at 0x0x000000000009D000 (0x00000000000001F0 bytes), FACS=0x0x000000003FBFB000 len=0x0x0000000000000040 PM1a=0x0x000000000000B004
+CI-LAUNCHER: S3 test - FACS+0x0C=0x0x000000000009D000 FACS+0x18=0x0x000000000009D000 - the guest's own waking vector
+CI-LAUNCHER: S3 test - writing SLP_TYP=S3|SLP_EN; the platform suspends now
+AMG4PEC3LKRV346573534476483200006578M334E4753
+
+## COM2 - the driver's stream (firmware DEBUG shares this port)
+
+[KAT] === Summary: 174 passed, 0 failed ===
+[Sse42Hv] S3 wake: page 0x9F000 (stub 0x9F000, block 0x9F200, gdt 0x9F280), identity PML4 0x3ED66000, wake-guest PDPT 0x3FB61000
+[Sse42Hv] S3 wake: FADT not found (call 1)
+[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot
+[Sse42Hv] S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 (wake vector field present (32+64-bit)), wake page=0x9F000, stub entry=0x9F000
+[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns the FACS wake vector; stub page 0x9F000, 2 CPU(s).  S3WakeChain engages only on this (legacy) path - a firmware with the PI stack keeps the boot-script resume
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x2401 (size 2) SLP_TYP=1 S3=1 S5=0 armed=1 chain=1 slptyp=1/1 class=1 facs=0x3FBFB000 page=0x9F000
+[Sse42Hv] S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9D000 X_FWV=0x9D000 page=0x9F000 backend=1
+[Sse42Hv] S3 wake: block magic=0x4B573353 0x314B4C42 vec=0x9D000 entry=0x3EB748D8 stack=0x9FEF0
+[Sse42Hv] S3 wake: stub far=0x8:0x9F0D6 gdtr=0x9F280/0x1F gdt1=0xAF9B000000FFFF gdt2=0xCF93000000FFFF cr0=0xE0000031 cr4=0x620
+[Sse42Hv] S3 wake: published stub 0x9F000 - guest FWV 0x9D000 stashed (block+0x68), X_FWV 0x9D000 stashed (block+0x70); FACS+0x0C=0x9F00 [firmware DEBUG on the shared COM2 port interleaved from here]
+[Sse42Hv] S3 entry: 1/1 AP(s) parked (0 configuration or IPI failure(s))
+[Sse42Hv] S3 entry: BSP VMX off, issuing real sleep OUT 0x2401 -> port 0xB004
+[Sse42Hv] S3 WAKE: stage 3 (C) entered, wake page 0x9F000, vector 0x9D000
+[Sse42Hv] S3 WAKE: block: vmxon=0x3EDC8000 vmcs=0x3EDC9000 pml4=0x3ED66000 pdpt32=0x3FB61000 cr0=0xE0000031 cr4=0x620 cpu=2
+[Sse42Hv] S3 WAKE: AP1 park slot=0x9E000 flag=0x9E110 vmcs=0x3EDD0000 flag_value=1
+[Sse42Hv] S3 WAKE: 1/1 AP(s) parked under the hypervisor
+[Sse42Hv] S3 WAKE: VM86 guest: vector 0x9D000 -> CS=9D00 base=0x9D000 rip=0x0, cr0=0x80000031 cr4=0x2021 cr3=0x3FB61000 efer=0x0 vme=1
+[Sse42Hv] S3 WAKE: VMLAUNCH -> VM86 guest at CS:IP = 9D00:0000 (linear 0x9D000), the OS's own wake vector
+[Sse42Hv] S3 WAKE: HLT idle at rip=0x52 - VM86 HLT retired as an idle; RIP continues at 0x53 on the next entry
+
+## Bochs log
+
+06365332206i[ACPI  ] ACPI control: suspend to ram
+06365332206i[ACPI  ] ACPI: S3 resume will start at firmware waking vector 0x0009f000
+06365332206i[CPU0  ] cpu reset: S3 resume, waking vector 0x0009f000
+

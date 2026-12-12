@@ -4358,6 +4358,9 @@ STATIC SSE42HV_EXIT_BATCH_STATS mBatchStats[SSE42HV_MAX_VCPU];
 
 STATIC UINT32             mVm86SkipCount;
 STATIC UINT32             mVm86SkipDetails;
+// One-shot log for the S3 wake guest's VM86 HLT idle (the `hlt; jmp $` loop
+// re-faults once per iteration and must not print each time).
+STATIC UINT32             mWakeHltIdleLogged;
 
 STATIC
 VOID
@@ -5997,6 +6000,33 @@ HandleException (
       if ((VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &SkipLen) != EFI_SUCCESS) ||
           (SkipLen == 0) || (SkipLen > 15)) {
         SkipLen = 1;
+      }
+      //
+      // S3 wake guest: HLT is privileged in VM86, so the OS's real-mode resume
+      // code that ends in an idle HLT lands here.  The generic "skip one byte"
+      // policy below resumes at the instruction after the HLT, but a real
+      // `hlt; jmp $` loop jumps straight back, so it re-faults forever - and
+      // the per-site logging turned that into a 46,000-line serial flood in
+      // one measured wake.  Emulate the HLT explicitly: retire it, keep the
+      // guest ACTIVE (the VMCS "HLT" activity state is ILLEGAL for a VM86
+      // guest - its SS.DPL is 3 and VM entry validates SS.DPL==0 for HLT), log
+      // the idle once, and resume.  Every iteration is one #GP exit, so
+      // external interrupts and the timer are still checked and delivered:
+      // this is a busy idle, not a stopped CPU.
+      //
+      if ((B0 == 0xF4) && gVmxContext[VmxExitCpuIndex ()].WakeVm86Phase) {
+        UINTN  HltRip = gGuestCurrent->OrigRip + 1;
+
+        (VOID)VmxWrite (VMCS_GUEST_RIP, HltRip);
+        gGuestCurrent->OrigRip = HltRip;
+        if (mWakeHltIdleLogged == 0) {
+          mWakeHltIdleLogged = 1;
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] S3 WAKE: HLT idle at rip=0x%lx - VM86 HLT retired "
+                  "as an idle; RIP continues at 0x%lx on the next entry\n",
+                  (UINT64)(HltRip - 1), (UINT64)HltRip));
+        }
+        return ExitActionResume;
       }
       //
       // A LOCK/REP prefix on an instruction that cannot take it raises #GP
@@ -12174,6 +12204,27 @@ HandleCrAccess (
               if (VmxRead (VMCS_GUEST_CR4, &SpCr4) == EFI_SUCCESS) {
                 VmxWrite (VMCS_GUEST_CR4, SpCr4 | BIT5);
               }
+              //
+              // S3/OVMF: own CR4.PAE while the illusion is armed.  Every
+              // 64->32-bit transition thunk clears PG first and PAE later
+              // (`AsmDisablePaging64`: mov cr0 PG=0 / wrmsr LME=0 / mov cr4
+              // PAE=0).  PAE is NOT in the base guest/host mask, so the
+              // processor applies that CR4 write NATIVELY: real PAE=0 while
+              // real CR0.PG is forced to 1 is an invalid paging state, and
+              // the next instruction triple-faults.  Measured on OVMF's S3
+              // resume (AsmDisablePaging64 at 0x3FF8D397, triple fault at
+              // 0x3FF8D39A, VMCS CR4=0x2640 - PAE gone).  With PAE masked,
+              // the write exits, HandleCrAccess forces the real bit and the
+              // read shadow still reports the guest's own value.
+              //
+              {
+                UINTN  SpCr4Mask = 0;
+
+                if (VmxRead (VMCS_CR4_GUEST_HOST_MASK, &SpCr4Mask) == EFI_SUCCESS) {
+                  (VOID)VmxWrite (VMCS_CR4_GUEST_HOST_MASK,
+                                  (UINTN)(SpCr4Mask | BIT5));
+                }
+              }
               VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
               //
               // The moment the "PG=0 illusion" arms.  It used to be a
@@ -12208,6 +12259,29 @@ HandleCrAccess (
               gVmxContext[SpCpu].ShadowPaging = FALSE;
               if (gVmxContext[SpCpu].ShadowCr3 != 0) {
                 VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxContext[SpCpu].ShadowCr3);
+              }
+              //
+              // Stop owning CR4.PAE now that the real paging state is the
+              // guest's again, and give the live field back the PAE the guest
+              // itself asked for (legacy 32-bit paging with PG=1 is legal with
+              // PAE clear).  Leaving PAE masked would keep silently overriding
+              // every later CR4 write of a normal long-mode guest.
+              //
+              {
+                UINTN  SpCr4Mask = 0;
+                UINTN  SpCr4Real = 0;
+                UINTN  SpCr4Shadow = 0;
+
+                if (VmxRead (VMCS_CR4_GUEST_HOST_MASK, &SpCr4Mask) == EFI_SUCCESS) {
+                  (VOID)VmxWrite (VMCS_CR4_GUEST_HOST_MASK,
+                                  (UINTN)(SpCr4Mask & ~(UINTN)BIT5));
+                }
+                if ((VmxRead (VMCS_GUEST_CR4, &SpCr4Real) == EFI_SUCCESS) &&
+                    (VmxRead (VMCS_CR4_READ_SHADOW, &SpCr4Shadow) == EFI_SUCCESS)) {
+                  (VOID)VmxWrite (VMCS_GUEST_CR4,
+                                  (UINTN)((SpCr4Real & ~(UINTN)BIT5) |
+                                          (SpCr4Shadow & BIT5)));
+                }
               }
               VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
               VmxTraceModeEvent ("SPof", NewCr0,
@@ -14253,6 +14327,7 @@ VmxExitResetAllDiagnostics (
 
   mVm86SkipCount          = 0;
   mVm86SkipDetails        = 0;
+  mWakeHltIdleLogged      = 0;
   mVm86HaltCount          = 0;
   mVm86HaltWakeCount      = 0;
   mVm86IntrDeliveries     = 0;
