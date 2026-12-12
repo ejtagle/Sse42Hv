@@ -322,8 +322,9 @@ every AP has executed that `lock dec`.  Dropping the firmware's SIPI guarantees
 the AP never does, so the BSP spins forever and the transfer is never reached.
 The design's premise - "the firmware does not need its AP; the OS will start it
 later" - is false for this firmware.  **This is why the change is not in the
-tree**: it would make the required PI arm red.  `boot-linux-s3` therefore stays
-`continue-on-error` and the AP half stays open.
+tree**: it would make the required PI arm red.  `boot-linux-s3` therefore
+stayed `continue-on-error` for that round, and the AP half stayed open until
+section 7.5's prescription was implemented in section 7.8.
 
 Two related facts were measured on the way and are worth keeping:
 
@@ -530,6 +531,13 @@ state`, no `GUEST: S3-FAIL`.  `assert-rig.ps1` reports
 `RIG ASSERTION: PASS - KAT 269/0, Linux 6.10 guest, 2-vCPU ACPI S3
 suspend/resume through the Bochs wake-vector patch, AP parked and cpu1 back
 online, no crash markers`.
+
+**First hosted run of the required arm**: `rig` run `49025087348`, job
+`150799479104` - green on every step, with the arm's own annotation:
+`KAT 269/0 | smp: Brought up 1 node, 2 CPUs | GUEST: entry build=s3 |
+S3INIT: WAKE-OK (suspend returned 0x0) | GUEST: S3-OK cpu1_online=1
+online=[0-1] | ... | RIG ASSERTION: PASS`.  `boot-ovmf-s3` (both chains) is
+green in the same run, and the AMD-V S3 cycle was re-run green locally.
 
 ## 8. Proved, inferred, and what remains
 
