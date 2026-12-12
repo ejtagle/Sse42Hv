@@ -897,16 +897,18 @@ the scanner plumbing only.
 ## 9. Reproduction
 
 ```powershell
-# stage 1 (boot.asm) + stage 2 (apcache.asm) -> 1.44 MiB floppy image
+# stage 1 (boot.asm) + stage 2 (apcache.asm) -> 1.44 MiB floppy image in the
+# workspace tmp\ (on C:, where Bochs can open it)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\ap-trampoline\build.ps1 `
-    -Nasm G:\dr7-icr\nasm\nasm.exe
+    -Nasm <copy of tools\nasm-3.02\nasm.exe> `
+    -OutDir <workspace>\tmp\ap-trampoline\rig
 # reproduces apcache.img
 #   SHA256 8B4076E42B80CD130EBFC880E2AC0E1E823F98AC0224607F34F9224BC19F9B20
 # and apcache.bin
 #   SHA256 64794605B9FD6ACEC7E6F29B7AD5D03411025D3829802F8DD7BCCB055529AF74
 # bochsrc: cpu count=3 model=turion64_tyler ips=1e9, floppy, nogui,
 # port_e9_hack=1, panic/error=report, log=<file>
-G:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe -q -f tools\ap-trampoline\apcache.bochsrc
+G:\ri2\bochs-svm\bochs\obj-release\bochs.exe -q -f tools\ap-trampoline\apcache.bochsrc
 ```
 
 The rig's own source is `tools/ap-trampoline/apcache.asm`; the log is

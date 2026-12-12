@@ -1,6 +1,6 @@
 # run.ps1 -- run one of the icr-readback boot images in Bochs.
 #
-#   .\run.ps1 -Bochs E:\...\bochs.exe -Image E:\...\icrtest.img -Out E:\...\run
+#   .\run.ps1 -Bochs G:\...\bochs.exe -Image G:\...\icrtest.img -Out G:\...\run
 #
 # Writes <Out>\run.bochsrc, <Out>\stdout.txt (the guest's port-0xE9 text) and
 # <Out>\bochs.log, waits for Bochs to quit, and prints the exit code.

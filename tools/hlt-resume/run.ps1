@@ -16,7 +16,7 @@
 param(
     [string]$Firmware = "",
     [string]$OutDir = "G:\hlt-resume\run",
-    [string]$Bochs = "E:\ap-bringup\bin\bochs-svm.exe",
+    [string]$Bochs = "G:\ap-bringup\bin\bochs-svm.exe",
     [int]$TimeoutSec = 300
 )
 $ErrorActionPreference = 'Stop'

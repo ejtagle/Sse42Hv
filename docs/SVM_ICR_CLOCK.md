@@ -1,9 +1,9 @@
 # The OS's post-SIPI wait as a clock for the ICR capture
 
 Date: 2026-12-10.  Worktree `tmp/icr-window-clock/repo` (branch
-`task/icr-readback`, `c480aa7`).  Scratch `E:\icr-window-clock`.  Everything
+`task/icr-readback`, `c480aa7`).  Scratch `G:\icr-window-clock`.  Everything
 below is measured in the local `BX_SUPPORT_SVM=1` Bochs
-(`E:\icr-readback\bochs-svm\bochs-svm.exe`, sha256
+(`G:\icr-readback\bochs-svm\bochs-svm.exe`, sha256
 `352FEFB5...3B8C61`, `turion64_tyler`, 2 CPUs, `ips=1e9`); no K8/K10 board
 was used.  The product build, the refusal, `SSE42HV_SVM_BACKEND=0` and the
 16-patch series were not touched.
@@ -306,7 +306,7 @@ contract.
 ## 8. Reproduction
 
 ```powershell
-$d = 'E:\icr-window-clock'
+$d = 'G:\icr-window-clock'
 $repo = '<workspace>\tmp\icr-window-clock\repo'
 # clock capture (single CPU, PAUSE)
 & $d\nasm\nasm.exe -f bin -o $d\img\clockscap.bin $repo\tools\icr-window-clock\clockrace.asm

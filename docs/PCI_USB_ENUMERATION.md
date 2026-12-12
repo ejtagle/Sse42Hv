@@ -221,11 +221,11 @@ already board evidence.
 ```powershell
 # build the diagnostic FV with the current patches (0013 included)
 powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
-    -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
+    -EdkRoot G:\scratch\edk2 -Py27 C:\py27\python.exe `
     -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
-    -PageTableOffset 0x78000 -OutDir E:\scratch\out
-python hw/release/mk_bootusb.py --diag --efildr E:\scratch\out\Efildr20 `
-    --label USB-DIAG --out E:\scratch\out\Sse42Hv_UsbDiag.img
+    -PageTableOffset 0x78000 -OutDir G:\scratch\out
+python hw/release/mk_bootusb.py --diag --efildr G:\scratch\out\Efildr20 `
+    --label USB-DIAG --out G:\scratch\out\Sse42Hv_UsbDiag.img
 
 # boot it; the EHCI model registers as a sparse multi-function USB device
 # once usb_ehci is enabled in the bochsrc

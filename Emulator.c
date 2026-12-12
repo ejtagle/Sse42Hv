@@ -3236,8 +3236,9 @@ EmulateOne (
 
   //
   // AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE - the crypto + RNG
-  // tier advertised in CPUID but absent on the host.  Algorithms are
-  // verified against FIPS-197 KATs in scripts/verify_crypto.py.
+  // tier hidden from CPUID (CpuidGuestEcx()) and absent on the host.
+  // Algorithms are verified against FIPS-197 KATs in
+  // scripts/verify_crypto.py.
   //
   Status = EmuCryptoEmulate (In);
   if (Status != EFI_UNSUPPORTED) return Status;

@@ -13,7 +13,7 @@ The source is the committed enumeration [`vtx_lga775_offered.csv`](vtx_lga775_of
 
 Each body was tested for archive magic before being kept: a `PK\x03\x04` ZIP, `Rar!\x1a\x07` RAR, or `7z\xbc\xaf\x27\x1c` 7z header.  An HTML body saved under a `.zip` name would have been recorded as a failed row, not extracted; none occurred.  Every archive is recorded with URL, HTTP status, bytes, SHA-256 and `cf-cache-status`, and re-hashed after the run.
 
-Manifests (not committed): `tmp/bios_all/manifest.json`, `tmp/bios_all/manifest.jsonl` and the 637-row table `tmp/bios_all/MANIFEST.md`.  The asset tree is on the roomy data volume through a directory junction: `tmp/bios_all` → `E:\dsh-bios-all`, so the documented paths are unchanged.
+Manifests (not committed): `tmp/bios_all/manifest.json`, `tmp/bios_all/manifest.jsonl` and the 637-row table `tmp/bios_all/MANIFEST.md`.  The asset tree is on the roomy data volume through a directory junction: `tmp/bios_all` → `G:\dsh-bios-all`, so the documented paths are unchanged.
 
 ## 2. Coverage and verification
 

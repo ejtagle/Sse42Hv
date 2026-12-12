@@ -13,7 +13,7 @@ That is exactly the committed `hw/blobs/duet/fv/Efildr20` after the thirteen-pat
 `Efildr20` is not a firmware volume in the clear: `DuetPkg/PostBuild.bat`
 builds it as `St32_64.com + Efi64.com2 + EfiLdrImage(EfiLoader + DxeIpl.z +
 DxeMain.z + DUETEFIMAINFV.z)`.  Decompressing the one LZMA stream inside the
-committed file (props `0x5D`, dictionary 16 MiB, uncompressed size `0xD0000`)
+committed file (props `0x5D`, dictionary 16 MiB, uncompressed size `0x100000`)
 produces a byte-exact `DUETEFIMAINFV.Fv`:
 
 | object | SHA256 |

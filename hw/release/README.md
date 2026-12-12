@@ -57,11 +57,11 @@ stack and `UsbDiagDxe`, assembled from the same MBR/VBR/FAT32 builder with
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
-    -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
+    -EdkRoot G:\scratch\edk2 -Py27 C:\py27\python.exe `
     -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
-    -OutDir E:\scratch\out
+    -OutDir G:\scratch\out
 python hw/release/mk_bootusb.py --diag `
-    --efildr E:\scratch\out\Efildr20 --label USB-DIAG `
+    --efildr G:\scratch\out\Efildr20 --label USB-DIAG `
     --out out/Sse42Hv_UsbDiag.img --json out/usbdiag_layout.json
 ```
 

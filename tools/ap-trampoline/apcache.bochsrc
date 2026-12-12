@@ -1,11 +1,26 @@
+# AP-trampoline cache rig (apcache.asm): 3 CPUs, turion64_tyler, SVM.
+#
+#   G:/ri2/bochs-svm/bochs/obj-release/bochs.exe -q -f tools/ap-trampoline/apcache.bochsrc
+#
+# The build tree (Bochs, its BIOS and VGABIOS) lives on G: (NVMe).  The floppy
+# image and the log stay under the workspace's tmp\ on C:: Bochs is a child
+# process and cannot open a path outside the workspace, and the 1.44 MiB image
+# is scratch that must not be committed (AGENTS.md, "Environment traps").  The
+# paths are absolute because Bochs resolves a relative path against the current
+# directory, and the repository may be checked out at different depths (a
+# `tmp/<task>/repo` worktree is two levels deeper than the main checkout).
+# Rebuild the image with:
+#
+#   tools/ap-trampoline/build.ps1 -Nasm <copy of nasm.exe> `
+#       -OutDir C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\tmp\ap-trampoline\rig
 megs: 64
-romimage: file="E:/dr7-icr/bochs-build/bochs-src/bochs/bios/BIOS-bochs-latest"
-vgaromimage: file="E:/dr7-icr/bochs-build/bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin"
+romimage: file="G:/ri2/bochs-svm/bochs/bios/BIOS-bochs-latest"
+vgaromimage: file="G:/ri2/bochs-svm/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin"
 cpu: count=3, model=turion64_tyler, ips=1000000000
-floppya: 1_44="E:/ap-trampoline/rig/apcache.img", status=inserted
+floppya: 1_44="C:/Users/ejtagle/Documents/deepseek-harness/default-workspace/tmp/ap-trampoline/rig/apcache.img", status=inserted
 boot: floppy
 display_library: nogui
-log: "E:/ap-trampoline/rig/bochs.log"
+log: "C:/Users/ejtagle/Documents/deepseek-harness/default-workspace/tmp/ap-trampoline/rig/bochs.log"
 port_e9_hack: enabled=1
 panic: action=report
 error: action=report

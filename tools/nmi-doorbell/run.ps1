@@ -5,14 +5,14 @@
 param(
     [string]$Name = 'main',
     [string[]]$Defines = @(),
-    [string]$Scratch = 'E:\nmi-doorbell',
+    [string]$Scratch = 'G:\nmi-doorbell',
     [int]$TimeoutSec = 120
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $nasm = Join-Path $Scratch 'nasm.exe'
 $bios = 'C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\edkenv\Bochs\bochs\bios'
-$bochs = 'E:\icr-readback\bochs-svm\bochs-svm.exe'
+$bochs = 'G:\icr-readback\bochs-svm\bochs-svm.exe'
 
 New-Item -ItemType Directory -Force (Join-Path $Scratch 'img'),(Join-Path $Scratch 'run'),(Join-Path $Scratch 'evidence') | Out-Null
 

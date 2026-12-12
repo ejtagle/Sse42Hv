@@ -1,7 +1,7 @@
 # The sender's ICR as a source of `VV`: measured answer
 
 Date: 2026-12-10.  Worktree `tmp/icr-readback/repo` (branch `task/icr-readback`,
-from `origin/master` `39944cc`).  Scratch `E:\icr-readback`.  Everything below
+from `origin/master` `39944cc`).  Scratch `G:\icr-readback`.  Everything below
 is measured in the local patched Bochs; no K8/K10 board was used.
 
 **One-line answer.**  The xAPIC ICR at `0xFEE00300` *does* read back the
@@ -321,8 +321,8 @@ either a model convenience (reserved bits, zero latency) or a target fact
 ## 8. Reproduction
 
 ```powershell
-# scratch (E: has the room; C: is the constrained drive)
-$d = 'E:\icr-readback'
+# scratch (G: has the room; C: is the constrained drive)
+$d = 'G:\icr-readback'
 # NASM 3.02 from a copy: the pinned binary cannot write output on this host
 copy <workspace>\tools\nasm-3.02\nasm.exe $d\nasm\nasm.exe   # NASM 3.02
 # ICR read-back / pattern / window probe (plain Bochs, 2 CPUs)

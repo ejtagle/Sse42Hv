@@ -8,8 +8,8 @@
 [CmdletBinding()]
 param(
     [string]$Firmware = "",
-    [string]$OutDir = "E:\nmi-doorbell\run-prod",
-    [string]$Bochs = "E:\ap-bringup\bin\bochs-svm.exe",
+    [string]$OutDir = "G:\nmi-doorbell\run-prod",
+    [string]$Bochs = "G:\ap-bringup\bin\bochs-svm.exe",
     [int]$TimeoutSec = 240
 )
 $ErrorActionPreference = 'Stop'

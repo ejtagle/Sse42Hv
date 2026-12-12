@@ -407,7 +407,7 @@ must be tested with `[U]` at hand.
 ### 9.2 What Bochs measured, and what it did not
 
 The native drivers were exercised in this workspace by a **parallel
-diagnostic firmware** (`E:\dsh-usbnative`, a separate test FV built for this
+diagnostic firmware** (`G:\dsh-usbnative`, a separate test FV built for this
 same investigation; not part of this branch) whose screen samples the USB
 protocol state:
 

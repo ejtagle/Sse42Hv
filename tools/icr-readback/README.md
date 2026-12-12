@@ -14,7 +14,7 @@ they quit through port `0x8900`.  The evidence is in
 ## Build and run
 
 ```powershell
-$d = 'E:\icr-readback'          # any scratch drive with room
+$d = 'G:\icr-readback'          # any scratch drive with room
 copy <repo>\tools\nasm-3.02\nasm.exe $d\nasm\nasm.exe
 & $d\nasm\nasm.exe -f bin -o $d\img\boot.bin   <repo>\tools\icr-readback\boot.asm
 & $d\nasm\nasm.exe -f bin -o $d\img\stage2.bin <repo>\tools\icr-readback\icrtest2.asm

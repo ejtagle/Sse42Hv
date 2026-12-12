@@ -108,9 +108,9 @@ patched tree (it does not touch the shipped `DuetPkg.fdf` /
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File hw/duet/build_usb_diag.ps1 `
-    -EdkRoot E:\scratch\edk2 -Py27 C:\py27\python.exe `
+    -EdkRoot G:\scratch\edk2 -Py27 C:\py27\python.exe `
     -BtDir C:\edk2-201808\BaseTools\Bin\Win32 -NasmDir C:\nasm `
-    -PageTableOffset 0x78000 -OutDir E:\scratch\out
+    -PageTableOffset 0x78000 -OutDir G:\scratch\out
 ```
 
 The 13-patch v4 volume is **17 blocks** (1,114,112 B) and its compressed loader

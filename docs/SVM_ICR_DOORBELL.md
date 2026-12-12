@@ -355,7 +355,7 @@ The host-take adds one host interrupt entry, the `EOI` MMIO write and an
 `IRET`; that is small relative to the exit and was not separately measured.
 
 **Silicon cost.**  The project's measured exit cost is **204.1 us** per exit
-(`docs/V35_EXIT_PROFILE.md` Â§3, 20,000-exit storm, host wall time).  The
+(`docs/V35_EXIT_PROFILE.md` §3, 20,000-exit storm, host wall time).  The
 doorbell therefore costs about **0.204 ms** of host time per AP bring-up,
 plus the host interrupt handler.
 
@@ -444,14 +444,14 @@ work adds only a test under `tools/` and this document.
 | claim | state |
 |---|---|
 | APM defines `00Ch` bit 0 as INTR and `0x60` as `VMEXIT_INTR` | **proved by APM** Table B-1 p. 780, Table C-1 p. 801 |
-| an intercepted INTR is held pending and can be taken in the VMM | **proved by APM** Â§15.13 p. 544; Table 15-10 p. 553 |
+| an intercepted INTR is held pending and can be taken in the VMM | **proved by APM** §15.13 p. 544; Table 15-10 p. 553 |
 | KVM uses `INTERCEPT_INTR` and handles `SVM_EXIT_INTR` on the host | **proved by source** `svm.c:1169, 2287, 3485, 5120` |
 | a fixed IPI from CPU1 causes `0x60` on CPU0 when the intercept is loaded | **proved in Bochs** (`chain-pause`, `chain-both`) |
 | the host can take the IPI (STGI/STI, host IDT, EOI) and the guest never sees it | **proved in Bochs** (`DT`, `doorbell_taken=1`, no `SPUR`); host IDT/gate is test scaffolding, not product code |
 | without host-take the guest receives the IPI | **proved in Bochs** (`-DNO_SWALLOW` -> `NSPUR`; `-DNO_INTR` -> `VSPUR`) |
-| vectors 0-15 are illegal and do not ring the doorbell | **proved by APM** Â§16.4 p. 667, Â§16.6.3 p. 679; **model-measured** (`-DILLEGAL_VEC`: no `0x60`) |
-| `0xFF` is not an ignorable vector | **inferred from APM** Â§16.4.7 p. 672 (spurious is the ack race, not a sendable ignore); not separately measured |
-| the AP's write to the BSP's VMCB is inert until the BSP's next VMRUN | **proved in Bochs** (`-DAP_ARMS` -> `VSPUR`); **proved by APM** Â§15.5.1 (VMRUN reads the control bits) |
+| vectors 0-15 are illegal and do not ring the doorbell | **proved by APM** §16.4 p. 667, §16.6.3 p. 679; **model-measured** (`-DILLEGAL_VEC`: no `0x60`) |
+| `0xFF` is not an ignorable vector | **inferred from APM** §16.4.7 p. 672 (spurious is the ack race, not a sendable ignore); not separately measured |
+| the AP's write to the BSP's VMCB is inert until the BSP's next VMRUN | **proved in Bochs** (`-DAP_ARMS` -> `VSPUR`); **proved by APM** §15.5.1 (VMRUN reads the control bits) |
 | the maskable doorbell does not fire with the sender at `IF=0` | **proved in Bochs** (`-DNO_STI`: no `0x60`, guest timeout) |
 | the NMI doorbell (`0x61`) fires and is taken in the host with the sender at `IF=0` | **proved in Bochs** (`-DNMI_DOORBELL -DNO_STI` -> PASS) |
 | the ICR retains the STARTUP `0x609` and the AP runs at `VV<<12` | **proved in Bochs** (`icr=0x00000609`, `csbase=0x00009000`, `rax=0xBEEF`) |
@@ -499,4 +499,4 @@ The variants are the `-D` defines on `doorbell.asm`:
   complete; the runner treats "the last line was printed" as success.
 * The VMCB segment `Attrib` word, the `prev_rip` PAUSE RIP and the
   `HSAVE_PA` behaviour are the same model caveats recorded in
-  `docs/SVM_ICR_CLOCK.md` Â§9.
+  `docs/SVM_ICR_CLOCK.md` §9.

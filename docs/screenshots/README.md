@@ -673,8 +673,9 @@ plus `BX_MEMDUMP`; both convert with `tools/raw2png.py`.
 
 The one capture that does not exist is a **real board**: no board is attached to
 any runner, the board has never been recorded running the driver to a booted OS,
-and `README.md` §8 still lists the driver on the target board under
-"Not verified".  A real-hardware capture is outstanding.
+and `README.md` §8 still lists **the driver completing an OS boot** on the
+target board under "Not verified" - the board has run the driver, it has not
+completed an OS boot.  A real-hardware capture is outstanding.
 
 ---
 

@@ -2,9 +2,10 @@
   AES-NI, PCLMULQDQ, RDRAND, RDSEED, MOVBE instruction emulator for
   the SSE4.2 hypervisor.
 
-  These are advertised in CPUID (see Cpuid.c) but not present on the
-  Core 2 host.  When the guest executes one of them, it #UDs and the
-  VM-exit dispatcher routes it here via EmulatorEmulate / EmulateOne.
+  These are deliberately NOT advertised in CPUID (see CpuidGuestEcx()
+  in Cpuid.c) and are not present on the Core 2 host.  When the guest
+  executes one of them, it #UDs and the VM-exit dispatcher routes it
+  here via EmulatorEmulate / EmulateOne.
 
   Algorithm correctness is verified against FIPS-197 known-answer
   tests and a carryless-multiply KAT in scripts/verify_crypto.py

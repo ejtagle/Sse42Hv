@@ -2,7 +2,7 @@
 
 Date: 2026-12-10.  Worktree `tmp/icr-capture/repo` (branch `task/icr-capture`,
 from `task/ap-park-phase-a` `867a446`: the EBS-wrapper park).  Scratch
-`E:\icr-capture`.  Every number below is Bochs/Bochs-SVM, `turion64_tyler`,
+`G:\icr-capture`.  Every number below is Bochs/Bochs-SVM, `turion64_tyler`,
 `ips=1e9`; no K8/K10 board was used.
 
 **One-line answer.**  The sender's ICR is a usable clock only if the VMM gets
@@ -203,7 +203,7 @@ itself:
 
 The measured wall time of the full 2-CPU run - OVMF boot, driver KAT and
 M1/M2/M3 tests, the EBS launch, the AP park, the CI launcher's AP-start arm
-and the started AP's guest - is **55.8 s** (`E:\icr-capture\run5`,
+and the started AP's guest - is **55.8 s** (`G:\icr-capture\run5`,
 `wall=55.8s`, stopped on the launcher's completion marker; the earlier run without the `[AP-START]` report was 52.5 s, the difference is
 boot noise).  The capture
 itself cost **one** clock exit (`exit=0x6E`, RDTSC) plus the arming I/O exit;
@@ -279,7 +279,7 @@ MSRPM path must be used instead.
 
 # run it (Bochs-SVM, 2 CPUs, ips=1e9; COM1 launcher, COM2 driver)
 .\tools\icr-capture\run.ps1 -Bochs <bochs-svm.exe> `
-    -Firmware out\icr-rig\OVMF-ci-launcher.fd -Out E:\icr-capture\run1
+    -Firmware out\icr-rig\OVMF-ci-launcher.fd -Out G:\icr-capture\run1
 ```
 
 The AP park stub is regenerated from source with NASM 3.02 from a copy:
@@ -293,7 +293,7 @@ python hw\svm\gen_ap_park_blob.py --nasm <copy>\nasm.exe `
 
 Firmware: `out/icr-rig/OVMF-ci-launcher.fd` (4,194,304 B), built with
 `-SvmLaunch` and the launcher's `CI_LAUNCHER_AP_PROOF=1` (rig-only; the
-committed default stays 0).  Bochs: `E:\ap-bringup\bin\bochs-svm.exe` - the
+committed default stays 0).  Bochs: `G:\ap-bringup\bin\bochs-svm.exe` - the
 **patched** 16-patch tree with `BX_SUPPORT_SVM=1`.  The unpatched Bochs-SVM
 build refuses the driver's VMCB with `VMRUN: VMRUN intercept bit is not set!`
 (the harness-fidelity patch is load-bearing); that was the first run's failure

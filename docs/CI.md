@@ -5,7 +5,7 @@ whose only verified execution environment is **Bochs 3.1**, with two CPU
 models that answer different questions:
 
 * `cpu: model=core2_penryn_t9600` is the **board-target** model: 45 nm Core 2,
-  SSE4.1 present.  Every historical result in `README.md` Â§8 was measured on
+  SSE4.1 present.  Every historical result in `README.md` §8 was measured on
   it.  On this model SSE4.1 executes natively, so **the SSE4.1 emulator is
   bypassed and this model does not test it**.
 * `cpu: model=core2_duo_merom_t7700` is the **emulator-coverage** model, added
@@ -333,7 +333,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 Observed boot evidence:
 
 * `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167 at that time;
-  the current tree measures 215 with a floor of 211 - see "The KAT total"
+  the current tree measures 269 with a floor of 265 - see "The KAT total"
   below - and the assertion checks the floor plus the measured value, never a
   pinned figure);
 * `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
@@ -432,11 +432,11 @@ loader's `ExitBootServices`?**
 > `cpu: model=core2_penryn_t9600` (board-target arms) or
 > `cpu: model=core2_duo_merom_t7700` (the `boot-merom` coverage arm); it proves
 > nothing about the target board, a real BIOS, or S3 on silicon.
-> `README.md` Â§8 remains authoritative.
+> `README.md` §8 remains authoritative.
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
 | **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
 
@@ -562,7 +562,7 @@ remains the COM1/COM2 text.
 6. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
-   accepted **only** while `NOTICE` Â§5 still records them as an open item.
+   accepted **only** while `NOTICE` §5 still records them as an open item.
 7. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
    calling convention it is written for and which ABI argument registers it
    uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
@@ -863,7 +863,7 @@ Each required job is cached by the exact upstream input:
      * the KAT total is **not hard-coded**: the run reports `N`, and the job
        asserts `N >=` the number of `KAT_PASS` call sites in `EmulatorKAT.c`
        (the static floor) while requiring `0 failed`.  At the time of writing
-       the measured total is **215** and the static floor is **211**: the
+       the measured total is **269** and the static floor is **265**: the
        `KAT_PCMPXSTR_GROUP` macro is one call site that expands to six runtime
        labels, so the runtime total is legitimately higher than the call-site
        count.  A new KAT raises the floor automatically; removing a test or
@@ -924,7 +924,7 @@ are 32-bit, Prescott Celeron has no VT-x, and every model from Lynnfield
 onwards has SSE4.1 and SSE4.2 natively.  `hw/bochs/patches/0006` therefore
 adds `core2_duo_merom_t7700` (Core 2 Duo T7700, CPUID `6.F.B`): 64-bit, VT-x,
 SSE3/SSSE3, no SSE4.1, no SSE4.2, no POPCNT, no MOVBE, no XSAVE, no RDRAND.
-`hw/bochs/README.md` Â§3.7 is the model table and the provenance.
+`hw/bochs/README.md` §3.7 is the model table and the provenance.
 
 **What it proves, measured (local rig, 2026-12-08; the CI job runs the same
 two arms on every push).**
@@ -949,7 +949,7 @@ asserts the measured total against the source floor.
 
 **What it does not prove.**  No silicon: this is a reconstructed Bochs model,
 not a T7700 (no SMX/TXT, approximate cache/performance leaves), and the board
-is still unvalidated (`README.md` Â§8).  It also does not replace the Penryn
+is still unvalidated (`README.md` §8).  It also does not replace the Penryn
 arm: the board-target claim needs the model that matches the board.
 
 ### The two-model arm: one image, both back-ends (added 2026-12-12)
@@ -977,7 +977,7 @@ driver built from this tree, one firmware file sha256
 `48DB4FBA35AE50D1961A651E8A409ADFF83D0A8C85ECB5CA8E5E85F649B68FDA`):**
 
 * Penryn: `backend: gate SELECTED=VMX VMX-entry-calls=0 SVM-entry-calls=0`,
-  `KAT === Summary: 215 passed, 0 failed`, `initialising VMX`, `launching BSP
+  `KAT === Summary: 269 passed, 0 failed`, `initialising VMX`, `launching BSP
   guest (VMLAUNCH, deferred)`, guest self-test `14 passed, 0 failed`,
   `VV cascade SKIP - not an AMD CPU`, `guest workload done`; **0 lines matching
   `[Sse42Hv] SVM`**.  Logs: [`docs/logs/two-model-penryn-com1.txt`](logs/two-model-penryn-com1.txt),
@@ -1428,7 +1428,7 @@ GUEST: DONE
 ```
 
 The marker wait ended at 54 s with `marker_seen=1`; COM2 carries the driver's
-`[KAT] === Summary: 215 passed, 0 failed ===` (static floor 211),
+`[KAT] === Summary: 269 passed, 0 failed ===` (static floor 265),
 `detected 2 logical CPU(s)`, `initialising VMX`, `launching BSP guest
 (VMLAUNCH, deferred)`, `ExitBootServices: host state is in reserved memory`
 and the post-EBS `MODE CR3w ... efer=0xD01` stream - no triple fault, no
@@ -2032,19 +2032,19 @@ from any keystore and no secret is stored.
 
 ## The KAT total: why it is measured, not hard-coded
 
-`README.md` Â§8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
+`README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
-POPCNT table, so `EmulatorKAT.c` contains 188 `Kat*()` definitions, 182 of
-which are called from `EmulatorKAT()` (six are helpers), and 211 `KAT_PASS`
+POPCNT table, so `EmulatorKAT.c` contains 195 `Kat*()` definitions, 189 of
+which are called from `EmulatorKAT()` (six are helpers), and 265 `KAT_PASS`
 call sites; the `KAT_PCMPXSTR_GROUP` macro is one site that expands to six
-runtime labels, which is how the run-time total reaches **215**.  The POPCNT
+runtime labels, which is how the run-time total reaches **269**.  The POPCNT
 table is not one of those: its 17 rows are walked inside `POPCNT_ENCODINGS`
 and do not add 17 summary passes (their names appear only in failure
 diagnostics).  The total is
 therefore **not a compile-time constant**.  The rig asserts the format,
-`0 failed`, and `N >= 211`, and prints the measured `N`; it never hard-codes
-215.  `verify.yml` separately proves that every test definition is still
+`0 failed`, and `N >= 265`, and prints the measured `N`; it never hard-codes
+269.  `verify.yml` separately proves that every test definition is still
 registered.
 
 The same rule applies to the Merom model.  Its measured total is the same as
@@ -2329,7 +2329,7 @@ the day a Windows-guest question comes up.
 
 Same rule as everywhere else in this file: a green `winpe` run is an
 **emulated** result.  It does not say the target board boots Windows, that the
-driver is correct on silicon, or that S3 works.  `README.md` Â§8 remains the
+driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
 authoritative list of what is and is not verified.
 
 ## The GPT/ESP install arm (added 2026-12-07)
@@ -2436,7 +2436,7 @@ the replacement bytes are generated from the image's own file.
 (`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
 design consequence of the files the installer writes; the rig is legacy-BIOS
 only - see "One ESP, two boot chains" in `hw/install/README.md`), a 4K-native
-disk, or BitLocker (the rig's disk has none).  `README.md` Â§8 and
+disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
 `hw/install/README.md` remain authoritative for the unverified list.
 
 **The active-partition convention is not a gap.**  The legacy firmware loads
@@ -2641,7 +2641,7 @@ back to `label-only` and the arm goes red saying so.
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
-  rows in `README.md` Â§8 (driver on the target board, S3 on silicon, a full
+  rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
 * **Every boot-matrix cell is emulated.**  Including the release-candidate
@@ -2856,7 +2856,7 @@ driver's COM2 log is what the assertions parse.  That switch is what made
 the loader failure in this file visible: without it, a kernel that never
 booted looked exactly like a loader that never dispatched.
 
-`README.md` Â§8 remains the authoritative list of what is and is not verified.
+`README.md` §8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI
 claim is wrong.
 

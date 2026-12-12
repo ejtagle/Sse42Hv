@@ -58,7 +58,7 @@ KAT total".
 ### KAT parity per backend
 
 The **Intel VT-x** backend runs the full battery on every boot: the CI rig
-measures **215 passed, 0 failed** (static floor 211) on Penryn and the same
+measures **269 passed, 0 failed** (static floor 265) on Penryn and the same
 total on Merom, and a mismatch refuses the launch.  The **AMD-V (SVM)** backend
 runs the same emulator battery before its gate and adds the SVM-specific checks
 that exist today: the CR-policy table **35/35**, the length decoder **100/100**

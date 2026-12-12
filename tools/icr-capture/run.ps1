@@ -1,8 +1,8 @@
 # run.ps1 -- the local 2-CPU Bochs rig for the ICR-capture proof.
 #
-#   .\run.ps1 -Bochs E:\icr-capture\bochs-svm.exe `
+#   .\run.ps1 -Bochs G:\icr-capture\bochs-svm.exe `
 #             -Firmware ..\..\out\icr-rig\OVMF-ci-launcher.fd `
-#             -Out E:\icr-capture\run1
+#             -Out G:\icr-capture\run1
 #
 # The firmware is the CI launcher image built by
 # .github/scripts/prepare-ovmf.ps1 -Variant launcher -SvmLaunch with

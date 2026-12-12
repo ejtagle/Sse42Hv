@@ -139,7 +139,7 @@ $evidencePath = Join-Path $resultDir "assertion-evidence.txt"
 # The KAT total.  The run prints "[KAT] === Summary: N passed, M failed ===".
 # The static KAT_PASS site count is the floor: the KAT_PCMPXSTR_GROUP macro is
 # one call site that expands to six runtime labels, so N is >= the site count
-# (215 vs 211 at the last measurement).  This asserts both "the whole battery
+# (269 vs 265 at the last measurement).  This asserts both "the whole battery
 # ran" and "nothing failed" without pinning a total that a new KAT would
 # invalidate.
 # ---------------------------------------------------------------------------

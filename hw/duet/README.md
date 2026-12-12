@@ -455,7 +455,7 @@ The full reasoning, the Clover diff and the Bochs control are in
 | FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`7E12BCDE...D6329EF`** |
 
 The 16th block is arithmetic, not waste: 1,033,888 FFS bytes exceed 983,040
-by 50,470, and **six** USB drivers (109,128 B: UHCI 16,652, EHCI 19,852, OHCI
+by 50,848, and **six** USB drivers (109,128 B: UHCI 16,652, EHCI 19,852, OHCI
 22,764, UsbBus 20,236, UsbKb 15,436, UsbMassStorage 14,188), six storage
 producers (110,984 B) and the INT 13h driver with its dedup object (18,004 B)
 are all in the volume.  GenFds emits the smallest whole number of blocks;

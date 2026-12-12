@@ -1,6 +1,6 @@
 # build-svm.ps1 -- build a scratch SVM-enabled Bochs from the patched tree.
 #
-#   .\build-svm.ps1 -Source <patched bochs source root> -Scratch E:\icr-readback\bochs-svm
+#   .\build-svm.ps1 -Source <patched bochs source root> -Scratch G:\icr-readback\bochs-svm
 #
 # Copies the tree to scratch, flips BX_SUPPORT_SVM to 1 in config.h, builds
 # Release|x64 with the VS2019 v142 toolset and leaves bochs-svm.exe next to the
@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [string]$Source = 'C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\edkenv\Bochs\bochs',
-    [string]$Scratch = 'E:\icr-readback\bochs-svm',
+    [string]$Scratch = 'G:\icr-readback\bochs-svm',
     [string]$MsBuild = 'C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\MSBuild.exe'
 )
 $ErrorActionPreference = 'Stop'

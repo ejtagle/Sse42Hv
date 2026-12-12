@@ -2,13 +2,13 @@
 
 Date: 2026-12-10.  Worktree `tmp/nmi-doorbell/repo` (branch `task/nmi-doorbell`,
 base `task/icr-capture` `48084e0`, plus the `task/icr-doorbell` `54042f3`
-docs/test cherry-picked).  Scratch `E:\nmi-doorbell`.  Two models, both the
+docs/test cherry-picked).  Scratch `G:\nmi-doorbell`.  Two models, both the
 local patched 16-patch Bochs with `BX_SUPPORT_SVM=1`, `turion64_tyler`:
 
-* standalone two-VMCB test: `E:\icr-readback\bochs-svm\bochs-svm.exe`, sha256
+* standalone two-VMCB test: `G:\icr-readback\bochs-svm\bochs-svm.exe`, sha256
   `352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61`,
   2 CPUs, `ips=1e9`;
-* product rig: `E:\ap-bringup\bin\bochs-svm.exe`, sha256
+* product rig: `G:\ap-bringup\bin\bochs-svm.exe`, sha256
   `298681C11698E7FF21D4D3F9675E63D2B4391B3C50883880EA0C3F0D0C9CF93B`,
   2 CPUs, `ips=4e8`, OVMF `OVMF-ci-launcher.fd` 4,194,304 B sha256
   `77EEC03B4F0F27C0512CE517D6D1D2260E7D1868DF2129466F22B70A4D4886B9`.
@@ -414,7 +414,7 @@ The ICR clock/capture therefore remains what `docs/SVM_ICR_CLOCK.md` and
     -OutDir out\launch -Profiles prod -SvmLaunch
 .\.github\scripts\prepare-ovmf.ps1 -EdkRoot <edk2> -RepoRoot . `
     -OutDir out\rig -Variant launcher -SvmLaunch
-.\tools\nmi-doorbell\run-product.ps1 -OutDir E:\nmi-doorbell\run-prod
+.\tools\nmi-doorbell\run-product.ps1 -OutDir G:\nmi-doorbell\run-prod
 ```
 
 The AP park stub is regenerated from source with NASM 3.02 from a copy:

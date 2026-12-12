@@ -1,16 +1,17 @@
 # Build the AP-trampoline cache rig as a 1.44 MiB floppy image.
 #
-#   .\build.ps1 [-Nasm <path to nasm.exe>]
+#   .\build.ps1 [-Nasm <path to nasm.exe>] [-OutDir <scratch directory>]
 #
 # The stage 2 is apcache.asm (ORG 0x8000, <= 8 KiB: the boot sector loads 16
 # sectors to 0x8000).  boot.asm is the stage 1 used by the DR7 rig: it loads
 # LBA 1..16 to 0x8000 and jumps there.
 param(
-    [string]$Nasm = "nasm.exe"
+    [string]$Nasm = "nasm.exe",
+    [string]$OutDir = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$out = Join-Path $root "out"
+$out = if ($OutDir -ne "") { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $root "out" }
 New-Item -ItemType Directory -Force $out | Out-Null
 
 & $Nasm -f bin -o (Join-Path $out "boot.bin") (Join-Path $root "boot.asm")

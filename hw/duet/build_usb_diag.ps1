@@ -89,10 +89,10 @@
     the table ending at 0x9E000 and ~14 KiB of pure-loader headroom.
 
 .EXAMPLE
-    .\build_usb_diag.ps1 -EdkRoot E:\dsh-usbnative\edk2 `
-        -Py27 E:\dsh-usbnative\py27\python.exe `
-        -BtDir E:\dsh-usbnative\bt32 -NasmDir E:\dsh-usbnative\ `
-        -PageTableOffset 0x78000 -OutDir E:\dsh-usbnative\out\usbdiag
+    .\build_usb_diag.ps1 -EdkRoot G:\dsh-usbnative\edk2 `
+        -Py27 G:\dsh-usbnative\py27\python.exe `
+        -BtDir G:\dsh-usbnative\bt32 -NasmDir G:\dsh-usbnative\ `
+        -PageTableOffset 0x78000 -OutDir G:\dsh-usbnative\out\usbdiag
 
 SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
 SPDX-License-Identifier: BSD-2-Clause-Patent
