@@ -1346,10 +1346,10 @@ differ from the tree that was built. Always pass
 All seventeen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 39 files (36 modified + 3 added) and the same 4111/15 as
+result is the same 45 files (40 modified + 5 added) and the same 5549/15 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same thirty-six modified files result on both platforms. (A *zip
+the same forty modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
