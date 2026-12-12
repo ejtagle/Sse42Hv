@@ -3411,7 +3411,15 @@ jobs:
       - name: Scenario install-badword - a wrong confirmation word writes nothing
         run: |
           set -euo pipefail
-          cp rig/menu/target-pristine.img rig/menu/target-badword.img
+          # The clean read-only fixture (stage 1 absent, valid ESP VBR), not
+          # target-pristine: that one carries the two deliberate faults the
+          # install-write arm needs (STALE files and BPB_HiddSec=0), and a
+          # refusal must leave a *structurally valid* disk untouched - so
+          # `--require absent` below is the stronger statement on this input.
+          # Measured: with target-pristine the scenario passed (`problems=0`)
+          # and this structural check failed on the fixture's own HiddSec=0
+          # (run 49017323932, job 15076785660).
+          cp rig/menu/target-ro.img rig/menu/target-badword.img
           before=$(sha256sum rig/menu/target-badword.img | cut -d' ' -f1)
           python3 hw/release/probe_menu_features.py --scenario install-badword \
             --bochs "$PWD/rig/bochs/bochs" \

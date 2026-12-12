@@ -830,7 +830,10 @@ def main(argv=None):
     parser.add_argument("--two-disk", action="store_true",
                         help="the backup-source arm: boot the stick, install to "
                              "a target whose loader differs from the stick's, "
-                             "and assert the backup and the [U] restore bytes")
+                             "and assert the backup and the [U] restore bytes. "
+                             "Needs a Bochs built from the CURRENT patch 0003 "
+                             "(its cursor-key half): a binary that has only the "
+                             "text injection ignores the 0x12 Down byte")
     args = parser.parse_args(argv)
 
     bochs = args.bochs or (DEFAULT_BOCHS if os.path.exists(DEFAULT_BOCHS)
