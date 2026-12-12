@@ -66,7 +66,7 @@ real encodings, and the M2/M3a/M3b, `EVENTINJ` and HSAVE checks.  It does **not*
 yet have full parity - the mask/entry-state KAT, the GPR/XMM register-file
 canary and the AP-park KAT are listed as open in
 [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) §13.7 -
-and the backend is not shipping (`SSE42HV_SVM_BACKEND=0`).  A green SVM
+and the backend is Bochs-only and runtime-selected (one image; the gate installs it on AMD).  A green SVM
 bring-up run is not a KAT-parity claim.
 
 The **launched** guest is the one that matters, and it now exercises the

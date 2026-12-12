@@ -1,0 +1,31 @@
+# Two-model rig evidence: one firmware image, three CPU models.
+#
+# Source: local headless Bochs 3.1.devel built from the pinned baseline +
+#   hw/bochs/patches/0001..0016 with BX_SUPPORT_SVM=1 (Windows/MSVC,
+#   2026-12-12).  OVMF rig firmware OVMF-ci-amd.fd (launcher variant with
+#   -DCI_LAUNCHER_VV_CASCADE=1), sha256 
+48DB4FBA35AE50D1961A651E8A409ADFF83D0A8C85ECB5CA8E5E85F649B68FDA
+,
+#   4194304 B - the SAME file used for all three runs.
+#   The driver is the one-image driver built from this tree.
+# CPU model: 
+p4_prescott_celeron_336
+, count=
+1
+; COM
+2
+.
+# Date: 2026-12-12.  Commit: the one-image change on top of e71deb7.
+#
+# Trimmed: firmware/BDS noise removed; every driver, [KAT] and [AP-*] line and
+# every launcher milestone is kept verbatim.  Full captures are workflow
+# artifacts (rig-output-two-model).
+
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU: GenuineIntel family 15 (0xF) model 0x4 stepping 0x1 (NetBurst Prescott-2M/Smithfield/Nocona), hardware SSE4.2=0
+[Sse42Hv] CPU gate: REFUSE - CPUID.1H:ECX.VMX=0: this CPU/firmware exposes no Intel VT-x
+[Sse42Hv] CPU gate: on mobile parts check the BIOS VT-x toggle; T5500, non-Apple P7350 and some E5xxx/Celeron S-Specs are fused off
+[Sse42Hv] CPU gate: NOT installed - no VMXON, no VMCS, no guest launch
+[Sse42Hv] REFUSAL: stage=CPU gate: no VT-x step=0/0 failed=0 status=Unsupported v0=0x671D v1=0xBFE9FBFF v2=0x0 v3=0x0: CPUID.1:ECX[5]=0: the CPU/firmware exposes no Intel VT-x (ECX=0x0000671D EDX=0xBFE9FBFF)
+[Sse42Hv] refusal record published (stage 1) - the boot menu can now name the reason
+[Sse42Hv] CPU gate: REFUSE - no usable virtualization backend: GenuineIntel CPU with no usable VT-x (the reason is in the refusal record and the lines above); AMD-V/SVM is an AMD feature and cannot be present on an Intel part

@@ -21,16 +21,15 @@ verify and settings screens are embedded in
 [`docs/INSTALL_FLOW.md`](docs/INSTALL_FLOW.md).*
 
 A hypervisor that runs as a UEFI DXE driver and uses virtualization to present a
-CPU that looks newer than the silicon actually is.  There are **two backends**:
-the **Intel VT-x** backend is the shipping one (Core 2, 45/65 nm, and the
-NetBurst family the gate admits); the **AMD-V (SVM)** backend for K8/K10 is
-**in progress and not shipping** (`SSE42HV_SVM_BACKEND=0`, so the shipped driver
-detects AMD-V and refuses to install a backend it does not have yet).  Its
-deferred launch reaches the payload marker on 1 and 2 CPUs in Bochs, and - the
-fix this round is about - the launched guest now intercepts `#UD`, so the
-emulator is active on the OS-facing CPU; the guest sees **one** CPU by design
-(the MADT and CPUID are pinned to the one virtualized BSP).  It has not booted
-an OS and has never run on a K8/K10 board.
+CPU that looks newer than the silicon actually is.  There are **two backends in
+one image**: the **Intel VT-x** backend is the shipping one (Core 2, 45/65 nm,
+and the NetBurst family the gate admits); the **AMD-V (SVM)** backend for K8/K10
+is selected at runtime on an AuthenticAMD CPU (`Sse42HvBackend.h`; the CPU gate
+reads the CPUID vendor string and installs exactly one backend).  The AMD-V
+deferred launch reaches the payload marker on 1 and 2 CPUs in Bochs, and the
+launched guest intercepts `#UD`, so the emulator is active on the OS-facing CPU;
+the guest sees **one** CPU by design (the MADT and CPUID are pinned to the one
+virtualized BSP).  It has not booted an OS and has never run on a K8/K10 board.
 
 > The processor features this driver advertises are provided by **software
 > emulation, not by the hardware**.  `NOTICE` lists them one by one, and
@@ -111,7 +110,7 @@ done yet:
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | Intel VT-x backend | **yes** (all five profiles) | KAT `215/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and this round reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
-| AMD-V (SVM) backend | **no**: `SSE42HV_SVM_BACKEND=0`; phased bring-up only | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the guest sees one CPU by design (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable); the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery, that a production OS honours `Enabled=0` (inferred, not measured), the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
+| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the guest sees one CPU by design (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable); the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery, that a production OS honours `Enabled=0` (inferred, not measured), the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | **partly**: the KAT ran on the board and caught a bad vector (`XSAVE_LEGACY_FDP`, `V60`); the guest path's use on silicon is not independently captured |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, and the installer has not run on the board; the **menu** has, and the reported screen is analysed in `INT13_BOARD_PROBE.md` (its `[D]` page has not been photographed) |
 | VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
@@ -164,15 +163,15 @@ the host.  There are two containers:
 * **Intel VT-x (shipping).**  VMCS, `VMXON`/`VMLAUNCH`, EPT-less shadow paging,
   the `CR0.PG` illusion, INIT/SIPI handling and the relocated host image.  This
   is what the five shipping profiles build and what every release image boots.
-* **AMD-V / SVM (in progress, not shipping).**  `VMCB`, `VMRUN`, the
+* **AMD-V / SVM (Bochs-only, runtime-selected).**  `VMCB`, `VMRUN`, the
   architectural `VM_HSAVE_PA` host-state page, `EVENTINJ`, the instruction-length
   decoder, the CR intercept policy, the MSR/I/O permission maps, the deferred
   launch and the OS-AP CPU-set pin (`docs/SVM_DESIGN.md` §15.12-§16).  The work
-  is merged on `master` but `hw/svm/SvmBuildFlags.h` sets
-  `SSE42HV_SVM_BACKEND=0`: the shipped driver detects usable AMD-V, logs that
-  the hardware is usable, and **refuses** rather than install an Intel-shaped
-  backend on an AMD part.  A `SSE42HV_SVM_LAUNCH=1` build runs the bring-up on
-  the Bochs K8/K10 models and reaches the payload marker on 1 CPU
+  is merged on `master` and the **one image carries both back-ends**
+  (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`):
+  the CPU gate selects the AMD-V backend on a usable AuthenticAMD part and
+  installs it.  The `SSE42HV_SVM_SELFTEST=1` evidence build runs the M1..M3c
+  cascade on the Bochs K8/K10 models and reaches the payload marker on 1 CPU
   (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`), with
   `MpInitChangeApLoopCallback() done!`; the pre-pin tree reproduced 810/1164 on
   the same rig, and the move is I/O only, from the added pre-`VMRUN` work and
@@ -805,11 +804,11 @@ HLT/MWAIT exiting and the VMX preemption timer are optional: the driver reads
 their allowed-1 bits and degrades or disables the dependent diagnostic
 (`hw/docs/project/CPU_COMPATIBILITY.md`).
 
-These requirements describe the **shipping Intel VT-x backend**.  An AMD K8/K10
-part with AMD-V is detected by the gate, but `SSE42HV_SVM_BACKEND=0` means the
-driver refuses instead of installing a backend it does not ship; the AMD-V
-container and its Bochs bring-up tests are described in §6 and
-[`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md).
+These requirements describe the **shipping Intel VT-x backend**.  One image also
+carries the AMD-V backend: on a K8/K10 part the CPU gate selects it at runtime
+(the CPUID vendor string decides, `Sse42HvBackend.h`) and installs it; on an
+Intel part it never runs.  The AMD-V container and its Bochs bring-up tests are
+described in §6 and [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md).
 
 ### Chipset, board, RAM and firmware notes
 
@@ -865,12 +864,12 @@ tested here.
 models `0x40`-`0x6F`) and K10 (family `0x10`, models `0x00`-`0x0A`): AMD-V via
 `CPUID.80000001H:ECX[2]`, `VM_CR.SVMDIS` clearable or already clear, and long
 mode.  K8 has no POPCNT and neither K8 nor K10 has SSE4.1/SSE4.2, so the same
-emulator and KAT battery apply.  This backend is **not shipping**
-(`SSE42HV_SVM_BACKEND=0`): the current gate detects a usable AMD-V part, reports
-that the build has no installable AMD-V backend, and refuses.  The Bochs K8/K10
+emulator and KAT battery apply.  The backend is **Bochs-only and
+runtime-selected**: one image carries it and the CPU gate installs it on a
+usable AMD-V part; no K8/K10 board has run it.  The Bochs K8/K10
 arms use `turion64_tyler` and run the phases documented in
-[`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md); no AMD board and no OS boot is
-claimed.
+[`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md); the one-image, two-model arm is
+`rig.yml`'s `boot-amd`; no AMD board and no OS boot is claimed.
 
 **What is tested.**  Two Bochs CPU models run the driver:
 
@@ -961,7 +960,7 @@ is the cheapest rule in the project:
 
 | | **Intel VT-x** - the board actually used: ASUS P5G41T-M LX, E7500, G41 + ICH7, AMI legacy BIOS | **AMD-V (SVM)** - the other target: K8 rev F / K10 |
 |---|---|---|
-| **hypervisor launches** | **proved on hardware.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where the path was validated - `docs/logs/README.md` calls it "the board-proven VT-x path", and [`V60`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) records the board's own driver run and KAT gate.  The launch itself has no committed capture: board-observed (†). | **Bochs only.**  `VMRUN` on the K8/K10 models; the shipped driver compiles the backend out (`SSE42HV_SVM_BACKEND=0`) and refuses on AMD-V. |
+| **hypervisor launches** | **proved on hardware.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where the path was validated - `docs/logs/README.md` calls it "the board-proven VT-x path", and [`V60`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) records the board's own driver run and KAT gate.  The launch itself has no committed capture: board-observed (†).  The image also carries the AMD-V backend, which the gate does not select on this CPU. | **Bochs only.**  `VMRUN` on the K8/K10 models; one image carries both back-ends and the gate selects SVM on an AuthenticAMD CPU, then installs it (Bochs: install, AP park, `VV` cascade, deferred `VMRUN`).  No AMD board has run it. |
 | **CPUID overlay** | **proved on hardware.**  The board's own `CPUID.1:ECX` word (`0x0408E3BD`; it already has VMX and PDCM set) is recorded from the `[D]` page, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the guest word was observed on the board is board-observed (†). | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
 | **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **never attempted.**  No OS has booted under SVM; the guest-side proof is a synthetic launcher. |
 | **APs under the hypervisor** | **VT-x park path.**  The APs are parked in VMX non-root at driver entry and the OS's own INIT-SIPI bring-up runs through the SIPI emulation ([`docs/V40_CPU1_ONLINE.md`](docs/V40_CPU1_ONLINE.md)).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade.**  Scan -> cache -> capture -> pin, all four tiers proved in Bochs, including a decoy the scan must reject ([`SVM_AP_CASCADE.md`](docs/SVM_AP_CASCADE.md) §4). |
@@ -984,9 +983,11 @@ recorded follow, and a cell becomes board-verified when a capture lands.
 | all five ICH7 USB functions answer and are published as `PciIo` handles (`1d fn0-7=PPPP---P`, BARs assigned) | [`docs/PCI_USB_ENUMERATION.md`](docs/PCI_USB_ENUMERATION.md), "Board result" |
 
 > **Backend attribution rule.**  *A defect in SVM code cannot explain a symptom
-> on the Intel board: `SSE42HV_SVM_BACKEND=0` and the shipped profile compiles
-> the backend out.  Establish which backend the machine ran - board vs rig,
-> profile, and the gate's own log line - before attributing anything to code.*
+> on the Intel board: one image carries both back-ends, but the CPU gate selects
+> VT-x on that CPU and the SVM entry point refuses if it is ever reached without
+> the selection.  Establish which backend the machine ran - board vs rig, the
+> gate's own `[Sse42Hv] backend: ... SELECTED=` line, and the refusal record -
+> before attributing anything to code.*
 > (`AGENTS.md` §2; a whole round was lost to the opposite conclusion about
 > `HLT`, [`docs/SVM_HLT_RESUME.md`](docs/SVM_HLT_RESUME.md) "Scope".)
 
@@ -1129,7 +1130,7 @@ check as a hardware result.
 | **VT-enable flow**, Bochs (CI run `48290850820`, job `148278215299`, commit `240d005`) | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
 | **BIOS analyser corpus**, local acceptance (`15c523a`, analysis version 5) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  Every common field is byte-identical to the version-4 baseline and the 19 new `tc_*` fields are zero on all 1288 Intel cores.  Version 5 adds Phoenix/TrustedCore: the three HP `sp48125` images decode to 34 modules (21 LZINT) each and are refused `REFUSED_TC_GATE_NOT_VM_CR` — the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §15.1, `docs/TRUSTEDCORE_VTX_ANALYSIS.md` §9) |
 | **SPI reader**, Bochs `boot-spi` (`patch 0009`/`0010`) | the unmodified `VtxReadRom()` reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP); each 1 MiB dump is byte-identical to the synthetic flash (`sha256 41fc069c...fdddf`); a deliberate program opcode is refused (`docs/SPI_ROM_BACKENDS.md` §5) |
-| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, the OS-AP CPU-set pin, and the deferred launch/M3 marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; the pre-pin tree reproduced 810/1164, I/O-only boot-timing shift, §16.5.1; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)`); the launch VMCB intercepts `#UD`, so the launched guest's `POPCNT`/`CRC32` are emulated (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`) while the pinned guest-visible MADT/CPUID report one CPU; VT-x 2 CPUs also completes (`why=ebs total=155`, marker); the backend is **not shipping** (`SSE42HV_SVM_BACKEND=0`), no OS booted, and no board ran it |
+| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, the OS-AP CPU-set pin, and the deferred launch/M3 marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; the pre-pin tree reproduced 810/1164, I/O-only boot-timing shift, §16.5.1; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)`); the launch VMCB intercepts `#UD`, so the launched guest's `POPCNT`/`CRC32` are emulated (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`) while the pinned guest-visible MADT/CPUID report one CPU; VT-x 2 CPUs also completes (`why=ebs total=155`, marker); the backend is **Bochs-only and runtime-selected** (one image, gate chooses SVM on an AuthenticAMD part), no OS booted, and no board ran it |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
 | Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
@@ -1223,8 +1224,9 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   Bochs models.  Real ROM Armor/IMC state, GPIO routing, part size and read
   timing are unproven; the reader refuses rather than guessing when it can.
 * **AMD-V.**  The SVM backend has not run on a K8/K10 board and no OS has booted
-  on it.  `SSE42HV_SVM_BACKEND=0` is the shipped state: the driver detects the
-  hardware and refuses rather than installing a backend it does not have.  The
+  on it.  One image carries it and the CPU gate installs it on a usable AMD-V
+  part; the phases, the install, the AP park and the `VV` cascade are Bochs
+  evidence only.  The
   guest-side proof is a synthetic launcher, so **a production OS honouring
   `Enabled=0` and never starting the parked APs is inferred from ACPI semantics,
   not measured.**
@@ -1237,9 +1239,11 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   so, and `ALREADY_ATTEMPTED` suppresses a second offer so the menu cannot loop.
   It never writes when the image's checksums do not verify, when the battery bit
   is clear, or when `[Y]` is not pressed.
-* **AMD-V is not shipping.**  `SSE42HV_SVM_BACKEND=0`; the driver detects usable
-  AMD-V and refuses.  The phased bring-up and its Bochs evidence are not a
-  supported backend: 2-CPU payload completion is proved on both backends, but
+* **AMD-V is Bochs-only.**  One image carries both back-ends and the gate
+  installs AMD-V on a usable AuthenticAMD part; no K8/K10 board has run it.
+  The phased bring-up and its Bochs evidence are not a
+  hardware-supported backend: 2-CPU payload completion is proved on both
+  backends, but
   NMI/SMI delivery is not directly injectable (only the timer path is measured),
   the VT-x APIC-base fix assumes the architectural `0xFEE00000` (not relocated),
   full AP virtualization (per-AP VMCB + virtual x2APIC + SIPI trap) is designed

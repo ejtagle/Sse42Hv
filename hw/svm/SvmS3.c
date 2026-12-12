@@ -25,6 +25,7 @@
 #include "S3Wake.h"
 #include "Apic.h"
 #include "Emulator.h"
+#include "Sse42HvBackend.h"
 
 #if SSE42HV_SVM_LAUNCH
 
@@ -171,12 +172,22 @@ SvmS3IopmTrapPort (
 
 /**
   Publish the arm state into the relocated copy.
+
+  ONE IMAGE, BOTH BACK-ENDS: the shared S3 wake-chain code calls this on every
+  firmware, so the backend test is HERE.  On a VT-x boot there is no SVM
+  relocated copy and nothing may be published into one: returning early keeps
+  the AMD-V S3 state machine out of the Intel path entirely (it used to be
+  "a no-op" only because the SVM code was compiled out of the shipped image).
 **/
 VOID
 S3SvmSyncArmState (
   VOID
   )
 {
+  if (gSse42HvBackend != Sse42HvBackendSvm) {
+    return;
+  }
+
   S3GetArmState (&mS3State);
   mS3StateValid = TRUE;
   SvmHostSyncScalar (&mS3State, sizeof (mS3State));

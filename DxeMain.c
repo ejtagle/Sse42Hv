@@ -34,6 +34,7 @@
 
 #include "Internal.h"
 #include "CpuGate.h"
+#include "Sse42HvBackend.h"
 #include "Svm.h"
 #include "SvmS3.h"
 #include "S3Wake.h"
@@ -63,6 +64,57 @@ Sse42HvApTeardownSweep (
 // Protocol GUID shared with the package's .dec file.
 //
 extern EFI_GUID  gSse42HvProtocolGuid;
+
+//
+// ONE IMAGE, BOTH BACK-ENDS (2026-12-12).  The CPU gate selects exactly one
+// backend from the CPUID vendor string; both are compiled in unconditionally
+// (hw/svm/SvmBuildFlags.h).  The selection is written once, here, and every
+// back-end entry point re-checks it before it commits the CPU (Vmx.c
+// VmxInitializeForCpu, hw/svm/Svm.c SvmEnable) - so a wrong-vendor dispatch is
+// a named refusal, not an invalid instruction.
+//
+SSE42HV_BACKEND          gSse42HvBackend = Sse42HvBackendNone;
+volatile UINT32          gSse42HvVmxEntryCalls = 0;
+volatile UINT32          gSse42HvSvmEntryCalls = 0;
+
+CONST CHAR8 *
+Sse42HvBackendName (
+  IN SSE42HV_BACKEND  Backend
+  )
+{
+  switch (Backend) {
+    case Sse42HvBackendVmx:
+      return "VMX";
+    case Sse42HvBackendSvm:
+      return "SVM";
+    case Sse42HvBackendNone:
+    default:
+      return "NONE";
+  }
+}
+
+/**
+  Log the runtime selection and both back-ends' entry counters.
+
+  Called by the CPU gate (the decision) and again immediately before a launch
+  (the outcome).  On a two-backend image the counters are the measured form of
+  "the other back-end never executed": the VT-x counter only moves in
+  VmxInitializeForCpu (the VMXON/VMLAUNCH commit) and the SVM counter only in
+  SvmEnable (the EFER.SVME/VMRUN commit).  A run of the Intel model must show
+  SVM entry calls = 0 and an AMD run must show VMX entry calls = 0.
+**/
+VOID
+Sse42HvBackendLog (
+  IN CONST CHAR8  *Where
+  )
+{
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] backend: %a SELECTED=%a VMX-entry-calls=%u "
+          "SVM-entry-calls=%u (each back-end refuses to run unless it is the "
+          "selected one)\n",
+          Where, Sse42HvBackendName (gSse42HvBackend),
+          (UINT32)gSse42HvVmxEntryCalls, (UINT32)gSse42HvSvmEntryCalls));
+}
 
 //
 // HARDWARE-PROFILE MILESTONES (2026-12-04).
@@ -727,16 +779,23 @@ ShouldRunHereAmd (
       break;
   }
 
+  //
+  // Both back-ends are compiled into this one image (SvmBuildFlags.h), and the
+  // CPU gate selected this one from the CPUID vendor string: the VT-x path is
+  // never entered on this machine.  Log the decision, then run the AMD-V
+  // evidence cascade only on the evidence build (SSE42HV_SVM_SELFTEST); a
+  // shipped profile goes straight to the install below.
+  //
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] CPU gate: AMD-V hardware is usable (%a, NPT=%u, "
-          "NRIP=%u, decode-assist=%u), but this build has no installable "
-          "AMD-V backend: SSE42HV_SVM_BACKEND=%u, SSE42HV_SVM_LAUNCH=%u. "
-          "Refusing rather than installing the Intel-only path.\n",
+          "NRIP=%u, decode-assist=%u); SSE42HV_SVM_BACKEND=%u, "
+          "SSE42HV_SVM_SELFTEST=%u - installing the AMD-V backend (the VT-x "
+          "path is not entered on an AMD CPU)\n",
           SvmCpuClassName (&Info), Info.HasNpt ? 1 : 0,
           Info.HasNripSave ? 1 : 0, Info.HasDecodeAssists ? 1 : 0,
-          (UINT32)SSE42HV_SVM_BACKEND, (UINT32)SSE42HV_SVM_LAUNCH));
+          (UINT32)SSE42HV_SVM_BACKEND, (UINT32)SSE42HV_SVM_SELFTEST));
 
-#if SSE42HV_SVM_LAUNCH
+#if SSE42HV_SVM_SELFTEST
   {
     SVM_LAUNCH_RESULT  Launch;
 
@@ -1401,169 +1460,185 @@ ShouldRunHereAmd (
         FreePool (M3a);
       }
 
-      //
-      // Phase 5: arm the deferred launch.  This is the bring-up build's
-      // equivalent of VmxInitialize + the EBS hook: the relocated copy and the
-      // identity page tables are built HERE (at driver entry, where allocation
-      // is legal), and gBS->ExitBootServices is wrapped so the launch happens
-      // exactly where the VT-x backend's does.  Nothing is launched yet: all
-      // firmware disk I/O still runs in root mode.
-      //
-      {
-        EFI_STATUS  ArmStatus;
-        EFI_STATUS  HookStatus;
+      FreePool (M2);
+    }
+  }
+#endif // SSE42HV_SVM_SELFTEST
 
-        ArmStatus = SvmArmDeferredLaunch (gImageHandle);
-        if (EFI_ERROR (ArmStatus)) {
-          DEBUG ((DEBUG_ERROR,
-                  "[Sse42Hv] SVM: deferred launch NOT armed (%r) - the "
-                  "ExitBootServices handoff stays Intel-only\n", ArmStatus));
-        } else {
-          HookStatus = Sse42HvArmExitBootServicesHook ();
-          DEBUG ((EFI_ERROR (HookStatus) ? DEBUG_ERROR : DEBUG_INFO,
-                  "[Sse42Hv] SVM: deferred launch ARMED (%r) - relocated copy "
-                  "0x%Lx, identity PML4 0x%Lx, ExitBootServices hook %r\n",
-                  ArmStatus, SvmHostImagePhysical (), SvmHostPml4Physical (),
-                  HookStatus));
+  //
+  // INSTALL the AMD-V backend.  Both back-ends are compiled into this one
+  // image; the CPUID vendor string selected this one and the VT-x path is not
+  // entered on this machine (see Sse42HvBackend.h).  Everything that needs boot
+  // services happens HERE, at driver entry, never at ExitBootServices:
+  //
+  //   * SvmArmDeferredLaunch builds the relocated image copy, the per-CPU
+  //     VMCB/HSAVE/MSRPM/IOPM, pre-stages every AP (SvmHostPrepare +
+  //     SvmApPrepareLaunch) and pins the guest-visible CPU set, so the launch
+  //     itself is allocation-free.
+  //   * the gBS->ExitBootServices wrapper is the SHARED launch trigger, the
+  //     same one the VT-x backend uses, so "at ExitBootServices" is one fact
+  //     for both back-ends.
+  //   * the host identity map is PROVED under a guest that installs its own
+  //     CR3 before anything depends on it - a failure refuses the install.
+  //   * the S3 wake chain is prepared here; SvmS3GuestFinalize decides the
+  //     final armed state at ExitBootServices and removes \_S3 if it is not
+  //     armed.
+  //
+  // A failure at any step publishes a named refusal and returns FALSE: the
+  // machine continues natively.  Nothing is half-installed.
+  //
+  {
+    EFI_STATUS  ArmStatus;
+    EFI_STATUS  HookStatus;
 
-          //
-          // TEST-ONLY (bring-up build only): publish the driver's protocol
-          // marker with a NULL interface so the CI launcher - whose Depex is
-          // this GUID - is dispatched and reaches its own ExitBootServices.
-          // Nothing consumes the interface (the launcher only needs the GUID's
-          // presence), the AMD backend still refuses installation, and a
-          // shipped build never compiles this block.  Without it the launcher
-          // never dispatches on an AMD machine and there is no payload to run
-          // the deferred launch against.
-          //
-          if (!EFI_ERROR (HookStatus)) {
-            EFI_HANDLE  SvmHandle;
+    ArmStatus = SvmArmDeferredLaunch (gImageHandle);
+    if (EFI_ERROR (ArmStatus)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: REFUSE - the deferred launch could not be armed "
+              "(%r); the machine continues natively\n", ArmStatus));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM deferred launch",
+        ArmStatus,
+        "the AMD-V backend could not arm its deferred launch (%r): no "
+        "relocated image copy, VMCB/HSAVE or pre-staged APs; refusing rather "
+        "than installing a half-armed backend",
+        ArmStatus
+        );
+      return FALSE;
+    }
 
-            SvmHandle = NULL;
-            HookStatus = gBS->InstallMultipleProtocolInterfaces (
-                                &SvmHandle,
-                                &gSse42HvProtocolGuid,
-                                NULL,
-                                NULL
-                                );
-            DEBUG ((EFI_ERROR (HookStatus) ? DEBUG_ERROR : DEBUG_INFO,
-                    "[Sse42Hv] SVM: TEST marker protocol published (%r) so the "
-                    "CI launcher can reach ExitBootServices on an AMD machine\n",
-                    HookStatus));
-          }
-        }
-      }
+    HookStatus = Sse42HvArmExitBootServicesHook ();
+    if (EFI_ERROR (HookStatus)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: REFUSE - the shared ExitBootServices trigger "
+              "could not be installed (%r); the machine continues natively\n",
+              HookStatus));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM ExitBootServices hook",
+        HookStatus,
+        "the shared ExitBootServices launch trigger could not be installed "
+        "(%r); refusing rather than half-installing the backend",
+        HookStatus
+        );
+      return FALSE;
+    }
 
-      //
-      // Phase 5: the host identity map under a guest that changes CR3.  This is
-      // the piece with no VT-x counterpart (there the host CR3 is a VMCS field)
-      // and the one way the deferred launch can die inside the exit path, so it
-      // is gated: a failure refuses the launch instead of warning about it.  It
-      // needs the PML4 the arming step built, so it runs after the arm.
-      //
-      if (SvmDeferredLaunchArmed ()) {
-        SVM_IDMAP_RESULT  Idmap;
-        EFI_STATUS        IdStatus;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: deferred launch ARMED - relocated copy 0x%Lx, "
+            "identity PML4 0x%Lx, ExitBootServices trigger installed\n",
+            SvmHostImagePhysical (), SvmHostPml4Physical ()));
+  }
 
-        IdStatus = SvmRunIdentityMapTest (&Idmap);
-        DEBUG ((EFI_ERROR (IdStatus) ? DEBUG_ERROR : DEBUG_INFO,
-                "[Sse42Hv] SVM identity map: %a - host CR3 0x%Lx -> 0x%Lx "
-                "(identity PML4), guest installed CR3 0x%Lx, cpuid=%u hlt=%u "
-                "other=%u, guest marker=0x%x, exit-path rip=0x%Lx (in copy=%u)\n",
-                EFI_ERROR (IdStatus) ? "FAIL" : "PASS",
-                Idmap.HostCr3Before, Idmap.HostCr3After, Idmap.GuestCr3,
-                Idmap.CpuidExits, Idmap.HltExits, Idmap.OtherExits,
-                (UINT32)Idmap.GuestMarker, Idmap.ExitPathRip,
-                Idmap.ExitPathInCopy));
-        if (EFI_ERROR (IdStatus)) {
-          Sse42HvRefuseEx (
-            Sse42HvRefusalStageSvmLaunch,
-            "SVM identity map test",
-            IdStatus,
-            Idmap.HostCr3During, Idmap.GuestCr3,
-            Idmap.CpuidExits, Idmap.HltExits,
-            1, 1, 1,
-            "the host identity map did not survive a guest that installed its "
-            "own CR3: host CR3 0x%lx -> 0x%lx, guest CR3 0x%lx, exits "
-            "cpuid/hlt/other=%lu/%lu/%lu",
-            Idmap.HostCr3During, Idmap.HostCr3After, Idmap.GuestCr3,
-            (UINT64)Idmap.CpuidExits, (UINT64)Idmap.HltExits,
-            (UINT64)Idmap.OtherExits
-            );
-          FreePool (M2);
-          return FALSE;
-        }
-      }
+  //
+  // The host identity map under a guest that changes CR3.  This is the piece
+  // with no VT-x counterpart (there the host CR3 is a VMCS field) and the one
+  // way the deferred launch can die inside the exit path, so it is a gate: a
+  // failure refuses the install instead of warning about it.  It needs the
+  // PML4 the arming step built, so it runs after the arm.
+  //
+  if (SvmDeferredLaunchArmed ()) {
+    SVM_IDMAP_RESULT  Idmap;
+    EFI_STATUS        IdStatus;
 
-      //
-      // S3 on the AMD-V launch.  This backend has no PI boot-script hook, so
-      // the FACS wake chain is its only resume route; prepare it HERE, while
-      // boot services are usable - the wake-page allocation, the park-readiness
-      // check and the arming-time publish all happen in S3ResumePrepare.  The
-      // ReadyToBoot callback then caches the FACS (and publishes that into the
-      // relocated copy) and the ExitBootServices wrapper applies the final
-      // policy.  A failure leaves S3 disarmed: the finalize step removes \_S3.
-      //
-      if (SvmDeferredLaunchArmed ()) {
-        EFI_STATUS  S3Status;
-
-        S3Status = S3ResumePrepareForSvm ();
-        if (EFI_ERROR (S3Status)) {
-          DEBUG ((DEBUG_ERROR,
-                  "[Sse42Hv] SVM: S3 wake chain NOT prepared (%r) - S3 will be "
-                  "DISARMED and \\_S3 removed by the finalize step\n", S3Status));
-        } else {
-          S3WakeChainPrepare ();
-        }
-      }
-
-      //
-      // Everything phase 3 can prove without shadow paging has now run on this
-      // firmware.  The backend is still not installable - the fail-closed
-      // refusal stays, and its record now names the phase-3 outcome.
-      //
+    IdStatus = SvmRunIdentityMapTest (&Idmap);
+    DEBUG ((EFI_ERROR (IdStatus) ? DEBUG_ERROR : DEBUG_INFO,
+            "[Sse42Hv] SVM identity map: %a - host CR3 0x%Lx -> 0x%Lx "
+            "(identity PML4), guest installed CR3 0x%Lx, cpuid=%u hlt=%u "
+            "other=%u, guest marker=0x%x, exit-path rip=0x%Lx (in copy=%u)\n",
+            EFI_ERROR (IdStatus) ? "FAIL" : "PASS",
+            Idmap.HostCr3Before, Idmap.HostCr3After, Idmap.GuestCr3,
+            Idmap.CpuidExits, Idmap.HltExits, Idmap.OtherExits,
+            (UINT32)Idmap.GuestMarker, Idmap.ExitPathRip,
+            Idmap.ExitPathInCopy));
+    if (EFI_ERROR (IdStatus)) {
       Sse42HvRefuseEx (
         Sse42HvRefusalStageSvmLaunch,
-        "SVM M2 test",
-        EFI_UNSUPPORTED,
-        M2[0].Exits,
-        M2[0].UdExits,
-        M2[0].GuestPopcnt,
-        M2[0].GuestCrc32,
-        (UINT32)Cpus, (UINT32)Cpus, 0,
-        "AMD-V works: M2 emulated POPCNT+CRC32 on %lu CPU(s); guest read "
-        "%u/0x%x correctly after %u #UDs, %u exits; M3a resolved a guest "
-        "memory operand through the guest's own page tables and the control "
-        "without the hook failed; EVENTINJ delivered #UD to the guest's own "
-        "handler; no installable backend",
-        (UINT64)Cpus, (UINT32)M2[0].GuestPopcnt,
-        (UINT32)M2[0].GuestCrc32, M2[0].UdExits, M2[0].Exits
+        "SVM identity map test",
+        IdStatus,
+        Idmap.HostCr3During, Idmap.GuestCr3,
+        Idmap.CpuidExits, Idmap.HltExits,
+        1, 1, 1,
+        "the host identity map did not survive a guest that installed its own "
+        "CR3: host CR3 0x%lx -> 0x%lx, guest CR3 0x%lx, exits "
+        "cpuid/hlt/other=%lu/%lu/%lu",
+        Idmap.HostCr3During, Idmap.HostCr3After, Idmap.GuestCr3,
+        (UINT64)Idmap.CpuidExits, (UINT64)Idmap.HltExits,
+        (UINT64)Idmap.OtherExits
         );
-
-      FreePool (M2);
       return FALSE;
     }
   }
-#else
-  Sse42HvRefuseEx (
-    Sse42HvRefusalStageSvmProbe,
-    "CPU gate: AMD-V not implemented",
-    EFI_UNSUPPORTED,
-    Info.SvmRevision,
-    Info.SvmFeaturesEdx,
-    Info.VmCr,
-    Info.Efer,
-    0, 0, 0,
-    "AMD-V (SVM rev %u, EDX=0x%x, VM_CR=0x%Lx) is present but this build has "
-    "no AMD-V backend yet; refusing instead of installing an Intel-only path",
-    Info.SvmRevision, Info.SvmFeaturesEdx, Info.VmCr
-    );
-  return FALSE;
-#endif
+
+  //
+  // S3 on the AMD-V launch.  This backend has no PI boot-script hook, so the
+  // FACS wake chain is its only resume route; prepare it HERE, while boot
+  // services are usable - the wake-page allocation, the park-readiness check
+  // and the arming-time publish all happen in S3ResumePrepare.  A failure
+  // leaves S3 disarmed: the finalize step removes \_S3 and S3-typed writes are
+  // refused.
+  //
+  if (SvmDeferredLaunchArmed ()) {
+    EFI_STATUS  S3Status;
+
+    S3Status = S3ResumePrepareForSvm ();
+    if (EFI_ERROR (S3Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: S3 wake chain NOT prepared (%r) - S3 will be "
+              "DISARMED and \\_S3 removed by the finalize step\n", S3Status));
+    } else {
+      S3WakeChainPrepare ();
+    }
+  }
+
+  //
+  // Publish the protocol marker (the boot menu and the CI loader key on its
+  // presence), exactly as the VT-x path does.  A failure refuses the install:
+  // the machine must not be reported as virtualized when it is not.
+  //
+  {
+    EFI_HANDLE  SvmHandle;
+    EFI_STATUS  ProtoStatus;
+
+    SvmHandle   = NULL;
+    ProtoStatus = gBS->InstallMultipleProtocolInterfaces (
+                         &SvmHandle,
+                         &gSse42HvProtocolGuid,
+                         NULL,
+                         NULL
+                         );
+    if (EFI_ERROR (ProtoStatus)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: REFUSE - the protocol marker could not be "
+              "installed (%r); the machine continues natively\n", ProtoStatus));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM protocol install",
+        ProtoStatus,
+        "the gSse42HvProtocolGuid marker could not be installed (%r); the "
+        "machine must not be reported as virtualized",
+        ProtoStatus
+        );
+      return FALSE;
+    }
+  }
+
+  Sse42HvBackendLog ("gate");
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: ACCEPT - AMD %a, AMD-V usable, the SVM backend "
+          "is INSTALLED and the guest launch is deferred to ExitBootServices\n",
+          SvmCpuClassName (&Info)));
+  return TRUE;
 }
 
 /**
-  Decide whether this driver can install on the current host CPU.
+  Intel VT-x branch of the CPU gate.
+
+  Called by ShouldRunHere() only after the CPUID vendor string said
+  "GenuineIntel".  It is the complete VT-x admission test that used to be the
+  whole gate; the AMD branch is ShouldRunHereAmd() and the vendor dispatch is
+  ShouldRunHere().
 
   The family/model policy only says which CPUs are *candidates*.  Whether
   this particular part actually has the VT-x features the driver relies on
@@ -1574,13 +1649,12 @@ ShouldRunHereAmd (
   guest launch - so a refused machine is left exactly as the firmware left
   it, with a serial log naming the reason.
 
-  @retval TRUE   Install the hypervisor.
-  @retval FALSE  Do not install (unsupported CPU, no VT-x, or missing VMX
-                 capability).
+  @retval TRUE   Install the VT-x backend.
+  @retval FALSE  Do not install (no VT-x or a missing VMX capability).
 **/
 STATIC
 BOOLEAN
-ShouldRunHere (
+ShouldRunHereVmx (
   VOID
   )
 {
@@ -1599,31 +1673,22 @@ ShouldRunHere (
   SSE42HV_CPU_GATE_VERDICT   Verdict;
 
   //
-  // CPUID.0: confirm vendor is "GenuineIntel".  Also require CPUID.1 to
-  // exist - every VMX-capable part has it, but do not read a leaf that the
-  // CPU says is out of range.
+  // Refuse by name if this function is ever reached on a non-Intel CPU.  The
+  // wrapper keys on the same vendor string, so this is the backstop that makes
+  // "the VMX path cannot run on an AMD machine" true even if the dispatch is
+  // changed: no VMX instruction has executed at this point, and none will.
   //
   AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
-  //
-  // AMD-V (SVM) is a separate backend, not a variant of the Intel path.  It
-  // has its own gate so a K8/K10 machine gets a named refusal instead of the
-  // Intel vendor message; see ShouldRunHereAmd().
-  //
-  if ((Ebx == 0x68747541u) && (Edx == 0x69746E65u) && (Ecx == 0x444D4163u)) {
-    return ShouldRunHereAmd ();
-  }
   if (!(Ebx == 0x756E6547 && Edx == 0x49656E69 && Ecx == 0x6C65746E)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel or AuthenticAMD "
-            "CPU (vendor 0x%x 0x%x 0x%x); this driver only runs on Intel VT-x "
-            "or AMD-V parts. The driver was NOT installed.\n",
-            Ebx, Edx, Ecx));
+            "[Sse42Hv] CPU gate: REFUSE - the VT-x path was entered on a "
+            "non-Intel CPU (vendor 0x%x 0x%x 0x%x); no VMX instruction was "
+            "executed\n", Ebx, Edx, Ecx));
     Sse42HvRefuse (
       Sse42HvRefusalStageCpuGate,
-      "CPU gate: vendor",
+      "CPU gate: VT-x on non-Intel",
       EFI_UNSUPPORTED,
-      "not a GenuineIntel or AuthenticAMD CPU (vendor 0x%x 0x%x 0x%x); the "
-      "driver only runs on Intel VT-x or AMD-V parts",
+      "the VT-x path was entered on a non-Intel CPU (vendor 0x%x 0x%x 0x%x)",
       Ebx, Edx, Ecx
       );
     return FALSE;
@@ -2031,6 +2096,113 @@ ShouldRunHere (
           "[Sse42Hv] CPU gate: ACCEPT - family %u model 0x%x (%a), no SSE4.2, "
           "all required VMX controls present\n",
           Family, Model, Sse42HvCpuClassName (Family, Model)));
+  return TRUE;
+}
+
+/**
+  The CPU gate: pick the back-end from the CPUID vendor string.
+
+  ONE IMAGE, BOTH BACK-ENDS.  The shipped image contains the Intel VT-x path
+  and the AMD-V/SVM path (hw/svm/SvmBuildFlags.h).  This function is the only
+  place that decides which one this machine runs, and it decides from the
+  vendor string, before any backend instruction:
+
+    AuthenticAMD -> ShouldRunHereAmd()  (SVM probe, SELF-ENABLE, install)
+    GenuineIntel -> ShouldRunHereVmx()  (family/model, VT-x MSRs, caps)
+    other        -> named refusal
+
+  If the vendor's own probe refuses (no VT-x, VT-x disabled by firmware, no
+  SVM, SVM disabled/locked by firmware), the other back-end is not a fallback:
+  it cannot exist on that vendor.  The result is the named, fail-closed
+  refusal below and the machine boots natively - never a half-launch.
+
+  @retval TRUE   One backend is usable and selected (gSse42HvBackend).
+  @retval FALSE  Neither is: a named refusal was published.
+**/
+STATIC
+BOOLEAN
+ShouldRunHere (
+  VOID
+  )
+{
+  UINT32   MaxLeaf;
+  UINT32   Ebx;
+  UINT32   Ecx;
+  UINT32   Edx;
+  BOOLEAN  IsIntel;
+  BOOLEAN  IsAmd;
+  BOOLEAN  Usable;
+
+  AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
+  IsIntel = (BOOLEAN)((Ebx == 0x756E6547u) && (Edx == 0x49656E69u) &&
+                      (Ecx == 0x6C65746Eu));
+  IsAmd   = (BOOLEAN)((Ebx == 0x68747541u) && (Edx == 0x69746E65u) &&
+                      (Ecx == 0x444D4163u));
+
+  //
+  // No decision is final until a branch returns TRUE; a refusal must leave the
+  // selection at NONE so no later code can mistake it for an installed backend.
+  //
+  gSse42HvBackend = Sse42HvBackendNone;
+
+  if (IsAmd) {
+    //
+    // Select SVM BEFORE the branch runs: ShouldRunHereAmd() installs the
+    // backend, and the install's AP pre-stage commits the CPU (SvmEnable ->
+    // EFER.SVME) while it is still inside this call.  The back-end's own guard
+    // must see the selection it is acting for.  A refusal clears it again, so
+    // no later code can mistake a refused machine for an installed backend.
+    //
+    gSse42HvBackend = Sse42HvBackendSvm;
+    Usable = ShouldRunHereAmd ();
+    if (Usable) {
+      gSse42HvBackend = Sse42HvBackendSvm;
+    } else {
+      gSse42HvBackend = Sse42HvBackendNone;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - no usable virtualization backend: "
+              "AuthenticAMD CPU whose AMD-V/SVM probe refused (the reason is in "
+              "the refusal record and the lines above); the Intel VT-x path "
+              "cannot run on an AMD part\n"));
+    }
+  } else if (IsIntel) {
+    Usable = ShouldRunHereVmx ();
+    if (Usable) {
+      gSse42HvBackend = Sse42HvBackendVmx;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - no usable virtualization backend: "
+              "GenuineIntel CPU with no usable VT-x (the reason is in the "
+              "refusal record and the lines above); AMD-V/SVM is an AMD "
+              "feature and cannot be present on an Intel part\n"));
+    }
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel or AuthenticAMD "
+            "CPU (vendor 0x%x 0x%x 0x%x); neither back-end of this one image "
+            "can run here. The driver was NOT installed.\n",
+            Ebx, Edx, Ecx));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: vendor",
+      EFI_UNSUPPORTED,
+      "not a GenuineIntel or AuthenticAMD CPU (vendor 0x%x 0x%x 0x%x); this "
+      "one image carries both back-ends and neither can run on this CPU",
+      Ebx, Edx, Ecx
+      );
+    return FALSE;
+  }
+
+  if (!Usable) {
+    return FALSE;
+  }
+
+  //
+  // Evidence for the two-model proof: the selection plus how often each
+  // back-end's commit point has been reached (both zero here; the launch logs
+  // them again).  See Sse42HvBackend.h.
+  //
+  Sse42HvBackendLog ("gate");
   return TRUE;
 }
 
@@ -3743,7 +3915,15 @@ Sse42HvExitBootServicesHook (
     // succeeded this code is running as the launch guest - SvmApParkAfterEbs
     // uses no boot services and never executes STGI.
     //
-    if (mDeferredLaunchSucceeded) {
+    // ONE IMAGE, BOTH BACK-ENDS: this block is compiled in every image now
+    // (SSE42HV_SVM_LAUNCH is always 1), so it MUST also check that AMD-V is the
+    // selected backend.  Without the check a successful VT-x launch would run
+    // the AMD-V AP park and S3 finalize on an Intel machine - measured: the
+    // first build of this tree did exactly that on core2_penryn_t9600 and
+    // logged "S3-SVM: finalize".  The selected-backend test is what makes
+    // "the SVM path does not execute on Intel" true for this hook.
+    //
+    if ((gSse42HvBackend == Sse42HvBackendSvm) && mDeferredLaunchSucceeded) {
       SvmApParkAfterEbs ();
       //
       // S3 on the AMD-V backend: the PI-path policy application at the bottom
@@ -4153,9 +4333,13 @@ Sse42HvReadyToBootCallback (
   // AMD-V: the SLP_EN trap and the wake entry run from the relocated copy, so
   // the arm state the late ACPI rescan just completed must be published into
   // that copy before ExitBootServices.  A no-op on VT-x (whose copy is
-  // published through gVmxContext instead).
+  // published through gVmxContext instead) - but only a no-op if it is not
+  // CALLED there: with both back-ends in one image the backend test is
+  // explicit, so an Intel boot never enters the AMD-V S3 publisher.
   //
-  S3SvmSyncArmState ();
+  if (gSse42HvBackend == Sse42HvBackendSvm) {
+    S3SvmSyncArmState ();
+  }
 
   //
   // v60 (audit N-4): the ACPI tables (and therefore the FADT PM timer) are
@@ -4957,6 +5141,27 @@ Sse42HvDxeEntry (
   }
 
   Sse42HvHwConsole (L"Sse42Hv: CPU gate PASS\r\n");
+
+  if (gSse42HvBackend == Sse42HvBackendSvm) {
+    //
+    // ONE IMAGE, BOTH BACK-ENDS: the AMD-V backend was selected and INSTALLED
+    // by ShouldRunHereAmd() - the arming, the AP pre-stage, the host identity
+    // map and the S3 wake chain all happen there, while boot services are
+    // usable and before any AP is parked.  Everything below this point is the
+    // VT-x machine model (VmxHostPrepare, VMCS host fields, VMXON/VMLAUNCH, the
+    // AP SIPI machine, VmxTeardown); none of it may execute on a K8/K10, and a
+    // VMX instruction there would be a #UD at best.  The guest is launched from
+    // the shared ExitBootServices trigger, exactly like VT-x.
+    //
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] entry: AMD-V (SVM) backend installed - returning before "
+            "the VT-x machine model (no VMCS, no VMXON, no VMX AP bring-up)\n"));
+    Sse42HvHwConsole (
+      L"Sse42Hv: AMD-V (SVM) backend selected - driver installed\r\n");
+    Sse42HvHwConsole (
+      L"Sse42Hv: SVM guest launch deferred to ExitBootServices\r\n");
+    return EFI_SUCCESS;
+  }
 
   //
   // Hardware profile: now that the driver has decided to run, reserve the
@@ -6380,6 +6585,13 @@ Sse42HvDeferredLaunch (
     SVM_DEFERRED_LAUNCH_FN  LaunchFn;
 
     Sse42HvRefusalDisarm ();
+    //
+    // Evidence for the two-model proof, at the last moment before the CPU
+    // commits: this run reached the SVM launch, so the VMX entry counter must
+    // still be 0 (it only moves in VmxInitializeForCpu).  A non-zero value here
+    // means the VT-x path executed on an AMD part and is a defect.
+    //
+    Sse42HvBackendLog ("launch");
     if (mDeferredLaunchAttempted) {
       return mDeferredLaunchSucceeded ? EFI_SUCCESS : EFI_DEVICE_ERROR;
     }
@@ -6466,6 +6678,13 @@ Sse42HvDeferredLaunch (
   // It is still filled and logged if VmxInitialize fails.
   //
   Sse42HvRefusalDisarm ();
+
+  //
+  // Evidence for the two-model proof: this run reached the VT-x launch, so the
+  // SVM entry counter must still be 0 (it only moves in SvmEnable).  A non-zero
+  // value here means the AMD-V path executed on an Intel part and is a defect.
+  //
+  Sse42HvBackendLog ("launch");
 
   if (mDeferredLaunchAttempted) {
     return mDeferredLaunchSucceeded ? EFI_SUCCESS : EFI_DEVICE_ERROR;

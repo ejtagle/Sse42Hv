@@ -33,6 +33,7 @@
 #include "Svm.h"
 #include "SvmS3.h"
 #include "CpuGate.h"
+#include "Sse42HvBackend.h"
 //
 // The emulator's public API: the phase-2 dispatcher hands it the intercepted
 // bytes and the spilled guest state, and the emulator does not know (and must
@@ -442,6 +443,23 @@ SvmEnable (
   if ((HsavedPa & 0xFFFu) != 0) {
     return EFI_INVALID_PARAMETER;
   }
+
+  //
+  // ONE IMAGE, BOTH BACK-ENDS (Sse42HvBackend.h).  This is the point where a
+  // CPU commits to AMD-V: EFER.SVME is set here and the caller VMRUNs next.
+  // If the CPU gate selected VT-x (or nothing), no SVM instruction may be
+  // executed: refuse by name.  On Intel this code path is never reached, and
+  // this check makes that a property of the code, not of the dispatch.
+  //
+  if (gSse42HvBackend != Sse42HvBackendSvm) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: REFUSE - SvmEnable entered with the %a backend "
+            "selected; EFER.SVME was not written and no SVM instruction was "
+            "executed on this CPU\n",
+            Sse42HvBackendName (gSse42HvBackend)));
+    return EFI_UNSUPPORTED;
+  }
+  gSse42HvSvmEntryCalls++;
 
   VmCr = AsmReadMsr64 (SVM_MSR_VM_CR);
   if ((VmCr & SVM_VM_CR_SVMDIS) != 0) {

@@ -22,9 +22,12 @@ docs/ISA_BASELINE.md:
   * VMX* and SVM* instructions are allowed unconditionally: each is a hardware
     requirement of its backend (VT-x is the Intel product requirement, AMD-V
     the AMD one), checked at runtime against CPUID / EFER before it can run.
-    The SVM wrappers are additionally only assembled in a bring-up build
-    (SSE42HV_SVM_LAUNCH), so a shipped image contains none of them; see
-    docs/SVM_DESIGN.md.
+    ONE IMAGE, BOTH BACK-ENDS (2026-12-12): the shipped profile always contains
+    the six SVM mnemonics (measured: 8 instructions - three `vmrun`,
+    `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) and the VMX ones, and the
+    CPU gate selects exactly one backend from the CPUID vendor string; the
+    other backend refuses by name if it is ever entered.  See
+    docs/ISA_BASELINE.md and docs/CI.md ("the one-image gate").
 
 Usage:
   python tools/isa_guard.py --map Sse42HvDxe.map --guest-probes \

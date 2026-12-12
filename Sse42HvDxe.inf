@@ -72,11 +72,14 @@
   VmxAsm_sysv.S
   VmxExitAsm.S
   #
-  # AMD-V (SVM) backend scaffold.  The repository keeps these under hw/svm/;
+  # AMD-V (SVM) backend.  The repository keeps these under hw/svm/;
   # .github/scripts/build-profiles.ps1 and prepare-ovmf.ps1 flatten that
   # directory into this module directory at staging time, exactly as they
-  # flatten the repository root.  SvmBuildFlags.h defaults SSE42HV_SVM_LAUNCH
-  # to 0, so the shipped profiles contain no SVM instruction.
+  # flatten the repository root.  ONE IMAGE, BOTH BACK-ENDS: SvmBuildFlags.h
+  # defaults SSE42HV_SVM_LAUNCH and SSE42HV_SVM_BACKEND to 1, so every image
+  # carries both back-ends and the CPU gate selects one at runtime from the
+  # CPUID vendor string (Sse42HvBackend.h).  A build that drops either one is
+  # a compile-time error, not a profile.
   #
   Svm.c
   SvmHost.c

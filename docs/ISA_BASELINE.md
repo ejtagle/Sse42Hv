@@ -85,16 +85,21 @@ Three consequences:
   instructions gated by `EFER.SVME` and the SVM CPUID bit. They are allowed
   by the guard for the same reason VMX instructions are allowed: the product
   is a hypervisor and the gate proves the CPU's virtualization extension is
-  present before the instruction can run. The SVM wrappers are additionally
-  assembled **only** when `SSE42HV_SVM_LAUNCH=1`; the shipped profiles set 0,
-  and the ISA guard's prod run is expected to find no SVM mnemonic at all
-  (measured: 0 in `out/svm-prod/Sse42HvDxe_prod.efi`, all six present in the
-  `-SvmLaunch` image).
-* **AMD is fail-closed today.** There is no installable AMD-V backend yet, so
-  the AMD branch of `ShouldRunHere()` refuses with a named record
-  ("AMD-V not implemented" / "AMD-V disabled by firmware" / "AMD no SVM") and
-  never falls through to the Intel path. A K8/K10 machine gets a clear
-  message, not a crash.
+  present before the instruction can run. **One image, both back-ends**: since
+  2026-12-12 the shipped profile always assembles the SVM wrappers
+  (`SSE42HV_SVM_LAUNCH 1`), so a prod image contains the six SVM mnemonics
+  (measured: **8** instructions - three `vmrun`, `vmmcall`, `vmload`, `vmsave`,
+  `stgi`, `clgi` - plus the VMX instructions).  What keeps them safe is the
+  runtime selection, not their absence: on a GenuineIntel CPU the gate selects
+  VT-x and `SvmEnable()` refuses by name if it is ever entered without that
+  selection, and `rig.yml`'s `boot-amd` arm measures both directions.
+* **AMD is fail-closed and runtime-selected.** One image carries both
+  back-ends; the CPU gate selects SVM on an AuthenticAMD CPU with usable AMD-V
+  and installs it, and every refusal (no SVM, SVM disabled by firmware, the
+  probe or the arming failing) is a named record.  A build that drops either
+  back-end is a compile-time `#error`, and a back-end entered without its
+  selection refuses.  A CPU with neither (x86-64, no VT-x, no SVM) gets the
+  named "no usable virtualization backend" refusal and boots natively.
 
 ## 2. Feature table for the Wolfdale target (and the driver floor)
 

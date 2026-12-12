@@ -36,10 +36,13 @@ param(
     #
     [ValidateRange(0, 4)][int]$CpuGateFault = 0,
     #
-    # AMD-V bring-up build: assemble the SVM instruction wrappers and let the
-    # AMD branch of the CPU gate run the minimal VMRUN test.  Off by default:
-    # the five shipped profiles must contain no SVM instruction at all.
+    # AMD-V evidence build: run the M1/M2/M3a/M3b/M3c/EVENTINJ/decode self-test
+    # cascade from the AMD gate before installing the backend.  Off by default:
+    # the shipped image carries both back-ends (it always does now) but does not
+    # spend boot time re-proving the emulator on every AMD machine.  The
+    # -SvmLaunch spelling is kept as an alias for the old bring-up switch.
     #
+    [switch]$SvmSelftest,
     [switch]$SvmLaunch
 )
 
@@ -131,19 +134,24 @@ $dscPath = Join-Path $pkg "Sse42HvDxe\Sse42HvDxe.dsc"
 $dscPristine = [System.IO.File]::ReadAllText($dscPath)
 
 #
-# AMD-V bring-up switch.  SvmBuildFlags.h carries the committed default
-# (SSE42HV_SVM_LAUNCH 0 and SSE42HV_SVM_BACKEND 0); a bring-up build rewrites
-# the *staged* copy to 1 so the SVM wrappers are assembled and
-# SvmRunMinimalLaunchTest() is called from the AMD gate.  Every shipped
-# profile stays at 0, so the ISA guard can assert that no SVM instruction is
-# present.
+# ONE IMAGE, BOTH BACK-ENDS.  SvmBuildFlags.h carries the committed policy
+# (SSE42HV_SVM_LAUNCH 1, SSE42HV_SVM_BACKEND 1): every profile - including the
+# five shipped ones - contains the VT-x path and the AMD-V/SVM path, and the CPU
+# gate picks one at runtime from the CPUID vendor string (Sse42HvBackend.h).
+# There is nothing to rewrite for a normal build.  The evidence build only turns
+# on the M1..M3c cascade that proves the backend on a Bochs K8 before it
+# installs; that is a diagnostic, not a profile.
 #
 $svmFlags = Join-Path $pkg "Sse42HvDxe\SvmBuildFlags.h"
-if ($SvmLaunch) {
+$svmSelftest = ($SvmSelftest -or $SvmLaunch)
+if ($svmSelftest) {
     $flags = [System.IO.File]::ReadAllText($svmFlags)
-    $flags = $flags.Replace("#define SSE42HV_SVM_LAUNCH   0", "#define SSE42HV_SVM_LAUNCH   1")
+    $flags = $flags.Replace("#define SSE42HV_SVM_SELFTEST 0", "#define SSE42HV_SVM_SELFTEST 1")
     [System.IO.File]::WriteAllText($svmFlags, $flags)
-    Write-Output "AMD-V bring-up build: SSE42HV_SVM_LAUNCH=1 (VMRUN test enabled)"
+    Write-Output "AMD-V evidence build: SSE42HV_SVM_SELFTEST=1 (M1..M3c run before install)"
+}
+if ($svmSelftest -and $SvmLaunch -and -not $SvmSelftest) {
+    Write-Output "note: -SvmLaunch is the old name of -SvmSelftest; using the evidence build"
 }
 
 # ---------------------------------------------------------------------------

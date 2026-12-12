@@ -1,5 +1,24 @@
 # AMD-V (SVM): the second backend
 
+> **Status note (2026-12-12, supersedes the branch-era status below).** The
+> backend is no longer compiled out of the product: **one image carries both
+> back-ends** (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`,
+> `SSE42HV_SVM_BACKEND 1`) and the CPU gate selects one at runtime from the
+> CPUID vendor string (`Sse42HvBackend.h`, `ShouldRunHere()` in `DxeMain.c`).
+> The SVM backend installs on an AuthenticAMD CPU with usable AMD-V; the
+> shipped profile therefore contains **8** SVM instructions (three `vmrun`,
+> `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`), not zero.  What the gate does
+> not do is *run* it on the wrong vendor: `SvmEnable()` refuses by name unless
+> SVM is the selected backend, and `VmxInitializeForCpu()` refuses unless VT-x
+> is.  Bochs proves both directions (`rig.yml` `boot-amd`; logs
+> `docs/logs/two-model-*.txt`).  **It is still Bochs-only**: no K8/K10 board has
+> run it and no OS has booted under it.  Current status:
+> [`docs/CAPABILITIES.md`](CAPABILITIES.md); the gate:
+> [`docs/CI.md`](CI.md), "the one-image gate" and "the two-model arm".  The
+> sections below are the design history and remain accurate as history; the
+> `SSE42HV_SVM_BACKEND=0` statements in them describe the tree as it was when
+> each round was written.
+
 Status: **branch started, scaffold landed, and the minimal VMRUN test runs
 in Bochs on both a K8-class (no NPT) and a K10-class model.  Phase 2 is in:
 per-CPU VMCB/HSAVE, the GPR/XMM exit trampoline, and M2 - a guest `POPCNT`

@@ -351,8 +351,7 @@ demonstrated the launch; it did not demonstrate emulation on the launched CPU.
 The guest sees **one** CPU by design: the launch pins the MADT and the CPUID
 topology to the one virtualized BSP and refuses if it cannot prove it
 (`guest_visible_cpus <= virtualized_cpus`), which is a soundness property, not a
-limitation.  It is **not shipping**: `SSE42HV_SVM_BACKEND=0`, so the release
-driver detects usable AMD-V and refuses; no OS has booted on the backend and no
+limitation.  It is **Bochs-only and runtime-selected**: one image carries both back-ends and the CPU gate installs SVM on a usable AMD-V part; no OS has booted on the backend and no
 AMD board has run it.  A production OS honouring `Enabled=0` is **inferred**, not
 measured; NMI/SMI delivery, the VT-x LAPIC-base assumption and any board result
 remain unproven.  Full AP virtualization is designed and costed, not

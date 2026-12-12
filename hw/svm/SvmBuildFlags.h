@@ -1,22 +1,49 @@
 /** @file
-  Build policy for the AMD-V (SVM) backend.
+  Build policy for the two back-ends.
 
   This is a committed default, not a generated file.  It exists because EDK II
-  build flags are global to the module: passing -DSSE42HV_SVM_LAUNCH=0 on every
+  build flags are global to the module: passing -DSSE42HV_SVM_LAUNCH=1 on every
   compiler command line makes clang warn "argument unused" in the dozens of
   translation units that never include Svm.h, and this project treats a warning
-  as a build failure.  The bring-up scripts therefore rewrite the *staged* copy
-  of this header (see .github/scripts/build-profiles.ps1 -SvmLaunch and
-  prepare-ovmf.ps1 -SvmLaunch) and leave the compiler flags alone.
+  as a build failure.
 
-  SSE42HV_SVM_LAUNCH   0 = detection + fail-closed gate only (release).
-                       1 = assemble the VMRUN/VMLOAD/VMSAVE/STGI/CLGI wrappers
-                           and run the minimal VMRUN test from the AMD gate.
-                           Never 1 in a shipped profile.
+  ONE IMAGE, BOTH BACK-ENDS (2026-12-12).  The driver used to be built either
+  with the AMD-V backend compiled out (SSE42HV_SVM_BACKEND=0, the shipped
+  profile) or with it compiled in for a bring-up run.  That is gone: the
+  shipped image carries BOTH back-ends and the CPU gate picks one at runtime
+  from the CPUID vendor string (Sse42HvBackend.h, DxeMain.c ShouldRunHere()).
 
-  SSE42HV_SVM_BACKEND  0 = no installable AMD-V backend yet: the gate refuses
-                           on AMD even when the hardware is usable, and names
-                           that fact in the refusal record.
+    SSE42HV_SVM_LAUNCH    1 = assemble the VMRUN/VMLOAD/VMSAVE/STGI/CLGI
+                              wrappers and the launch machinery.  Must be 1:
+                              the shipped profile contains the SVM backend.
+    SSE42HV_SVM_BACKEND   1 = the AMD-V backend is installable.  Must be 1.
+    SSE42HV_SVM_SELFTEST  0 = the M1/M2/M3a/M3b/M3c/EVENTINJ/decode evidence
+                              cascade does NOT run on a normal boot.
+                          1 = run it from the gate before installing.  This is
+                              the evidence build (build-profiles.ps1
+                              -SvmSelftest); it proves the backend on a Bochs
+                              K8 and is never part of a shipped profile's
+                              runtime cost.
+
+  The invariant this file now enforces at compile time is "one image, both
+  back-ends": a build that tries to drop either one is a configuration error,
+  not a profile.  The runtime invariant - neither back-end executes on the
+  wrong vendor - is enforced in code (Sse42HvBackend.h) and asserted by the
+  two-model rig gate (docs/CI.md, .github/workflows/rig.yml boot-amd).
+
+  Diagnostic-only switches.  Both default to 0: a shipped image built from this
+  tree contains neither.  They exist so the evidence for section 15.12.5 (the
+  general GIF re-arm and the 864 -> 810 delta) is reproducible from source
+  instead of having been produced by a hand-edited tree.
+
+    SSE42HV_SVM_GIF_SELFTEST   1 = after the last SVM test, run a timer-event
+                                   probe three times: as left by the re-arm,
+                                   after a deliberate CLGI (the pre-fix state),
+                                   and after the next STGI.
+
+    SSE42HV_SVM_IO_HISTOGRAM   1 = bucket the launch's I/O exits by
+                                   (port, guest RIP) and print the buckets at
+                                   the M3 marker.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -27,28 +54,30 @@
 #define __SSE42HV_SVM_BUILD_FLAGS_H__
 
 #ifndef SSE42HV_SVM_LAUNCH
-#define SSE42HV_SVM_LAUNCH   0
+#define SSE42HV_SVM_LAUNCH   1
 #endif
 
 #ifndef SSE42HV_SVM_BACKEND
-#define SSE42HV_SVM_BACKEND  0
+#define SSE42HV_SVM_BACKEND  1
+#endif
+
+#ifndef SSE42HV_SVM_SELFTEST
+#define SSE42HV_SVM_SELFTEST 0
 #endif
 
 //
-// Diagnostic-only switches.  Both default to 0: a launch or shipped image built
-// from this tree contains neither.  They exist so the evidence for section
-// 15.12.5 (the general GIF re-arm and the 864 -> 810 delta) is reproducible
-// from source instead of having been produced by a hand-edited tree.
+// One image, both back-ends: a build that drops either one is a configuration
+// error.  If a future bring-up really needs the old "0 SVM instructions"
+// profile, it must say so in a new file and update the invariant in AGENTS.md,
+// docs/CAPABILITIES.md and docs/CI.md in the same commit - not silently here.
 //
-//   SSE42HV_SVM_GIF_SELFTEST   1 = after the last SVM test, run a timer-event
-//                                  probe three times: as left by the re-arm,
-//                                  after a deliberate CLGI (the pre-fix state),
-//                                  and after the next STGI.
-//
-//   SSE42HV_SVM_IO_HISTOGRAM   1 = bucket the launch's I/O exits by
-//                                  (port, guest RIP) and print the buckets at
-//                                  the M3 marker.
-//
+#if !SSE42HV_SVM_LAUNCH || !SSE42HV_SVM_BACKEND
+#error "one image carries both back-ends: SSE42HV_SVM_LAUNCH and SSE42HV_SVM_BACKEND must both be 1"
+#endif
+#if SSE42HV_SVM_SELFTEST && !SSE42HV_SVM_LAUNCH
+#error "SSE42HV_SVM_SELFTEST=1 requires SSE42HV_SVM_LAUNCH=1"
+#endif
+
 #ifndef SSE42HV_SVM_GIF_SELFTEST
 #define SSE42HV_SVM_GIF_SELFTEST   0
 #endif
@@ -65,15 +94,6 @@
 //
 #ifndef SSE42HV_SVM_CONTROL_NO_REARM
 #define SSE42HV_SVM_CONTROL_NO_REARM 0
-#endif
-
-//
-// A backend without the launch machinery is a configuration error, not a
-// degraded build: the backend's first job is to execute VMRUN.  Fail closed at
-// compile time if someone sets the impossible combination.
-//
-#if SSE42HV_SVM_BACKEND && !SSE42HV_SVM_LAUNCH
-#error "SSE42HV_SVM_BACKEND=1 requires SSE42HV_SVM_LAUNCH=1"
 #endif
 
 #endif // __SSE42HV_SVM_BUILD_FLAGS_H__

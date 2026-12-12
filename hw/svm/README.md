@@ -13,7 +13,7 @@ this file is only the build/run recipe.
 | `SvmDecodeTests.h` | generated table of 100 NASM-assembled encodings consumed by the decoder self-test (`tools/svm_decode_corpus.py`) |
 | `SvmAsm_sysv.S`, `SvmAsm_ms.S` | `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` wrappers; exactly one ABI variant emits symbols, selected by `VmxAsmAbi.h` (a root source, staged next to these files) |
 | `SvmExitAsm.S` | the GPR/XMM trampoline around `vmrun` and the C dispatcher |
-| `SvmBuildFlags.h` | committed build policy: `SSE42HV_SVM_LAUNCH 0`, `SSE42HV_SVM_BACKEND 0` |
+| `SvmBuildFlags.h` | committed build policy: `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`, `SSE42HV_SVM_SELFTEST 0` - one image with both back-ends; the header `#error`s on a one-backend build |
 
 ## Why the files are not compiled in place
 
@@ -23,34 +23,37 @@ staging scripts flatten this directory into the module directory:
 * `.github/scripts/build-profiles.ps1` (the five shipped profiles),
 * `.github/scripts/prepare-ovmf.ps1` (the rig OVMF images).
 
-A build that bypasses those scripts will not find `Svm.c`; that is deliberate,
-because the scripts are what make the shipped profiles carry
-`SSE42HV_SVM_LAUNCH=0`.
+A build that bypasses those scripts will not find `Svm.c`; that is deliberate.
 
 ## Build
 
-Shipped profile (no SVM instruction is assembled or linked):
+One image, both back-ends (the shipped profile): every image carries the VT-x
+path and this AMD-V path, and the CPU gate selects one at runtime from the
+CPUID vendor string (`Sse42HvBackend.h`).
 
 ```powershell
 .\.github\scripts\build-profiles.ps1 `
     -EdkRoot <edk2> -RepoRoot . -OutDir out\svm-prod -Profiles prod
 ```
 
-Bring-up profile (assembles the wrappers and runs the VMRUN test from the AMD
-gate; never ship it):
+AMD evidence build (same image plus the M1..M3c self-test cascade, which runs
+from the gate before the install; never ship it):
 
 ```powershell
 .\.github\scripts\build-profiles.ps1 `
-    -EdkRoot <edk2> -RepoRoot . -OutDir out\svm-launch -Profiles prod -SvmLaunch
+    -EdkRoot <edk2> -RepoRoot . -OutDir out\svm-evidence -Profiles prod -SvmSelftest
 ```
 
-Rig firmware with the bring-up driver embedded (needs the edk2 source
-submodules OpenSSL, mbedtls, libspdm at the pins in `.gitmodules`, plus NASM
-3.02 and an `iasl` on `PATH`):
+Rig firmware with the driver embedded (needs the edk2 source submodules OpenSSL,
+mbedtls, libspdm at the pins in `.gitmodules`, plus NASM 3.02 and an `iasl` on
+`PATH`):
 
 ```powershell
 .\.github\scripts\prepare-ovmf.ps1 `
-    -EdkRoot <edk2> -RepoRoot . -OutDir out\svm-rig -Variant launcher -SvmLaunch
+    -EdkRoot <edk2> -RepoRoot . -OutDir out\svm-rig -Variant launcher
+# and, for the AMD two-model arm, the same driver with the VV-cascade launcher:
+.\.github\scripts\prepare-ovmf.ps1 `
+    -EdkRoot <edk2> -RepoRoot . -OutDir out\svm-rig-amd -Variant launcher -LauncherVvCascade
 ```
 
 ## Run under an SVM-enabled Bochs
@@ -100,20 +103,24 @@ cycle here; they are not special to the SVM code.
 
 ## What this is not
 
-It is not a working AMD-V backend.  `SSE42HV_SVM_BACKEND` is 0, the gate
-refuses on a usable K8/K10 by name, and the backend still has no
-`VMLOAD`/`VMSAVE`, no MSR/I/O intercepts, and no guest-launch path after
-`ExitBootServices`, so it has no M3 (booting an OS under the VMM).  Phase 3
-added the pieces the emulator needed for guest memory: a backend-supplied
-paging state, `EVENTINJ` and the instruction-length decoder.  Phase 4 gave the
-guest its own paging: `CR0`/`CR3`/`CR4` read and write intercepts, the CR
-policy table with its boot KAT, the `CR0.PG` illusion delivered literally (SVM
-runs an unpaged guest natively, so no identity map is needed), M3b (the guest
-loads its own `CR3`, enables `CR0.PG` itself and reads a memory operand through
-its own tables, with two controls that each remove half of the mechanism), and
-the measured list of what an OS boot still needs.  See `docs/SVM_DESIGN.md`
-§11 (phase 2), §12 (phase 3), §13 (phase 4) and §13.7 (the ordered parity
-plan).
+It is **Bochs-only**.  The backend is installed (the CPU gate selects it on an
+AuthenticAMD CPU with usable AMD-V and refuses on anything else), and the
+install, AP park, `VV` cascade, deferred `VMRUN` and the S3 chain are proved in
+Bochs - but **no K8/K10 board has run it and no OS has booted under it**.  It
+is not a hardware-support claim, and the Intel release path is unaffected: the
+gate never selects it on a GenuineIntel CPU and `SvmEnable()` refuses by name
+if it is ever entered without the selection.
+
+Phase 3 added the pieces the emulator needed for guest memory: a
+backend-supplied paging state, `EVENTINJ` and the instruction-length decoder.
+Phase 4 gave the guest its own paging: `CR0`/`CR3`/`CR4` read and write
+intercepts, the CR policy table with its boot KAT, the `CR0.PG` illusion
+delivered literally (SVM runs an unpaged guest natively, so no identity map is
+needed), M3b (the guest loads its own `CR3`, enables `CR0.PG` itself and reads a
+memory operand through its own tables, with two controls that each remove half
+of the mechanism), and the measured list of what an OS boot still needs.  See
+`docs/SVM_DESIGN.md` §11 (phase 2), §12 (phase 3), §13 (phase 4) and §13.7
+(the ordered parity plan).
 
 Phase 5 added the OS-facing maps and the launch: the MSRPM (two bits per MSR,
 from a policy table whose rows are Msr.c's decisions), the 12 KiB IOPM (the UART
