@@ -825,7 +825,11 @@ jobs:
           $marks = [ordered]@{}
           $lastBeat = Get-Date
           $prevSha = ''
-          $lastGood = Join-Path $root 'console.rgb'
+          # NOT console.rgb: this is copied during the run and copied again to
+          # console.rgb afterwards, and Copy-Item refuses source == destination
+          # ("cannot overwrite the item with itself"), which killed the first
+          # hosted run that reached the console.
+          $lastGood = Join-Path $root 'last_good.rgb'
           $consoleAt = $null
           $settleUntil = $null
           $stopWhy = 'budget'
@@ -933,8 +937,9 @@ jobs:
           if ($frame -ne $null) {
             $fsz = (Get-Item $frame).Length
             if ($fsz -eq 1280 * 800 * 4) {
-              Copy-Item $frame (Join-Path $root 'console.rgb') -Force
-              python tools/raw2png.py (Join-Path $root 'console.rgb') (Join-Path $root 'console.png') 1280 800 32
+              $consoleRgb = Join-Path $root 'console.rgb'
+              if ($frame -ne $consoleRgb) { Copy-Item $frame $consoleRgb -Force }
+              python tools/raw2png.py $consoleRgb (Join-Path $root 'console.png') 1280 800 32
               if ($LASTEXITCODE -ne 0) { throw "raw2png.py failed: $LASTEXITCODE" }
               $haveFrame = $true
             } else {
@@ -981,7 +986,11 @@ jobs:
           Write-Output "::notice title=winpe-metrics::boot_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1)) budget_min=$budget stop=$stopWhy console_frame=$haveFrame markers=[$metric]"
           if (Test-Path $com2) {
             Write-Output "--- COM2 tail ---"
-            Get-Content $com2 -Tail 25
+            # Read-Shared, not Get-Content: Bochs may still hold the handle for
+            # a moment after the kill, and Get-Content would throw on it.
+            $tail = Read-Shared $com2
+            @($tail -split "`r?`n" | Where-Object { $_ -ne '' } | Select-Object -Last 25) |
+              ForEach-Object { Write-Output $_ }
           }
 
       - name: Locate the KAT floor in the source (not a hard-coded total)
