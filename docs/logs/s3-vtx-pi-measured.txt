@@ -32,4 +32,3 @@ RV346573534476483200006578M334E4753
 
 06314060983i[ACPI  ] ACPI control: suspend to ram
 06314060983i[ACPI  ] ACPI: no firmware waking vector reported - S3 behaves as a cold reset
-

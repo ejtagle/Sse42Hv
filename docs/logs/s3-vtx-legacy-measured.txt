@@ -40,4 +40,3 @@ AMG4PEC3LKRV346573534476483200006578M334E4753
 06365332206i[ACPI  ] ACPI control: suspend to ram
 06365332206i[ACPI  ] ACPI: S3 resume will start at firmware waking vector 0x0009f000
 06365332206i[CPU0  ] cpu reset: S3 resume, waking vector 0x0009f000
-
