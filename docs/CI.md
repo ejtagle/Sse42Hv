@@ -333,7 +333,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 Observed boot evidence:
 
 * `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167 at that time;
-  the current tree measures 174 with a floor of 170 - see "The KAT total"
+  the current tree measures 215 with a floor of 211 - see "The KAT total"
   below - and the assertion checks the floor plus the measured value, never a
   pinned figure);
 * `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
@@ -540,15 +540,25 @@ remains the COM1/COM2 text.
    called from `EmulatorKAT()`.  This encodes a past incident: an unregistered
    KAT silently reports green.  It also rejects duplicate definitions, calls
    to undefined tests, and two tests owning the same result label.
-5. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
+5. **Emulated-form coverage.** `tools/kat_form_coverage.py` cross-examines
+   `EmulatorKATForms.h` - one row per (instruction, operand form, KAT label) -
+   against the emulator's own dispatch: every handler called by `EmulateOne()`,
+   every opcode each handler matches, the 43-row `mSse41Table[]`, and the
+   17-row POPCNT table.  A new instruction or opcode fails the gate until it
+   has a manifest row with an encoding that matches its declared operand form
+   and a KAT that is registered and passes at boot (`KatFormCoverage()`).
+   This encodes the v61 audit finding: MOVBE's 16/64-bit forms, RDRAND's and
+   RDSEED's 16/64-bit destinations and the AES/PCLMULQDQ m128 forms were
+   implemented and untested.
+6. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
    accepted **only** while `NOTICE` Â§5 still records them as an open item.
-6. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
+7. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
    calling convention it is written for and which ABI argument registers it
    uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
    build-free; `docs/ASM_ABI.md` is the inventory and the rule.
-7. **Whitespace.** `git -c core.whitespace=cr-at-eol diff --check` on the
+8. **Whitespace.** `git -c core.whitespace=cr-at-eol diff --check` on the
    pushed range only.  The repository stores sources with CRLF; `cr-at-eol`
    makes that convention invisible while real trailing blanks and
    space-before-tab defects still fail.  `*.patch` files are exempt from the
@@ -833,14 +843,14 @@ Each required job is cached by the exact upstream input:
      * the KAT total is **not hard-coded**: the run reports `N`, and the job
        asserts `N >=` the number of `KAT_PASS` call sites in `EmulatorKAT.c`
        (the static floor) while requiring `0 failed`.  At the time of writing
-       the measured total is **174** and the static floor is **170**: four
-       tests emit more than one PASS per run, so the runtime total is
-       legitimately higher than the call-site count.  A new KAT raises the
-       floor automatically; removing a test or skipping a row lowers the
-       measured total below the floor and fails.  The per-encoding POPCNT
-       table is not one of those four: it is one call site and one PASS
-       (`POPCNT_ENCODINGS`, 17 rows), and its rows are diagnostics, not extra
-       summary counts.
+       the measured total is **215** and the static floor is **211**: the
+       `KAT_PCMPXSTR_GROUP` macro is one call site that expands to six runtime
+       labels, so the runtime total is legitimately higher than the call-site
+       count.  A new KAT raises the floor automatically; removing a test or
+       skipping a row lowers the measured total below the floor and fails.  The
+       per-encoding POPCNT table is not one of those: it is one call site and
+       one PASS (`POPCNT_ENCODINGS`, 17 rows), and its rows are diagnostics,
+       not extra summary counts.
      * the verbose guest self-test must print `=== GUEST SELF-TEST PASSED ===`
        and no `GUEST SELF-TEST FAILED` line may appear.  The check is part of
        the gate, not an extra: it is what proves the CPUID.0BH topology and
@@ -1280,7 +1290,7 @@ GUEST: DONE
 ```
 
 The marker wait ended at 54 s with `marker_seen=1`; COM2 carries the driver's
-`[KAT] === Summary: 174 passed, 0 failed ===` (static floor 170),
+`[KAT] === Summary: 215 passed, 0 failed ===` (static floor 211),
 `detected 2 logical CPU(s)`, `initialising VMX`, `launching BSP guest
 (VMLAUNCH, deferred)`, `ExitBootServices: host state is in reserved memory`
 and the post-EBS `MODE CR3w ... efer=0xD01` stream - no triple fault, no
@@ -1887,15 +1897,16 @@ from any keystore and no secret is stored.
 `README.md` Â§8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
-POPCNT table, so `EmulatorKAT.c` contains 174 `Kat*()` definitions, 169 of
-which are called from `EmulatorKAT()` (five are helpers), and 170 `KAT_PASS`
-call sites; four tests emit an extra PASS on each run, which is how the
-run-time total reaches **174**.  The POPCNT table is not one of those four:
-its 17 rows are walked inside `POPCNT_ENCODINGS` and do not add 17 summary
-passes (their names appear only in failure diagnostics).  The total is
+POPCNT table, so `EmulatorKAT.c` contains 188 `Kat*()` definitions, 182 of
+which are called from `EmulatorKAT()` (six are helpers), and 211 `KAT_PASS`
+call sites; the `KAT_PCMPXSTR_GROUP` macro is one site that expands to six
+runtime labels, which is how the run-time total reaches **215**.  The POPCNT
+table is not one of those: its 17 rows are walked inside `POPCNT_ENCODINGS`
+and do not add 17 summary passes (their names appear only in failure
+diagnostics).  The total is
 therefore **not a compile-time constant**.  The rig asserts the format,
-`0 failed`, and `N >= 170`, and prints the measured `N`; it never hard-codes
-174.  `verify.yml` separately proves that every test definition is still
+`0 failed`, and `N >= 211`, and prints the measured `N`; it never hard-codes
+215.  `verify.yml` separately proves that every test definition is still
 registered.
 
 The same rule applies to the Merom model.  Its measured total is the same as
@@ -2670,6 +2681,7 @@ back to `label-only` and the arm goes red saying so.
 ```powershell
 # verify (Linux or Git Bash)
 python3 tools/kat_registration.py
+python3 tools/kat_form_coverage.py
 python3 .github/scripts/check_manifest.py
 python3 .github/scripts/check_spdx.py
 python3 tools/asm_abi_check.py

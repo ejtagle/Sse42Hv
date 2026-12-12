@@ -74,7 +74,7 @@ decide it; none of them is a hardware result.
 | What | Status | Authority |
 |---|---|---|
 | The driver compiles as five profiles, warning-free, on Windows | green in CI (`build.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| The driver boots under OVMF/Bochs, KAT `174/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 170 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| The driver boots under OVMF/Bochs, KAT `215/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 211 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Repository invariants: 16-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green at `a555ded` | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | AMD-V (SVM) | **not shipping** (`SSE42HV_SVM_BACKEND=0`); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171 - the pre-pin 810/1164 moved, I/O only, §16.5.1) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the guest sees 1 CPU by design; `Enabled=0` honoured by a real OS is inferred; no OS boot, no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |

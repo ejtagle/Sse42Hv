@@ -167,6 +167,19 @@ jobs:
       - name: KAT row counts - tables, macros and documents agree
         run: python3 tools/kat_row_counts.py
 
+      # ---------------------------------------------------------------------
+      # Emulated-form coverage.  A KAT that names an instruction but exercises
+      # only one of its operand forms reports green for the rest; that is how
+      # MOVBE's 16/64-bit forms, RDRAND/RDSEED's 16/64-bit destinations and
+      # the AES/PCLMULQDQ m128 forms stayed untested while implemented.
+      # EmulatorKATForms.h lists every (instruction, form, KAT label), the boot
+      # KAT's KatFormCoverage() requires each label to pass, and this check
+      # cross-examines the list against the emulator's dispatch (handlers,
+      # opcodes, mSse41Table, the POPCNT encoding table) and the KAT registry.
+      # ---------------------------------------------------------------------
+      - name: KAT form coverage - every emulated form has a registered vector
+        run: python3 tools/kat_form_coverage.py
+
       # The driver's hand-written .S files select the x86-64 calling
       # convention from the toolchain (VmxAsmAbi.h).  A register read from the
       # wrong ABI compiles and links cleanly and fails at run time (audit

@@ -110,7 +110,7 @@ done yet:
 
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
-| Intel VT-x backend | **yes** (all five profiles) | KAT `174/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and this round reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
+| Intel VT-x backend | **yes** (all five profiles) | KAT `215/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and this round reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
 | AMD-V (SVM) backend | **no**: `SSE42HV_SVM_BACKEND=0`; phased bring-up only | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the guest sees one CPU by design (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable); the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery, that a production OS honours `Enabled=0` (inferred, not measured), the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | **partly**: the KAT ran on the board and caught a bad vector (`XSAVE_LEGACY_FDP`, `V60`); the guest path's use on silicon is not independently captured |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, and the installer has not run on the board; the **menu** has, and the reported screen is analysed in `INT13_BOARD_PROBE.md` (its `[D]` page has not been photographed) |
@@ -997,13 +997,13 @@ recorded follow, and a cell becomes board-verified when a capture lands.
 `cpu: model=core2_duo_merom_t7700` for the `boot-merom` coverage arm.  The
 right-hand column asks "has *this row* also been shown on the board?" - the
 per-track picture is the table above, and the two are not interchangeable: a
-row can be Bochs-green and board-red (the boot KAT is `174/0` in Bochs and was
+row can be Bochs-green and board-red (the boot KAT is `215/0` in Bochs and was
 `173/174` on the board until the `XSAVE_LEGACY_FDP` vector was fixed, `V60`).
 
 | What | Proven in emulation | Also on the board? |
 |---|---|---|
 | Intel VT-x boot: driver entry, KAT, deferred VMLAUNCH, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **partly** - driver entry and the KAT gate ran (`V60`); the launch is board-observed (†) |
-| Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 174 passed / 0 failed, floor 170; guest self-test 15/0 in VMX non-root | **partly** - the KAT ran on the board and found the bad vector (`V60`) |
+| Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 215 passed / 0 failed, floor 211; guest self-test 15/0 in VMX non-root | **partly** - the KAT ran on the board and found the bad vector (`V60`) |
 | Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs; the CI 2-CPU arm is gating and green at `a555ded`, after the ACPI DSDT was fixed to put the PCI window where a 1 GB guest can use it | **no** |
 | GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** - no real ESP, and the installer has not run on the board |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
@@ -1036,7 +1036,7 @@ kind, and the board remains unvalidated for all of it.  The `rig` gate could not
 run on `windows-2022` (its 32-bit `GenFfs` built by VS2022 14.44 crashes even
 though the project pins VS2019 14.29), so it moved to `ubuntu-latest`, where
 Bochs builds with `configure && make` and the firmware with EDK II's CLANGPDB
-toolchain.  The rig boot reports `[KAT] === Summary: 174 passed, 0 failed ===`
+toolchain.  The rig boot reports `[KAT] === Summary: 215 passed, 0 failed ===`
 on Penryn and the same total on Merom, where every SSE4.1/SSE4.2/POPCNT/XSAVE
 probe is emulated.  The verbose guest self-test runs in VMX non-root (its
 CPUID.0BH.1 expectation is now derived from the published vCPU set - one vCPU
@@ -1139,8 +1139,8 @@ check as a hardware result.
 
 The `171/0` rows are the last recorded full-battery figures from the
 `fin`/`v57` runs; they are kept as history.  The current tree measures
-**174 passed, 0 failed**, and the CI rig asserts the measured total against the
-source floor of **170** rather than a pinned figure; the count includes
+**215 passed, 0 failed**, and the CI rig asserts the measured total against the
+source floor of **211** rather than a pinned figure; the count includes
 table-driven vectors, so it is never treated as a compile-time constant
 (`EmulatorKAT.c`, `docs/CI.md` "The KAT total").  The same battery runs on the
 Merom model; the SVM build runs it before the AMD gate and adds its own
