@@ -35,6 +35,15 @@ param(
     [Parameter(Mandatory = $true)][string]$BochsLog,
     [string]$KatAudit = "",
     [int]$ExpectedCpus = 0,
+    # The guest's own processor count can differ from the machine's: the AMD-V
+    # launch pins the guest's MADT to the BSP, so WinPE reports 1 while the
+    # driver detects 2.  0 means "same as ExpectedCpus".
+    [int]$ExpectedGuestCpus = 0,
+    # VMX (the Intel arms) or SVM (turion64_tyler).  The two backends do not
+    # print the same entry/launch lines, and the AMD entry returns before the
+    # VT-x machine model, so its verbose guest self-test never runs.
+    [ValidateSet("VMX", "SVM")]
+    [string]$Backend = "VMX",
     [switch]$RequireLoader,
     [switch]$RequireConsole,
     [int]$BudgetSeconds = 0
@@ -98,8 +107,24 @@ $katOk = $katMatch.Success -and ($katMatch.Groups[2].Value -eq '0') -and ($katTo
 
 Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ===' | Out-Null
 $bannerOk   = Need "driver CPU detection line" $com2 '\[Sse42Hv\] detected \d+ logical CPU\(s\)'
-$vmxOk      = Need "driver VMX initialisation" $com2 '\[Sse42Hv\] initialising VMX'
-$selfTestOk = Need "verbose guest self-test"   $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
+if ($Backend -eq "SVM") {
+    #
+    # The AMD-V entry path: no VMCS, no VMLAUNCH, and the VT-x machine model
+    # (with the verbose guest self-test it runs) is never entered.  The
+    # positive evidence is the SVM install, the identity-map proof and the
+    # deferred launch arm; stage 3 below proves the launch itself.
+    #
+    $vmxOk = Need "AMD-V backend installed"     $com2 'the SVM backend is INSTALLED'
+    Need "AMD: gate selected SVM"               $com2 '\[Sse42Hv\] backend: gate SELECTED=SVM' | Out-Null
+    Need "AMD: identity map proved"             $com2 'SVM identity map: PASS' | Out-Null
+    Need "AMD: deferred launch armed"           $com2 'SVM: deferred launch ARMED' | Out-Null
+    Forbid "AMD: no VMX initialisation"         $com2 'initialising VMX'
+    Forbid "AMD: no VMLAUNCH"                   $com2 'VMLAUNCH'
+    $selfTestOk = $true
+} else {
+    $vmxOk      = Need "driver VMX initialisation" $com2 '\[Sse42Hv\] initialising VMX'
+    $selfTestOk = Need "verbose guest self-test"   $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
+}
 Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
 $cpuMatch = [regex]::Match($com2, '\[Sse42Hv\] detected (\d+) logical CPU\(s\)')
@@ -136,7 +161,14 @@ if (-not $stage2) {
 # passed (the arm's measured depth is stages 1-2).
 $ebsLine  = $com2 -match '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
 $ebsWhy   = $com2 -match 'exit-summary why=ebs'
-$launchOk = $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
+$launchOk = if ($Backend -eq "SVM") {
+    # On AMD the proof that VMRUN took the guest is the launch's first #VMEXIT
+    # line plus the handoff; there is no VMLAUNCH to look for.
+    ($com2 -match 'SVM: ExitBootServices handoff') -and
+    ($com2 -match 'SVM: launch guest.s first #VMEXIT code=0x')
+} else {
+    $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
+}
 $stage3 = $stage1 -and $stage2 -and $ebsLine -and $ebsWhy -and $launchOk
 
 # ---------------------------------------------------------------------------
@@ -147,12 +179,13 @@ $stage3 = $stage1 -and $stage2 -and $ebsLine -and $ebsWhy -and $launchOk
 $consoleSeen = $com2 -match 'WINPE-CONSOLE-REACHED'
 $ppMatch     = [regex]::Match($com2, 'WINPE-NUMBER-OF-PROCESSORS=(\d+)')
 $ppCount     = if ($ppMatch.Success) { [int]$ppMatch.Groups[1].Value } else { -1 }
+$guestCpus   = if ($ExpectedGuestCpus -gt 0) { $ExpectedGuestCpus } else { $ExpectedCpus }
 
 if ($consoleSeen) {
     if (-not $ppMatch.Success) {
         $errors.Add("MISSING: 'WINPE-NUMBER-OF-PROCESSORS=<N>' - the WinPE console marker arrived without the processor count")
-    } elseif ($ExpectedCpus -gt 0 -and $ppCount -ne $ExpectedCpus) {
-        $errors.Add("WINPE CPU COUNT: WinPE reports NUMBER_OF_PROCESSORS=$ppCount, the arm configures $ExpectedCpus")
+    } elseif ($guestCpus -gt 0 -and $ppCount -ne $guestCpus) {
+        $errors.Add("WINPE CPU COUNT: WinPE reports NUMBER_OF_PROCESSORS=$ppCount, the arm configures $guestCpus for the guest")
     }
     if ($detectedCpus -gt 0 -and $ppCount -gt 0 -and $ppCount -ne $detectedCpus) {
         $errors.Add("CPU COUNT MISMATCH: the driver saw $detectedCpus CPU(s), WinPE reports $ppCount")

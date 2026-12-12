@@ -1665,6 +1665,42 @@ SvmGetGuestPagingState (
   return EFI_SUCCESS;
 }
 
+/**
+  Publish the AMD-V guest-paging provider for an OS-facing run.
+
+  EmulatorGetPagingState() falls back to the VT-x machine model when no
+  provider is registered, and on this backend that model is not the guest's:
+  the guest's CR0/CR3/CR4/EFER live in the VMCB and are refreshed on every
+  #VMEXIT.  The pre-EBS self-tests publish the provider themselves, but the
+  two runs that execute an *OS* must publish it too, or the emulator's
+  instruction fetch walks the wrong page tables.  Measured before this was
+  wired: Linux's first emulated instruction after the kernel installed its own
+  CR3 was fetched at a kernel virtual address interpreted as a physical one,
+  which is outside the 0..4 GiB host identity map, and the host took #GP inside
+  EmulatorFetchGuestInstruction (RIP resolved to that function).
+
+  Pair every call with SvmPagingStateProviderOff(); the provider pointer is
+  per-CPU global state, not a stack value.
+**/
+VOID
+SvmPagingStateProviderOn (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  EmulatorSetPagingStateProvider (SvmGetGuestPagingState, Vcpu);
+}
+
+/**
+  Withdraw the AMD-V guest-paging provider (see SvmPagingStateProviderOn).
+**/
+VOID
+SvmPagingStateProviderOff (
+  VOID
+  )
+{
+  EmulatorClearPagingStateProvider ();
+}
+
 STATIC
 BOOLEAN
 SvmGuestIs64Bit (
@@ -3708,6 +3744,23 @@ SvmHandleMsrExit (
       Written = (UINT64)X86GetGpr32 (REG_RAX) |
                 ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vcpu->MsrEferView = SvmMsrEferVisible (Written);
+      //
+      // EFER.LMA is read-only: the processor derives it as LME & CR0.PG, and
+      // the VMCB's EFER field is what VMRUN loads as the guest's EFER.  A
+      // guest write never carries LMA, so writing the view through verbatim
+      // would describe a long-mode guest as 32-bit PAE the moment it writes
+      // EFER - measured: Linux's first EFER write in startup_64 left
+      // Save.Efer without LMA, and Bochs refused the next VMRUN with
+      // "SVM: VMRUN PDPTR check failed" (it treats CR0.PG+CR4.PAE without LMA
+      // as PAE and validates the PML4 entries as page-directory pointers).
+      // Derive LMA here from the same two bits the paging walker uses, so the
+      // VMCB field always describes the mode the guest actually runs in.
+      //
+      Vcpu->MsrEferView &= ~(UINT64)SVM_EFER_LMA;
+      if (((Vmcb->Save.Cr0 & BIT31) != 0) &&
+          ((Vcpu->MsrEferView & SVM_EFER_LME) != 0)) {
+        Vcpu->MsrEferView |= SVM_EFER_LMA;
+      }
       Vmcb->Save.Efer   = Vcpu->MsrEferView | SVM_EFER_SVME;
     } else {
       Value = Vcpu->MsrEferView;
@@ -4638,6 +4691,19 @@ SvmExitDispatch (
   Stats->OtherExits++;
   if (Stats->OtherExits == 1) {
     Stats->OtherExitCode = ExitCode;
+    //
+    // Name the first exit that stopped the run.  Without this the caller can
+    // only report "the guest STOPPED": a real-OS boot that ends on an
+    // unexpected exit would leave no record of *which* exit it was, and the
+    // exit code is the whole diagnosis (SHUTDOWN 0x7F is a guest triple fault,
+    // 0xFFFFFFFF is a VMRUN that never entered).  One line per CPU, so an
+    // AP's stop is attributable too.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u unexpected #VMEXIT 0x%Lx at rip=0x%Lx cpl=%u "
+            "cr3=0x%Lx cr0=0x%Lx - no handler for it, the run stops\n",
+            (UINT64)CpuIndex, ExitCode, Guest->OrigRip, (UINT64)Vmcb->Save.Cpl,
+            Vmcb->Save.Cr3, Vmcb->Save.Cr0));
   }
   SvmWriteBackGuest (Vmcb, Guest);
   return 1;

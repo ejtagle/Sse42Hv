@@ -372,6 +372,13 @@ jobs:
       REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'false' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'false' }}
       REQUIRE_BOOTMENU_CONSOLE: ${{ github.event.inputs.require_bootmenu_console || 'false' }}
+      # The AMD-V WinPE arm is the SECOND guest the same job builds: the same
+      # firmware (the driver, no launcher) and the same media on turion64_tyler.
+      # It is dispatch/nightly only for the same reason the Intel arm is: the
+      # ADK media is built and deleted in this job, never persisted.
+      WINPE_CPU_MODEL: core2_penryn_t9600
+      WINPE_AMD_CPU_MODEL: turion64_tyler
+      WINPE_AMD_BUDGET_MINUTES: ${{ github.event.inputs.amd_budget_minutes || '35' }}
 
     steps:
       - name: Check out the pushed commit
@@ -611,7 +618,7 @@ jobs:
             # WinPE sooner.  The historical local rigs used 400 MIPS for
             # reproducible timing; this arm is wall-clock bound, not
             # determinism bound.
-            "cpu: count=$env:WINPE_CPUS, model=core2_penryn_t9600, ips=1000000000",
+            "cpu: count=$env:WINPE_CPUS, model=$env:WINPE_CPU_MODEL, ips=1000000000",
             'display_library: nogui',
             'vga: extension=vbe',
             # pcivga: OVMF's QemuVideoDxe binds the VGA only as a PCI device;
@@ -797,6 +804,157 @@ jobs:
           if ($rc -ne 0) {
             $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*KAT' }) -join ' || '
             Write-Output "::error title=winpe-assert::$verdict :: $why"
+          }
+          exit $rc
+
+      # -----------------------------------------------------------------------
+      # AMD-V WinPE arm: the SAME firmware (prepare-winpe-firmware.ps1, the
+      # driver and no launcher) and the SAME WinPE media on turion64_tyler.
+      # The Intel arm above is the control: one image, one guest, two CPU
+      # models.  The SVM launch pins the guest's MADT to the BSP, so WinPE's
+      # own NUMBER_OF_PROCESSORS is 1 here while the driver detects 2.
+      # -----------------------------------------------------------------------
+      - name: "Boot WinPE on the AMD-V model (turion64_tyler)"
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run-amd'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $fw  = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
+          $vga = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          $img = Join-Path $env:WINPE_WORK 'winpe.img'
+          if (-not (Test-Path $img)) {
+            Write-Output '::error title=WINPE AMD::the WinPE disk was not built - nothing to boot'
+            exit 1
+          }
+          $chs = $env:WINPE_CHS.Split(',')
+          $cfg = @(
+            '# CI-only: OVMF + the WinPE disk on the AMD-V model, no network, no GUI.',
+            'megs: 3072',
+            "romimage: file=`"$fw`", address=0xffc00000",
+            "vgaromimage: file=`"$vga`"",
+            "cpu: count=$env:WINPE_CPUS, model=$env:WINPE_AMD_CPU_MODEL, ips=1000000000",
+            'display_library: nogui',
+            'vga: extension=vbe',
+            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            'fw_cfg: enabled=1',
+            'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
+            "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
+            "com1: enabled=1, mode=file, dev=`"$root\com1.out`"",
+            "com2: enabled=1, mode=file, dev=`"$root\com2.out`"",
+            "log: `"$root\bochs.log`"",
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $root 'bochsrc.txt'), $cfg + "`r`n")
+          Get-Content (Join-Path $root 'bochsrc.txt')
+
+          $bochs  = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
+          $com2   = Join-Path $root 'com2.out'
+          $budget = [int]$env:WINPE_AMD_BUDGET_MINUTES
+          $ranks  = @{ 'bootmgr' = 2; 'loader' = 3; 'console' = 4 }
+          $target = if ($ranks.ContainsKey($env:STOP_AT)) { $ranks[$env:STOP_AT] } else { 2 }
+          if ($env:REQUIRE_LOADER -eq 'true' -and $target -lt 3) { $target = 3 }
+          if ($env:REQUIRE_CONSOLE -eq 'true' -and $target -lt 4) { $target = 4 }
+          $markerRank = @{ 'bootmgr' = 2; 'ebs' = 3; 'console' = 4 }
+          Write-Output "AMD boot budget: $budget min, stop at stage $target (stop_at=$env:STOP_AT)"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',(Join-Path $root 'bochsrc.txt')) -PassThru `
+                 -RedirectStandardOutput (Join-Path $root 'bochs.stdout.txt') `
+                 -RedirectStandardError  (Join-Path $root 'bochs.stderr.txt')
+          $deadline = (Get-Date).AddMinutes($budget)
+          $marks = [ordered]@{}
+          $lastBeat = Get-Date
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+            try {
+              if (Test-Path $com2) {
+                $text = [System.IO.File]::ReadAllText($com2)
+                foreach ($pair in @(
+                  @('backend','backend: gate SELECTED=SVM'),
+                  @('kat',   '\[KAT\] === Summary'),
+                  @('ebs',   'exit-summary why=ebs'),
+                  @('console','WINPE-CONSOLE-REACHED'),
+                  @('cpu',   'WINPE-NUMBER-OF-PROCESSORS'),
+                  @('bootmgr', 'BdsDxe: starting Boot'),
+                  @('failclosed', 'FAIL-CLOSED')
+                )) {
+                  if (-not $marks.Contains($pair[0]) -and $text -match $pair[1]) {
+                    $marks[$pair[0]] = [math]::Round($sw.Elapsed.TotalSeconds,1)
+                    Write-Output ("marker {0} at +{1:N1} s" -f $pair[0], $sw.Elapsed.TotalSeconds)
+                    "winpe_amd_marker_$($pair[0])_s=$($marks[$pair[0]])" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+                  }
+                }
+              }
+            } catch {
+              Write-Output "capture read failed (ignored): $($_.Exception.Message)"
+            }
+            $reached = 0
+            foreach ($key in $marks.Keys) {
+              if ($markerRank.ContainsKey($key) -and $markerRank[$key] -gt $reached) { $reached = $markerRank[$key] }
+            }
+            if ($reached -ge $target) {
+              Write-Output "stage $reached reached - stopping the AMD boot (target stage $target)"
+              break
+            }
+            if ($marks.Contains('failclosed')) { Write-Output 'driver fail-closed - stopping early'; break }
+            if ($p.HasExited) { Write-Output "bochs exited by itself: $($p.ExitCode)"; break }
+            $bochsLog = Join-Path $root 'bochs.log'
+            if (Test-Path $bochsLog) {
+              try {
+                if ([System.IO.File]::ReadAllText($bochsLog) -match '>>PANIC<<') {
+                  Write-Output "bochs panicked - stopping early instead of burning the budget"
+                  break
+                }
+              } catch { }
+            }
+            if (((Get-Date) - $lastBeat).TotalSeconds -ge 120) {
+              $lastBeat = Get-Date
+              $size = if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }
+              Write-Output ("+{0:N0} s: still booting, COM2={1} B, markers so far: {2}" -f `
+                $sw.Elapsed.TotalSeconds, $size, $(if ($marks.Count) { ($marks.Keys -join ',') } else { 'none' }))
+            }
+          }
+          $sw.Stop()
+          $exitedEarly = $p.HasExited
+          $exitCode = if ($exitedEarly) { try { $p.ExitCode } catch { 'unknown' } } else { 'killed-at-budget' }
+          if (-not $exitedEarly) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 1 }
+          $metric = ($marks.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)s" }) -join ' '
+          Write-Output "::notice title=winpe-amd-metrics::boot_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1)) budget_min=$budget markers=[$metric] bochs_exit=$exitCode"
+          if (Test-Path $com2) { Write-Output '--- COM2 tail ---'; Get-Content $com2 -Tail 25 }
+          "winpe_amd_boot_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: "Assert the AMD-V WinPE arm: KAT, SVM install/launch, BDS, EBS under SVM"
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run-amd'
+          $budgetSeconds = [int]$env:WINPE_AMD_BUDGET_MINUTES * 60
+          $assertArgs = @(
+            '-Com1', (Join-Path $root 'com1.out'),
+            '-Com2', (Join-Path $root 'com2.out'),
+            '-BochsLog', (Join-Path $root 'bochs.log'),
+            '-KatAudit', (Join-Path $env:WINPE_WORK 'run\kat-audit.txt'),
+            '-ExpectedCpus', $env:WINPE_CPUS,
+            '-ExpectedGuestCpus', '1',
+            '-Backend', 'SVM',
+            '-BudgetSeconds', "$budgetSeconds"
+          )
+          if ($env:REQUIRE_LOADER -eq 'true') { $assertArgs += '-RequireLoader' }
+          if ($env:REQUIRE_CONSOLE -eq 'true') { $assertArgs += '-RequireConsole' }
+          $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $report | ForEach-Object { Write-Output $_ }
+          $report | Set-Content (Join-Path $root 'assertion.txt')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
+          $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
+          Write-Output "::notice title=winpe-amd-stages::$verdict"
+          if ($rc -ne 0) {
+            $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*KAT' }) -join ' || '
+            Write-Output "::error title=winpe-amd-assert::$verdict :: $why"
           }
           exit $rc
 

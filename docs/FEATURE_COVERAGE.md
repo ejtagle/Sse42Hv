@@ -1,10 +1,12 @@
 # Feature coverage: what is proved, where, and what is not
 
-Evidence snapshot: `origin/master` = `a1ecf74` (2026-12-12), read after
-`git fetch`.  This document is analysis only: no product code was changed.
-The fixes to the contradictions it found, and the B10 operator-path rig, are
-the follow-up commit; they change documents and tests only, and are called out
-where they affect a row.
+Evidence snapshot: `origin/master` = `c1899dc` (2026-12-12), read after
+`git fetch`.  This document is analysis only: no product code was changed by
+the survey that created it.  The AMD-V real-OS follow-up (the
+`boot-linux-amd` / `boot-linux-amd-s3` arms, the SVM paging-state fix and the
+`linuxlegacy` rig firmware) moves the AMD rows that gained real-OS evidence to
+the `real OS in Bochs` status and is called out where it affects a row.  No AMD
+row is `proved in Bochs` + board: there is no AMD machine.
 
 It answers one question per row: **is this feature tested, by what, on which
 guest, on which CPU, and how strong is that evidence?**  A feature existing in
@@ -45,6 +47,7 @@ no log is marked *not tested* even when the code is large.
 |---|---|
 | **proved on hardware** | a recorded board result of the feature itself (not †). |
 | **proved in Bochs** | an emulated run with committed evidence (a CI job, a committed log, or a committed screenshot) in which the feature itself executed.  The guest may be an OS, the synthetic launcher or a test-only build; the `OS/guest` column says which. |
+| **real OS in Bochs** | a stricter subset of the above: the feature executed with a **real operating system** as the guest (Linux 6.10.14 or WinPE), not the synthetic launcher or a test-only build.  It is still Bochs, and the row's CPU column names the model. |
 | **proved in CI only** | only a CI assertion exercises it; there is no committed log/screenshot and no real-OS guest.  It is still Bochs, but the evidence is the workflow, not an artifact in the tree. |
 | **partially proved** | the row names the part that is proved and the part that is not. |
 | **not tested** | no rig, no CI arm, no log, no board result. |

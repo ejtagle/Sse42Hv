@@ -451,7 +451,14 @@ S3SvmWakeEntry (
           "real mode, the guest's own stashed waking vector\n",
           (UINT32)((Vector >> 4) & 0xFFFF), (UINT32)(Vector & 0xF), Vector));
 
+  //
+  // The resumed OS installs its own page tables in this run: the emulator must
+  // translate through the VMCB's CR3/CR4/EFER, exactly as it must for the
+  // deferred launch (see SvmPagingStateProviderOn).
+  //
+  SvmPagingStateProviderOn (Vcpu);
   (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, &gGuest[0], 0);
+  SvmPagingStateProviderOff ();
 
   //
   // The guest stopped or an exit could not be handled.  Either way the machine

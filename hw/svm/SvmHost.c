@@ -1297,9 +1297,19 @@ SvmDeferredLaunch (
   //
   SvmLaunchResetCounters (CpuIndex);
 
+  //
+  // The emulator must translate guest linear addresses through the guest's own
+  // page tables for this run.  Without the VMCB-backed provider it falls back
+  // to the VT-x machine model, which this backend never fills in, so the first
+  // emulated instruction after the OS installs its page tables is fetched at a
+  // virtual address read as physical (measured: Linux, host #GP inside
+  // EmulatorFetchGuestInstruction).
+  //
+  SvmPagingStateProviderOn (Vcpu);
   Result = AsmSvmLaunchGuest (Vcpu->Published.VmcbPhysical,
                               (UINT64)(UINTN)Vmcb, Guest, CpuIndex,
                               (UINTN)Vcpu->HostStackTop);
+  SvmPagingStateProviderOff ();
 
   //
   // Which mode is this?  The host runs with the identity map installed above;

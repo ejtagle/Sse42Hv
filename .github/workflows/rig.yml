@@ -662,7 +662,7 @@ jobs:
           # The per-variant tee below opens its log before pwsh runs and
           # prepare-ovmf.ps1 is what normally creates this directory.
           mkdir -p out/ci-rig
-          for variant in launcher linux x2 diag amd; do
+          for variant in launcher linux x2 diag amd linuxlegacy; do
             echo "=== $variant ==="
             # Our package only: a stale AutoGen.h would compile the previous
             # variant's PCDs into the driver.  prepare-ovmf.ps1 re-checks the
@@ -693,7 +693,7 @@ jobs:
             # `diag` variant load CiLauncher, and requiring SelfTest from them
             # failed the whole job on a loader they never had (measured: run
             # 47897605161, "SelfTest is absent from the EDK II build log").
-            if [ "$variant" = "linux" ] || [ "$variant" = "x2" ]; then
+            if [ "$variant" = "linux" ] || [ "$variant" = "x2" ] || [ "$variant" = "linuxlegacy" ]; then
               if ! grep -q 'SelfTest' "out/ci-rig/build_ovmf_rig_$variant.log"; then
                 echo "::error title=OVMF $variant: SELF-TEST LOADER NOT BUILT::SelfTest is absent from the EDK II build log"
                 tail -40 "out/ci-rig/build_ovmf_rig_$variant.log" || true
@@ -721,6 +721,7 @@ jobs:
           test -f out/ci-rig/OVMF-ci-x2.fd
           test -f out/ci-rig/OVMF-ci-diag.fd
           test -f out/ci-rig/OVMF-ci-amd.fd
+          test -f out/ci-rig/OVMF-ci-linuxlegacy.fd
 
       # The boot-menu arm puts this exact loader on the payload disk and lets
       # the *release image's menu* start it.  Publishing it with the firmware
@@ -1661,6 +1662,238 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rig-output-linux-2cpu
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # THE AMD-V REAL-OS ARM - REQUIRED.  The AMD backend had only the synthetic
+  # launcher (boot-amd) before this arm: nothing had ever booted an OS on
+  # turion64_tyler.  This job boots the SAME firmware and the SAME pinned
+  # Linux 6.10.14 payload on both CPU models, so a failure attributes to the
+  # backend and not to the guest:
+  #
+  #   control - core2_penryn_t9600, 2 vCPUs: VT-x, 2 CPUs online, the existing
+  #             linux-2cpu assertions (KAT, kernel, /init, fbcon).
+  #   amd     - turion64_tyler, 2 vCPUs: SVM installed, identity map proved,
+  #             VMRUN at ExitBootServices, kernel boots, /init runs.  The SVM
+  #             launch pins the guest's MADT to the BSP (hw/svm/SvmAp.c), so
+  #             this guest is built with EXPECT_CPUS=1 and the arm asserts one
+  #             CPU; the two-CPU claim needs SVM AP virtualization, which the
+  #             backend does not have (docs/CI.md, "The AMD-V real-OS arms").
+  #
+  # The firmware is OVMF-ci-linuxlegacy.fd for both boots: xAPIC, S3 armed,
+  # and PcdSse42HvS3ForceWakeChain=TRUE, the branch the AMD backend owns.
+  # ---------------------------------------------------------------------------
+  boot-linux-amd:
+    name: boot Linux on AMD-V (turion64_tyler) + the same firmware/guest on Penryn
+    needs: [bochs, ovmf, kernel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the Linux guest
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: rig/guest
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: "Control: the same firmware and guest on Penryn (VT-x, 2 CPUs)"
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux --pci-vga \
+            --cpu-model core2_penryn_t9600 \
+            --guest rig/guest/guest-normal.bin \
+            --marker "GUEST: DONE" --timeout 900 2>&1 | tee rig/run-intel.log
+          mkdir -p rig/intel
+          for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt vga.rgb vga-before.rgb vga-geom.txt; do
+            [ -f "rig/$f" ] && mv "rig/$f" "rig/intel/$f"
+          done
+          cat rig/intel/run-status.txt
+
+      - name: "Assert: the Penryn control is the same 2-CPU Linux boot"
+        if: always()
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/intel/com1.out -Com2 rig/intel/com2.out `
+            -BochsLog rig/intel/bochs.log -KatAudit rig/kat-audit.txt `
+            -Mode linux-2cpu
+          exit $LASTEXITCODE
+
+      - name: "AMD: the same firmware and guest on turion64_tyler (SVM)"
+        if: always()
+        run: |
+          set -euo pipefail
+          cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+            --cpu-model turion64_tyler \
+            --guest rig/guest/guest-normal-1cpu.bin \
+            --marker "GUEST: DONE" --timeout 1200 2>&1 | tee rig/run-amd.log
+          mkdir -p rig/amd
+          for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
+            [ -f "rig/$f" ] && mv "rig/$f" "rig/amd/$f"
+          done
+          cat rig/amd/run-status.txt
+
+      - name: "Assert: KAT, SVM install/identity map/VMRUN, Linux boot, 1 pinned CPU, no crash"
+        if: always()
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/amd/com1.out -Com2 rig/amd/com2.out `
+            -BochsLog rig/amd/bochs.log -KatAudit rig/kat-audit.txt `
+            -Mode svm-linux
+          exit $LASTEXITCODE
+
+      - name: Publish the assertion result and the evidence
+        if: always()
+        shell: bash
+        run: |
+          failed=0
+          for arm in intel amd; do
+            if [ -s "rig/$arm/assertion-errors.txt" ]; then
+              while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::error title=RIG ASSERTION ($arm)::$line"; failed=1; fi
+              done < "rig/$arm/assertion-errors.txt"
+            elif [ -f "rig/$arm/assertion-errors.txt" ]; then
+              echo "::notice title=RIG ASSERTION ($arm)::clean (no missing or forbidden marker)"
+            else
+              echo "::error title=RIG ASSERTION ($arm)::assert-rig.ps1 wrote no result"
+              failed=1
+            fi
+            if [ -s "rig/$arm/assertion-evidence.txt" ]; then
+              echo "::notice title=RIG EVIDENCE ($arm)::$(tr '\n' ' ' < "rig/$arm/assertion-evidence.txt" | cut -c1-1900)"
+            fi
+          done
+          for arm in intel amd; do
+            if [ -f "rig/$arm/com2.out" ]; then
+              echo "::notice title=AMD ARM ($arm) backend::$(grep -a 'backend: ' rig/$arm/com2.out | tail -2 | tr '\n' ' ' | cut -c1-900)"
+            fi
+          done
+          exit $failed
+
+      - name: Upload the AMD real-OS evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-linux-amd
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # THE AMD-V S3 CYCLE WITH A REAL OS - REQUIRED.  The SVM S3 path is a package
+  # reset (SvmS3.c): the SLP_EN exit is never resumed, the stub publishes and
+  # patches both FACS fields, the real OUT reaches the chipset, the machine
+  # restarts at the stub, VM_CR/EFER.SVME/VM_HSAVE_PA are rebuilt and read
+  # back, every AP is re-parked, and the guest is VMRUN at its own stashed
+  # waking vector.  The guest is the S3_ARM build of the same Linux 6.10.14
+  # payload; Linux itself writes `mem` to /sys/power/state.
+  # ---------------------------------------------------------------------------
+  boot-linux-amd-s3:
+    name: boot AMD-V 2-vCPU S3 with Linux - SLP_EN trap, VMRUN re-arm, guest resume
+    needs: [bochs, ovmf, kernel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the Linux guest
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: rig/guest
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: "Run the AMD-V S3 cycle on turion64_tyler"
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+            --cpu-model turion64_tyler \
+            --guest rig/guest/guest-s3-1cpu.bin \
+            --marker "GUEST: DONE" --timeout 1500 2>&1 | tee rig/run-amd-s3.log
+          cat rig/run-status.txt
+
+      - name: "Assert: SLP_EN trapped, FACS stashed, AP parked/re-parked, VM_CR/EFER/HSAVE rebuilt, guest resumed"
+        if: always()
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/com1.out -Com2 rig/com2.out `
+            -BochsLog rig/bochs.log -KatAudit rig/kat-audit.txt `
+            -Mode svm-linux-s3
+          exit $LASTEXITCODE
+
+      - name: Publish the assertion result and the S3 milestones
+        if: always()
+        shell: bash
+        run: |
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=RIG ASSERTION:::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=RIG ASSERTION::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=RIG ASSERTION::assert-rig.ps1 wrote no result"
+          fi
+          for pat in 'S3-SVM: PM1 write' 'S3-SVM: post-reset entry' 'S3-SVM: SVM re-enabled' 'S3-SVM: VMRUN' 'cpu reset: S3 resume'; do
+            echo "::notice title=SVM S3 MILESTONE [$pat]::$(grep -a "$pat" rig/com2.out rig/bochs.log 2>/dev/null | head -2 | tr '\n' ' ' | cut -c1-900)"
+          done
+          if [ -s rig/assertion-evidence.txt ]; then
+            echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
+          fi
+
+      - name: Upload the AMD S3 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-linux-amd-s3
           path: rig/
           if-no-files-found: warn
           retention-days: 14

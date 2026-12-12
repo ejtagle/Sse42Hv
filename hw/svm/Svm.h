@@ -1815,6 +1815,25 @@ SvmDeferredLaunchArmed (
   );
 
 /**
+  Publish the AMD-V guest-paging provider (the VMCB's CR0/CR3/CR4/EFER) to the
+  instruction emulator for an OS-facing VMRUN, and withdraw it afterwards.
+
+  The pre-EBS self-tests do this for their own runs; the deferred launch
+  (SvmHost.c) and the S3 wake entry (SvmS3.c) must do it too, or an emulated
+  instruction fetched at a guest virtual address is read as if it were
+  physical.
+**/
+VOID
+SvmPagingStateProviderOn (
+  IN SVM_VCPU  *Vcpu
+  );
+
+VOID
+SvmPagingStateProviderOff (
+  VOID
+  );
+
+/**
   Stop the firmware's periodic timer and drain its pending notifications before
   the capture launch.  The launch runs inside the ExitBootServices wrapper with
   the TPL raised, so the guest's first instruction is the caller's

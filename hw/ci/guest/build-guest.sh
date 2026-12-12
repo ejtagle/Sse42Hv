@@ -65,6 +65,11 @@ build_init() {
 echo "=== building the guest inits ==="
 build_init "$OUT/init"
 build_init "$OUT/init-s3" -DS3_ARM=1 -DGUEST_BUILD_S3=1
+# The AMD-V arm's guest: the SVM launch pins the MADT to the BSP, so this
+# variant expects ONE CPU (hw/ci/guest/init.c, EXPECT_CPUS).  Same kernel, same
+# loader, same init source; only the expected CPU count differs.
+build_init "$OUT/init-1cpu" -DEXPECT_CPUS=1
+build_init "$OUT/init-s3-1cpu" -DS3_ARM=1 -DGUEST_BUILD_S3=1 -DEXPECT_CPUS=1
 
 # The guest CPU is a Penryn: an instruction it does not implement is a #UD in
 # user space, and there is no console to report it.  -march=core2 above pins
@@ -85,6 +90,8 @@ isa_check_init() {
 }
 isa_check_init "$OUT/init"
 isa_check_init "$OUT/init-s3"
+isa_check_init "$OUT/init-1cpu"
+isa_check_init "$OUT/init-s3-1cpu"
 
 mkdir -p "$OUT/initramfs"
 for name in dev proc sys tmp; do
@@ -102,6 +109,16 @@ python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-s3.cpio" \
     --file "init=$OUT/init-s3"
 gzip -9 -n -c "$OUT/initramfs-s3.cpio" > "$OUT/initramfs-s3.cpio.gz"
 
+python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-1cpu.cpio" \
+    --dir dev --dir proc --dir sys --dir tmp \
+    --file "init=$OUT/init-1cpu"
+gzip -9 -n -c "$OUT/initramfs-1cpu.cpio" > "$OUT/initramfs-1cpu.cpio.gz"
+
+python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-s3-1cpu.cpio" \
+    --dir dev --dir proc --dir sys --dir tmp \
+    --file "init=$OUT/init-s3-1cpu"
+gzip -9 -n -c "$OUT/initramfs-s3-1cpu.cpio" > "$OUT/initramfs-s3-1cpu.cpio.gz"
+
 rm -rf "$OUT/initramfs"
 
 echo "=== packing the SSE4 containers ==="
@@ -111,6 +128,12 @@ python3 "$ROOT/hw/ci/guest/mk-container.py" \
 python3 "$ROOT/hw/ci/guest/mk-container.py" \
     --kernel "$KERNEL" --initrd "$OUT/initramfs-s3.cpio.gz" \
     "$OUT/guest-s3.bin"
+python3 "$ROOT/hw/ci/guest/mk-container.py" \
+    --kernel "$KERNEL" --initrd "$OUT/initramfs-1cpu.cpio.gz" \
+    "$OUT/guest-normal-1cpu.bin"
+python3 "$ROOT/hw/ci/guest/mk-container.py" \
+    --kernel "$KERNEL" --initrd "$OUT/initramfs-s3-1cpu.cpio.gz" \
+    "$OUT/guest-s3-1cpu.bin"
 
 cp "$KERNEL" "$OUT/guest-kernel"
 if [ -s "$KERNEL_DIR/bzImage" ]; then
@@ -121,7 +144,7 @@ if [ -s "$KERNEL_DIR/kernel.config" ]; then
 fi
 
 # BX_LOADFILE refuses files >= 64 MiB; the vmlinux + initrd must stay under it.
-for image in guest-normal.bin guest-s3.bin; do
+for image in guest-normal.bin guest-s3.bin guest-normal-1cpu.bin guest-s3-1cpu.bin; do
     bytes=$(wc -c < "$OUT/$image")
     if [ "$bytes" -ge $((64 * 1024 * 1024)) ]; then
         echo "$image is $bytes bytes, over the 64 MiB BX_LOADFILE limit" >&2
@@ -129,6 +152,6 @@ for image in guest-normal.bin guest-s3.bin; do
     fi
 done
 
-( cd "$OUT" && sha256sum guest-kernel guest-normal.bin guest-s3.bin \
-    initramfs-normal.cpio.gz initramfs-s3.cpio.gz > SHA256SUMS )
+( cd "$OUT" && sha256sum guest-kernel guest-normal.bin guest-s3.bin guest-normal-1cpu.bin guest-s3-1cpu.bin \
+    initramfs-normal.cpio.gz initramfs-s3.cpio.gz initramfs-1cpu.cpio.gz initramfs-s3-1cpu.cpio.gz > SHA256SUMS )
 cat "$OUT/SHA256SUMS"
