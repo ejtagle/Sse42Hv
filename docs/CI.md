@@ -1023,6 +1023,92 @@ never run on a K8/K10 board, and the Prescott arm proves the *refusal*, not
 that any real BIOS exposes the same CPUID words.  The three models are Bochs
 models, not silicon.
 
+### The AMD-V real-OS arms (added 2026-12-12) - required, currently RED at one step
+
+**The gap they close.** Every real-OS test in this project was VT-x. The AMD-V
+backend had the synthetic `boot-amd` launcher and a synthetic S3 cycle in which
+the rig asserted the AP park itself; nothing had ever booted an operating
+system on `turion64_tyler`. Two required arms now try, with the same firmware
+shape and the same pinned Linux 6.10.14 payload as the Intel arms:
+
+| arm | machine | backend | guest | mode |
+|---|---|---|---|---|
+| `boot-linux-amd` (control) | `core2_penryn_t9600`, 2 vCPUs | VT-x | `guest-normal.bin` | `linux-2cpu` |
+| `boot-linux-amd` (AMD) | `turion64_tyler`, 2 vCPUs | SVM | `guest-normal-1cpu.bin` | `svm-linux` |
+| `boot-linux-amd-s3` | `turion64_tyler`, 2 vCPUs | SVM | `guest-s3-1cpu.bin` | `svm-linux-s3` |
+
+Both AMD arms boot `OVMF-ci-linuxlegacy.fd`: the `linux` platform shape (xAPIC,
+S3 armed, the wake-chain port channel) with
+`PcdSse42HvS3ForceWakeChain=TRUE`, the branch `SvmS3.c` owns.  The AMD WinPE arm
+in `winpe.yml` boots the same ADK media and the same firmware on the AMD model
+(`assert-winpe.ps1 -Backend SVM`); the Intel arm in that job is its control.
+
+**Why the AMD guest is built with `EXPECT_CPUS=1`.** The SVM launch pins the
+guest's MADT to the BSP (`SvmApVerifyLaunchInvariant(1)`, `hw/svm/SvmAp.c`) and
+parks every AP: `SVM: guest CPU pin - MADT enabled=1 ... the guest will see
+1 CPU(s)`.  `hw/ci/guest/init.c` is compiled with `-DEXPECT_CPUS=1` for these
+arms so the guest's SMP verdict is `GUEST: SMP-OK` for the machine it was
+given.  A two-CPU AMD OS boot needs SVM AP virtualization, which the backend
+does not have (`docs/FEATURE_COVERAGE.md` D14); that is the next gap, not a
+passing option.
+
+**Measured progress on `turion64_tyler` (local, 16-patch Bochs).** The arm gets
+through: driver entry and KAT (`269 passed, 0 failed`), the AMD-V gate, the
+identity-map self-test (`SVM identity map: PASS ... cpuid=1 hlt=1 other=0`),
+`SVM: deferred launch ARMED`, the ExitBootServices handoff, `VMRUN` into the
+grub-less `harness/SelfTest` loader (first `#VMEXIT 0x72`), the loader's
+container/boot_params/e820 handoff, and the jump to the kernel entry.  It then
+stops at a `VMRUN` the model refuses:
+
+```
+[Sse42Hv] SVM: launch guest.s first #VMEXIT code=0x72 ...
+[Sse42Hv] SVM: CPU0 unexpected #VMEXIT 0xFFFFFFFFFFFFFFFF at rip=0xFFFFFFFF90027BE0 cpl=0 cr3=0x10DBC000 cr0=0x80010033 - no handler for it, the run stops
+# bochs.log:
+[CPU0  ] SVM: VMRUN PDPTR check failed !
+```
+
+`0xFFFFFFFF` is Bochs' `SVM_EXIT_ERR`: the VMRUN was refused before entering
+the guest.  Bochs derives the guest's `EFER.LMA` as `CR0.PG & EFER.LME` at
+VMRUN and, when the result is 0 with `CR4.PAE=1`, validates the CR3 entries as
+PAE page-directory pointers; a kernel PML4 fails that check.  So at that
+VMRUN the VMCB's `EFER.LME` was 0.  The guest RIP is a Linux kernel virtual
+address, so the kernel's own EFER programming is what precedes it.
+
+**Two defects this arm already found and fixed (`hw/svm/`).**
+
+1. *The emulator's guest-paging provider was missing on the deferred launch.*
+   `EmulatorGetPagingState()` falls back to the VT-x machine model when no
+   provider is registered, and this backend never fills that model in.  The
+   pre-EBS self-tests registered the VMCB-backed provider; the OS-facing launch
+   and the S3 wake VMRUN did not.  Symptom: once Linux installed its own page
+   tables, the first emulated instruction was fetched at a kernel *virtual*
+   address read as if physical, outside the 0..4 GiB host identity map, and
+   the host took `#GP` inside `EmulatorFetchGuestInstruction` (RIP resolved to
+   that function in the relocated copy).  Fixed by
+   `SvmPagingStateProviderOn()/Off()` around `AsmSvmLaunchGuest`
+   (`SvmHost.c`) and the S3 wake `AsmSvmRunLoop` (`SvmS3.c`).
+2. *The EFER write path dropped the read-only LMA bit from the VMCB.*  The
+   handler stored the guest-visible EFER view - which never carries LMA -
+   into `Save.Efer`; the write now derives `LMA = LME & CR0.PG`, the same rule
+   the paging walker uses (`SvmPagingStateFromVmcb`).  This did not remove the
+   `PDPTR check failed` symptom above, which is why that symptom is listed as
+   open: the remaining trigger is a guest EFER write whose value lacks LME, or
+   a stale `MsrEferView`, and the next step is to log the guest's
+   `RAX:RDX`/`Written` value and the resulting `Save.Efer` at the invalid
+   exit (the diagnostic added to `SvmExitDispatch` already names the exit).
+
+**Not proven.** Two CPUs on AMD (D14); the S3 cycle end to end with Linux
+until the `PDPTR` blocker is fixed; WinPE on AMD (the arm is wired and runs in
+`winpe.yml`, but no run has been observed); and any AMD silicon.
+
+**A local-build trap that cost a round.** The shared local MSVC Bochs tree did
+not carry `hw/bochs/patches/0011-svm-harness-fidelity.patch` and
+`0016-svm-iopm-all-cpl.patch`.  On that build the AMD install's identity-map
+test fails (`SVM identity map: FAIL ... cpuid=0 hlt=0 other=1`) and the driver
+fail-closes; the same firmware on the full 16-patch build reports
+`cpuid=1 hlt=1 other=0`.  A local AMD result is meaningless unless the
+emulator is the full series.
+
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
 **The gap it closes.**  The firmware's BIOS-ROM read path has two rungs
