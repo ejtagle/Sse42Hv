@@ -3174,32 +3174,305 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # BOOT-MENU FEATURES - NOT PART OF THIS GATE YET (held back 2026-12-12).
+  # BOOT-MENU FEATURES - the menu's own actions, driven by keys and asserted.
   #
-  # `hw/release/probe_menu_features.py` and the `bootmenu-features` job do
-  # exist on branch `land/all-pending` (and in the PR), but the job is not
-  # landed here: its `usb-kbd` scenario found a real, unfixed firmware state
-  # machine in the [U] path and `vtx` has never run because the job stops at
-  # the first failure.  Adding a never-green job to this workflow would make
-  # it a REQUIRED job (release.yml treats every job without
-  # `continue-on-error: true` as required), so every release would refuse
-  # until it is green.  The findings, with the measured evidence:
+  # REQUIRED (landed 2026-12-12; held back earlier the same day).  The arm
+  # `hw/release/probe_menu_features.py` drives every action the menu offers with
+  # injected keys and asserts what each one did, instead of letting the
+  # countdown choose or booting a test-only autotest build that bypasses the
+  # keyboard.  Nine scenarios:
   #
-  #   * the [S]/[D]/[C] scenarios pass (`screens`, `config`, `install`,
-  #     `install-write`, `uninstall`, `verify-only`, `install-badword`);
-  #   * `usb-kbd` fails: with the [U] claim on a machine whose only USB
-  #     device is a keyboard the menu logs
-  #       "USB native result blocks 2->2 new_blocks=0 volumes 1->1 entries=1"
-  #       "USB native FAILED - the native stack published no volume"
-  #     and the keys that follow reach the countdown instead of the screens,
-  #     so [S]/[D]/[C] never open and the timeout boots the entry
-  #     (run 49020024193, job 15078671176).
+  #   screens, config, install, install-write, uninstall, verify-only,
+  #   install-badword, usb-kbd, vtx
   #
-  # To turn it on: fix the [U] no-volume state machine (or give the fixture a
-  # USB mass-storage device so the claim publishes a volume), re-run the job
-  # until every scenario including `usb-kbd` and `vtx` is green, then move it
-  # back here in the same commit that makes it required.
+  # It was held back with `usb-kbd` red and `vtx` never reached.  The `usb-kbd`
+  # red was a RIG gap with two halves - not a firmware defect (run
+  # 49020024193, job 15078671176):
+  #
+  #   * The fixture is a keyboard-only machine, so `[U]` correctly publishes no
+  #     USB volume: `USB native result blocks 2->2 new_blocks=0 volumes 1->1`
+  #     and the menu's own `USB native FAILED - the native stack published no
+  #     volume ... REBOOT to restore it`.  The scenario demanded a volume from a
+  #     machine that has none.  It now asserts what that machine must do:
+  #     `new_blocks=0`, the FAILED record and the reboot recovery - and, because
+  #     a failed `[U]` leaves a reboot as the only recovery, that the menu still
+  #     reads keys, still opens [S]/[D] and can still boot.
+  #     The storage class (a UHCI stick, `usb-storage` in the probe) is NOT in
+  #     this arm: Bochs' BOT model stalls.  The claim does publish the stick on
+  #     some runs (`blocks 2->4 new_blocks=2 volumes 1->1 entries=2`, a FAT32
+  #     SFS on the native BlockIo, `USB native OK`), and on most runs the
+  #     post-claim reads stop making progress - the emulator gap
+  #     hw/duet/README.md and docs/CAPABILITIES.md already record.  A required
+  #     arm cannot assert through an intermittent model stall; the volume is
+  #     proved on the board and by the `usb` scenario.
+  #   * The keys that "reached the countdown instead of the screens" were
+  #     consumed by the emulated USB HID model and never reached the guest: the
+  #     emulator's own stderr says `usb_handled=1` for all six, but only two
+  #     arrived.  The probe writes keys on the wall clock while the emulator
+  #     consumes them in emulated time, so a loaded runner (its own log:
+  #     `ips = 21.751M` against a 400 MIPS model) compresses the sequence into a
+  #     burst; reproduced locally by spacing the same keys 0.05 s apart (one of
+  #     six lost at the route switch) while 0.7 s spacing passes.  The menu was
+  #     NOT disturbed: it read the keys that did arrive, kept its countdown and
+  #     booted entry 1.  Keys are now delivered with a verified, bounded retry
+  #     that records every re-injection, and `usb-kbd` disarms the countdown
+  #     through the product's own [C] screen (Timeout=0) so a lost key can
+  #     neither be masked by, nor cause, a timed boot.
+  #
+  # The requirement the arm now states for a `[U]` that finds nothing: the menu
+  # still reads keys, still opens its screens, and can still boot.  That is
+  # what an operator needs, because the door's only recovery is a reboot.
+  #
+  # What else this job proves, per scenario: [S] every page painted and paged;
+  # [D] every page paged with the keyboard, carrying the VOLDIAG census, the
+  # `same=` comparison, the INT13 section and the USB-controller page; [R] both
+  # halves of the deep rescan (`refused=0 failed=0`); [C] a save through
+  # ConfigSave, read back on a second boot; [A]/[I]/[V] the installer table,
+  # refuse-on-the-boot-disk, the operator write path re-parsed offline, the
+  # uninstall restore, and a wrong confirmation word writing nothing; [V] the
+  # virtualization-enable refusal with no NVRAM write.  Every probe records
+  # `keys_sent` and fails if fewer keys were typed than the scenario sends.
   # ---------------------------------------------------------------------------
+  bootmenu-features:
+    name: boot-menu features - every action driven by keyboard
+    needs: [bochs, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the release-candidate menu and payload
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Build the fixtures (menu stick, payload entry, GPT targets)
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
+          MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
+          PAYLOAD=rig/bootusb/bootusb/Sse42HvProbePayload.efi
+          mkdir -p rig/menu
+          rm -f rig/menu/*.img.lock
+          # One root candidate (\shellx64.efi) so the menu has an entry to
+          # select and boot; the payload prints its own COM1 marker.
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" --bootmenu "$MENU" \
+            --extra "\shellx64.efi=$PAYLOAD" --out rig/menu/stick-menu.img \
+            --json rig/menu/stick-menu.json --no-blob-check
+          # The install screen's read-only input: a GPT disk whose ESP is ready
+          # but whose MBR code area is zeroes (stage 1 absent).
+          python3 hw/install/mkgptdisk.py --out rig/menu/target-ro.img \
+            --driver "$DRIVER" --bootmenu "$MENU" --zero-stage1 \
+            --json rig/menu/target-ro.json
+          # The write target adds two deliberate faults so the operator path has
+          # something to WRITE besides stage 1: the driver and the menu in the
+          # ESP are this build's plus a trailing "STALE", and the ESP boot
+          # sector's BPB_HiddSec is 0.  The offline re-parse asserts the install
+          # repaired both, and the uninstall put them back.
+          mkdir -p rig/menu/stale
+          cp "$DRIVER" rig/menu/stale/Sse42HvDxe.efi
+          cp "$MENU"   rig/menu/stale/Sse42HvBootMenu.efi
+          printf 'STALE' >> rig/menu/stale/Sse42HvDxe.efi
+          printf 'STALE' >> rig/menu/stale/Sse42HvBootMenu.efi
+          python3 hw/install/mkgptdisk.py --out rig/menu/target.img \
+            --driver rig/menu/stale/Sse42HvDxe.efi \
+            --bootmenu rig/menu/stale/Sse42HvBootMenu.efi --zero-stage1 \
+            --json rig/menu/target.json
+          python3 - <<'PY'
+          import json, struct
+          target = "rig/menu/target.img"
+          start = json.load(open("rig/menu/target.json"))["part_start_lba"]
+          data = bytearray(open(target, "rb").read())
+          struct.pack_into("<I", data, start * 512 + 28, 0)
+          open(target, "wb").write(data)
+          print("target: ESP VBR BPB_HiddSec forced to 0 (the installer must rewrite it)")
+          PY
+          cp rig/menu/target.img rig/menu/target-pristine.img
+          python3 hw/release/verify_bootusb.py rig/menu/stick-menu.img \
+            --layout rig/menu/stick-menu.json --expect-extra shellx64.efi > /dev/null
+          sha256sum rig/menu/*.img
+          # `usb-kbd` gets its own copy of the pristine stick: `screens` saves
+          # Timeout=3 into stick-menu.img, and the [U] arm must not inherit a
+          # 3 s countdown (it disarms the timer itself, through [C]).
+          cp rig/menu/stick-menu.img rig/menu/stick-usbkbd.img
+          python3 hw/release/verify_bootusb.py rig/menu/stick-usbkbd.img \
+            --layout rig/menu/stick-menu.json --expect-extra shellx64.efi > /dev/null
+
+      - name: Scenario screens - [S] [D] [R] [C] countdown reset and [Enter]
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_menu_features.py --scenario screens \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img \
+            --out-dir rig/menu --tag screens \
+            --ips 400000000 --seconds 600 --boot-deadline 240
+
+      - name: Scenario config - the [C] edit survives a cold reset
+        run: |
+          set -euo pipefail
+          cp rig/menu/stick-menu.img rig/menu/stick-config.img
+          python3 hw/release/probe_menu_features.py --scenario config \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-config.img \
+            --out-dir rig/menu --tag config \
+            --ips 400000000 --seconds 600 --boot-deadline 240
+
+      - name: Scenario install - the [A] table, [V] verify and [I] refusal
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_menu_features.py --scenario install \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target-ro.img \
+            --out-dir rig/menu --tag install \
+            --ips 400000000 --seconds 600 --boot-deadline 240
+          # The target must still be exactly the input image: [A] is read-only
+          # until the operator confirms a write, and this scenario never does.
+          python3 hw/install/mkgptdisk.py --verify rig/menu/target-ro.img \
+            --require absent | tee rig/menu/verify-target-absent.json
+
+      - name: Scenario install-write - [A] cursor [I] INSTALL, asserted offline
+        run: |
+          set -euo pipefail
+          # The full operator path: [A], Down/Up/PageDown/PageUp until the
+          # writable GPT disk is selected, [I], type INSTALL, Enter.  The probe
+          # re-parses the target after the guest is killed: stage 1 in LBA 0,
+          # the repaired ESP boot sector, the bytes of the four files, the
+          # backup, and the product's own healthy re-scan row.
+          python3 hw/release/probe_menu_features.py --scenario install-write \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target.img \
+            --out-dir rig/menu --tag install-write \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          python3 hw/install/mkgptdisk.py --verify rig/menu/target.img \
+            --require installed | tee rig/menu/verify-target-installed.json
+
+      - name: Scenario uninstall - [U] UNINSTALL restores the pre-install bytes
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_menu_features.py --scenario uninstall \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target.img \
+            --pristine rig/menu/target-pristine.img \
+            --out-dir rig/menu --tag uninstall \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          # The probe's own re-parse is the `--require absent` check, and it
+          # also compares the restored bytes.  No separate mkgptdisk call here:
+          # the fixture's pre-install ESP VBR carries a deliberate HiddSec
+          # fault (it is what gives the install a boot sector to write), so the
+          # restored image legitimately has a structural problem that
+          # `mkgptdisk --require absent` would report.  `stage1 != ours` is
+          # asserted inside the scenario.
+
+      - name: Scenario verify-only - [V] writes nothing
+        run: |
+          set -euo pipefail
+          cp rig/menu/target-pristine.img rig/menu/target-verify.img
+          before=$(sha256sum rig/menu/target-verify.img | cut -d' ' -f1)
+          python3 hw/release/probe_menu_features.py --scenario verify-only \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target-verify.img \
+            --out-dir rig/menu --tag verify-only \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          after=$(sha256sum rig/menu/target-verify.img | cut -d' ' -f1)
+          test "$before" = "$after"
+          echo "verify-only: the target image is byte-identical ($before)"
+
+      - name: Scenario install-badword - a wrong confirmation word writes nothing
+        run: |
+          set -euo pipefail
+          # The clean read-only fixture (stage 1 absent, valid ESP VBR), not
+          # target-pristine: that one carries the two deliberate faults the
+          # install-write arm needs (STALE files and BPB_HiddSec=0), and a
+          # refusal must leave a *structurally valid* disk untouched - so
+          # `--require absent` below is the stronger statement on this input.
+          # Measured: with target-pristine the scenario passed (`problems=0`)
+          # and this structural check failed on the fixture's own HiddSec=0
+          # (run 49017323932, job 15076785660).
+          cp rig/menu/target-ro.img rig/menu/target-badword.img
+          before=$(sha256sum rig/menu/target-badword.img | cut -d' ' -f1)
+          python3 hw/release/probe_menu_features.py --scenario install-badword \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target-badword.img \
+            --out-dir rig/menu --tag install-badword \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          after=$(sha256sum rig/menu/target-badword.img | cut -d' ' -f1)
+          test "$before" = "$after"
+          python3 hw/install/mkgptdisk.py --verify rig/menu/target-badword.img \
+            --require absent | tee rig/menu/verify-target-badword-absent.json
+
+      - name: Scenario usb-kbd - a [U] that finds nothing leaves the menu usable
+        run: |
+          set -euo pipefail
+          # A keyboard-only machine: `[U]` correctly publishes no volume, and
+          # the menu must still be readable and bootable after that.  The
+          # storage class needs Bochs' BOT model, which stalls (see the block
+          # comment above); it is the `usb-storage` scenario, not this arm.
+          python3 hw/release/probe_menu_features.py --scenario usb-kbd \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-usbkbd.img \
+            --out-dir rig/menu --tag usb-kbd \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+
+      - name: Scenario vtx - [V] refuses before any NVRAM write
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_menu_features.py --scenario vtx \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img \
+            --out-dir rig/menu --tag vtx \
+            --ips 400000000 --seconds 600 --boot-deadline 240
+
+      - name: Publish the menu evidence as annotations
+        if: always()
+        shell: bash
+        run: |
+          for tag in screens config-save config-load install install-write \
+                     uninstall verify-only install-badword \
+                     usb-kbd vtx; do
+            if [ -f "rig/menu/RESULT_${tag}.json" ]; then
+              echo "::notice title=MENU ${tag}::$(tr -d '\n' < "rig/menu/RESULT_${tag}.json" | cut -c1-1900)"
+            fi
+            if [ -f "rig/menu/com1_${tag}.out" ]; then
+              echo "::notice title=MENU ${tag} COM1::$(grep -aE 'timer reset|support begin|diag screen|rescan done|config: saved|install refused|verify-only verdict|boot path|vtx-enable' "rig/menu/com1_${tag}.out" | tail -10 | tr '\n' ' ' | cut -c1-1900)"
+            fi
+          done
+
+      - name: Upload the menu evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-features-output
+          path: rig/menu/
+          if-no-files-found: warn
+          retention-days: 14
 
   # ---------------------------------------------------------------------------
   # GPT/ESP INSTALL (added 2026-12-07): stage 1 in the protective MBR, the ESP

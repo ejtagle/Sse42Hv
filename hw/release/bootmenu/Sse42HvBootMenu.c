@@ -11309,6 +11309,19 @@ UsbNativeClaimAndRescan (
       (UINT32)AfterVolumes
       );
   }
+
+#if defined(SSE42HV_BOOTMENU_USB_CLAIM_DISTURB_TEST)
+  //
+  // TEST ONLY, never in a shipped build: the release probe asserts that the
+  // shipped image carries no autotest.  This reproduces the state the `usb-kbd`
+  // arm's liveness assertion guards against - a [U] that ran and left the menu
+  // unable to read a key - so the arm can be shown to fail on "the menu still
+  // reads keys after [U]" and on the boot that follows, instead of only being
+  // observed green.  Build it with
+  // tools/build_bootmenu_local.ps1 -ExtraDefines -DSSE42HV_BOOTMENU_USB_CLAIM_DISTURB_TEST=1
+  //
+  mConIn = NULL;
+#endif
 }
 
 /**

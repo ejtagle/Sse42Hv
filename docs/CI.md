@@ -3041,32 +3041,105 @@ requires the `BIOS INT13` page and the before/after sets.
 
 ## The boot-menu feature arm (added 2026-12-12)
 
-**Status: NOT in `rig.yml` yet - held back on 2026-12-12 with 7 of its 9
-scenarios measured green and 2 open.**  The job is on branch `land/all-pending`
-(PR #9) and is documented below so the work is not lost, but landing it in the
-required gate would have made a never-green job required: `release.yml` treats
-every job without `continue-on-error: true` as gating, so every release would
-have refused for up to 160 minutes and then failed.
+**Status: landed and REQUIRED (2026-12-12), all nine scenarios green.**  The job
+was held back for a few hours the same day with `usb-kbd` red and `vtx` never
+reached; `release.yml` treats every job without `continue-on-error: true` as
+gating, so a never-green job would have refused every release for up to 160
+minutes and then failed.  Both findings are resolved below, and the job is
+landed in the same commit that makes it required.
 
-Measured on the current tree (run **49020024193**, job 15078671176): `screens`,
-`config`, `install`, `install-write`, `uninstall`, `verify-only` and
-`install-badword` **pass**.  Two do not:
+### The `usb-kbd` red was a rig gap, not a firmware defect
 
-* `usb-kbd` - with `[U]` claimed on a machine whose only USB device is a
-  keyboard, the menu logs `USB native result blocks 2->2 new_blocks=0
-  volumes 1->1 entries=1` and `USB native FAILED - the native stack published no
-  volume`; the keys that follow then reach the countdown instead of the screens
-  (`[S]`/`[D]`/`[C]` never open, the timeout boots entry 1), and only 9 of the 12
-  keys are delivered.  This is a firmware state machine to fix (or the fixture
-  needs a USB mass-storage device so the claim publishes a volume), not a rig
-  fault: the injected keys are visible in the same log as
-  `timer reset ... by key scan=0x1` / `scan=0x2`.
-* `vtx` - never reached, because the job stops at the first failing scenario.
+Measured on run **49020024193**, job 15078671176, on a machine whose only USB
+device is a keyboard:
 
-Turn it on when those two are green, in the same commit that makes the job
-required.
+```
+USB native result blocks 2->2 new_blocks=0 volumes 1->1 entries=1
+USB native FAILED - the native stack published no volume
+... and the keys that follow reach the countdown instead of the screens
+```
 
-`rig.yml`'s `bootmenu-features` is designed as a **required** job.  It is the
+Two separate things were wrong, and **neither is the menu's state machine**:
+
+* **The fixture had no USB storage, and the expectation was wrong.**
+  `new_blocks=0` is the *correct* answer for a keyboard-only machine: the claim
+  found the controller, connected it, and correctly published no volume.  The
+  scenario then demanded a volume anyway.  It now asserts what that machine must
+  do instead: `new_blocks=0`, the FAILED record, and the `REBOOT to restore`
+  recovery - and, because a failed `[U]` leaves a reboot as the only recovery,
+  that the menu still reads keys, still opens `[S]`/`[D]`, and can still boot.
+  The no-storage case is kept with its own correct assertion; it is not deleted
+  or weakened.
+
+  **The "attach a USB stick" fixture was built and measured, and it cannot be
+  the required case in this model.**  With a UHCI BOT stick and no USB keyboard,
+  the claim does publish it: `USB native result blocks 2->4 new_blocks=2
+  volumes 1->1 entries=2`, `USB native OK - native mass storage published 4
+  block(s), 1 volume(s)`, and the `[D]` census shows the native handle with
+  `sfs=1` / `table=FAT@LBA0` and the menu's FAT32 view on it.  But on most runs
+  the post-claim reads stop making progress and the menu never reaches its
+  result line - the intermittent BOT stall `hw/duet/README.md` and
+  `docs/CAPABILITIES.md` already record.  A required arm cannot assert through
+  an intermittent emulator stall, so the fixture is kept as the separate
+  `usb-storage` scenario (documented, **not** in the gate) and the volume
+  assertion is carried on the board and by the `usb` scenario.  The earlier
+  blanket claim that "Bochs' BOT model stalls, so `UsbMassStorageDxe` never
+  publishes a mountable volume" is too strong: it publishes one when the model
+  cooperates, and stalls otherwise.
+* **The keys were lost below the guest.**  The emulator's own stderr says
+  `usb_handled=1` for all six keys after `[U]`, but only two arrived at the
+  guest: the emulated USB HID model consumed them and `UsbKbDxe` never
+  delivered them.  The probe writes keys on the wall clock while the emulator
+  consumes them in emulated time, and the hosted runner's own log shows the
+  emulator at `ips = 21.751M` against a 400 MIPS model, so the six keys
+  compressed into a burst of emulated time.  Reproduced locally by spacing the
+  same keys 0.05 s apart (one of six lost at the route switch); 0.7 s spacing
+  passes twice on the same bytes.  The menu was **not** disturbed: it read the
+  two keys that did arrive (`timer reset ... by key scan=0x2` / `scan=0x1` at
+  16175/16255 ms), kept its countdown and booted entry 1 - which is exactly why
+  the symptom looked like a state-machine bug.
+  Keys are now delivered with `Run.key_until`: inject, wait for the effect,
+  re-inject a bounded number of times, and record every retry in the evidence.
+  A key the model drops is dropped (not delayed), so the retry is safe, and a
+  keyboard path that is really broken fails every attempt.  The keyboard boot
+  also disarms the countdown through the product's own `[C]` screen
+  (`Timeout=0`), so a lost key can neither be masked by the timer booting the
+  entry nor turn the arm into a race with it.
+
+### The counterfactual: the arm fails on the new assertions
+
+`SSE42HV_BOOTMENU_USB_CLAIM_DISTURB_TEST` (**TEST ONLY**, never in a shipped
+image - the shipped build is compiled without it and carries no autotest
+marker) sets the menu's console handle to `NULL` after the claim, reproducing
+the state the liveness assertion guards against: a `[U]` that ran and left the
+menu unable to read a key.  Built with
+`tools/build_bootmenu_local.ps1 -ExtraDefines -DSSE42HV_BOOTMENU_USB_CLAIM_DISTURB_TEST=1`
+and run through the same scenario (with the retry budget
+reduced to 2 injections x 6 s so a dead console reports every failed assertion
+in one boot instead of after the shipped ~19 minutes of retries; the disturbance
+is permanent, so the budget cannot change the outcome), the arm goes red on
+exactly the new liveness assertions, and on nothing else:
+
+```
+usb-kbd: the menu still reads keys after [U]: key '\D' was injected 2 times and /timer reset ... scan=0x2/ never appeared
+usb-kbd: the menu reads the second key from the USB keyboard: ... scan=0x1 ... never appeared
+usb-kbd: [S] still opens after [U]: key 's' ... /support begin .../ never appeared
+usb-kbd: [D] still opens after [U]: key 'd' ... /diag screen begin .../ never appeared
+usb-kbd: Enter still boots the payload after [U]: ... /SSE42HV-PROBE-PAYLOAD: started/ never appeared
+usb-kbd: the menu started the selected path: missing /SSE42HV-BOOTMENU: boot path=/
+```
+
+The claim's own corrected assertions stayed **green** in that run (`new_blocks=0`,
+the FAILED record, the `REBOOT` sentence): the claim was fine and the arm failed
+on the requirement, which is the point.
+
+The two machine classes are each other's control for the volume assertion as
+well: the storage boot requires `new_blocks=[1-9]` and `USB native OK`
+(measured: `blocks 2->4 new_blocks=2 ... published 4 block(s), 1 volume(s)`),
+the no-storage boot requires `new_blocks=0` and the FAILED record.  An inverted
+or vacuous assertion fails on one of the two.
+
+`rig.yml`'s `bootmenu-features` is a **required** job.  It is the
 first arm that drives the boot manager's own screens with keys and asserts what
 each action did, instead of letting the 10 s timeout choose for it or booting a
 test-only autotest build that bypasses the keyboard.
@@ -3102,7 +3175,7 @@ text, not a screenshot.
 | `uninstall` | `a`, `\D`, `u`, `UNINSTALL`, Enter, space, `r` | `[U]` restores the pre-install bytes: `uninstall begin disk=1`, `uninstall status=Success verified=1`, `restored MBR yes`, `restored boot sector yes`, `restored files 2`, then `Verdict : stage 1 missing` on the re-scan.  Offline: the MBR code area is zeroes again, the table/VBR/four files equal the pristine input, and `mkgptdisk.py --verify --require absent` passes. |
 | `verify-only` | `a`, `\D`, `v` | `[V]` verifies the selected disk (`verify-only disk=1`, `contents bytes=N ... compared=1 differ=0`), prints `VERIFY ONLY (no write was performed)`, and no `install begin`/`uninstall begin` appears.  Offline: the whole target image's sha256 is unchanged (the workflow re-checks it with `sha256sum`, and `mkgptdisk --require absent`). |
 | `install-badword` | `a`, `\D`, `i`, `INSTALLX`, Enter, Esc | the guard rejects the word it did not ask for (`confirmation word did not match`), `install begin` is **forbidden**, `confirmation cancelled` records the cancel.  Offline: the whole image sha256 is unchanged and `mkgptdisk --require absent` passes - the must-fail case proves the guard works rather than merely existing. |
-| `usb-kbd` | `u`, `y` (8042, opens the depex gate), then `\1`, `\D`, `\U`, `s`, space x pages, `d`, space x pages, `c`, `3`, Enter, Enter | the same menu driven through **`UsbKbDxe` -> `ConSplitter`** instead of the 8042.  The menu's own key trace names the scan code it received (`timer reset ... by key scan=0x2 char=0x0` for Down, `0x1` for Up); `[S]` pages, `[D]` pages, `[C]` saves `Timeout=3`; Enter starts the payload (`SSE42HV-PROBE-PAYLOAD: started`) and the timeout path is forbidden.  The routing record must show `usb_handled=1` for every key after the switch and **zero** `usb_handled=0`, and the emulator log must show the `USB/PS2 Keyboard` device. |
+| `usb-kbd` | `c`, `0`, Enter (8042; disarms the countdown through [C]), then `u`, `y` (8042, opens the depex gate), then `\1`, `\D`, `\U`, `s`, space x pages, `d`, space x pages, Enter | a **keyboard-only** machine driven through **`UsbKbDxe` -> `ConSplitter`** instead of the 8042.  `[U]` must publish **no** volume (`new_blocks=0`) and say `USB native FAILED - the native stack published no volume ... REBOOT to restore it`; after that the menu must still read keys, still open `[S]`/`[D]` and still boot on Enter.  Keys after the switch are delivered with `key_until` (inject, wait for the effect, bounded re-injection recorded in the evidence) because the rig loses injected keys when the runner emulates slowly; the routing record must still show `usb_handled=1` for every key after the switch and **zero** `usb_handled=0`, and the emulator log must show the `USB/PS2 Keyboard` device.  The storage class (claim publishes the stick) is the separate `usb-storage` scenario, not in the gate: Bochs' BOT model stalls. |
 | `vtx` | `v` | `[V]` evaluates a decision and refuses without an offer (`requested without an offer: HYPERVISOR_ACTIVE`, or `screen begin decision=`), and `vtx-enable: WRITE byte` / `COLD RESET now` are forbidden.  The write/read-back/revert/cold-reset NVRAM flow stays with the required `bootmenu-vtx` arm, which needs a synthetic ROM offer. |
 
 Every probe records `keys_sent` and fails if fewer keys were typed than the

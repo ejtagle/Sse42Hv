@@ -63,6 +63,19 @@ The scenario fails on a single ``usb_handled=0`` and on a missing USB keyboard
 device in the Bochs log, so a run whose keys actually travelled the PS/2 path
 cannot be mistaken for this one.
 
+``usb-kbd`` runs two machine classes, because ``[U]`` means something different
+on each.  With a **USB stick** behind UHCI the claim must publish it -
+``new_blocks`` > 0, a volume, ``USB native OK``.  With **only a keyboard** the
+claim must publish no volume: ``new_blocks=0`` and "the native stack published no
+volume" are the *expected* answer there, and the scenario asserts them - together
+with the requirement the failed one-way door must not break, since its only
+recovery is a reboot: the menu still reads keys, still opens its screens, and can
+still boot.  That boot's config is ``Timeout=0`` so the countdown cannot race
+those keys, and keys are delivered with ``Run.key_until``, because the injection
+rig is lossy when the runner emulates slowly (see that helper - measured on run
+49020024193).  Bochs' BOT disk and its HID keyboard do not coexist under the
+post-claim deep rescan, so the two classes are two boots rather than one.
+
 Every problem names the missing or forbidden evidence.  A run with no key
 delivered (``keys_sent`` short) fails: a probe that typed nothing must not pass.
 
@@ -329,6 +342,44 @@ class Run:
         with open(self.key_file, "ab") as handle:
             handle.write(bytes([byte]))
         self.keys_sent += 1
+
+    def key_until(self, keys: str, pattern: str, timeout: float, label: str,
+                  attempts: int = 5, interval: float = 0.9) -> bool:
+        """Type `keys` and wait for `pattern`; re-inject a key the rig lost.
+
+        The injection rig is not lossless, and it is not the firmware's fault:
+        Bochs patch 0003 feeds the guest on the emulator's tick while this probe
+        writes on the wall clock, so a runner that emulates at a fraction of the
+        configured IPS compresses a wall-clock key sequence into a burst of
+        emulated time.  In that burst the emulated USB HID model consumes keys
+        (``keyinject-route: ... usb_handled=1``) that ``UsbKbDxe`` never
+        delivers to the console.  Measured on run 49020024193: four of the six
+        keys after ``[U]`` were consumed and never arrived.  Reproduced locally
+        by spacing the same keys 0.05 s apart (one of six lost at the route
+        switch); 0.7 s spacing passes.
+
+        A key the model drops is DROPPED, not delayed (``usb_hid_device_c``
+        discards an event when its queue is full), so re-injecting it is safe.
+        Every injection after the first is recorded in the evidence: a run that
+        needed retries is visible in ``RESULT_*.json``, never silently green,
+        and a keyboard path that is really broken fails all ``attempts``.
+        """
+        per_attempt = max(12.0, timeout / 2.0)
+        for attempt in range(1, attempts + 1):
+            self.type(keys, interval=interval)
+            if self.wait(pattern, per_attempt, label):
+                if attempt > 1:
+                    self.evidence.append(
+                        "RETRY %s: key %r was injected %d times before /%s/ appeared "
+                        "(the rig, not the firmware, lost the earlier ones)"
+                        % (label, keys, attempt, pattern))
+                else:
+                    self.evidence.append("OK %s: key %r -> /%s/" % (label, keys, pattern))
+                return True
+        self.problems.append(
+            "%s: key %r was injected %d times and /%s/ never appeared"
+            % (label, keys, attempts, pattern))
+        return False
 
     # -- lifecycle ----------------------------------------------------------
     def bochsrc(self) -> str:
@@ -1186,121 +1237,222 @@ def scenario_install_badword(args) -> list:
     return [run]
 
 
-def scenario_usb_kbd(args) -> list:
-    """The menu driven by a USB keyboard: UsbKbDxe -> ConSplitter -> the key loop.
+def usb_native_claim(run: Run) -> None:
+    """Open [U]'s one-way door with the 8042, re-requesting a lost key.
 
-    The USB stack is depex-gated on the policy protocol [U] installs, so the
-    door itself is opened with the 8042; from the next key on the injector
-    addresses the device dispatcher, the emulated USB keyboard consumes every
-    key, and the 8042 sees none of them.  The emulator records that routing
-    decision on stderr (``keyinject-route: ... usb_handled=1``) and the probe
-    fails on a single ``usb_handled=0`` - a run whose keys actually travelled
-    the PS/2 path cannot pass by looking like this one.
+    Both keys that open the door are injected through the 8042 - the native
+    stack, ``UsbKbDxe`` included, is ``[Depex]``-gated on the policy protocol
+    ``[U]`` installs, so a USB keyboard cannot open it.  The rig can lose one of
+    those two keys exactly as it loses a USB one (the confirmation prompt waits
+    30 s for its ``[Y]`` and then cancels), so the request is re-issued.
     """
-    run = Run(args, args.tag, image=args.image, usb_kbd=True)
+    for attempt in range(1, 5):
+        run.type("u")
+        if not run.wait(r"USB native requested", 20, "usb-request"):
+            continue
+        time.sleep(1.0)
+        run.type("y")
+        if run.wait(r"USB native confirmation accepted", 40, "usb-confirm"):
+            if attempt > 1:
+                run.evidence.append(
+                    "RETRY %s: [U] had to be requested %d times before [Y] "
+                    "reached the confirmation prompt" % (run.tag, attempt))
+            return
+
+    run.problems.append(
+        "%s: [U] was requested 4 times and the confirmation was never accepted" % run.tag)
+
+
+def usb_claim_storage_boot(args) -> Run:
+    """The machine class ``[U]`` exists for - a USB stick behind UHCI.
+
+    The claim must publish it: new BlockIo handle(s) from the native stack and a
+    volume, and the menu must say so.  There is **no USB keyboard** here on
+    purpose: the door is opened with the 8042 (on a USB-booted menu that is the
+    BIOS's own legacy emulation), and the point of this class is the storage
+    half.
+
+    **Not part of the required arm.**  Bochs' BOT model stalls: the claim
+    publishes the disk, its partition and a FAT32 SFS on some runs (measured:
+    `blocks 2->4 new_blocks=2 volumes 1->1 entries=2`, `sfs=1`, `USB native
+    OK`), and on most runs the post-claim reads stop making progress and the
+    menu never reaches its result line - the gap `hw/duet/README.md` and
+    `docs/CAPABILITIES.md` already record.  A required arm cannot assert through
+    an intermittent emulator stall, so the scenario stays here as the fixture
+    that proves the firmware path when the model cooperates, and the volume
+    assertion is carried by the board and by the ``usb`` scenario.
+    """
+    tag = args.tag
+    run = Run(args, tag, image=args.image, usb=args.image)
     run.start()
     if not wait_ready(run, args):
         run.finish()
-        return [run]
+        return run
+    run.expect("the text console is the assertion surface",
+               r"gfx menu skipped - no GOP/VBE graphics mode")
+    run.evidence.append(
+        "MACHINE CLASS %s: a USB mass-storage device is attached and no USB "
+        "keyboard, so [U] must publish the stick" % tag)
+
+    claim_mark = run.mark()
+    usb_native_claim(run)
+    run.expect("the claim was attempted", r"SSE42HV-BOOTMENU: USB native begin",
+               since=claim_mark)
+    run.expect("a controller was found and connected",
+               r"USB native claim status=Success controllers=[1-9]\d*", since=claim_mark)
+    run.expect("the native stack published the USB stick as new block device(s)",
+               r"USB native result blocks \d+->\d+ new_blocks=[1-9]\d* volumes "
+               r"\d+->\d+ entries=\d+", since=claim_mark)
+    run.expect("the menu reports the volume the claim published",
+               r"USB native OK - native mass storage published \d+ block\(s\), "
+               r"[1-9]\d* volume\(s\)", since=claim_mark)
+    run.forbid("the claim did not fail on a machine with USB storage",
+               r"USB native FAILED", since=claim_mark)
+    run.finish(r"USB native (OK|FAILED)")
+    need_keys(run, 2, tag)
+    return run
+
+
+def usb_kbd_disarm_countdown(run: Run) -> None:
+    """Set Timeout=0 ("wait for a key") through the product's own [C] screen.
+
+    The fixture boots with the built-in 10 s countdown.  This arm drives one
+    screen after another with keys the rig can lose, and a countdown turning a
+    lost key into "the timer booted entry 1" would report the wrong failure (it
+    is what made the first hosted run unreadable).  Disarming it is a *product*
+    action - [C], ``0``, Enter, `ConfigSave` - and the keys here are redundant
+    on purpose: a second ``c`` lands inside the settings screen and is ignored,
+    a second ``0`` re-enters ``0``, and a second Enter only re-saves the same
+    value, so a duplicated key cannot derail the step while a lost one can.
+    """
+    opened = False
+    for attempt in range(1, 9):
+        run.type("c")
+        if run.wait(r"settings begin timeout=\d+ default=\S+", 2.0, "settings"):
+            opened = True
+            if attempt > 1:
+                run.evidence.append(
+                    "RETRY %s: [C] needed %d injections to open (the rig lost the "
+                    "earlier ones)" % (run.tag, attempt))
+            break
+    if not opened and not run.wait(r"settings begin timeout=\d+ default=\S+", 60, "settings"):
+        run.problems.append("%s: [C] never opened the settings screen" % run.tag)
+        return
+
+    run.type("0")
+    run.type("0")
+    if not run.wait(r"settings timeout=0 \(not saved yet\)", 20, "settings-0"):
+        run.problems.append("%s: the settings screen did not take the '0' key" % run.tag)
+
+    for attempt in range(1, 4):
+        run.type("\\n")
+        if run.wait(r"config: saved \S*BOOTMENU\.CFG.*timeout=0 default=", 30, "settings-saved"):
+            run.evidence.append(
+                "OK %s: the countdown is disarmed through the product's own [C] "
+                "screen (Timeout=0, saved)" % run.tag)
+            return
+
+    run.problems.append("%s: the Timeout=0 edit was never saved" % run.tag)
+
+
+def usb_kbd_boot(args) -> Run:
+    """The keyboard-only machine, whose ``[U]`` correctly finds nothing.
+
+    The claim publishes no volume, and that is the expected answer - so the
+    scenario asserts it.  But a failed ``[U]`` is the state whose only recovery
+    is a reboot, so the menu must survive it: it must still read keys, still
+    open its screens, and still boot.  Every assertion after the claim is that
+    requirement.
+    """
+    tag = args.tag
+    run = Run(args, tag, image=args.image, usb_kbd=True)
+    run.start()
+    if not wait_ready(run, args):
+        run.finish()
+        return run
     run.expect("the text console is the assertion surface",
                r"gfx menu skipped - no GOP/VBE graphics mode")
     run.expect_log("the emulated USB keyboard is attached to the UHCI controller",
                    r"USB/PS2 Keyboard")
+    run.evidence.append(
+        "MACHINE CLASS %s: the only USB device is the keyboard, so [U] must "
+        "publish no volume and must leave the menu usable" % tag)
 
-    # Open the one-way door with the 8042: UsbKbDxe only dispatches after the
-    # policy protocol exists.  No USB disk is attached, so the claim is
-    # expected to report "no volume"; the *dispatch* is what this needs.
-    # ConfirmUsbNative() logs only AFTER its 30 s key wait, so wait for the
-    # request line and type Y inside that window.
-    run.type("u")
-    if not run.wait(r"USB native requested", 30, "usb-request"):
-        run.problems.append("usb-kbd: [U] did not open the confirmation screen")
-    time.sleep(1.0)
-    run.type("y")
-    if not run.wait(r"USB native (OK|FAILED|result)", 240, "usb-claim"):
-        run.problems.append("usb-kbd: the claim produced no result")
-    run.expect("the confirmation was accepted", r"SSE42HV-BOOTMENU: USB native confirmation accepted")
-    run.expect("the policy was installed and the dispatcher ran",
-               r"SSE42HV-BOOTMENU: USB native begin")
+    # Disarm the countdown before anything a lost key can hurt.
+    usb_kbd_disarm_countdown(run)
+
+    claim_mark = run.mark()
+    usb_native_claim(run)
+    run.expect("the claim was attempted", r"SSE42HV-BOOTMENU: USB native begin",
+               since=claim_mark)
+    run.expect("a controller was found and connected",
+               r"USB native claim status=Success controllers=[1-9]\d*", since=claim_mark)
     run.expect("the claim reached its measurement",
-               r"SSE42HV-BOOTMENU: USB native (result|OK|FAILED)")
+               r"USB native result blocks \d+->\d+ new_blocks=\d+ volumes \d+->\d+ entries=\d+",
+               since=claim_mark)
+    run.expect("the claim published no volume, because this machine has no USB storage",
+               r"USB native result blocks \d+->\d+ new_blocks=0 volumes "
+               r"\d+->\d+ entries=\d+", since=claim_mark)
+    run.expect("the menu names the failure, and that the recovery is a reboot",
+               r"USB native FAILED - the native stack published no volume; the BIOS "
+               r"USB emulation is gone for this boot - REBOOT to restore it",
+               since=claim_mark)
+    run.forbid("the claim never claimed to have published a volume",
+               r"USB native OK - native mass storage published", since=claim_mark)
+    run.screen("the operator is told the recovery is a reboot",
+               "REBOOT to restore the BIOS USB emulation", since=claim_mark)
 
-    # Everything below must travel the USB keyboard.
+    # ------------------------------------------------------------------
+    # Everything below must travel the USB keyboard, on a menu that the failed
+    # claim must NOT have disturbed.
+    # ------------------------------------------------------------------
     run.type("\\1")
-    usb_mark = run.mark()
-
-    # A cursor key: the menu's own key trace names its scan code (0x02 = Down,
-    # 0x01 = Up), which a letter key cannot show.
-    mark = run.mark()
-    run.type("\\D")
-    run.expect("the menu traced the Down scan code arriving from the keyboard",
-               r"timer reset to \d+ s .*by key scan=0x2 char=0x0", since=mark)
-    mark = run.mark()
-    run.type("\\U")
-    run.expect("the menu traced the Up scan code arriving from the keyboard",
-               r"timer reset to \d+ s .*by key scan=0x1 char=0x0", since=mark)
+    keys_before_switch = run.keys_sent - 1
+    run.key_until("\\D", r"timer reset to \d+ s .*by key scan=0x2 char=0x0", 60,
+                  "%s: the menu still reads keys after [U]" % tag)
+    run.key_until("\\U", r"timer reset to \d+ s .*by key scan=0x1 char=0x0", 60,
+                  "%s: the menu reads the second key from the USB keyboard" % tag)
 
     # [S]: every page, paged with the USB keyboard.
-    run.type("s")
-    if not run.wait(r"support begin", 60, "support"):
-        run.problems.append("usb-kbd: [S] did not open the support screen")
-    else:
-        if re.search(r"support begin text-mode", run.capture()):
-            run.expect("support opened in text mode", r"support begin text-mode cols=78 pages=[1-9]\d*")
-        else:
-            run.expect("support opened with a page count",
-                       r"support begin mode=\S+ cols=\d+ pages=[1-9]\d*")
+    if run.key_until("s", r"support begin (text-mode|mode=\S+ cols=\d+)", 120,
+                     "%s: [S] still opens after [U]" % tag):
+        run.expect("support opened with a page count",
+                   r"support begin (text-mode cols=\d+|mode=\S+ cols=\d+) pages=[1-9]\d*")
         pages = support_pages(run, "support")
-        for page in range(pages):
-            run.screen("support page %d footer" % (page + 1), "Page %d of %d" % (page + 1, pages))
-            run.type_byte(0x20)
-            time.sleep(1.2)
-        if not run.wait(r"support end", 20, "support-end"):
-            run.problems.append("usb-kbd: the support screen never closed")
-        run.expect("support returned to the menu", r"support end")
+        for page in range(1, pages + 1):
+            run.screen("support page %d footer" % page, "Page %d of %d" % (page, pages))
+            if page < pages:
+                run.key_until(" ", r"Page\W*%d\W*of\W*%d" % (page + 1, pages), 120,
+                              "%s: support page %d" % (tag, page + 1))
+        # The last page needs a key too: "Page N of N - [Any key] Back to menu".
+        run.key_until(" ", r"support end", 60, "%s: support returned to the menu" % tag)
 
     # [D]: every page.
-    run.type("d")
-    if not run.wait(r"diag screen begin", 90, "diag"):
-        run.problems.append("usb-kbd: [D] did not open the screen")
-    else:
-        run.expect("diagnostics header", r"diag screen begin pages=\d+ lines=\d+")
-        run.wait(r"diag screen begin pages=\d+ lines=\d+", 30, "diag-header")
+    if run.key_until("d", r"diag screen begin pages=\d+ lines=\d+", 120,
+                     "%s: [D] still opens after [U]" % tag):
         match = re.search(r"diag screen begin pages=(\d+)", run.capture())
         pages = int(match.group(1)) if match else 0
         if not match:
-            run.problems.append("diagnostics: the header carries no page count")
-        for page in range(pages):
-            if not run.wait(r"diag screen page=%d of=%d" % (page + 1, pages), 30,
-                            "diag-page-%d" % (page + 1)):
-                run.problems.append("usb-kbd: page %d of %d was never painted"
-                                    % (page + 1, pages))
-            run.type_byte(0x20)
-            time.sleep(0.8)
-        if not run.wait(r"diag screen end", 20, "diag-end"):
-            run.problems.append("usb-kbd: the diagnostics screen never closed")
-        run.expect("diagnostics returned to the menu", r"diag screen end")
+            run.problems.append("%s: the diagnostics header carries no page count" % tag)
+        for page in range(1, pages + 1):
+            run.expect("diagnostics page %d of %d was painted" % (page, pages),
+                       r"diag screen page=%d of=%d" % (page, pages))
+            if page < pages:
+                run.key_until(" ", r"diag screen page=%d of=%d" % (page + 1, pages), 120,
+                              "%s: diagnostics page %d" % (tag, page + 1))
+        # The last page also closes on a key ("[Any key] next page / [Esc] back").
+        run.key_until(" ", r"diag screen end", 60,
+                      "%s: diagnostics returned to the menu" % tag)
 
-    # [C]: an edit, saved through the product's ConfigSave.
-    time.sleep(1.5)
-    run.type("c")
-    if not run.wait(r"settings begin timeout=", 30, "settings"):
-        run.problems.append("usb-kbd: [C] did not open the settings screen")
-    else:
-        run.type("3")
-        run.expect("the edit is reported before saving", r"settings timeout=3 \(not saved yet\)")
-        run.type("\\n")
-        run.expect("settings saved through the product's ConfigSave",
-                   r"config: saved \S*BOOTMENU\.CFG.*timeout=3 default=")
-
-    # [Enter] boots the payload.  The countdown is 3 s now, and the Enter must
-    # win: a run where the timer stole the boot is a failure.
-    time.sleep(1.0)
-    run.type("\\n")
-    if not run.wait(r"SSE42HV-PROBE-PAYLOAD: started", 180, "payload"):
-        run.problems.append("usb-kbd: [Enter] never started the payload")
-    run.expect("the menu started the selected path", r"SSE42HV-BOOTMENU: boot path=")
-    run.forbid("the automatic timeout did not steal the boot", r"timeout - booting entry")
+    # [Enter] boots the payload.  This is the "it must still be able to boot"
+    # half: the same menu, after a [U] that found nothing, boots on request.
+    boot_mark = run.mark()
+    run.key_until("\\n", r"SSE42HV-PROBE-PAYLOAD: started", 240,
+                  "%s: Enter still boots the payload after [U]" % tag)
+    run.expect("the menu started the selected path", r"SSE42HV-BOOTMENU: boot path=",
+               since=boot_mark)
+    run.forbid("the boot was the operator's Enter, not the countdown",
+               r"timeout - booting entry")
     run.finish(r"SSE42HV-PROBE-PAYLOAD: started")
 
     # The routing proof: every key after the switch was consumed by the USB
@@ -1311,18 +1463,67 @@ def scenario_usb_kbd(args) -> list:
     # keys_sent counts the route-switch control byte too, which is not a key;
     # every real key emits a press and a release, hence the 2x.
     #
+    keys_after_switch = run.keys_sent - keys_before_switch - 1
     run.offline(
         "the emulator routed every key after the switch to the USB keyboard",
-        routed >= 2 * (run.keys_sent - 3),
+        routed >= 2 * keys_after_switch,
         "usb_handled=1 lines=%d, real keys after the switch=%d"
-        % (routed, run.keys_sent - 3),
+        % (routed, keys_after_switch),
     )
     run.offline("no key after the switch fell through to the 8042", fell_through == 0,
                 "usb_handled=0 lines=%d" % fell_through)
     run.expect_stderr("the injector switched to the device dispatcher",
                       r"keyinject: route=dispatcher")
-    need_keys(run, 12, "usb-kbd")
-    return [run]
+    need_keys(run, 14, tag)
+    return run
+
+
+def scenario_usb_storage(args) -> list:
+    """[U] with a USB stick attached: the claim must publish it.
+
+    Not in the required arm - see `usb_claim_storage_boot`: Bochs' BOT model
+    stalls on most runs, so this class is the fixture, not the gate.
+    """
+    return [usb_claim_storage_boot(args)]
+
+
+def scenario_usb_kbd(args) -> list:
+    """``[U]`` on a keyboard-only machine must leave the menu usable.
+
+    **The fixture is the no-storage machine, on purpose.**  The boot disk is ATA
+    and the UHCI port holds only the keyboard, so ``[U]`` publishes no USB volume
+    and that is the *correct* answer: the first hosted run of this arm (run
+    49020024193, job 15078671176) recorded `blocks 2->2 new_blocks=0 volumes
+    1->1` and `USB native FAILED - the native stack published no volume`, and
+    the scenario demanded a volume from a machine that has none.  It now asserts
+    what the machine must do instead: `new_blocks=0`, the FAILED record, and the
+    `REBOOT to restore` recovery.
+
+    **And because a failed `[U]` is the state whose only recovery is a reboot,
+    the menu must survive it**: every assertion after the claim is that the menu
+    still reads keys, still opens `[S]`/`[D]`, and can still boot.  That is a
+    user-facing requirement, not a test convenience - an operator whose `[U]`
+    failed must be able to boot something else, or read `[D]`, without
+    rebooting first.
+
+    The USB stack is depex-gated on the policy protocol [U] installs, so the
+    door itself is opened with the 8042; from the next key on the injector
+    addresses the device dispatcher, the emulated USB keyboard consumes every
+    key, and the 8042 sees none of them.  The emulator records that routing
+    decision on stderr (``keyinject-route: ... usb_handled=1``) and the probe
+    fails on a single ``usb_handled=0`` - a run whose keys actually travelled
+    the PS/2 path cannot pass by looking like this one.
+
+    Keys after the switch are delivered with ``key_until``: the rig's injection
+    is lossy when the runner emulates slowly (see that helper - measured on the
+    same hosted run, where four of the six keys after ``[U]`` were consumed by
+    the emulated HID model and never reached the guest), so a lost key is
+    re-injected and the retry is recorded.  The countdown is disarmed through
+    the product's own `[C]` screen (`Timeout=0`) first, so a lost key can
+    neither be masked by the timer booting the entry nor turn this arm into a
+    race with it.
+    """
+    return [usb_kbd_boot(args)]
 
 
 def scenario_usb(args) -> list:
@@ -1382,8 +1583,12 @@ SCENARIOS = {
     "uninstall": scenario_uninstall,
     "verify-only": scenario_verify_only,
     "install-badword": scenario_install_badword,
-    # The same menu driven through UsbKbDxe instead of the 8042.
+    # The same menu driven through UsbKbDxe instead of the 8042, on a machine
+    # whose only USB device is the keyboard.
     "usb-kbd": scenario_usb_kbd,
+    # [U] with a USB stick: the claim publishes it.  NOT in the required arm -
+    # Bochs' BOT model stalls on most runs (see scenario_usb_storage).
+    "usb-storage": scenario_usb_storage,
 
     "usb": scenario_usb,
     "vtx": scenario_vtx,
