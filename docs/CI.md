@@ -1166,30 +1166,108 @@ CR3 is invalid, and refusing it is the check doing its job.
    `SvmDisable()` refuses by name a restore whose LME=0 would fault with paging
    on, instead of letting the `#GP` land in the host's IDT.
 
-**Where it stops now (measured, with 3 and 4 fixed).**  The kernel boots:
-`Linux version 6.10.14`, the e820/memblock map, ACPI (RSDP/RSDT/FACP/DSDT/APIC/
-HPET/SSDT parsed from the firmware's tables), `smp: Brought up 1 node, 1 CPU`,
-the PCI bus, the 8250 driver claiming `ttyS0`, and `i8042` - to t=2.10 s.  Two
-blockers remain, both outside the EFER/PDPTR defect this round owned:
+5. *The AMD arm's one-CPU initramfs was not an archive.*  The local media had
+   been assembled through a host-side text pipeline, and PowerShell 5.1's `>`
+   re-encodes a native command's stdout as UTF-16LE: the Intel containers
+   carried `initrd 2399 bytes, 1f 8b 08 00`, while
+   `guest-normal-1cpu.bin` carried `initrd 4770 bytes, ff fe 1f 00`: a UTF-16LE
+   BOM, every second byte zero where the text pipeline wrote a character
+   (1244 of 2385), the rest `0xFF` from U+FFFD replacements, and the gzip magic
+   gone.  The kernel named it exactly: `Initramfs unpacking failed: invalid magic
+   at start of compressed archive`.  The Linux recipe in `build-guest.sh` was
+   already binary-safe; nothing proved the media it produced.  `build-guest.sh` now
+   checks each stream (`1f 8b`, `gzip -t`, newc `070701`) and
+   `mk-container.py` refuses a non-gzip initrd or a non-ELF kernel, so a text
+   pipeline fails at build time by name.  The rebuilt media has `initrd 2502
+   bytes, 1f 8b 08 00`; the kernel reports `RAMDISK: [mem ...]` and `Freeing
+   initrd memory: 4K` with no unpacking error.
+6. *The launch's stop-unwind read the caller's stack after the guest had used
+   it.*  `SvmDeferredLaunch`'s C frame lives on the caller's stack; on a capture
+   launch the caller's continuation is the guest, so from the first `#VMEXIT`
+   that frame is guest stack and an OS reuses it.  Measured: `SvmEnable` logged
+   `live EFER=0xD01`, the stop read `SavedEfer=0x0` from the same frame,
+   `SvmDisable` refused (LME=0 with `CR0.PG=1`), and the host then returned
+   through the relocated copy with the guest's CR3 installed - a `#GP` with no
+   handler, the silent reset the arm kept showing (`SecCoreStartupWithStack`
+   in COM1).  The EFER restore value, the "guest ever ran" bit and the last exit
+   code are now copied into the relocated copy's BSS before `VMRUN`;
+   `AsmSvmLaunchGuest`'s unwind branches on that bit, returns normally only
+   when the guest never ran (a prepare failure, frame intact), and otherwise
+   calls `SvmHostStopRefuse()` on the host stack.  That function reads only
+   VMM-owned state, restores EFER from the saved `0xD01` (`0x901`, LMA masked),
+   keeps the identity CR3 installed and halts - it never returns to the
+   clobbered frame.  Measured after the fix: `STOP-UNWIND REFUSED - dispatcher=1
+   last exit=0x78`, `STOP-UNWIND VMM state: saved EFER=0xD01 ...`,
+   `SvmDisable restores EFER=0xD01 -> 0x901`, and **no reset**.
 
-* The initrd the loader hands over unpacks as garbage: `Initramfs unpacking
-  failed: invalid magic at start of compressed archive` (the kernel copies
-  `[mem 0x214f5e90-0x214f7131]`, 4769 bytes, and rejects it).  Without a root
-  filesystem there is no `/init`, so `GUEST: DONE` cannot be reached even if the
-  kernel completes.
-* The launch's **unwind** path is unsound for an OS guest: it runs the guest on
-  the caller's stack (by design - the capture launch continues the firmware's
-  own context), so when the guest stops, `SvmDeferredLaunch`'s own frame is in
-  memory the OS now owns and `SavedEfer` comes back as garbage (measured:
-  `SvmDisable would restore EFER=0x0 ...` after the same frame's `SvmEnable`
-  logged `live EFER=0xD01`); and after `AsmWriteCr3 (HostCr3)` the host is
-  running the copy's code under the firmware's page tables, which do not map the
-  copy - `#PF` on the next `ret`, i.e. the same silent reset.  Both are the
-  "VMM state must live in VMM-owned memory" rule that defect 3 already
-  violated once.
+**Where it stops now (measured, with 1-4 fixed).**  The kernel boots through
+`Linux version 6.10.14`, e820/memblock, the firmware ACPI tables, PCI, ttyS0,
+i8042 - and now **into user mode**: `Run /init as init process`.  That last
+step needed one more fix:
 
-**Not proven.** User mode on AMD (`GUEST: DONE`), the S3 cycle end to end (the
-guest never reaches `/sys/power/state`), two CPUs on AMD (D14), WinPE on AMD
+* *The HLT policy keyed on a per-VCPU BOOLEAN the exit dispatcher did not see.*
+  The launch printed `live EFER=...` and the guest reached i8042, then the
+  dispatcher read `hltresumable=0` while the launch was active, treated the
+  kernel's `hlt` in `msleep`/idle as a stop and unwound.  The dispatcher now
+  also asks `SvmHostLaunchGuestActive()` - a flag `SvmDeferredLaunch` sets in the
+  same relocated copy the dispatcher runs from - so a launch guest's HLT is the
+  architectural idle.  Measured: `HLT exit ... hltresumable=0 launchactive=1`
+  then `HLT idle 1 ... intercept dropped`, and the boot continued from
+  t=2.09 s to `Run /init` at t=2.40 s.
+
+**The remaining blocker is in the model, not in the launch.**  The first
+ring-3 -> ring-0 transition after `Run /init` double-faults:
+
+```
+[    2.428380] traps: PANIC: double fault, error_code: 0x0
+[    2.428403] RIP: 0010:exc_page_fault+0x1c/0x5f0
+[    2.428637] RSP: 0008:00007fff0e502008 ...
+[    2.428710] Kernel panic - not syncing: Fatal exception in interrupt
+# bochs.log:
+fetch_ss_descriptor: SS.AR byte not writable data
+```
+
+The `#PF` handler is entered with the **user stack** (RSP ~`0x7fff...`, CR2 =
+RSP-8) instead of the ring-0 stack, so the CPU never performed the TSS stack
+switch, and the model's TSS/SS descriptor fetch refuses the descriptor it reads.
+The same firmware and the same kernel, on the same Bochs with the VT-x backend
+(`boot-linux-amd`'s Penryn control, 2-CPU guest), runs `/init` and prints
+`GUEST: DONE` - so the guest, the media and the firmware shape are sound; only
+the AMD-V guest-state/TSS path differs.
+
+**What the model does not implement.**  Bochs 3.1.devel's SVM (`cpu/svm.cc`)
+saves and loads only ES/CS/SS/DS in `SvmEnterSaveHostState`,
+`SvmEnterLoadCheckGuestState`, `SvmExitSaveGuestState` and
+`SvmExitLoadHostState`.  FS and GS bases, LDTR **and TR** are handled only by
+`VMLOAD`/`VMSAVE`; `VMRUN` and `#VMEXIT` never touch them.  The VMCB's
+`Save.Tr` therefore stays at the value the launch filled (0, the firmware's
+null TR) while Linux executes `ltr 0x40`: the driver's own evidence reads
+`liveTR=0x40 vmcbTR=0x0`.  On silicon `#VMEXIT` would write the guest TR back to
+`Save.Tr` and the next `VMRUN` would load it; the model does neither, so the
+ring transition that needs the task state is not modelled.  This is the same
+class as the EFER mirror: state that only one of the two images (or only the
+model's internal copy) knows.
+
+**Honest resolution.**  Either extend the pinned Bochs SVM model to save/load
+TR, LDTR, FS/GS base and KERNEL_GS_BASE in `VMRUN`/`#VMEXIT` (one hunk in an
+existing harness patch, so the series stays at 16 - it is not a new patch),
+regenerate `SHA256SUMS`, and rerun these arms; or prove on silicon that this
+driver's reliance on the hardware's VMRUN/#VMEXIT save/restore is correct (the
+driver does not use VMSAVE/VMLOAD around the OS-facing guest).  Until one of
+those happens these arms cannot go green in this model, and the release stays
+blocked.
+
+**S3 on AMD.**  `boot-linux-amd-s3` uses the same kernel and the same
+`linuxlegacy` firmware with `PcdSse42HvS3WakeChain=TRUE` (now set by
+`prepare-ovmf.ps1`).  It reaches the same point - `Run /init`, then the same
+double fault - so `/init` never runs and Linux never writes `mem` to
+`/sys/power/state`; therefore **no** `S3-SVM: PM1 write`, FACS stash, real OUT,
+re-arm or entry at the guest vector executes.  The arm stops before the cycle,
+not inside it; none of the S3 assertions fired.
+
+**Not proven.** A user-space program on AMD (the kernel reaches `Run /init`; the
+first ring transition double-faults in the model, and the guest's `GUEST: DONE`
+is not printed), the S3 cycle end to end, two CPUs on AMD (D14), WinPE on AMD
 (the arm is wired and runs in `winpe.yml`, but no run has been observed), and any
 AMD silicon.  Both required arms remain **red**, so the release stays blocked.
 

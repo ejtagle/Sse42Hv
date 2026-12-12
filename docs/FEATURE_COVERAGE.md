@@ -98,7 +98,7 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **D6** CPUID overlay - advertised set | SSE4.1/4.2/POPCNT/XSAVE set; OSXSAVE derived; max basic leaf raised to `0x0D`; leaf `0x0B` topology and `0x0D` synthesized | guest word measured through a real VM exit in `boot`/`boot-merom`/`boot-linux-2cpu` (`SSE42HV-BOOTMENU: diag cpuid1 ecx=`; `guest CPUID.1H:ECX=0x...`); CPUID KATs (`CPUID_LEAF_0B`, `CPUID_LEAF_0D`, `CPUID_XSAVE_OSXSAVE`, `CPUID_MAXPHYADDR`, `CPUID_TOPOLOGY_SHIFT`); Linux guest sees 2 CPUs and boots.  Board: host word `0x0408E3BD` recorded, guest word **†** | synthetic CI launcher; Linux 6.10.14; board: host word recorded, guest word † | core2_penryn_t9600; core2_duo_merom_t7700; board P5G41T-M LX | partially proved - guest word in Bochs; on the board only the host word is recorded |
 | **D7** CPUID overlay - hidden set and four-state policy | VMX, PDCM/leaf `0A`, PCID, TSC_DEADLINE, x2APIC (shipped), AVX/AVX-512, AES-NI, PCLMULQDQ, MOVBE, RDRAND, RDSEED, leaf `0C`/out-of-range, hypervisor leaf = 0; each with a tier and a reversal condition | `Cpuid.c`; `[D]` prints host vs guest vs policy; `docs/CAPABILITIES.md` "The hides, and why"; tier-2 instructions have KATs (`AES*`, `PCLMULQDQ*`, `MOVBE*`, `RDRAND*`); guest CPUID observed in CI.  The **policy itself** has no runtime assertion beyond the guest word; the board word is consistent | synthetic CI launcher; Linux 6.10.14 | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
 | **D8** VT-x launch (`VMXON`, `VMLAUNCH`, deferred at `ExitBootServices`) | driver entry runs KAT/CPU gate/VMXON/MADT/S3 policy; the BSP stays native until the selected loader's `ExitBootServices`, where a wrapper `VMLAUNCH`es the guest | required `rig.yml` `boot` (KAT, `initialising VMX`, `launching BSP guest (VMLAUNCH, deferred)`, guest CPUID vendor, no crash), `boot-merom`, `bootmenu-pcivga`, `bootmenu-gpt`, `bootmenu-gate`; release `probe` arms; Linux 2-CPU and WinPE arms.  Board: the driver ran and the launch is **†** (reached the Windows logo, then hung) | synthetic CI launcher; Linux 6.10.14; WinPE; board † | core2_penryn_t9600; core2_duo_merom_t7700; board P5G41T-M LX | partially proved - full mechanism in Bochs; the board launch is board-observed only |
-| **D9** SVM launch (`VMRUN`) | AMD-V install, identity map, relocated deferred launch, `VMRUN` at `ExitBootServices`, M1/M2/M3 markers | required `rig.yml` `boot-amd` on turion64_tyler (3 vCPU): `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached - launch exits=...`, `[AP-PARKED]`; **required `boot-linux-amd` launches the pinned Linux 6.10.14 payload on turion64_tyler**: `SVM identity map: PASS ... cpuid=1 hlt=1 other=0`, `SVM: ExitBootServices handoff`, `SVM: launch guest's first #VMEXIT code=0x72`, the loader's boot_params/e820 handoff and the jump to the kernel entry, where **Linux 6.10.14 itself now boots** (version banner, e820/memblock, the firmware ACPI tables, PCI, the 8250 console, `i8042`) to t=2.10 s after the `SVM: VMRUN PDPTR check failed` defect was diagnosed and fixed (`VMCB.Save.Efer` is now the authority for the guest's EFER; `docs/CI.md`).  The boot past that point is blocked outside the launch: the initrd does not unpack (`invalid magic`) and the stop-unwind path corrupts the VMM's frame, so user mode is **not** reached and the arm is still red; local logs `svm-k8-*`; `svm-profiles.yml` proves exactly 8 SVM instructions are compiled in | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler (K8 rev G) | real OS in Bochs (the launch runs the OS; the arm is red further in) |
+| **D9** SVM launch (`VMRUN`) | AMD-V install, identity map, relocated deferred launch, `VMRUN` at `ExitBootServices`, M1/M2/M3 markers | required `rig.yml` `boot-amd` on turion64_tyler (3 vCPU): `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached - launch exits=...`, `[AP-PARKED]`; **required `boot-linux-amd` launches the pinned Linux 6.10.14 payload on turion64_tyler**: `SVM identity map: PASS ... cpuid=1 hlt=1 other=0`, `SVM: ExitBootServices handoff`, `SVM: launch guest's first #VMEXIT code=0x72`, the loader's boot_params/e820 handoff and the jump to the kernel entry, where **Linux 6.10.14 itself now boots** (version banner, e820/memblock, the firmware ACPI tables, PCI, the 8250 console, `i8042`) to t=2.10 s after the `SVM: VMRUN PDPTR check failed` defect was diagnosed and fixed (`VMCB.Save.Efer` is now the authority for the guest's EFER; `docs/CI.md`).  The boot now reaches `Run /init as init process`; the first ring transition then double-faults in the Bochs SVM model (TR/FS/GS are not part of its `VMRUN`/`#VMEXIT` state, `fetch_ss_descriptor: SS.AR byte not writable data`), so a user-space program does **not** run and the arm is still red; local logs `svm-k8-*`; `svm-profiles.yml` proves exactly 8 SVM instructions are compiled in | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler (K8 rev G) | real OS in Bochs (the launch runs the OS; the arm is red further in) |
 | **D10** SVM `VV` cascade (scan -> cache -> capture -> pin) | four tiers resolve the AP's STARTUP vector: scan the guest's page table, cache the result, capture the sender's ICR write on one exit, pin (leave the AP parked) as fail-closed | local Bochs proofs with test-only `CI_LAUNCHER_VV_CASCADE` modes 1..4 and committed logs `docs/logs/svm-ap-cascade-scan.txt`, `-cache`, `-pin`, `-linux`; the CI `boot-amd` arm exercises scan+cache on 3 vCPUs (`[AP-VV] source=Scan`, `source=Cache`, `[AP-VV-DB] drop`).  Capture and pin are local-only; no board | synthetic CI launcher; no OS | turion64_tyler | proved in Bochs |
 | **D11** runtime vendor selection (one image, both backends) | one firmware; `ShouldRunHere()` selects GenuineIntel -> VT-x, AuthenticAMD -> SVM, otherwise a named refusal; each backend refuses if entered unselected | required `rig.yml` `boot-amd` boots **one** `OVMF-ci-amd.fd` on `core2_penryn_t9600` (SELECTED=VMX, `SVM-entry-calls=0`, no SVM line), `turion64_tyler` (SELECTED=SVM, `VMX-entry-calls=0`, no `initialising VMX`/`VMLAUNCH`) and `p4_prescott_celeron_336` (`CPUID.1H:ECX.VMX=0` refusal, no launch); **required `boot-linux-amd` boots ONE `OVMF-ci-linuxlegacy.fd` on both models with the same OS payload** (VT-x control: 2 CPUs online; AMD: SELECTED=SVM, no VMX line, the Linux loader and kernel running); committed logs `docs/logs/two-model-*.txt`; `svm-profiles.yml` on the compile side | synthetic CI launcher; **Linux 6.10.14** | core2_penryn_t9600; turion64_tyler; p4_prescott_celeron_336 | real OS in Bochs |
 | **D12** APs under VT-x (park + OS bring-up) | APs are virtualized at driver entry; the OS's own INIT-SIPI-SIPI bring-up runs through the SIPI emulation; the BSP guest is launched at EBS | required `boot-linux-2cpu` (real Linux: `smp: Brought up 1 node, 2 CPUs`, guest `online=[0-1]`) and `boot`/`boot-merom`; WinPE KD sample: `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, CPU1 clock-interrupt count 28121 (`docs/V40_CPU1_ONLINE.md` section 5.3); local `vtx-2cpu-apwake-fixed-*.txt`; `svm-k8-osap-vtx-2cpu-*.txt` control | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
@@ -136,11 +136,13 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 `boot-linux-amd-s3` arms (`rig.yml`) are the first real-OS runs on the AMD-V
 backend.  The launch path runs a real Linux payload - install, identity-map
 self-test, `VMRUN`, the loader's boot_params/e820 handoff and the kernel's own
-instructions - and four real defects were found and fixed on the way
+instructions - and six real defects were found and fixed on the way
 (`docs/CI.md`, "The AMD-V real-OS arms"): the missing emulator paging provider on
 the deferred launch, `LMA = LME & CR0.PG` derivation on the EFER write, the
-per-CPU VMCB/HSAVE block allocated as OS-reusable memory, and a `SvmEnable()`
-out-parameter that was left unwritten on refusal.
+per-CPU VMCB/HSAVE block allocated as OS-reusable memory, a `SvmEnable()`
+out-parameter that was left unwritten on refusal, the one-CPU initramfs that was
+a UTF-16LE text file instead of a gzip stream, and the stop-unwind that read the
+caller's stack after the guest had used it.
 
 The `SVM: VMRUN PDPTR check failed` blocker that this paragraph used to record as
 open is **diagnosed and fixed**: the guest's RDMSR of EFER was answered from a
@@ -148,20 +150,30 @@ stale software mirror (`0x0`) instead of the VMCB's architectural field
 (`0x1D01`), so Linux's `rdmsr / bts SCE,NX / wrmsr` read-modify-write dropped LME
 and wrote `0x801` back; the read now derives from `VMCB.Save.Efer`.  With that
 fixed the kernel boots - version banner, e820/memblock, ACPI tables read from the
-firmware, PCI, the 8250 console, `i8042` - to t=2.10 s of its own log.
+firmware, PCI, the 8250 console, `i8042` - and, after the initrd and HLT fixes,
+**into user mode**: `Run /init as init process` at t=2.40 s.
 
-Both arms are still **red**, and not at a `VMRUN` this time: the loader's initrd
-does not unpack (`Initramfs unpacking failed: invalid magic at start of
-compressed archive`, so there is no `/init` and no `GUEST: DONE`), and the
-launch's *unwind* path corrupts the VMM's own frame when a guest stops (the
-guest runs on the caller's stack, and the host returns through the copy's code
-with the firmware's CR3).  The S3 arm additionally refuses at driver entry
-because its firmware build cleared `PcdSse42HvS3WakeChain` (fixed in
-`prepare-ovmf.ps1` this round, not yet re-run).  So the rows whose feature needs
-a *completed* boot (S3, the MADT-driven AP path, the WinPE guest, the ACPI
-classifier on a resumed OS, user mode) are **not** upgraded here: a partial run
-is not evidence for a feature that never executed.  The board column stays
-untouched: no AMD silicon exists.
+**The remaining blocker is the model's task-state path, not the launch.**  The
+first ring-3 -> ring-0 transition after `Run /init` double-faults: the `#PF`
+handler is entered on the user stack (RSP ~`0x7fff...`, CR2 = RSP-8), the model
+logs `fetch_ss_descriptor: SS.AR byte not writable data`, and the kernel panics
+with `Fatal exception in interrupt`.  Bochs's SVM (`cpu/svm.cc`) saves/loads only
+ES/CS/SS/DS in `VMRUN`/`#VMEXIT`; FS/GS base, LDTR and TR are `VMLOAD`/`VMSAVE`-
+only, so the VMCB's `Save.Tr` stays at the launch value (`0`, the firmware's null
+TR) while Linux executes `ltr 0x40` (`liveTR=0x40 vmcbTR=0x0`).  The same firmware
+and kernel on the VT-x backend reach `/init` and `GUEST: DONE`, so the guest and
+media are sound.  The honest resolution is to extend the pinned Bochs SVM model
+to save/load TR/LDTR/FS/GS/KERNEL_GS_BASE (one hunk in an existing harness patch,
+not a new patch) or to prove on silicon that the driver's reliance on the
+hardware's `VMRUN`/`#VMEXIT` save/restore is correct.  The S3 arm stops at the
+same point - `/init` never runs, so Linux never writes `mem` to
+`/sys/power/state` and no S3-SVM milestone executes.
+
+Both arms are still **red**.  The rows whose feature needs a *completed* boot
+(S3, the MADT-driven AP path, the WinPE guest, the ACPI classifier on a resumed
+OS, a user-space program) are **not** upgraded here: a partial run is not
+evidence for a feature that never executed.  The board column stays untouched:
+no AMD silicon exists.
 
 **A note on the `[D]` pager ("five pages").**  `MENU_DIAG_PAGE_ROWS` is 21 and
 `Pages` is computed from the line count, so the operator sees 3-5 pages
