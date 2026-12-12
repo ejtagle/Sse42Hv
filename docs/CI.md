@@ -2894,3 +2894,105 @@ cause.  `docs/INT13_BOARD_PROBE.md` records the proof, the limits
 The release probe requires `VOLDIAG handles: BlockIo=[1-9]` and
 `VOLDIAG volumes opened=[1-9]`; the `bootmenu-pcivga` diagautotest arm
 requires the `BIOS INT13` page and the before/after sets.
+
+## The boot-menu feature arm (added 2026-12-12)
+
+`rig.yml`'s `bootmenu-features` is a **required** job.  It is the first arm that
+drives the boot manager's own screens with keys and asserts what each action
+did, instead of letting the 10 s timeout choose for it or booting a test-only
+autotest build that bypasses the keyboard.
+
+**How the keys reach the menu.**  Bochs patch 0003 tails a file named by
+`BX_KEYINJECT` and types appended bytes into the guest.  The injection map is
+letters (the emulator case-folds), digits, space, Enter, Tab, Backspace and
+Esc; there are **no cursor keys and no `+`/`-`**.  A scenario never depends on
+one: the countdown reset uses `[S]`, and the settings screen is driven with a
+digit and Enter.
+
+**Why the menu is in text mode here.**  The menu paints a VBE/GOP graphical
+menu when a graphics protocol exists and the 80x25 text console otherwise.
+The graphical painter cannot be read from a headless run (no OCR), while the
+text painter writes every row to ConOut, which is COM1.  The arm therefore uses
+the legacy-only VGA topology (no `slot1=pcivga`, the same `pci:` line as
+`bootmenu-gate`): the menu logs `gfx menu skipped - no GOP/VBE graphics mode`
+and every row the operator would see is in the capture.  This is the menu's own
+text, not a screenshot.
+
+**Scenarios and what each asserts** (`hw/release/probe_menu_features.py`):
+
+| scenario | keys | asserted outcome |
+|---|---|---|
+| `screens` | `s`, space Ã— pages, `d`, space Ã— pages, `r`, `c`, `3`, Enter, Enter | the **first** key proves the countdown reset (`timer reset to N s ... by key scan=0x0 char=0x73`); `[S]` opens and every page footer `Page k of N` and its `support line=` content is painted; `[D]` pages through **every** page the build reports (`diag screen page=k of=N`, 3 pages / 55 lines measured on 2026-12-12) and the page text carries `VOLDIAG: BlockIo=`, `VOLDIAG: blockio int13=`, the `same=` media comparison, `BIOS INT13 - live per-drive probe`, `USB CONTROLLERS - PCI config reads only` and the INT13 census/producer lines; `[R]` runs both halves and reports `rescan done ... refused=0 failed=0`, `entries=N after rescan`, `countdown armed after rescan`; `[C]` saves `Timeout=3` through `ConfigSave` (`config: saved ... timeout=3 default=`, `SAVED to \SSE42HV\BOOTMENU.CFG`); the final Enter starts the listed entry (`boot path=\shellx64.efi`) and the **payload's own** marker `SSE42HV-PROBE-PAYLOAD: started` appears.  The timeout path is forbidden, so the boot cannot be the timer's. |
+| `config` | `c`, `3`, Enter on boot 1; nothing on boot 2 | the same medium is booted twice; boot 2 must print `config: loaded ... BOOTMENU.CFG (N bytes)` and `config: Timeout=3 s`, and the settings screen must open with `settings begin timeout=3`.  Persistence is asserted across a cold boot, not "a screen said saved". |
+| `install` | `a`, `v`, `i` | `[A]` opens the read-only table (`begin (read-only scan)`, `disks=2`), names the boot disk as `not installable` and the GPT target as `stage 1 missing`, prints the write set (`Writes: 446 bytes at LBA 0, the ESP boot sector, four files`); `[V]` verifies the selected disk (`verify-only verdict=`, `contents bytes=`); `[I]` on the boot disk is **refused by name** and `install begin disk=` is forbidden.  The target image is then re-parsed off-line with `mkgptdisk.py --verify --require absent`, so a hidden write would fail the arm. |
+| `vtx` | `v` | `[V]` evaluates a decision and refuses without an offer (`requested without an offer: HYPERVISOR_ACTIVE`, or `screen begin decision=`), and `vtx-enable: WRITE byte` / `COLD RESET now` are forbidden.  The write/read-back/revert/cold-reset NVRAM flow stays with the required `bootmenu-vtx` arm, which needs a synthetic ROM offer. |
+
+Every probe records `keys_sent` and fails if fewer keys were typed than the
+scenario sends, so a firmware that silently ignores injection cannot pass by
+asserting only what it painted itself.
+
+**What a keyboard cannot do in this emulator.**  The install screen's selection
+starts at disk 0 and moves only on Up/Down/`+`/`-`, none of which the injection
+patch can produce.  On the CI fixture disk 0 is the boot stick, which the
+installer correctly refuses to write, so the keyboard-driven `[A]` arm proves
+the table, the verify and the **refusal** - the `[I]`/typed-`INSTALL` write
+path stays with the required `bootmenu-gpt` arm, which calls the same
+`InstallApply` through the test-only entry point and verifies the bytes
+structurally.  That split is deliberate and is the reason `install` does not
+assert `install status=`.
+
+**Failure evidence for this arm.**  Two runs on 2026-12-12:
+
+* **It caught a real defect.**  `[D]`'s page builder emitted an 84-column row
+  (`diag line too long (84 > 79)`) on the shipped profile: the INT13 skip
+  message did not fit `MENU_COLS`.  The arm's `no 'diag line too long' row`
+  forbid went red on the release-candidate image.  The row was shortened
+  (`Sse42HvInt13Probe.c`, `skipped: no INT13 driver (no BIOS disk view)`), and
+  the assertion stays - the next overlong row fails the gate.
+* **It goes red when the menu cannot reach the screen under test.**  Booting a
+  menu stick with **no** payload entry (`mk_bootusb.py` without `--extra`)
+  makes the menu halt at `no bootable media`; the probe never sees `menu ready`
+  and the scenario fails with `menu: no 'menu ready' marker within Ns`, not
+  with a pass.  An earlier probe revision that evaluated rows before Bochs
+  flushed COM1 also failed, which is why every assertion in the probe is
+  evaluated against the **final** capture after the emulator exits.
+
+**Measured cost, local, QEMU-free Bochs 3.1, 300 MIPS, text console.**
+`screens` 75 s, `install` 44 s, `vtx` 37 s, `config` 83 s (two boots).  The CI
+job runs at 400 MIPS and allows 600 s per boot.
+
+## The four-gate release (2026-12-12)
+
+`release.yml` now requires the **four** per-push gates for the same commit:
+`verify`, `build`, `rig` (which includes `bootmenu-features`, `bootmenu-gpt`,
+`bootmenu-gate`, `bootmenu-vtx`, `boot-ovmf-s3` and `boot-linux-2cpu`) and
+`winpe`.  The gate still reads each run's **jobs** and requires `success` from
+the required ones only; a job is non-gating only if its YAML says
+`continue-on-error: true` or its name says EXPERIMENTAL.  A missing, red or
+still-running required job refuses the release; the wait bound is 280 attempts
+(about 2 h 20 min) because the Windows-guest arm is the long pole.
+
+`winpe.yml` therefore also runs on **push to master** (nightly and
+`workflow_dispatch` stay).  A nightly-only arm cannot gate a release that names
+a newer commit; running it on the push puts it in parallel with the other three
+gates and the release waits for it.  The arm's own gate is still stages 1-2 (the
+depth measured on the hosted runner).  Stages 3 (Windows loader at
+`ExitBootServices`) and 4 (`WINPE-CONSOLE-REACHED`) remain dispatch inputs and
+are **not** required yet: no hosted run has reached stage 3 or 4 in this job,
+and the deepest recorded run stops after BDS starts the Windows Boot Manager
+(`docs/logs/bootmenu-winpe-run-47867737029-*.txt`).  Making those stages
+required is a one-line input change once a run observes them; until then a red
+WinPE *console* arm cannot block a release because it does not exist as a
+required assertion, and that is the one part of the directive this gate does not
+yet cover.
+
+**Image sourcing is unchanged and still legal.**  The Linux guest is built from
+the pinned kernel.org tarball `v6.10.14` (SHA256 in `rig.yml`) with a config
+fragment; Linux is GPL-2.0-only, redistributable, and the built `bzImage`/
+`initramfs` live only in the Actions cache keyed by tag+fragment+script.  The
+Windows guest caches **only** the two public Microsoft ADK installer
+bootstrappers (`adksetup.exe`, `adkwinpesetup.exe`, ~2 MB each); `copype` and
+the DISM injection build the media on the runner, the BOOT.WIM/disk image are
+deleted before the job ends, and the upload step names six text files and fails
+if any `*.wim`/`*.img`/`*.iso` exists.  Nothing derived from Microsoft's payload
+is committed, cached, uploaded or encrypted.

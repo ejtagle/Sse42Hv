@@ -85,9 +85,19 @@ on:
         type: boolean
         default: false
   schedule:
-    # Nightly, off-peak.  A scheduled run always uses the default inputs, i.e.
-    # the console stage is reported but not required.
+    # Nightly, off-peak.  A scheduled run always uses the default inputs: the
+    # gate stays at the stages this arm has measured (1-2); stages 3 (loader)
+    # and 4 (console) are one dispatch input away and the release gate cannot
+    # require them until they are observed - see docs/CI.md.
     - cron: "17 5 * * *"
+  push:
+    # Every push to master also runs this arm, because the release gate now
+    # requires a green Windows-guest run for the SAME commit: a nightly-only
+    # arm cannot gate a release that names a newer commit.  It runs in
+    # parallel with verify/build/rig and is the long pole; the release gate
+    # waits for it (release.yml, "the four gates").  Measured whole-arm cost is
+    # in docs/CI.md, "Cost, measured".
+    branches: [master]
 
 permissions:
   contents: read
