@@ -285,5 +285,5 @@ and two Award images are a local acceptance run, like the analyser's.
 | the sixteen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
 | the previous round's build and controller/reader arms | `docs/logs/vtx-enable-bochs-12patch.txt` |
 | the earlier menu log (pre-0009 tree) | `docs/logs/vtx-enable-bochs.txt` |
-| the driver's self-enable log lines | `docs/logs/` (Bochs `BX_FEATURE_CONTROL=unlocked`) |
+| the driver's self-enable branch | **not exercised by any committed log.**  The branch-A write is in `DxeMain.c` (preserve `IA32_FEATURE_CONTROL`, set `VMXON-outside-SMX` + `LOCK`, require the read-back), and the model exists (`hw/bochs/patches/0012`, `BX_FEATURE_CONTROL=unlocked`), but **no rig sets it**: every committed run reads `IA32_FEATURE_CONTROL=0x5` ("already enabled by firmware") and no committed log contains `VT-x SELF-ENABLED` (`docs/logs/two-model-penryn-com2.txt`, `docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`, `docs/logs/svm-k8-osap-vtx-2cpu-com2.txt`) |
 | the design it implements | `docs/CMOS_TOGGLE_DESIGN.md`, `docs/ROM_SELF_ANALYSIS.md`, `docs/VTX_ROM_ANALYSER.md` |

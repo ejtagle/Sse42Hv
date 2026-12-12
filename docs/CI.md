@@ -77,7 +77,7 @@ absence) instead of the old always-green name grep.
   the same build with a 100 MiB FAT32 stick mounts it as
   `FAT32 "USBTARGET" 100MiB` / 104,857,600 B (`DiskIo=5`, `Partition=2`).
 
-**The USB gate has no opener in this branch.**  The five USB drivers are depex-gated on `gSse42HvUsbNativePolicyProtocolGuid`; this series carries the patch side only, not the boot-menu `[U]` claim action (that work is on `feat/usb-native-harvest`, PR #5).  They are therefore present but undispatched - the USB stick in the proof below is served by INT 13h, and folding the menu side in is a follow-up.  **NVMe is present, not proved.**  The FFS file and code path are in the volume,
+**The USB gate has its opener in this branch.**  The five USB drivers are depex-gated on `gSse42HvUsbNativePolicyProtocolGuid`, and the shipped boot manager handles `[U]`: `Sse42HvBootMenu.c` calls `UsbNativeClaimAndRescan()`, which installs the policy protocol through `Sse42HvUsbNativeClaim()` and dispatches the depex-gated drivers.  The end-to-end proof is in `hw/duet/README.md`, "The `[U]` path, end to end".  (An earlier revision of this section said this series carried the patch side only and that the menu action was on `feat/usb-native-harvest`, PR #5; that menu side landed with the one-image build.)  **NVMe is present, not proved.**  The FFS file and code path are in the volume,
 but Bochs 3.1 has no NVMe model.  The BAR0 diagnostic extension (walk every
 `PciIo` handle, print vendor:device/class and every BAR type/base/length,
 compare with the root bridge's `Configuration()` descriptors) is the **follow-up**;
@@ -987,11 +987,15 @@ driver built from this tree, one firmware file sha256
 `48DB4FBA35AE50D1961A651E8A409ADFF83D0A8C85ECB5CA8E5E85F649B68FDA`):**
 
 * Penryn: `backend: gate SELECTED=VMX VMX-entry-calls=0 SVM-entry-calls=0`,
-  `KAT === Summary: 269 passed, 0 failed`, `initialising VMX`, `launching BSP
+  `KAT === Summary: 215 passed, 0 failed`, `initialising VMX`, `launching BSP
   guest (VMLAUNCH, deferred)`, guest self-test `14 passed, 0 failed`,
   `VV cascade SKIP - not an AMD CPU`, `guest workload done`; **0 lines matching
   `[Sse42Hv] SVM`**.  Logs: [`docs/logs/two-model-penryn-com1.txt`](logs/two-model-penryn-com1.txt),
-  `-com2.txt`.
+  `-com2.txt`; the committed COM2 record says **215** passed, 0 failed
+  (`two-model-penryn-com2.txt` line 306), which is what this run measured.  The
+  current source has grown since: **265 `KAT_PASS` sites -> 269 runtime
+  labels**, and no committed log of this run shows 269 - do not attribute the
+  current total to it.
 * Turion: `backend: gate SELECTED=SVM VMX-entry-calls=0 SVM-entry-calls=3`,
   install, identity map `PASS`, `[AP-PARKED]`, `SVM M3: payload CPUID.40000000H
   reached - launch exits=1416 (cpuid=35 io=1371 msr=10 other=0)`,
@@ -1438,7 +1442,12 @@ GUEST: DONE
 ```
 
 The marker wait ended at 54 s with `marker_seen=1`; COM2 carries the driver's
-`[KAT] === Summary: 269 passed, 0 failed ===` (static floor 265),
+`[KAT] === Summary: 174 passed, 0 failed ===` - the floor at that commit was
+170, and the committed log
+([`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](logs/rig-linux-2cpu-run-48081617616-com2.txt))
+is the evidence for 174.  The current battery is larger (265 `KAT_PASS` sites
+-> 269 runtime labels) and that number is **not** attributed to this run, which
+predates it.  The following markers are from the same run:
 `detected 2 logical CPU(s)`, `initialising VMX`, `launching BSP guest
 (VMLAUNCH, deferred)`, `ExitBootServices: host state is in reserved memory`
 and the post-EBS `MODE CR3w ... efer=0xD01` stream - no triple fault, no
@@ -2685,9 +2694,12 @@ back to `label-only` and the arm goes red saying so.
   `BOOT.WIM`) is still out of scope; the FV rebuild is the part that matters
   for the firmware and for the PCI-VGA fix (patch 0007), and it is no longer an
   unverified local step.
-* **A 2-vCPU launch in the required gate.** The experimental Linux arms use
-  two vCPUs, but until the loader blocker is fixed the required gate still
-  runs the single-vCPU launcher.
+* **A 2-vCPU launch in the required gate.** It is now in the required gate:
+  `boot-linux-2cpu` boots the real Linux 6.10.14 guest on 2 vCPUs and is
+  gating, and `boot-amd` runs the Turion model with 3 vCPUs.  The earlier
+  single-vCPU launcher is no longer the only required launch; the
+  `boot-linux-x2apic` and `boot-linux-s3` arms remain experimental
+  (`continue-on-error: true`).
 * **The board's own PCI *VGA* firmware.**  This was the repository's blind
   spot; the topology is now fixed and covered by the required
   `bootmenu-pcivga` job, but the option ROM there is Bochs's VGA BIOS, not the

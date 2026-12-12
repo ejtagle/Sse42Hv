@@ -343,7 +343,8 @@ across S3 would lose them, exactly as on bare metal.
 * The VT-x launch-failure paths still return without applying the disarmed ACPI
   policy when an arm plan was pending (the AMD-V failure paths now do).  That is
   a pre-existing VT-x hole, named here rather than changed: this task's
-  constraint was to leave the board-proven VT-x path's behaviour alone.
+  constraint was to leave the behaviour of the VT-x path that ran on the board
+(board-observed, no capture) alone.
 * Real-hardware S3 (any backend) remains unvalidated.  The multi-vCPU resume is
   proven only on the 2-CPU Bochs rig.
 * The blob's `cpuid` vendor marker proves the resumed guest ran under the SVM

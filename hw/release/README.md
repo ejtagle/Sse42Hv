@@ -43,8 +43,12 @@ the loader the operator selects -> its ExitBootServices -> deferred VMLAUNCH
 The boot manager is **not** a driver: it does not touch VMX, MSRs, ACPI tables
 or the memory map.  It loads and starts `Sse42HvDxe.efi` first and checks the
 returned status; if that fails it prints `DRIVER FAILED - not starting
-anything` and halts - the fail-closed property the old `Sse42HvLauncher.efi`
-had.  Only then does it enumerate media.  It never calls `ExitBootServices`
+anything`, **keeps the page up** (the status block names the cause and `[D]`
+opens the detail) and refuses both the countdown boot and `Enter`.  Only the
+deliberate `[O]` then `[Y]` override boots the entry natively.  It does not
+halt: the v60 board run showed that a halt is the opposite of diagnosable
+(`Sse42HvBootMenu.c` header and `bootmenu-gate` assert the refusal).  On
+success it enumerates media.  It never calls `ExitBootServices`
 itself, so the hypervisor's deferred launch still happens exactly where it did
 before: inside the selected loader's `ExitBootServices`.
 

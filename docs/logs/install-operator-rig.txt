@@ -1,0 +1,94 @@
+# Install operator-path rig: the shipped [A]/[I]/[U]/[V] flow by key injection
+
+Source: **local** Bochs run of `tools/install_operator_rig.py`.  This is not a
+CI gate; the committed log is the evidence (like the other local rigs in this
+directory).
+Date: 2026-12-12.  Tree: `a1ecf74` plus this round's docs/tests change.
+
+Rig and inputs (hashes as printed by the run):
+  bochs   `out/bochs-p8/obj-release/bochs.exe` 2,464,256 B
+          sha256 e567d63d26dd22afb06fa78761e9e3a2481ec1317b9d3ebc7abb654d7b860302
+          (baseline + `hw/bochs/patches/0001..0008`; patch 0003 provides
+          `BX_KEYINJECT`)
+  OVMF    `work/Sse42HvDxe/out/ci-rig-2cpu/ovmf/OVMF.fd` 4,194,304 B
+          sha256 229d3eb0291d159166dd5d236ad003dd6d8d82a120dec3934585394905273cb7
+  menu    `Sse42HvBootMenu.efi` 272,768 B (shipped defines, built from this tree)
+          sha256 cf558ba8d4cb49e893d87b3286039bb6871bf959e4c58911b2cc77f48dc38764
+  driver  `Sse42HvDxe_prod.efi` 769,312 B (prod profile, built from this tree)
+          sha256 a6d6bfbdb270ed957fe868d8f4f46b899539e5502a6eab870e515636b4a3c758
+  target  `mkgptdisk.py --zero-stage1` 134,217,728 B (the installer's input:
+          GPT + FAT32 ESP, stage 1 zeroes)
+          sha256 6c888088db1ddc4ad3d432d1e3cd04bc88905aab262f4750faaffba119201f14
+
+Boot A uses OVMF because the input disk has no stage 1 and is not BIOS-bootable;
+boot B uses SeaBIOS on the disk boot A installed, which is the product's own
+legacy chain (stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> menu).
+
+What is asserted: **the raw disk image after each boot, not the key acceptance.**
+Boot A ends installed; boot B starts from that disk and ends restored, then
+types a wrong word on the restored disk.  The loader, driver and menu are
+compared offline against the pre-run bytes; `\EFIVAR.BIN` is DUET's live
+variable store (the firmware writes variables on every boot), so it is checked
+by size.  The installer's own `V` cannot compare file contents when the target
+is the only disk, and it says so on its own screen.
+
+install operator-path rig
+tree commit: a1ecf7474d1b4564006731d71ff989ad1fbe0fa8
+bochs: C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\out\bochs-p8\obj-release\bochs.exe (2464256 B sha256 e567d63d26dd22afb06fa78761e9e3a2481ec1317b9d3ebc7abb654d7b860302)
+menu:   C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\tmp\matrix-contradictions-install\repo\out\operator-rig\build\menu\shipped\Sse42HvBootMenu.efi (272768 B sha256 cf558ba8d4cb49e893d87b3286039bb6871bf959e4c58911b2cc77f48dc38764)
+driver: C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\tmp\matrix-contradictions-install\repo\out\operator-rig\build\efi\Sse42HvDxe_prod.efi (769312 B sha256 a6d6bfbdb270ed957fe868d8f4f46b899539e5502a6eab870e515636b4a3c758)
+=== building the input disk ===
+target  134217728 B sha256 6c888088db1ddc4ad3d432d1e3cd04bc88905aab262f4750faaffba119201f14
+pre-run: stage 1 zeroes, ESP LBA 2048, 4 input files captured
+=== boot A: [A] -> I -> type INSTALL -> Enter ===
+--- install screen: the shipped [A] table ---
+  SSE42HV-INSTALL: begin (read-only scan)
+  SSE42HV-INSTALL: scan disk 0: 128 MiB style=GPT esp=1 uefi=yes verdict=stage 1 missing - the ESP is ready; the MBR code area holds no stage 1
+  SSE42HV-INSTALL: disks=1
+  SSE42HV-INSTALL: install status=Success verified=1 detail=backup written, stage 1 written, ESP boot sector unchanged, 0 written, 4 unchanged, 3 backed up, read-back verified
+PASS  boot A: typed INSTALL accepted
+PASS  boot A: InstallApply reported success, verified
+=== disk state after A ===
+PASS  A: mkgptdisk --require installed: []
+PASS  A: LBA 0 code area is the committed stage 1: sha256 6aed1017b6df22bd
+PASS  A: partition table and 0x55AA preserved
+PASS  A: backup sector0-33.bin created by the operator install: 17,408 B equal to the pre-run sectors
+PASS  A: backup esp-vbr.bin equals the pre-run boot sector
+PASS  A: EFILDR20 is the input bytes
+PASS  A: Sse42HvDxe.efi is the input bytes
+PASS  A: EFI/BOOT/BOOTX64.EFI is the input bytes
+PASS  A: \EFIVAR.BIN is the 16384-byte NV store (live bytes not compared)
+=== boot B (SeaBIOS, the installed disk on its own): V -> U -> V -> wrong word ===
+--- install screen: the shipped [A] table ---
+  SSE42HV-INSTALL: scan disk 0: 128 MiB style=GPT esp=1 uefi=yes verdict=healthy - the source volume is this same ESP: file contents were not independently compared (boot the stick to
+  SSE42HV-INSTALL: disks=1
+  SSE42HV-INSTALL: verify-only verdict=healthy - the source volume is this same ESP: file contents were not independently compared (boot the stick to check them)
+PASS  boot B: V on the installed disk reports healthy
+--- install screen: the shipped [A] table ---
+  SSE42HV-INSTALL: scan disk 0: 128 MiB style=GPT esp=1 uefi=yes verdict=healthy - the source volume is this same ESP: file contents were not independently compared (boot the stick to
+  SSE42HV-INSTALL: disks=1
+  SSE42HV-INSTALL: uninstall status=Success verified=0 detail=restored: MBR code bytes yes, ESP boot sector yes, 3 file(s); verdict is now stage 1 missing
+PASS  boot B: typed UNINSTALL accepted
+PASS  boot B: InstallUninstall reported success and restored both
+--- install screen: the shipped [A] table ---
+  SSE42HV-INSTALL: scan disk 0: 128 MiB style=GPT esp=1 uefi=yes verdict=stage 1 missing - the ESP is ready; the MBR code area holds no stage 1
+  SSE42HV-INSTALL: disks=1
+  SSE42HV-INSTALL: verify-only verdict=stage 1 missing - the ESP is ready; the MBR code area holds no stage 1
+PASS  boot B: V after the uninstall reports stage 1 missing
+--- refusal: [A] -> I -> type a wrong word -> Esc ---
+--- install screen: the shipped [A] table ---
+  SSE42HV-INSTALL: scan disk 0: 128 MiB style=GPT esp=1 uefi=yes verdict=stage 1 missing - the ESP is ready; the MBR code area holds no stage 1
+  SSE42HV-INSTALL: disks=1
+PASS  boot B: the wrong word was refused
+PASS  boot B: no install operation ran for the wrong word
+=== disk state after B ===
+PASS  B: mkgptdisk --require absent: []
+PASS  B: LBA 0 code area is zeroes again: the 446 bytes the install wrote are gone
+PASS  B: partition table and 0x55AA still preserved
+PASS  B: ESP boot sector equals the pre-run bytes
+PASS  B: EFILDR20 is unchanged
+PASS  B: Sse42HvDxe.efi is unchanged
+PASS  B: EFI/BOOT/BOOTX64.EFI is unchanged
+PASS  B: \EFIVAR.BIN is still the 16384-byte NV store
+PASS  B: the recovery backup still holds the pre-run sectors
+RESULT: PASS - the shipped [A]/[I]/[U]/[V] operator path wrote, verified and restored the disk

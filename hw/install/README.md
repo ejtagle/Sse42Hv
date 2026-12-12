@@ -555,6 +555,53 @@ Until then the supported path is: create the ESP with Windows (`MBR2GPT
   code path is not exercised on a board);
 * Phase 2 (partitioning / formatting) - not implemented.
 
+## The operator path: `[A]` -> `I` -> `INSTALL`, `U` -> `UNINSTALL`, by key injection
+
+The required `bootmenu-gpt` arms call `InstallScan()`/`InstallApply()`/
+`InstallVerifyOnly()`/`InstallUninstall()` directly from
+`-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST` builds; they never press a key.  That left
+`ShowInstall()`'s key loop and `InstallAskWord()` untested, so a defect there
+could reach users with the write engine green.
+
+`tools/install_operator_rig.py` closes that gap on the **shipped** menu:
+
+```
+python tools/install_operator_rig.py --build
+```
+
+It builds a `mkgptdisk.py --zero-stage1` target (the installer's input image),
+boots it under OVMF - the input disk has no stage 1, so it is not BIOS-bootable;
+UEFI loads `\EFI\BOOT\BOOTX64.EFI` from the ESP and the shipped menu runs - and
+injects key scancodes through the project's Bochs patch `0003`
+(`BX_KEYINJECT`):
+
+* **boot A:** `[A]`, `I`, type `INSTALL` + Enter.  Offline, the raw image must
+  have the committed 446-byte stage 1, a `\SSE42HV\backup\sector0-33.bin` equal
+  to the 34 sectors captured before the run, an `esp-vbr.bin` equal to the
+  original ESP boot sector, and the loader/driver/menu unchanged.
+  `\EFIVAR.BIN` is DUET's live variable store (the firmware writes variables on
+  every boot), so it is checked by size, not by bytes.
+* **boot B:** the installed disk is booted on its own by SeaBIOS (no stick, no
+  second disk - the chain stage 1 wrote is the path); `[A]`, `V` -> `healthy`;
+  `[A]`, `U`, type `UNINSTALL` + Enter -> stage 1 zeroes again and the original
+  ESP boot sector is back; `[A]`, `V` -> `stage 1 missing`; `[A]`, `I`, type a
+  wrong word -> refused, with no `install begin` line and no write.
+
+The committed run, input hashes and markers are
+[`docs/logs/install-operator-rig.txt`](../../docs/logs/install-operator-rig.txt).
+The rig asserts the raw disk image, not the screen or the COM1 "accepted" line,
+so echoing the right words cannot pass it.
+
+The confirmation word is typed one key per injection tick on purpose: a whole
+word appended at once is two scancodes per character, and the emulated
+8042/EFI keyboard queue drops the trailing Enter (measured: the screen echoed
+`install` and the word was never accepted).
+
+Not covered: a real Windows-created ESP (`MBR2GPT`/setup) and any board run
+remain in "What is measured, and what is not" above.  The rig needs OVMF
+(`--ovmf` if the workspace has no `out/ci-rig-2cpu/ovmf/OVMF.fd`) and a Bochs
+built with patch `0003`; `--bochs` overrides the default.
+
 ## Reproducing it
 
 ```powershell

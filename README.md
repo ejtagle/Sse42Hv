@@ -960,8 +960,8 @@ is the cheapest rule in the project:
 
 | | **Intel VT-x** - the board actually used: ASUS P5G41T-M LX, E7500, G41 + ICH7, AMI legacy BIOS | **AMD-V (SVM)** - the other target: K8 rev F / K10 |
 |---|---|---|
-| **hypervisor launches** | **proved on hardware.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where the path was validated - `docs/logs/README.md` calls it "the board-proven VT-x path", and [`V60`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) records the board's own driver run and KAT gate.  The launch itself has no committed capture: board-observed (†).  The image also carries the AMD-V backend, which the gate does not select on this CPU. | **Bochs only.**  `VMRUN` on the K8/K10 models; one image carries both back-ends and the gate selects SVM on an AuthenticAMD CPU, then installs it (Bochs: install, AP park, `VV` cascade, deferred `VMRUN`).  No AMD board has run it. |
-| **CPUID overlay** | **proved on hardware.**  The board's own `CPUID.1:ECX` word (`0x0408E3BD`; it already has VMX and PDCM set) is recorded from the `[D]` page, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the guest word was observed on the board is board-observed (†). | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
+| **hypervisor launches** | **partially proved.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where that path ran - [`V60`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) records the board's own driver run and KAT gate.  But the launch itself has no committed capture: it is **board-observed** (†), and under the project's rule that is not "proved on hardware" (`AGENTS.md` §1).  The image also carries the AMD-V backend, which the gate does not select on this CPU. | **Bochs only.**  `VMRUN` on the K8/K10 models; one image carries both back-ends and the gate selects SVM on an AuthenticAMD CPU, then installs it (Bochs: install, AP park, `VV` cascade, deferred `VMRUN`).  No AMD board has run it. |
+| **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` host word (`0x0408E3BD`; VMX and PDCM set) is a recorded board result, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
 | **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **never attempted.**  No OS has booted under SVM; the guest-side proof is a synthetic launcher. |
 | **APs under the hypervisor** | **VT-x park path.**  The APs are parked in VMX non-root at driver entry and the OS's own INIT-SIPI bring-up runs through the SIPI emulation ([`docs/V40_CPU1_ONLINE.md`](docs/V40_CPU1_ONLINE.md)).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade.**  Scan -> cache -> capture -> pin, all four tiers proved in Bochs, including a decoy the scan must reject ([`SVM_AP_CASCADE.md`](docs/SVM_AP_CASCADE.md) §4). |
 | **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`). |
@@ -1113,9 +1113,11 @@ drew.  The remaining gap there is the firmware's mode, not the hook;
 `docs/CI.md`, "The Linux guest booted", records the measured `screen_info` line
 for each chain.
 
-The CI rig does not test S3, a real OS or any hardware, and it does not change
-any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
-check as a hardware result.
+The CI rig does not test any hardware, and it does not change any row in this
+section; see [`docs/CI.md`](docs/CI.md) before reading a green check as a
+hardware result.  It **does** test S3 and a real OS, in Bochs: the required
+`rig.yml` job `boot-ovmf-s3` runs the 2-vCPU suspend/resume cycle, and the
+required `boot-linux-2cpu` job boots a real Linux 6.10.14 guest on 2 vCPUs.
 
 ### Verified
 

@@ -1,6 +1,7 @@
 # V60 - the first board run's failing KAT: `XSAVE_LEGACY_FDP`
 
-Round 2026-12-09.  Board: ASUS P5G41T-M LX, 65 nm Core 2 Duo.  Image: the
+Round 2026-12-09.  Board: ASUS P5G41T-M LX, 45 nm Wolfdale/Penryn Core 2 Duo
+(E7500).  Image: the
 published legacy-BIOS USB image.  This is the first time the published image has
 run on silicon; `EmulatorKAT.c`/`Xsave.c` are identical at the commits that have
 been published today (`a555ded`, `ffa4d29`, `99f0f05`).

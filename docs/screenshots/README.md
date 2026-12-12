@@ -327,10 +327,12 @@ SHA256, and its raw source `raw/frame_002_21s.bin` is what the rig dumped.
 
 ### What the images show
 
-> **Current at `23318bd`, captured 2026-12-08 through the fixed framebuffer
-> hook (Bochs patch `0008`).**  The key line includes `[A] Install` and
-> `[C] Config`; the build's version line reads `build 23318bd`.  The
-> `HYPERVISOR BYPASSED` banner is `bypass-banner-1024x768x32.png` below.
+> **From `23318bd` (2026-12-08) - it predates the shipped key line.**  The
+> capture reads the fixed framebuffer hook (Bochs patch `0008`).  The key line
+> in this build includes `[A] Install` and `[C] Config` but **not** the
+> `[D] Diag`/`[U] USB` pair the shipped v60 menu adds; the build's version line
+> reads `build 23318bd`.  The `HYPERVISOR BYPASSED` banner is
+> `bypass-banner-1024x768x32.png` below.
 
 The **boot manager's one-screen menu** from the build this page documents: the
 circular
@@ -518,14 +520,15 @@ build picks the largest mode up to 1024x768 and the layout code is the same.
 **Provenance note:** this capture is from the **previous** shipped menu
 (104,384 B, build `c7b69ce`).  The legacy-font unlink changed neither the
 text-mode strings nor this code path, so it was deliberately not re-run; the
-current shipped menu at `23318bd` is **142,912 B** and its text-mode key line
+`23318bd` menu is **142,912 B** and its text-mode key line
 is `[Up/Down] Select [Enter] Boot  [S] Support [A] Install [C] Config [R/Esc]`
-(the bracketed runs white-on-blue, the words grey-on-black).  The current
-80x25 screen is captured as `bootmenu-text-fallback-80x25.png` in §5; this
+(the bracketed runs white-on-blue, the words grey-on-black).  That line also
+predates the shipped v60 `[D] Diag`/`[U] USB` pair.  The `23318bd` 80x25
+screen is captured as `bootmenu-text-fallback-80x25.png` in §5; this
 `.txt` remains the `c7b69ce` raw dump with its COM1 stream and the row-by-row
 attribute evidence.
 
-The current shipped menu was nonetheless booted in the same
+The `23318bd` menu was nonetheless booted in the same
 `vga: extension=none` rig at `23318bd` and its COM1 stream records
 `self image ... size=142912`, `font KAT passed - 2 faces, 190 glyphs decoded`,
 the unchanged layout KAT (`iiii=20 px WWWW=68 px @1.0x`) and `entries=1`.  So
@@ -565,9 +568,11 @@ round's `banner-text-fallback.txt` had the same constraint.
 
 ## 5. The install / verify / settings screens (2026-12-08, commit `23318bd`)
 
-These five are the **current** install-flow screens and the 80x25 menu, captured
+These five are the **`23318bd`** install-flow screens and the 80x25 menu, captured
 at commit `23318bd` (`feat(bootmenu): name the bypassed hypervisor, and keep
-settings on the media`).  They are **text-mode** screens, because the boot
+settings on the media`).  They predate the shipped v60 key line, which adds
+`[D] Diag` and `[U] USB`; the CI text probes exercise the current menu, these
+committed PNGs do not.  They are **text-mode** screens, because the boot
 manager's install, verify and settings pages deliberately leave the graphics
 mode and paint the 80x25 console (the same rows on a text-only board and on a
 graphics one).  There is no framebuffer to photograph: the capture is the live
@@ -617,7 +622,7 @@ on 9x16 cells (720x400 scaled 2x to 1440x800).
   the screen, strings and save path are the shipped code, only the key loop is
   skipped.  The values are the defaults (10 s / entry 1) - no
   `\SSE42HV\BOOTMENU.CFG` was seeded.
-* **`bootmenu-text-fallback-80x25.png`** - the current menu with
+* **`bootmenu-text-fallback-80x25.png`** - the `23318bd` menu with
   `vga: extension=none`: the same page on the 80x25 console, including the
   white-on-blue `[Up/Down]`/`[Enter]`/`[S]`/`[A]`/`[C]`/`[R/Esc]` runs and the
   yellow/brown two-line footer.  The image carries the same DUET+CSM trace that
@@ -625,8 +630,8 @@ on 9x16 cells (720x400 scaled 2x to 1440x800).
   Floppy HD(...)` debug lines overwrite rows 0/2/6/9-20 of the *same* `0xB8000`
   buffer, so the table and the top of the page are not legible; the key row
   (21), countdown (22) and footer (23/24) are this application's and are
-  legible.  It is kept because it is the only current capture of the attribute
-  split; the graphics page (§3) is the clean full-page evidence.
+  legible.  It is kept because it is the only committed capture of the attribute
+  split from this build; the graphics page (§3) is the clean full-page evidence.
 
 ### How they were captured
 
@@ -651,11 +656,12 @@ prove anything about a board, and they are not a framebuffer photograph - the
 font and colours are the adapter's text-mode font and attributes decoded, not a
 VBE image.
 
-**The graphics page is current too.**  `bootmenu-1024x768x32.png`,
+**The graphics page is from the same build.**  `bootmenu-1024x768x32.png`,
 `bootmenu-800x600x32.png` and `bypass-banner-1024x768x32.png` in §3 are
 the `23318bd` pages, captured 2026-12-08 through the fixed framebuffer hook
 (Bochs patch `0008`); they show the same `[A] Install`/`[C] Config` key line as
-these text screens.  `tools/capture_screens.py --lfb-capture` is the one
+these text screens, and like them they **predate** the shipped v60
+`[D] Diag`/`[U] USB` pair.  `tools/capture_screens.py --lfb-capture` is the one
 command that re-runs both sets.
 
 ---
@@ -685,7 +691,8 @@ These three frames are the boot manager's **graphical splash** and its
 **support page** from the **pre-fix** build: the old fixed-cell renderer with
 the 5x title / 2x body blits, the pre-square-crop logo and the RAM-copy capture
 path.  They are kept as the "before" evidence for the logo-aspect and
-letter-spacing fixes; the current menu is §3 above.  Bochs 3.1 +
+letter-spacing fixes; the `23318bd` menu is §3 above (it predates the shipped
+v60 `[D]`/`[U]` key line).  Bochs 3.1 +
 Bochs's own BIOS (`BIOS-bochs-latest`, the BIOS the V59 panic capture used) with
 `cpu: model=core2_penryn_t9600`, `vga: extension=vbe`.  The driver is the prod
 profile; the boot manager is the release build.

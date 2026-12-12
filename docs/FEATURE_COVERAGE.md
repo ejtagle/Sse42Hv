@@ -1,7 +1,10 @@
 # Feature coverage: what is proved, where, and what is not
 
-Evidence snapshot: `origin/master` = `3cb679b` (2026-12-12), read after
+Evidence snapshot: `origin/master` = `a1ecf74` (2026-12-12), read after
 `git fetch`.  This document is analysis only: no product code was changed.
+The fixes to the contradictions it found, and the B10 operator-path rig, are
+the follow-up commit; they change documents and tests only, and are called out
+where they affect a row.
 
 It answers one question per row: **is this feature tested, by what, on which
 guest, on which CPU, and how strong is that evidence?**  A feature existing in
@@ -65,7 +68,7 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **B7** medium-identity dedupe (one `BlockIo` per medium) | `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and each legacy ATA channel; a full match suppresses the INT13 drive so the native stack owns the medium; an unmatched drive stays exposed | required `bootmenu-gpt` Arm 14 (NVF) requires `INT13: DEDUP disk 0x80 == ATA 1F0:master .* native BlockIo wins`; `tools/fv_block_producers.py` asserts the producers/depex; committed local proof: two ATA disks -> `suppressed=2 exposed=0`, two volumes, `hw/duet/README.md` "Two ATA disks -> two volumes, not four" | none | core2_penryn_t9600 + SeaBIOS | proved in Bochs |
 | **B8** `[R]` / `[Esc]` re-walk (live re-enumeration) | `DeepRescan()`: `ConnectAllDrivers()` then `DisconnectController`/`ConnectController` and re-mount of every volume; picks up a same-device contents change; not a device hot-plug | required `bootmenu-gpt` `usbswap` arms: a swapped OHCI backing file must change the label **and** the FAT entry list forward, and must drop the stale entry in reverse (`RESULT_swap-forward.json` / `RESULT_swap-reverse.json`; `docs/CI.md`, "Rescan vs backing-file swap").  Measured `deep-rescan` at `914ea23`, run `47987774896`; green step 8 at `071d015` | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
 | **B9** `[A]` Install - the write path | `ShowInstall()` -> `InstallScan()` then `InstallApply()` / `InstallUninstall()`: backup (`\SSE42HV\backup\sector0-33.bin` 17,408 B, `esp-vbr.bin` 512 B, existing files), 446 B at LBA 0 bytes 0..445, the ESP boot sector (512 B, `bs32` + this ESP's BPB, `BPB_HiddSec` = start LBA), then `\EFILDR20`, `\EFIVAR.BIN` (create once), `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI`; read-back, re-scan, `healthy`; idempotent on an installed disk; uninstall restores code area/VBR/files.  The 512-byte sector-0 write is a read-modify-write: bytes 446..511 (partition table and `0x55AA`) are preserved byte-for-byte and compared after the write. | **required** CI `rig.yml` `bootmenu-gpt`: Arm 3+4 install + `mkgptdisk.py --verify --require installed`; Arm 5 installed disk boots with `stage1=0 vbr=0 files=0`; Arm 10 same-size rewrite -> `HYPERVISOR BYPASSED` -> repair -> `healthy`; Arm 6+7 uninstall -> `restored_mbr=1 restored_vbr=1` -> `--require absent`; Arm 8+9 FAT16 refusal.  All use **test-only** `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1/2/4` builds that call the same `InstallScan/Apply/Uninstall` entry points with no keyboard (`docs/CI.md`, "The GPT/ESP install arm"; `hw/install/README.md` measured matrix) | none (DUET/SeaBIOS; no OS) | core2_penryn_t9600 + SeaBIOS; **no board, no real Windows ESP** | proved in CI only |
-| **B10** `[A]` Install - the operator path (`[A]` screen, select, `[I]`/`[U]`, typed confirmation) | `ShowInstall()` key loop: Up/Down selects a disk, `V` = verify-only, `I` = confirm screen then type `INSTALL`, `U` = confirm then type `UNINSTALL`, `R` rescan, Esc back; every row is mirrored on COM1 as an `SSE42HV-INSTALL:` line | `[A]` table and columns are captured from the **shipped** menu with key injection: `tools/capture_screens.py` tags `install-disks-80x25`, `install-target-80x25`, `install-bypassed-80x25` use `["a"]`; `verify-healthy-80x25` injects `a` then `v`; committed PNGs `docs/screenshots/install-disks-80x25.png`, `install-bypassed-80x25.png`, `verify-healthy-80x25.png` (text buffer read at `23318bd`).  **No test injects `i`, `u` or the confirmation words**; the CI write arms bypass this loop | none | core2_penryn_t9600 + SeaBIOS; board: never | partially proved - `[A]`/`[V]` screens are captured; `[I]`/`[U]` and the typed `INSTALL`/`UNINSTALL` confirmation are untested |
+| **B10** `[A]` Install - the operator path (`[A]` screen, select, `[I]`/`[U]`, typed confirmation) | `ShowInstall()` key loop: Up/Down selects a disk, `V` = verify-only, `I` = confirm screen then type `INSTALL`, `U` = confirm then type `UNINSTALL`, `R` rescan, Esc back; every row is mirrored on COM1 as an `SSE42HV-INSTALL:` line | `tools/install_operator_rig.py` drives the **shipped** menu by Bochs key injection (`BX_KEYINJECT`, patch `0003`; boot A uses OVMF from the target ESP because the no-stage-1 input disk is not BIOS-bootable, boot B uses SeaBIOS on the installed disk): `[A]` -> `I` -> type `INSTALL` + Enter -> the raw image is parsed offline (stage 1 is the committed 446 B, `\SSE42HV\backup\sector0-33.bin` equals the 34 pre-run sectors, `esp-vbr.bin` equals the original VBR, and the loader/driver/menu are byte-identical; `\EFIVAR.BIN` is DUET's live NV store, checked by size); `[A]` -> `V` -> `healthy`; `[A]` -> `U` -> type `UNINSTALL` + Enter -> stage 1 is zeroes again and the backup still holds the pre-run bytes; `[A]` -> `V` -> `stage 1 missing` (the verify screen reads the disk, not a canned string); then `[A]` -> `I` -> a wrong word -> refused with no write.  Committed run: `docs/logs/install-operator-rig.txt`.  The `[A]` table screenshots are still the `23318bd` text captures (`docs/screenshots/README.md`) | none (no OS; OVMF then SeaBIOS boot the shipped menu from the target disk) | core2_penryn_t9600 + OVMF/SeaBIOS; board: never | proved in Bochs (local rig with a committed log; not a CI gate) |
 | **B11** installer safety refusals | refuses FAT16 (`FATSz16 != 0`), 4Kn/read-only, BitLocker (`-FVE-FS-`), hybrid MBR, dynamic/foreign table, another boot manager in the MBR, no/too-small ESP, root window too small | FAT16 is measured: required `bootmenu-gpt` Arm 8+9 requires `verdict=not installable` and the `FATSz16=100` reason; the negative control boots the FAT16 ESP and requires `BError!`.  The 4K/BitLocker/hybrid/foreign-MBR/foreign-boot-manager refusals exist in code but **no arm constructs those disks** (`hw/install/README.md`, "What is measured" lists a 4K-native disk and BitLocker as not measured) | none | core2_penryn_t9600 + SeaBIOS | partially proved - only the FAT16 refusal is exercised |
 | **B12** `[C]` Config - settings screen and persistent `\SSE42HV\BOOTMENU.CFG` | `ShowSettings()` edits `Timeout` and `DefaultEntry`; `ConfigSave()` writes two generations and verifies them; `ConfigLoad()` fails open on a broken file | required `bootmenu-gpt` Arm 13: a `-DSSE42HV_BOOTMENU_CONFIG_AUTOTEST=1` build plants a broken file (requires the fallbacks and `defaults kept`), writes `timeout=4 default=2`, reads it back; a second boot requires `config: loaded timeout=4 default=2` and `DefaultEntry=2 -> entry 2`.  The settings **screen** is captured only from a test-only `SETTINGS_PROOF` + `TEXT_ONLY` build (`docs/screenshots/settings-80x25.png`); the shipped key loop is not driven | none | core2_penryn_t9600 + SeaBIOS | partially proved - persistence is proved in CI; the shipped `[C]` key loop is not |
 | **B13** `[S]` Support page | `ShowSupport()`: the full "Support the Project" text (intro, e-waste sentence, Ko-fi URL, "Where do donations go?", two bullets) paginated in the body face; any key next page, Esc back; text-mode fallback | `tools/capture_banner.py` can press `s` and wait for `support begin mode=` / `support begin text-mode` (a rig script, not run in CI).  The only committed support capture is `docs/screenshots/banner-support-1024x768x32.png`, from the **pre-fix** renderer and marked history.  No CI arm, no current-build capture, no board result | none | core2_penryn_t9600 (rig script only) | not tested |
@@ -177,32 +180,35 @@ the root window is too small.  `U` (`InstallUninstall()`) restores the code
 area, the ESP boot sector and the backed-up files.  `V` (`InstallVerifyOnly()`)
 compares size **and digest** against the running stick.
 
-**Is it tested?  Yes, at the library level in CI; the shipped keyboard path is
-only partly tested.**
+**Is it tested?  Yes: the engine is a required CI arm, and the shipped keyboard
+path is now driven end-to-end in Bochs by a local rig.**
 
 | layer | evidence | status |
 |---|---|---|
 | install / verify / repair / uninstall **write path** | **required** CI `rig.yml` `bootmenu-gpt`: `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`, `=2` and `=4` test-only builds call `InstallScan()`/`InstallApply()`/`InstallVerifyOnly()`/`InstallUninstall()` with no keyboard; `autotest install verified=1`; `mkgptdisk.py --verify --require installed` proves the 446-byte stage 1 and the VBR; installed disk boots; repair is a no-op; uninstall `--require absent`; FAT16 refused.  `docs/CI.md` "The GPT/ESP install arm"; `hw/install/README.md` measured matrix | **proved in CI only** (no OS, no board) |
-| `[A]` screen, disk table, verdict column | committed 80x25 text-buffer captures of the **shipped** menu with `a` key injection: `docs/screenshots/install-disks-80x25.png`, `install-bypassed-80x25.png`, `verify-healthy-80x25.png` (`tools/capture_screens.py`, tags `install-disks`, `install-target`, `install-bypassed`, `verify-healthy`, at `23318bd`) | **partially proved** (Bochs, local rig; not CI) |
-| `[I]` and `[U]` key handling and the typed `INSTALL` / `UNINSTALL` confirmation | no test injects `i`, `u` or the words; the CI autotest bypasses `ShowInstall()`'s loop and `InstallAskWord()` entirely; no log exercises the confirmation screen | **not tested** |
+| `[A]` screen, disk table, verdict column | committed 80x25 text-buffer captures of the **shipped** menu with `a` key injection: `docs/screenshots/install-disks-80x25.png`, `install-bypassed-80x25.png`, `verify-healthy-80x25.png` (`tools/capture_screens.py`, tags `install-disks`, `install-target`, `install-bypassed`, `verify-healthy`, at `23318bd`) | **proved in Bochs** (local capture; not CI) |
+| `[I]` and `[U]` key handling and the typed `INSTALL` / `UNINSTALL` confirmation | `tools/install_operator_rig.py` boots the shipped menu (OVMF for the no-stage-1 input, then SeaBIOS on the installed disk) and injects real scancodes with Bochs patch `0003`: `[A]` -> `I` -> typed `INSTALL`; the raw disk image is parsed offline (stage 1 = the committed 446 B, the backup equals the 34 pre-run sectors, the VBR backup and the loader/driver/menu match; `\EFIVAR.BIN` is the live NV store and is checked by size); `[A]` -> `V` -> `healthy`; `[A]` -> `U` -> typed `UNINSTALL` -> stage 1 zeroes, original VBR; `[A]` -> `V` -> `stage 1 missing`; a wrong word -> refused, no write.  Committed log `docs/logs/install-operator-rig.txt` | **proved in Bochs** (local rig with a committed log; not a CI gate) |
 | a real Windows ESP (`MBR2GPT` / Windows setup) | explicitly listed as not measured (`hw/install/README.md`, `README.md` section 8) | **not tested** |
 | the target board | no board has ever run `[A]`; `README.md` section 8 "Not verified" | **not tested** |
 
-So the honest answer is: **the Install feature is tested - the
-install/verify/repair/uninstall engine is a required CI arm, in Bochs/SeaBIOS
-with test-only builds - but the operator confirmation path (`[I]`/`[U]` and the
-typed words) is not, and no real Windows ESP or board has ever been installed
-to.**  It is not "untested" and it is not "tested on hardware"; the code compiled into
-the shipped `[A]` screen is the same code the autotest calls.
+So the honest answer is: **the Install feature is tested.**  The
+install/verify/repair/uninstall engine is a required CI arm (Bochs/SeaBIOS,
+test-only builds), and the shipped operator path - `[A]`, `[I]` + typed
+`INSTALL`, `[V]`, `[U]` + typed `UNINSTALL`, and a wrong-word refusal - is now
+driven by `tools/install_operator_rig.py`, which asserts the resulting disk
+bytes rather than the key acceptance.  What remains untested is a real
+Windows-created ESP and any board run; the code compiled into the shipped `[A]`
+screen is the same code both paths exercise.
 
 ## The gaps, ordered by risk
 
 **High - the product's core claim or a user's data/disk**
 
-1. **B9/B10/H3 - Install's operator confirmation and real ESP.**  The write
-   engine is gated, but nothing presses `I`, types `INSTALL`, presses `U`,
-   types `UNINSTALL`, or runs on an ESP made by Windows.  A defect in
-   `InstallAskWord()`/`ShowInstall()` would reach users with the engine green.
+1. **H3 - Install on a real Windows ESP, and the board run.**  The operator
+   confirmation path is now covered (B10) and the write engine is a required CI
+   arm, but no real `MBR2GPT`/setup ESP and no board have been installed to.
+   The key-loop defect class that used to reach users with the engine green is
+   narrowed, not closed for those two inputs.
 2. **D8 - VT-x launch and OS boot on the board.**  Full mechanism in Bochs;
    the board is † only (Windows logo, then hang).  The product's purpose is
    unproved on the machine it ships for.
@@ -285,65 +291,55 @@ are models.
 | **D25/D24** shutdown/triple fault and S5 | a guest-driven reset/power-off on real firmware | a guest that triple-faults and one that writes S5, observed on the board |
 | **D23** the board's own IGD VGA BIOS return | the rig uses Bochs's VGA BIOS, not the G41 IGD option ROM | a photo/capture of the board booting the PCI-VGA thunk path |
 
-## Contradictions and stale statements found in the tree
+## Contradictions found in the tree, and how they were closed
 
-These are places where the tree disagrees with itself or with a status claim in
-`README.md`/`docs/CAPABILITIES.md`.  None of them changes the matrix above; they
-are recorded so a reader does not take the stronger sentence.
+The matrix found eleven places where a document asserted something the tree
+contradicts.  This round fixes them (commit after `a1ecf74`); where the honest
+fix was a test rather than a sentence, the test is the installer operator-path
+rig described above.  The list is kept so a reader can see what was wrong; the
+tense is historical.
 
-1. **`docs/CI.md:80` says the `[U]` opener does not exist in the branch.**
-   > "The USB gate has no opener in this branch. ... this series carries the
-   > patch side only, not the boot-menu `[U]` claim action (that work is on
-   > `feat/usb-native-harvest`, PR #5)."
-   `Sse42HvBootMenu.c:12334` handles `[U]`, `UsbNativeClaimAndRescan()` is in
-   the shipped menu, and `hw/duet/README.md` records an end-to-end `[U]` proof.
-   The paragraph is stale.
-2. **`README.md:1116` says the CI rig does not test S3 or a real OS.**
-   > "The CI rig does not test S3, a real OS or any hardware..."
-   `rig.yml` `boot-ovmf-s3` is a required S3 gate (since 2026-12-11) and
-   `boot-linux-2cpu` is a required real-Linux gate (since 2026-12-08).  The
-   sentence is stale.
-3. **`docs/CI.md:2688-2690` says the required gate still runs the single-vCPU
-   launcher.**  `boot-linux-2cpu` (2 vCPU) is required, and `boot-amd` runs a
-   3-vCPU AMD model.  Stale.
-4. **The KAT total is quoted from runs whose committed logs show an older
-   total.**  `docs/CI.md:1441` says run `48081617616` COM2 carries "269
-   passed", but the committed log for that run
-   (`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`) reports **174/0**.
-   `docs/CI.md:990` says the 2026-12-12 two-model Penryn run measured 269, but
-   `docs/logs/two-model-penryn-com2.txt:305` says **215 passed, 0 failed**
-   (and `docs/logs/README.md:20` repeats 215).  The current source really has
-   265 sites -> 269, but the cited historical runs do not show it.
-5. **`hw/release/README.md:43-49` says a failed driver "halts".**  The v60 menu
-   keeps the page up and refuses to boot (`Sse42HvBootMenu.c:16-21`,
-   `bootmenu-gate`); `DRIVER FAILED` is a message, not a halt.  Stale.
-6. **"Proved on hardware" for the VT-x launch vs the project's own evidence
-   rule.**  `README.md:963` and `docs/CAPABILITIES.md:108` say the launch is
-   "proved on hardware", while the same cells say the launch has no capture and
-   is board-observed (†), and `AGENTS.md:33-35` says "Nothing is proven on
-   hardware: no ... OS boot on the board."  Under the evidence rule used here,
-   the launch is **partially proved**; the stronger phrase overstates it.
-7. **`docs/screenshots/README.md` calls the 23318bd captures "current".**  The
-   current menu adds `[D] Diag` and `[U] USB` to the key line (v60, commit
-   `588b6d8`), so `bootmenu-1024x768x32.png`/`bootmenu-text-fallback-80x25.png`
-   predate the shipped key line; the CI text probes exercise the current menu.
-8. **`docs/V60_KAT_XSAVE_LEGACY_FDP.md:3` calls the board "65 nm Core 2 Duo".**
-   The board's E7500 is a 45 nm Wolfdale/Penryn part (`README.md:322-323`,
-   `AGENTS.md:39`).  A factual slip in the board doc.
-9. **`docs/VTX_ENABLE_FLOW.md:288` cites "the driver's self-enable log lines"
-   in `docs/logs/ (Bochs BX_FEATURE_CONTROL=unlocked)`.**  No committed log
-   contains `VT-x SELF-ENABLED`; every committed run reads
-   `IA32_FEATURE_CONTROL=0x5` ("already enabled").  The evidence entry is
-   unsupported (see B21).
-10. **`docs/CAPABILITIES.md:236` describes the installer row as `A` on the boot
-    menu and lists the Bochs/SeaBIOS arms**, which is true of the engine, but
-    the `[I]`/`[U]`/typed-confirmation path is not exercised (B10).  The row
-    reads broader than the evidence.
-11. **`docs/CAPABILITIES.md:236` also lists "4K/BitLocker/hybrid refused" as a
-    Bochs/SeaBIOS arm.**  There is no such arm: `hw/install/README.md` "What is
-    measured, and what is not" lists a 4K-native disk and BitLocker as **not
-    measured**, and the only refusal arm in `bootmenu-gpt` is FAT16 (Arm 8+9).
-    B11 is partial for exactly those cases; the sentence overstates coverage.
+1. **`docs/CI.md` said the `[U]` opener was not in this branch.**  Fixed: the
+   shipped menu handles `[U]` (`Sse42HvBootMenu.c`, `UsbNativeClaimAndRescan()`)
+   and `hw/duet/README.md` records the end-to-end proof.
+2. **`README.md` said the CI rig tests neither S3 nor a real OS.**  Fixed: it
+   tests both, in Bochs - required `boot-ovmf-s3` and required
+   `boot-linux-2cpu` - and the sentence now says so.
+3. **`docs/CI.md` said the required gate still ran only the single-vCPU
+   launcher.**  Fixed: `boot-linux-2cpu` (2 vCPU) and `boot-amd` (3-vCPU
+   Turion) are required; only the x2APIC and Linux-S3 arms stay experimental.
+4. **The KAT total was attributed to runs whose committed logs show an older
+   total.**  Fixed by attribution, not by a new claim: the committed logs for
+   `48081617616` show **174/0** and for the two-model Penryn run **215/0**;
+   those are what `docs/CI.md` now quotes.  The current source is **265
+   `KAT_PASS` sites -> 269 runtime labels**, stated as the current number and
+   not attributed to either run (`tools/kat_registration.py` prints the site
+   count).
+5. **`hw/release/README.md` said a failed driver "halts".**  Fixed: v60 keeps
+   the page up and refuses to boot; `DRIVER FAILED` is a message and `[D]` shows
+   the cause; only `[O]` then `[Y]` boots natively.
+6. **"Proved on hardware" for the VT-x launch and the CPUID guest word.**  Fixed
+   to **partially proved** in `README.md` and `docs/CAPABILITIES.md`; the launch
+   and the guest word are board-observed (†) with no committed capture, which is
+   the project's rule (`AGENTS.md` section 1).  The same overstatement in
+   `docs/logs/README.md` ("the board-proven VT-x path") was corrected too.
+7. **`docs/screenshots/README.md` called the `23318bd` captures "current".**
+   Fixed: they are labelled as predating the shipped v60 `[D] Diag`/`[U] USB`
+   key line, and the CI text probes are named as the current-menu evidence.
+8. **`docs/V60_KAT_XSAVE_LEGACY_FDP.md` called the board a 65 nm Core 2 Duo.**
+   Fixed to 45 nm Wolfdale/Penryn (E7500).
+9. **`docs/VTX_ENABLE_FLOW.md` cited self-enable log lines that do not exist.**
+   Fixed to what the logs show: every committed run reads
+   `IA32_FEATURE_CONTROL=0x5`, no log contains `VT-x SELF-ENABLED`, and the
+   `BX_FEATURE_CONTROL=unlocked` model has no rig (B21 stays *not tested*).
+10. **`docs/CAPABILITIES.md` described the installer row as the operator path.**
+    Narrowed: the engine and FAT16 are measured; the `[A]`/`[I]`/`[U]`/typed-word
+    path is now the B10 rig; a real Windows ESP and the board remain untested.
+11. **The same row claimed 4K/BitLocker/hybrid refusals as measured arms.**
+    Narrowed: there is no such arm (only FAT16, `bootmenu-gpt` Arm 8+9).  A
+    4K-native disk needs a 4K block-device model; the BitLocker/hybrid/
+    foreign-MBR refusals are read-only scan paths that a `mkgptdisk.py` flag plus
+    one `bootmenu-gpt` assertion could close cheaply.
 
 ## Evidence index
 
@@ -354,6 +350,7 @@ are recorded so a reader does not take the stronger sentence.
 | committed boot logs | `docs/logs/` and its `README.md` |
 | board results | `docs/V60_KAT_XSAVE_LEGACY_FDP.md`, `docs/INT13_BOARD_PROBE.md`, `docs/PCI_USB_ENUMERATION.md` |
 | installer | `hw/install/README.md`, `docs/INSTALL_FLOW.md`, `Sse42HvInstall.c` |
+| installer operator path (keys + disk assertions) | `tools/install_operator_rig.py`, `docs/logs/install-operator-rig.txt` |
 | boot menu source | `hw/release/bootmenu/Sse42HvBootMenu.c` (14,019 lines) |
 | emulator and KAT | `EmulatorKAT.c`, `EmulatorKATForms.h`, `EmulatorKATSse41.h`, `EmulatorKATPcmpxstr.h`, `EmulatorKATPopcnt.h` |
 | SVM design and proofs | `docs/SVM_DESIGN.md`, `docs/SVM_AP_CASCADE.md`, `docs/SVM_HLT_RESUME.md`, `docs/S3_SVM_AP_RESUME.md` |

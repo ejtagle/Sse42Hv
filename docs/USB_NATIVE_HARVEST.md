@@ -247,7 +247,7 @@ maintained implementation to port; it is not part of this USB change.
 
 | area | OpenDuetPkg | our DUET | why we did not port |
 |---|---|---|---|
-| variables | `PcdEmuVariableNvModeEnable=TRUE`, `MdeModulePkg` `VariableRuntimeDxe` + `OcVariableRuntimeLib` | file-backed `DuetPkg/FSVariable` + our real-writeback patch 0001 | ours already persists `\EFIVAR.BIN` and is board-proven; swapping the variable driver is risk with no USB benefit |
+| variables | `PcdEmuVariableNvModeEnable=TRUE`, `MdeModulePkg` `VariableRuntimeDxe` + `OcVariableRuntimeLib` | file-backed `DuetPkg/FSVariable` + our real-writeback patch 0001 | ours already persists `\EFIVAR.BIN` (proved in Bochs; the board run is board-observed); swapping the variable driver is risk with no USB benefit |
 | loader | `OpenCorePkg/Legacy/BootPlatform/EfiLdr` | `DuetPkg/EfiLdr` | ours boots the board; OpenCore's loader is tied to its own DXE core/HOB layout |
 | PCI bus | `PciBusNoEnumerationDxe` fork, CardBus/option-ROM changes | stock `PciBusNoEnumerationDxe` | no cardbus on the target; option ROM scan is not USB |
 | partition | `OpenPartitionDxe` | `MdeModulePkg/PartitionDxe` | ours mounts the boot volume; OpenCore's fork is Apple-partition focused |
