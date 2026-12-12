@@ -860,8 +860,18 @@ XsaveApplyLegacy (
 //
 // XSAVE family - write an XSAVE area to the guest memory operand.
 //   XSAVE    0F AE /4   RFBM = XCR0 AND EDX:EAX (the guest's request mask)
-//   XSAVEOPT 0F AE /6   same, may skip writing unchanged state (we
-//                        always write - simpler and correct)
+//   XSAVEOPT 0F AE /6   same RFBM; SDM Vol. 1 13.7 permits - does not
+//                        require - skipping components that are in the
+//                        initial state or unchanged since the previous save.
+//                        This implementation always writes every
+//                        RFBM-selected component and marks it in XSTATE_BV.
+//                        That is a deliberate choice, not an omission: the
+//                        skip is an optimisation, and a guest cannot observe
+//                        a difference in the state it restores, because every
+//                        component the area claims is present, and a
+//                        component XSAVEOPT leaves unclaimed is one the
+//                        architecture says software must not rely on (the
+//                        KatXsaveopt "skip-freedom" check pins the coherence).
 //   XSAVES   0F 38 C7 /4  supervisor variant; not emulated
 //
 STATIC
@@ -963,8 +973,11 @@ XsaveSave (
   // guest (a compacted-form area a later XRSTOR must reject, software flags
   // and so on) and must be preserved - the old code zeroed all 64 header bytes.
   // XSTATE_BV keeps the bits not selected by RFBM and marks the selected
-  // components present (XINUSE = 1 for the state we always save; XSAVEOPT may
-  // also write them because it always saves what RFBM selects).
+  // components present.  This is the always-write XSAVEOPT contract: we save
+  // exactly what RFBM selects, so every one of those bits is truthful.  A
+  // hardware XSAVEOPT may skip an initial-state or unchanged component and
+  // clear its bit; both are permitted, and a guest that restores the area gets
+  // the same architectural state either way (SDM Vol. 1 13.7).
   //
   XstateBv = (OldXstateBv & ~Rfbm) | Rfbm;
   Status = XsaveGuestWrite (In->MemAddr, XSAVE_XSTATE_BV_OFF, &XstateBv,

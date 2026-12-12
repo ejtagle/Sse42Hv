@@ -87,9 +87,12 @@ def decode(insn):
     i = 0
     rex = 0
     has66 = False
+    has67 = False
     while i < len(b) and b[i] in LEGACY:
         if b[i] == 0x66:
             has66 = True
+        if b[i] == 0x67:
+            has67 = True
         i += 1
     if i < len(b) and 0x40 <= b[i] <= 0x4F:
         rex = b[i]
@@ -123,7 +126,10 @@ def decode(insn):
         "reg": reg,
         "rm": rm,
         "rexw": 1 if rex & 0x08 else 0,
+        "rexr": 1 if rex & 0x04 else 0,
+        "rexb": 1 if rex & 0x01 else 0,
         "has66": 1 if has66 else 0,
+        "has67": 1 if has67 else 0,
         "modrm": modrm,
         "bytes": b,
     }
@@ -242,6 +248,8 @@ for op, direction in ((0xF0, "load"), (0xF1, "store")):
 for reg, mnemonic in ((6, "RDRAND"), (7, "RDSEED")):
     for rexw, has66 in ((0, 0), (0, 1), (1, 0)):
         EXPECTED_FORMS.append((mnemonic, 2, 0xC7, "reg", rexw, has66, reg))
+    # Mod!=3 is unassigned: #UD (Haswell fault probe + SDM Vol. 2B).
+    EXPECTED_FORMS.append((mnemonic, 2, 0xC7, "mem", 0, 0, reg))
 # CRC32: r/m8 (F0) and r/m16|32|64 (F1), register and memory, REX.W destination.
 EXPECTED_FORMS += [
     ("CRC32", 3, 0xF0, "reg", 0, 0, None),
@@ -289,13 +297,54 @@ EXPECTED_FORMS += [
     ("XSAVE", 2, 0xAE, "reg", 0, 0, 4),
     ("XRSTOR", 2, 0xAE, "reg", 0, 0, 5),
     ("XSAVEOPT", 2, 0xAE, "reg", 0, 0, 6),
+    # The same three with REX.W: REX.W does not assign the unassigned encoding
+    # and does not turn the fences into XRSTOR/XSAVEOPT (Haswell fault probe).
+    ("XSAVE", 2, 0xAE, "reg", 1, 0, 4),
+    ("XRSTOR", 2, 0xAE, "reg", 1, 0, 5),
+    ("XSAVEOPT", 2, 0xAE, "reg", 1, 0, 6),
 ]
 EXPECTED_SET = set(EXPECTED_FORMS)
+
+#
+# V62 adds three encoding dimensions the v61 key does not model.  Each is
+# audited by its own expected set or coverage rule so the v61 key stays
+# stable:
+#
+#   * 16-bit CS:  no REX, operand size 16 by default and 32 with 66.
+#   * 67 address-size:  the byte must really carry 0x67.
+#   * REX.R / REX.B:  the byte must really carry that REX bit and extend the
+#     named ModR/M field to a register >= 8.
+#
+CS16_FORMS = {
+    ("MOVBE", 3, 0xF0, "mem", 16), ("MOVBE", 3, 0xF1, "mem", 16),
+    ("MOVBE", 3, 0xF0, "mem", 32), ("MOVBE", 3, 0xF1, "mem", 32),
+}
+ADDR67_FORMS = {
+    ("MOVBE", 3, 0xF0, "mem", 0, 1), ("MOVBE", 3, 0xF0, "mem", 1, 0),
+    ("MOVBE", 3, 0xF1, "mem", 0, 1), ("MOVBE", 3, 0xF1, "mem", 1, 0),
+    ("CRC32", 3, 0xF0, "mem", 1, 0), ("CRC32", 3, 0xF1, "mem", 1, 0),
+    ("AESENC", 3, 0xDC, "mem", 0, 1), ("PCLMULQDQ", 4, 0x44, "mem", 0, 1),
+    ("PCMPGTQ", 3, 0x37, "mem", 0, 1),
+    ("PINSRQ", 4, 0x22, "mem", 1, 1), ("PEXTRQ", 4, 0x16, "mem", 1, 1),
+    ("PCMPISTRI", 4, 0x63, "mem", 0, 1),
+}
+HIGH_REG_INSTRUCTIONS = {
+    "MOVBE", "CRC32", "RDRAND", "RDSEED",
+    "AESENC", "AESENCLAST", "AESDEC", "AESDECLAST", "AESIMC",
+    "AESKEYGENASSIST", "PCLMULQDQ",
+    "PCMPEQQ", "PCMPGTQ", "PTEST", "PMULLD", "PBLENDW",
+    "PINSRD", "PINSRQ", "PEXTRD", "PEXTRQ",
+    "PCMPISTRI", "PCMPISTRM", "PCMPESTRI", "PCMPESTRM",
+    "XSAVE", "XSAVEOPT", "XRSTOR",
+}
 
 # Decode the manifest rows.  "unaligned" rows are the #GP checks: they are
 # memory forms with a disp8 ([rbx+1]) and are checked separately.
 actual = {}
 align_rows = []
+cs16_seen = set()
+addr67_seen = set()
+high_seen = set()
 for row in rows:
     if "unaligned" in row["form"]:
         align_rows.append(row)
@@ -307,6 +356,43 @@ for row in rows:
         problem("manifest row %s %s: %s does not decode as an x86 instruction"
                 % (row["instruction"], row["form"], row["array"]))
         continue
+
+    if "16-bit CS" in row["form"]:
+        if d["rexw"]:
+            problem("manifest row %s %s: REX.W cannot appear in a 16-bit CS"
+                    % (row["instruction"], row["form"]))
+        # 16-bit default operand size; 66 toggles it up to 32.
+        opsize = 32 if d["has66"] else 16
+        key = (row["instruction"], d["map"], d["opcode"], d["mod"], opsize)
+        if key not in CS16_FORMS:
+            problem("manifest row %s %s decodes to an unaudited 16-bit-CS "
+                    "form %s" % (row["instruction"], row["form"], key))
+        cs16_seen.add(key)
+        continue
+
+    if "67 address-size" in row["form"]:
+        if not d["has67"]:
+            problem("manifest row %s %s declares a 67 address but its bytes "
+                    "do not carry 0x67" % (row["instruction"], row["form"]))
+        addr67_seen.add((row["instruction"], d["map"], d["opcode"], d["mod"],
+                         d["rexw"], d["has66"]))
+        continue
+
+    if "(REX.R" in row["form"] or "(REX.B" in row["form"]:
+        want_r = "(REX.R" in row["form"]
+        if want_r and not d["rexr"]:
+            problem("manifest row %s %s declares REX.R but the byte has it clear"
+                    % (row["instruction"], row["form"]))
+        if not want_r and not d["rexb"]:
+            problem("manifest row %s %s declares REX.B but the byte has it clear"
+                    % (row["instruction"], row["form"]))
+        idx = d["reg"] if want_r else d["rm"]
+        if idx < 8:
+            problem("manifest row %s %s declares a high register but its "
+                    "ModR/M index is %d" % (row["instruction"], row["form"], idx))
+        high_seen.add(row["instruction"])
+        continue
+
     key = (row["instruction"], d["map"], d["opcode"], d["mod"],
            d["rexw"], d["has66"],
            d["reg"] if row["instruction"] in ("XSAVE", "XSAVEOPT", "XRSTOR",
@@ -323,6 +409,17 @@ for row in rows:
 for key in sorted(EXPECTED_SET, key=str):
     if key not in actual:
         problem("audited form has no manifest row / vector: %s" % (key,))
+
+for key in sorted(CS16_FORMS, key=str):
+    if key not in cs16_seen:
+        problem("16-bit-CS audited form has no manifest row: %s" % (key,))
+missing67 = sorted(ADDR67_FORMS - addr67_seen, key=str)
+if missing67:
+    problem("67 address-size forms have no manifest row: %s" % (missing67,))
+missing_high = sorted(HIGH_REG_INSTRUCTIONS - high_seen)
+if missing_high:
+    problem("instructions with no per-opcode REX.R/REX.B manifest row: %s"
+            % (", ".join(missing_high)))
 
 # Two alignment faults (AESENC and PCLMULQDQ Type-4, [rbx+1]).
 require(len(align_rows) == 2,
@@ -478,6 +575,73 @@ for mp, op, ident in table:
                                         sorted(expected)))
 
 # ---------------------------------------------------------------------------
+# 5b) The generated per-opcode high-register table.  Every opcode the
+# emulator implements must have a REX.R and a REX.B register-form row, and
+# each row's declared Rex/Reg/Rm must match its bytes.  MOVNTDQA has no
+# register form.
+# ---------------------------------------------------------------------------
+high_block = re.search(r"mSse41HighKat\[\w+\]\s*=\s*\{(.*?)\n\};", SSE41_KAT_H, re.S)
+require(high_block is not None, "EmulatorKATSse41.h: mSse41HighKat[] is gone")
+high_rows = []
+if high_block:
+    row_pat = re.compile(
+        r"\{\s*\{([^}]*)\},\s*(\d+),\s*(\d+),\s*0x([0-9a-fA-F]+),\s*0x([0-9a-fA-F]+),\s*"
+        r"\{[^}]*\},\s*\{[^}]*\},\s*\{[^}]*\},\s*0x[0-9a-fA-F]+ull,\s*"
+        r"\{[^}]*\},\s*0x[0-9a-fA-F]+ull,\s*0x([0-9a-fA-F]+),\s*(\d+),\s*"
+        r"0x([0-9a-fA-F]+),\s*(\d+),\s*(\d+)\s*\}", re.S)
+    for m in row_pat.finditer(high_block.group(1)):
+        high_rows.append({
+            "bytes": [int(x, 16) for x in m.group(1).split(",") if x.strip()],
+            "len": int(m.group(2)),
+            "form": int(m.group(3)),
+            "imm": int(m.group(4), 16),
+            "flags": int(m.group(6), 16),
+            "membytes": int(m.group(7)),
+            "rex": int(m.group(8), 16),
+            "reg": int(m.group(9)),
+            "rm": int(m.group(10)),
+        })
+
+declared_high = int(re.search(r"#define\s+SSE41_HIGH_KAT_COUNT\s+(\d+)",
+                              SSE41_KAT_H).group(1))
+if len(high_rows) != declared_high:
+    problem("SSE41_HIGH_KAT_COUNT says %d but mSse41HighKat initialises %d rows"
+            % (declared_high, len(high_rows)))
+
+high_rexr = set()
+high_rexb = set()
+for h in high_rows:
+    d = decode(h["bytes"])
+    if d is None:
+        problem("high-register row does not decode: %s" % (h["bytes"],))
+        continue
+    if d["rexr"] != (1 if h["rex"] & 0x04 else 0):
+        problem("high-register row declares Rex=0x%02x but REX.R is %d"
+                % (h["rex"], d["rexr"]))
+    if d["rexb"] != (1 if h["rex"] & 0x01 else 0):
+        problem("high-register row declares Rex=0x%02x but REX.B is %d"
+                % (h["rex"], d["rexb"]))
+    if d["reg"] != h["reg"] or d["rm"] != h["rm"]:
+        problem("high-register row declares reg/rm %d/%d but its bytes decode "
+                "to %d/%d" % (h["reg"], h["rm"], d["reg"], d["rm"]))
+    if d["rexr"]:
+        high_rexr.add((d["map"], d["opcode"]))
+    if d["rexb"]:
+        high_rexb.add((d["map"], d["opcode"]))
+
+high_expected = {(mp, op) for mp, op, ident in table if ident != "Movntdqa"}
+for key in sorted(high_expected):
+    if key not in high_rexr:
+        problem("SSE4.1 opcode %02X map %d has no REX.R high-register row"
+                % (key[1], key[0]))
+    if key not in high_rexb:
+        problem("SSE4.1 opcode %02X map %d has no REX.B high-register row"
+                % (key[1], key[0]))
+if len(high_rows) != 2 * len(high_expected):
+    problem("mSse41HighKat has %d rows; %d opcodes (all but MOVNTDQA) need "
+            "exactly two each" % (len(high_rows), len(high_expected)))
+
+# ---------------------------------------------------------------------------
 # 6) The POPCNT encoding table covers all three widths, register and memory.
 # ---------------------------------------------------------------------------
 popcnt_rows = []
@@ -541,7 +705,11 @@ for instr in sorted(by_instr):
 print()
 print("manifest rows             : %d" % len(rows))
 print("audited forms             : %d" % len(EXPECTED_SET))
+print("16-bit-CS forms audited   : %d" % len(CS16_FORMS))
+print("67 address-size forms     : %d" % len(addr67_seen))
+print("high-register instructions: %d" % len(high_seen))
 print("SSE4.1 opcodes verified   : %d (KAT rows %d)" % (len(table), len(kat_rows)))
+print("SSE4.1 high-register rows : %d" % len(high_rows))
 print("POPCNT encodings verified : %d" % len(popcnt_rows))
 
 if problems:

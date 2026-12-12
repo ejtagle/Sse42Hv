@@ -58,6 +58,14 @@
   explicitly (POPCNT64_MEM_RBX, POPCNT64_REXB_R11, PCMPISTRI_MEM_RAX,
   PCMPEQQ_REXR_XMM8, PCMPEQQ_MEM16_VM86).
 
+  V62 closed the residuals V61 named: MOVBE in a 16-bit code segment (four
+  vectors), REX.W variants of the Mod=3 fault forms (three), 67 address-size
+  forms of the v61 memory operands (twelve), per-opcode high registers (the
+  generated mSse41HighKat table, 84 rows, plus 31 vectors for the non-table
+  instructions), RDRAND/RDSEED Mod!=3 faults (two) and the XSAVEOPT
+  skip-freedom coherence check (one).  The run-time total is 269; see
+  docs/V62_KAT_RESIDUAL_FORMS.md for the oracle behind every group.
+
   Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
@@ -110,6 +118,8 @@ STATIC_ASSERT (ARRAY_SIZE (mPcmpxstrKat) == PCMPXSTR_KAT_COUNT,
                "mPcmpxstrKat must have exactly PCMPXSTR_KAT_COUNT rows");
 STATIC_ASSERT (ARRAY_SIZE (mSse41Kat) == SSE41_KAT_COUNT,
                "mSse41Kat must have exactly SSE41_KAT_COUNT rows");
+STATIC_ASSERT (ARRAY_SIZE (mSse41HighKat) == SSE41_HIGH_KAT_COUNT,
+               "mSse41HighKat must have exactly SSE41_HIGH_KAT_COUNT rows");
 STATIC_ASSERT (ARRAY_SIZE (mPopcntKat) == POPCNT_KAT_COUNT,
                "mPopcntKat must have exactly POPCNT_KAT_COUNT rows");
 
@@ -3953,6 +3963,103 @@ STATIC CONST UINT8  mKatInsn_PCMPESTRM_MEM[] = { 0x66,0x0F,0x3A,0x60,0x03,0x00 }
 STATIC CONST UINT8  mKatInsn_XSAVEOPT_RBX[]  = { 0x0F,0xAE,0x33 };
 STATIC CONST UINT8  mKatInsn_XSAVEOPT64_RBX[] = { 0x48,0x0F,0xAE,0x33 };
 
+// ===========================================================================
+// V62 residual forms.  Oracle per group is named beside it; the native probe
+// that produced the values is scripts/kat_residual_probe.c (Haswell) and the
+// fault classifier is scripts/kat_fault_probe.c.  Nothing here was generated
+// by running the emulator.
+// ===========================================================================
+
+//
+// MOVBE in a 16-bit code segment (CS.D=0, default operand size 16).  The four
+// encodings are the independent assembler's own: nasm 3.02 `bits 16` emits
+// them and ndisasm -b 16 decodes them back as movbe ax,[bx] / [bx],ax and the
+// 66-prefixed 32-bit pair.  Operand-size rule: SDM Vol. 1 3.6 (default 16,
+// 66 toggles to 32 in a 16-bit CS).  Values: the byte-swap measured by the
+// Haswell probe in 64-bit mode (16-bit 0x1122, 32-bit 0x11223344).
+//
+STATIC CONST UINT8  mKatInsn_MOVBE_CS16_LOAD16[]  = { 0x0F,0x38,0xF0,0x07 };
+STATIC CONST UINT8  mKatInsn_MOVBE_CS16_STORE16[] = { 0x0F,0x38,0xF1,0x07 };
+STATIC CONST UINT8  mKatInsn_MOVBE_CS16_LOAD32[]  = { 0x66,0x0F,0x38,0xF0,0x07 };
+STATIC CONST UINT8  mKatInsn_MOVBE_CS16_STORE32[] = { 0x66,0x0F,0x38,0xF1,0x07 };
+
+//
+// REX.W variants of the Mod=3 XSAVE-family encodings.  Oracle: the Haswell
+// fault probe, which classifies 48 0F AE E0 as #UD and 48 0F AE E8 / F0 as
+// LFENCE/MFENCE (no fault).  REX.W does not assign the unassigned encoding and
+// does not turn the fences into XRSTOR/XSAVEOPT.
+//
+STATIC CONST UINT8  mKatInsn_XSAVE_REG_OPERAND_REXW_UD[]    = { 0x48,0x0F,0xAE,0xE0 };
+STATIC CONST UINT8  mKatInsn_XRSTOR_REG_OPERAND_REXW_UD[]   = { 0x48,0x0F,0xAE,0xE8 };
+STATIC CONST UINT8  mKatInsn_XSAVEOPT_REG_OPERAND_REXW_UD[] = { 0x48,0x0F,0xAE,0xF0 };
+
+//
+// 67 address-size forms of the v61 memory operands.  In 64-bit mode 67 selects
+// a 32-bit address (SDM Vol. 2A 2.2.1.2); each encoding below is what nasm
+// emits and ndisasm decodes, and scripts/kat_residual_probe.c executed the
+// same bytes on Haswell.  The values equal the 64-bit-address forms' because
+// the operand bytes are the same; what the rows add is the 32-bit effective
+// address path (EAX, zero-extended).
+//
+STATIC CONST UINT8  mKatInsn_MOVBE_LOAD16_ADDR32[]   = { 0x67,0x66,0x0F,0x38,0xF0,0x08 };
+STATIC CONST UINT8  mKatInsn_MOVBE_LOAD64_ADDR32[]   = { 0x67,0x48,0x0F,0x38,0xF0,0x08 };
+STATIC CONST UINT8  mKatInsn_MOVBE_STORE16_ADDR32[]  = { 0x67,0x66,0x0F,0x38,0xF1,0x08 };
+STATIC CONST UINT8  mKatInsn_MOVBE_STORE64_ADDR32[]  = { 0x67,0x48,0x0F,0x38,0xF1,0x08 };
+STATIC CONST UINT8  mKatInsn_CRC32_R64_BYTE_ADDR32[] = { 0x67,0xF2,0x48,0x0F,0x38,0xF0,0x08 };
+STATIC CONST UINT8  mKatInsn_CRC32_R64_MEM_ADDR32[]  = { 0x67,0xF2,0x48,0x0F,0x38,0xF1,0x08 };
+STATIC CONST UINT8  mKatInsn_AESENC_MEM_ADDR32[]     = { 0x67,0x66,0x0F,0x38,0xDC,0x00 };
+STATIC CONST UINT8  mKatInsn_PCLMULQDQ_MEM_ADDR32[]  = { 0x67,0x66,0x0F,0x3A,0x44,0x00,0x00 };
+STATIC CONST UINT8  mKatInsn_PCMPGTQ_MEM_ADDR32[]    = { 0x67,0x66,0x0F,0x38,0x37,0x00 };
+STATIC CONST UINT8  mKatInsn_PINSRQ_MEM_ADDR32[]     = { 0x67,0x66,0x48,0x0F,0x3A,0x22,0x00,0x01 };
+STATIC CONST UINT8  mKatInsn_PEXTRQ_MEM_ADDR32[]     = { 0x67,0x66,0x48,0x0F,0x3A,0x16,0x00,0x01 };
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_MEM_ADDR32[]  = { 0x67,0x66,0x0F,0x3A,0x63,0x00,0x00 };
+
+//
+// Per-opcode high-register forms of the instructions implemented outside the
+// 43-opcode generated table.  The 43 table opcodes get the same treatment from
+// the generator (mSse41HighKat, one REX.R and one REX.B row per opcode).
+// Oracle: scripts/kat_residual_probe.c on Haswell; the arithmetic is
+// register-number independent, so the expected value is the low-register
+// vector's.
+//
+STATIC CONST UINT8  mKatInsn_MOVBE_LOAD32_REX_R8[]   = { 0x44,0x0F,0x38,0xF0,0x03 };
+STATIC CONST UINT8  mKatInsn_MOVBE_STORE32_REX_R9[]  = { 0x44,0x0F,0x38,0xF1,0x0B };
+STATIC CONST UINT8  mKatInsn_MOVBE_LOAD32_REX_B_R11[]= { 0x41,0x0F,0x38,0xF0,0x03 };
+STATIC CONST UINT8  mKatInsn_CRC32_R8_MEM[]          = { 0xF2,0x44,0x0F,0x38,0xF1,0x03 };
+STATIC CONST UINT8  mKatInsn_CRC32_MEM_R11[]         = { 0xF2,0x41,0x0F,0x38,0xF1,0x03 };
+STATIC CONST UINT8  mKatInsn_RDRAND_R8D[]            = { 0x41,0x0F,0xC7,0xF0 };
+STATIC CONST UINT8  mKatInsn_RDSEED_R8D[]            = { 0x41,0x0F,0xC7,0xF8 };
+//
+// RDRAND/RDSEED are register-only: Mod!=3 is #UD.  Oracle: Haswell fault probe
+// (`rdrand [rbx]` and `rdseed [rbx]` both #UD, 0xC000001D) and SDM Vol. 2B.
+//
+STATIC CONST UINT8  mKatInsn_RDRAND_MEM_UD[]         = { 0x0F,0xC7,0x33 };
+STATIC CONST UINT8  mKatInsn_RDSEED_MEM_UD[]         = { 0x0F,0xC7,0x3B };
+STATIC CONST UINT8  mKatInsn_AESENC_REXR_XMM8[]      = { 0x66,0x44,0x0F,0x38,0xDC,0xC1 };
+STATIC CONST UINT8  mKatInsn_AESENCLAST_REXR_XMM8[]  = { 0x66,0x44,0x0F,0x38,0xDD,0xC1 };
+STATIC CONST UINT8  mKatInsn_AESDEC_REXR_XMM8[]      = { 0x66,0x44,0x0F,0x38,0xDE,0xC1 };
+STATIC CONST UINT8  mKatInsn_AESDECLAST_REXR_XMM8[]  = { 0x66,0x44,0x0F,0x38,0xDF,0xC1 };
+STATIC CONST UINT8  mKatInsn_AESIMC_REXR_XMM8[]      = { 0x66,0x44,0x0F,0x38,0xDB,0xC1 };
+STATIC CONST UINT8  mKatInsn_AESKEYGEN_REXR_XMM8[]   = { 0x66,0x44,0x0F,0x3A,0xDF,0xC1,0x01 };
+STATIC CONST UINT8  mKatInsn_AESENC_REXB_XMM9[]      = { 0x66,0x41,0x0F,0x38,0xDC,0xC9 };
+STATIC CONST UINT8  mKatInsn_PCLMULQDQ_REXR_XMM8[]   = { 0x66,0x44,0x0F,0x3A,0x44,0xC1,0x00 };
+STATIC CONST UINT8  mKatInsn_PCMPEQQ_REXB_XMM9[]     = { 0x66,0x41,0x0F,0x38,0x29,0xC9 };
+STATIC CONST UINT8  mKatInsn_PCMPGTQ_REXR_XMM8[]     = { 0x66,0x44,0x0F,0x38,0x37,0xC1 };
+STATIC CONST UINT8  mKatInsn_PTEST_REXR_XMM8[]       = { 0x66,0x44,0x0F,0x38,0x17,0xC1 };
+STATIC CONST UINT8  mKatInsn_PMULLD_REXR_XMM8[]      = { 0x66,0x44,0x0F,0x38,0x40,0xC1 };
+STATIC CONST UINT8  mKatInsn_PBLENDW_REXR_XMM8[]     = { 0x66,0x44,0x0F,0x3A,0x0E,0xC1,0x55 };
+STATIC CONST UINT8  mKatInsn_PINSRD_REXR_XMM8[]      = { 0x66,0x44,0x0F,0x3A,0x22,0xC0,0x01 };
+STATIC CONST UINT8  mKatInsn_PINSRQ_REXR_XMM8[]      = { 0x66,0x4C,0x0F,0x3A,0x22,0xC0,0x01 };
+STATIC CONST UINT8  mKatInsn_PEXTRD_REXR_XMM8[]      = { 0x66,0x44,0x0F,0x3A,0x16,0xC0,0x02 };
+STATIC CONST UINT8  mKatInsn_PEXTRQ_REXR_XMM8[]      = { 0x66,0x4C,0x0F,0x3A,0x16,0xC0,0x01 };
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_REXR_XMM8[]   = { 0x66,0x44,0x0F,0x3A,0x63,0xC1,0x00 };
+STATIC CONST UINT8  mKatInsn_PCMPISTRM_REXR_XMM8[]   = { 0x66,0x44,0x0F,0x3A,0x62,0xC1,0x20 };
+STATIC CONST UINT8  mKatInsn_PCMPESTRI_REXR_XMM9[]   = { 0x66,0x44,0x0F,0x3A,0x61,0xCA,0x00 };
+STATIC CONST UINT8  mKatInsn_PCMPESTRM_REXR_XMM9[]   = { 0x66,0x44,0x0F,0x3A,0x60,0xCA,0x00 };
+STATIC CONST UINT8  mKatInsn_XSAVE_REXB_R11[]        = { 0x41,0x0F,0xAE,0x23 };
+STATIC CONST UINT8  mKatInsn_XSAVEOPT_REXB_R11[]      = { 0x41,0x0F,0xAE,0x33 };
+STATIC CONST UINT8  mKatInsn_XRSTOR_REXB_R11[]       = { 0x41,0x0F,0xAE,0x2B };
+
 // XRSTOR/XRSTOR64 encodings for KatXsaveopt(): the shared arrays declared at
 // the top of this file.
 
@@ -4278,6 +4385,828 @@ KatCrc32Widths (
     return;
   }
   KAT_PASS (CRC32_DWORD_MEM);
+}
+
+//
+// MOVBE in a 16-bit code segment.  The four encodings are the independent
+// assembler's: nasm 3.02 `bits 16` emits them and ndisasm -b 16 decodes them
+// as movbe ax,[bx] / movbe [bx],ax / movbe eax,[bx] / movbe [bx],eax.  The
+// operand-size rule is SDM Vol. 1 3.6; the byte-swapped values are the ones
+// the Haswell probe measured for the same operand bytes.
+//
+STATIC
+VOID
+KatMovbeCs16 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Base;
+
+  Base = (UINTN)mKatMem128;
+
+  //
+  // MOVBE AX, [BX]: no 66, so the default 16-bit operand size applies, and
+  // [bx] is the 16-bit addressing form with the DS base.
+  //
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  mKatMem128[0] = 0x11; mKatMem128[1] = 0x22;
+  gGuestCurrent->Rax = 0xA5A5A5A5A5A5A5A5ULL;
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)(Base - 0x20));
+  gGuestCurrent->Rbx = 0x20;
+  KAT_RUN (MOVBE_CS16_LOAD16);
+  EmulatorSetDecodeMode16 (FALSE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (gGuestCurrent->Rax != 0xA5A5A5A5A5A51122ULL) {
+    KAT_FAIL (MOVBE_CS16_LOAD16,
+              "rax=0x%lx expected 0xA5A5A5A5A5A51122 "
+              "(16-bit CS, default operand 16, [bx])", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (MOVBE_CS16_LOAD16);
+
+  //
+  // MOVBE [BX], AX: a 16-bit store writes two bytes, byte-reversed.
+  //
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  gGuestCurrent->Rax = 0x1234;
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)(Base - 0x20));
+  gGuestCurrent->Rbx = 0x20;
+  KAT_RUN (MOVBE_CS16_STORE16);
+  EmulatorSetDecodeMode16 (FALSE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (*(UINT16 *)mKatMem128 != 0x3412) {
+    KAT_FAIL (MOVBE_CS16_STORE16, "mem=0x%x expected 0x3412 (16-bit CS, 16-bit store)",
+              *(UINT16 *)mKatMem128);
+    return;
+  }
+  KAT_PASS (MOVBE_CS16_STORE16);
+
+  //
+  // MOVBE EAX, [BX]: the 66 prefix raises the operand to 32 bits in a 16-bit
+  // CS (the opposite of its long-mode meaning), and a 32-bit write
+  // zero-extends the destination.
+  //
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  mKatMem128[0] = 0x11; mKatMem128[1] = 0x22; mKatMem128[2] = 0x33; mKatMem128[3] = 0x44;
+  gGuestCurrent->Rax = 0xA5A5A5A5A5A5A5A5ULL;
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)(Base - 0x20));
+  gGuestCurrent->Rbx = 0x20;
+  KAT_RUN (MOVBE_CS16_LOAD32);
+  EmulatorSetDecodeMode16 (FALSE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (gGuestCurrent->Rax != 0x11223344ULL) {
+    KAT_FAIL (MOVBE_CS16_LOAD32,
+              "rax=0x%lx expected 0x11223344 (16-bit CS, 66 -> 32-bit operand)",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (MOVBE_CS16_LOAD32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  gGuestCurrent->Rax = 0x12345678ULL;
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)(Base - 0x20));
+  gGuestCurrent->Rbx = 0x20;
+  KAT_RUN (MOVBE_CS16_STORE32);
+  EmulatorSetDecodeMode16 (FALSE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (*(UINT32 *)mKatMem128 != 0x78563412UL) {
+    KAT_FAIL (MOVBE_CS16_STORE32,
+              "mem=0x%x expected 0x78563412 (16-bit CS, 66 -> 32-bit store)",
+              *(UINT32 *)mKatMem128);
+    return;
+  }
+  KAT_PASS (MOVBE_CS16_STORE32);
+}
+
+//
+// REX.W variants of the XSAVE-family Mod=3 encodings.  Oracle: the Haswell
+// fault probe (scripts/kat_fault_probe.c):
+//   48 0F AE E0  -> #UD   (unassigned)
+//   48 0F AE E8  -> none  (LFENCE; REX.W is ignored)
+//   48 0F AE F0  -> none  (MFENCE; REX.W is ignored)
+// The emulator must decline all three (EFI_UNSUPPORTED -> #UD), never claim
+// the fence encodings, and never retire them.
+//
+STATIC
+VOID
+KatXsaveRegOperandsRexW (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_REG_OPERAND_REXW_UD,
+                                  sizeof (mKatInsn_XSAVE_REG_OPERAND_REXW_UD));
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (XSAVE_REG_OPERAND_REXW_UD,
+              "status=%r expected EFI_UNSUPPORTED (#UD); Haswell raises #UD "
+              "(0xC000001D) for 48 0F AE E0", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVE_REG_OPERAND_REXW_UD,
+              "RIP advanced to 0x%lx but #UD must not retire", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (XSAVE_REG_OPERAND_REXW_UD);
+
+  KAT_BEGIN ();
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR_REG_OPERAND_REXW_UD,
+                                  sizeof (mKatInsn_XRSTOR_REG_OPERAND_REXW_UD));
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (XRSTOR_REG_OPERAND_REXW_NOT_LFENCE,
+              "status=%r expected EFI_UNSUPPORTED; 48 0F AE E8 is LFENCE on "
+              "Haswell, not XRSTOR", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XRSTOR_REG_OPERAND_REXW_NOT_LFENCE,
+              "RIP advanced to 0x%lx but a non-XRSTOR encoding must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (XRSTOR_REG_OPERAND_REXW_NOT_LFENCE);
+
+  KAT_BEGIN ();
+  Status = EmulatorEmulateStream (mKatInsn_XSAVEOPT_REG_OPERAND_REXW_UD,
+                                  sizeof (mKatInsn_XSAVEOPT_REG_OPERAND_REXW_UD));
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (XSAVEOPT_REG_OPERAND_REXW_NOT_MFENCE,
+              "status=%r expected EFI_UNSUPPORTED; 48 0F AE F0 is MFENCE on "
+              "Haswell, not XSAVEOPT", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVEOPT_REG_OPERAND_REXW_NOT_MFENCE,
+              "RIP advanced to 0x%lx but a non-XSAVEOPT encoding must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (XSAVEOPT_REG_OPERAND_REXW_NOT_MFENCE);
+}
+
+//
+// 67 address-size forms.  In 64-bit mode 67 selects a 32-bit effective
+// address; [eax] is the operand, zero-extended.  Oracle: nasm/ndisasm for the
+// encodings and scripts/kat_residual_probe.c (Haswell) for the values.
+//
+STATIC
+VOID
+KatAddr32Forms (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      Base;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  UINT8       Src[16]   = { 0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,
+                            0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00 };
+  UINT8       A[16]     = { 0,0,0,0,0,0,0,0, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x7F };
+  UINT8       B[16]     = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0,0,0,0,0,0,0,0 };
+  UINT8       Hello[16] = { 'h','e','l','l','o',0 };
+  UINT8       World[16] = { 'w','o','r','l','d',0 };
+  UINT8       Ones[16];
+  UINT8       Got[16];
+
+  Base = (UINT64)(UINTN)mKatMem128;
+  //
+  // [eax] can only reach the low 4 GiB.  The firmware image on the target rig
+  // is loaded below 4 GiB; if it ever is not, report a precondition instead of
+  // silently testing a different address.
+  //
+  if (Base > 0xFFFFFFFFULL) {
+    KAT_FAIL (MOVBE_LOAD16_ADDR32,
+              "precondition: the m128 scratch is at 0x%lx, above the 4 GiB a "
+              "32-bit address can reach", Base);
+    return;
+  }
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  mKatMem128[0] = 0x11; mKatMem128[1] = 0x22;
+  gGuestCurrent->Rcx = 0xA5A5A5A5A5A5A5A5ULL;
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (MOVBE_LOAD16_ADDR32);
+  if (gGuestCurrent->Rcx != 0xA5A5A5A5A5A51122ULL) {
+    KAT_FAIL (MOVBE_LOAD16_ADDR32, "rcx=0x%lx expected 0xA5A5A5A5A5A51122 "
+              "(67, movbe cx,[eax])", gGuestCurrent->Rcx);
+    return;
+  }
+  KAT_PASS (MOVBE_LOAD16_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  mKatMem128[0] = 0x11; mKatMem128[1] = 0x22; mKatMem128[2] = 0x33; mKatMem128[3] = 0x44;
+  mKatMem128[4] = 0x55; mKatMem128[5] = 0x66; mKatMem128[6] = 0x77; mKatMem128[7] = 0x88;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (MOVBE_LOAD64_ADDR32);
+  if (gGuestCurrent->Rcx != 0x1122334455667788ULL) {
+    KAT_FAIL (MOVBE_LOAD64_ADDR32, "rcx=0x%lx expected 0x1122334455667788 "
+              "(67, movbe rcx,[eax])", gGuestCurrent->Rcx);
+    return;
+  }
+  KAT_PASS (MOVBE_LOAD64_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  gGuestCurrent->Rcx = 0x1234;
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (MOVBE_STORE16_ADDR32);
+  if (*(UINT16 *)mKatMem128 != 0x3412) {
+    KAT_FAIL (MOVBE_STORE16_ADDR32, "mem=0x%x expected 0x3412 (67, movbe [eax],cx)",
+              *(UINT16 *)mKatMem128);
+    return;
+  }
+  KAT_PASS (MOVBE_STORE16_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  gGuestCurrent->Rcx = 0x1122334455667788ULL;
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (MOVBE_STORE64_ADDR32);
+  if (*(UINT64 *)mKatMem128 != 0x8877665544332211ULL) {
+    KAT_FAIL (MOVBE_STORE64_ADDR32, "mem=0x%lx expected 0x8877665544332211 "
+              "(67, movbe [eax],rcx)", *(UINT64 *)mKatMem128);
+    return;
+  }
+  KAT_PASS (MOVBE_STORE64_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  mKatMem128[0] = 0x41;
+  gGuestCurrent->Rcx = 0xFFFFFFFFULL;
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (CRC32_R64_BYTE_ADDR32);
+  if (gGuestCurrent->Rcx != 0x1E923211ULL) {
+    KAT_FAIL (CRC32_R64_BYTE_ADDR32, "rcx=0x%lx expected 0x1E923211 "
+              "(67, crc32 rcx,byte [eax])", gGuestCurrent->Rcx);
+    return;
+  }
+  KAT_PASS (CRC32_R64_BYTE_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  *(UINT64 *)mKatMem128 = 0x1122334455667788ULL;
+  gGuestCurrent->Rcx = 0xFFFFFFFFULL;
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (CRC32_R64_MEM_ADDR32);
+  if (gGuestCurrent->Rcx != 0x50A6AEE9ULL) {
+    KAT_FAIL (CRC32_R64_MEM_ADDR32, "rcx=0x%lx expected 0x50A6AEE9 "
+              "(67, crc32 rcx,qword [eax])", gGuestCurrent->Rcx);
+    return;
+  }
+  KAT_PASS (CRC32_R64_MEM_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  CopyMem (mKatMem128, Rk, sizeof (Rk));
+  X86SetXmm (0, State);
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (AESENC_MEM_ADDR32);
+  if (!KatCompareXmm (0, mKatExpected_AESENC)) {
+    KAT_FAIL (AESENC_MEM_ADDR32, "%a", "xmm0 mismatch (67, aesenc xmm0,[eax])");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESENC_MEM_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  SetMem (Ones, sizeof (Ones), 0xFF);
+  CopyMem (mKatMem128, Ones, 16);
+  X86SetXmm (0, Ones);
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (PCLMULQDQ_MEM_ADDR32);
+  if (!KatCompareXmm (0, mKatExpected_PCLMUL_carry)) {
+    KAT_FAIL (PCLMULQDQ_MEM_ADDR32, "%a", "xmm0 mismatch (67, pclmulqdq [eax])");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCLMULQDQ_MEM_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  CopyMem (mKatMem128, B, 16);
+  X86SetXmm (0, A);
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (PCMPGTQ_MEM_ADDR32);
+  if (!KatCompareXmm (0, mKatExpected_PCMPGTQ)) {
+    KAT_FAIL (PCMPGTQ_MEM_ADDR32, "%a", "xmm0 mismatch (67, pcmpgtq [eax])");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCMPGTQ_MEM_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  *(UINT64 *)mKatMem128 = 0x1122334455667788ULL;
+  SetMem (Got, sizeof (Got), 0);
+  X86SetXmm (0, Got);
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (PINSRQ_MEM_ADDR32);
+  X86GetXmm (0, Got);
+  if (Got[8] != 0x88 || Got[9] != 0x77 || Got[10] != 0x66 || Got[11] != 0x55 ||
+      Got[12] != 0x44 || Got[13] != 0x33 || Got[14] != 0x22 || Got[15] != 0x11) {
+    KAT_FAIL (PINSRQ_MEM_ADDR32, "%a", "xmm0 lane1 mismatch (67, pinsrq [eax],1)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PINSRQ_MEM_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  X86SetXmm (0, Src);
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (PEXTRQ_MEM_ADDR32);
+  if (*(UINT64 *)mKatMem128 != 0x00FFEEDDCCBBAA99ULL) {
+    KAT_FAIL (PEXTRQ_MEM_ADDR32, "mem=0x%lx expected 0x00FFEEDDCCBBAA99 "
+              "(67, pextrq [eax],xmm0,1)", *(UINT64 *)mKatMem128);
+    return;
+  }
+  KAT_PASS (PEXTRQ_MEM_ADDR32);
+
+  KAT_BEGIN ();
+  SetMem (mKatMem128, 16, 0);
+  CopyMem (mKatMem128, World, 16);
+  X86SetXmm (0, Hello);
+  gGuestCurrent->Rax = (UINT64)(UINT32)Base;
+  KAT_RUN (PCMPISTRI_MEM_ADDR32);
+  if (gGuestCurrent->Rcx != mKatExpected_PCMPISTRI_idx) {
+    KAT_FAIL (PCMPISTRI_MEM_ADDR32, "rcx=0x%lx expected %d "
+              "(67, pcmpistri xmm0,[eax],0)", gGuestCurrent->Rcx,
+              mKatExpected_PCMPISTRI_idx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_MEM_ADDR32);
+}
+
+//
+// RDRAND/RDSEED are register-only.  Oracle: scripts/kat_fault_probe.c on
+// Haswell executes `0F C7 /3` (Mod!=3) for both and reports #UD, and SDM
+// Vol. 2B says the ModR/M mod field must be 11b.  The emulator must decline
+// the encoding (EFI_UNSUPPORTED -> #UD) and must not retire it.
+//
+STATIC
+VOID
+KatRdrandRdseedFaults (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  Status = EmulatorEmulateStream (mKatInsn_RDRAND_MEM_UD,
+                                  sizeof (mKatInsn_RDRAND_MEM_UD));
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (RDRAND_MEM_UD, "status=%r expected EFI_UNSUPPORTED (#UD)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (RDRAND_MEM_UD, "RIP advanced to 0x%lx but #UD must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (RDRAND_MEM_UD);
+
+  KAT_BEGIN ();
+  Status = EmulatorEmulateStream (mKatInsn_RDSEED_MEM_UD,
+                                  sizeof (mKatInsn_RDSEED_MEM_UD));
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (RDSEED_MEM_UD, "status=%r expected EFI_UNSUPPORTED (#UD)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (RDSEED_MEM_UD, "RIP advanced to 0x%lx but #UD must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (RDSEED_MEM_UD);
+}
+
+//
+// Per-opcode high-register forms of the instructions implemented outside the
+// 43-opcode generated table.  The 43 table opcodes are covered by the
+// generated mSse41HighKat table (one REX.R and one REX.B row per opcode).
+// Oracle: scripts/kat_residual_probe.c on Haswell; the arithmetic does not
+// depend on the register number, so each expectation is the low-register
+// vector's, which is itself hardware- or FIPS-pinned.
+//
+STATIC
+VOID
+KatHighRegsEmulated (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  UINT8       KeyIn[16] = { 0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xF0,
+                            0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xF0 };
+  UINT8       Src[16]   = { 0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,
+                            0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00 };
+  UINT8       A[16]     = { 0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                            0x00,0xFF,0xEE,0xDD,0xCC,0xBB,0xAA,0x99 };
+  UINT8       B[16]     = { 0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                            0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88 };
+  //
+  // PCMPGTQ's operands are the ones the existing PCMPGTQ_signed vector and
+  // scripts/kat_residual_probe.c use (lane0 0 > -1, lane1 INT64_MAX > 0):
+  // the shared PCMPEQQ A/B above deliberately have equal lane0 operands,
+  // for which the correct answer is 0x00.., not 0xFF.. (the probe says so:
+  // "PCMPGTQ xmm8,xmm1 (shared A/B) 0000..0000 FFFF..FFFF").
+  //
+  UINT8       GtA[16]   = { 0,0,0,0,0,0,0,0, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x7F };
+  UINT8       GtB[16]   = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0,0,0,0,0,0,0,0 };
+  UINT8       AllOnes[16];
+  UINT8       Poison[16];
+  UINT8       Got[16];
+  UINT8       M32[16];
+  UINT8       MulA[16]  = { 10,0,0,0, 20,0,0,0, 30,0,0,0, 40,0,0,0 };
+  UINT8       MulB[16]  = { 1,0,0,0, 2,0,0,0, 3,0,0,0, 4,0,0,0 };
+  UINT8       Abc[16]   = { 'a','b','c',0 };
+  UINT8       Axc[16]   = { 'a','x','c',0 };
+  UINT8       Hello[16] = { 'h','e','l','l','o',0 };
+  UINT8       World[16] = { 'w','o','r','l','d',0 };
+
+  SetMem (AllOnes, sizeof (AllOnes), 0xFF);
+  SetMem (Poison, sizeof (Poison), 0x5A);
+
+  //
+  // MOVBE REX.R (destination R8D) and REX.B (address base R11).
+  //
+  KAT_BEGIN ();
+  SetMem (M32, sizeof (M32), 0);
+  M32[0] = 0x11; M32[1] = 0x22; M32[2] = 0x33; M32[3] = 0x44;
+  gGuestCurrent->R8 = 0;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)M32;
+  KAT_RUN (MOVBE_LOAD32_REX_R8);
+  if (gGuestCurrent->R8 != 0x11223344ULL) {
+    KAT_FAIL (HIGH_MOVBE_REXR, "r8=0x%lx expected 0x11223344 (movbe r8d,[rbx])",
+              gGuestCurrent->R8);
+    return;
+  }
+  KAT_PASS (HIGH_MOVBE_REXR);
+
+  KAT_BEGIN ();
+  SetMem (M32, sizeof (M32), 0);
+  gGuestCurrent->R9 = 0x12345678ULL;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)M32;
+  KAT_RUN (MOVBE_STORE32_REX_R9);
+  if (*(UINT32 *)M32 != 0x78563412UL) {
+    KAT_FAIL (HIGH_MOVBE_REXR_STORE, "mem=0x%x expected 0x78563412 "
+              "(movbe [rbx],r9d, REX.R source)", *(UINT32 *)M32);
+    return;
+  }
+  KAT_PASS (HIGH_MOVBE_REXR_STORE);
+
+  KAT_BEGIN ();
+  SetMem (M32, sizeof (M32), 0);
+  M32[0] = 0x11; M32[1] = 0x22; M32[2] = 0x33; M32[3] = 0x44;
+  gGuestCurrent->Rax = 0;
+  gGuestCurrent->R11 = (UINT64)(UINTN)M32;
+  KAT_RUN (MOVBE_LOAD32_REX_B_R11);
+  if (gGuestCurrent->Rax != 0x11223344ULL) {
+    KAT_FAIL (HIGH_MOVBE_ADDRB, "rax=0x%lx expected 0x11223344 (movbe eax,[r11])",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (HIGH_MOVBE_ADDRB);
+
+  //
+  // CRC32 REX.R (destination R8D) and REX.B (address base R11).
+  //
+  KAT_BEGIN ();
+  SetMem (M32, sizeof (M32), 0);
+  *(UINT32 *)M32 = 0x11223344UL;
+  gGuestCurrent->R8 = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)M32;
+  KAT_RUN (CRC32_R8_MEM);
+  if (gGuestCurrent->R8 != 0xA62F0B41ULL) {
+    KAT_FAIL (HIGH_CRC32_REXR, "r8=0x%lx expected 0xA62F0B41 (crc32 r8d,[rbx])",
+              gGuestCurrent->R8);
+    return;
+  }
+  KAT_PASS (HIGH_CRC32_REXR);
+
+  KAT_BEGIN ();
+  SetMem (M32, sizeof (M32), 0);
+  *(UINT32 *)M32 = 0x11223344UL;
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R11 = (UINT64)(UINTN)M32;
+  KAT_RUN (CRC32_MEM_R11);
+  if (gGuestCurrent->Rax != 0xA62F0B41ULL) {
+    KAT_FAIL (HIGH_CRC32_REXB, "rax=0x%lx expected 0xA62F0B41 (crc32 eax,[r11])",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (HIGH_CRC32_REXB);
+
+  //
+  // RDRAND/RDSEED REX.B destination R8D: CF=1, status flags clear.
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  gGuestCurrent->R8 = 0;
+  KAT_RUN (RDRAND_R8D);
+  if ((gGuestCurrent->OrigRflags & BIT0) == 0) {
+    KAT_FAIL (HIGH_RDRAND_REXB, "%a", "CF not set");
+    return;
+  }
+  if ((gGuestCurrent->OrigRflags & (BIT2 | BIT4 | BIT6 | BIT7 | BIT11)) != 0) {
+    KAT_FAIL (HIGH_RDRAND_REXB, "rflags=0x%lx expected OF/SF/ZF/AF/PF clear",
+              gGuestCurrent->OrigRflags);
+    return;
+  }
+  KAT_PASS (HIGH_RDRAND_REXB);
+
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  gGuestCurrent->R8 = 0;
+  KAT_RUN (RDSEED_R8D);
+  if ((gGuestCurrent->OrigRflags & BIT0) == 0) {
+    KAT_FAIL (HIGH_RDSEED_REXB, "%a", "CF not set");
+    return;
+  }
+  if ((gGuestCurrent->OrigRflags & (BIT2 | BIT4 | BIT6 | BIT7 | BIT11)) != 0) {
+    KAT_FAIL (HIGH_RDSEED_REXB, "rflags=0x%lx expected OF/SF/ZF/AF/PF clear",
+              gGuestCurrent->OrigRflags);
+    return;
+  }
+  KAT_PASS (HIGH_RDSEED_REXB);
+
+  //
+  // AES-NI: REX.R (destination XMM8) and REX.B (source XMM9).
+  //
+  KAT_BEGIN ();
+  X86SetXmm (8, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESENC_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_AESENC)) {
+    KAT_FAIL (HIGH_AESENC_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_AESENC_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (1, State);
+  X86SetXmm (9, Rk);
+  KAT_RUN (AESENC_REXB_XMM9);
+  if (!KatCompareXmm (1, mKatExpected_AESENC)) {
+    KAT_FAIL (HIGH_AESENC_REXB, "%a", "xmm1 mismatch");
+    KatDumpXmm (1);
+    return;
+  }
+  KAT_PASS (HIGH_AESENC_REXB);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESENCLAST_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_AESENCLAST)) {
+    KAT_FAIL (HIGH_AESENCLAST_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_AESENCLAST_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESDEC_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_AESDEC)) {
+    KAT_FAIL (HIGH_AESDEC_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_AESDEC_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESDECLAST_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_AESDECLAST)) {
+    KAT_FAIL (HIGH_AESDECLAST_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_AESDECLAST_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, Poison);
+  X86SetXmm (1, State);
+  KAT_RUN (AESIMC_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_AESIMC)) {
+    KAT_FAIL (HIGH_AESIMC_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_AESIMC_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, Poison);
+  X86SetXmm (1, KeyIn);
+  KAT_RUN (AESKEYGEN_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_AESKEYGENASSIST01)) {
+    KAT_FAIL (HIGH_AESKEYGENASSIST_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_AESKEYGENASSIST_REXR);
+
+  //
+  // PCLMULQDQ REX.R: all-ones x all-ones -> 0x55 in every byte.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (8, AllOnes);
+  X86SetXmm (1, AllOnes);
+  KAT_RUN (PCLMULQDQ_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_PCLMUL_carry)) {
+    KAT_FAIL (HIGH_PCLMULQDQ_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_PCLMULQDQ_REXR);
+
+  //
+  // SSE4.x opcodes outside the generated table: REX.R / REX.B.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (1, A);
+  X86SetXmm (9, B);
+  KAT_RUN (PCMPEQQ_REXB_XMM9);
+  if (!KatCompareXmm (1, mKatExpected_PCMPEQQ)) {
+    KAT_FAIL (HIGH_PCMPEQQ_REXB, "%a", "xmm1 mismatch");
+    KatDumpXmm (1);
+    return;
+  }
+  KAT_PASS (HIGH_PCMPEQQ_REXB);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, GtA);
+  X86SetXmm (1, GtB);
+  KAT_RUN (PCMPGTQ_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_PCMPGTQ)) {
+    KAT_FAIL (HIGH_PCMPGTQ_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_PCMPGTQ_REXR);
+
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  X86SetXmm (8, AllOnes);
+  SetMem (B, 16, 0);
+  B[0] = 0xFF;
+  X86SetXmm (1, B);
+  KAT_RUN (PTEST_REXR_XMM8);
+  if ((gGuestCurrent->OrigRflags & BIT6) != 0) {
+    KAT_FAIL (HIGH_PTEST_REXR, "ZF set; A AND B is nonzero");
+    return;
+  }
+  if ((gGuestCurrent->OrigRflags & BIT0) == 0) {
+    KAT_FAIL (HIGH_PTEST_REXR, "CF clear; ~A AND B is zero");
+    return;
+  }
+  KAT_PASS (HIGH_PTEST_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, MulA);
+  X86SetXmm (1, MulB);
+  KAT_RUN (PMULLD_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_PMULLD)) {
+    KAT_FAIL (HIGH_PMULLD_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_PMULLD_REXR);
+
+  KAT_BEGIN ();
+  SetMem (M32, 16, 0xAA);
+  X86SetXmm (8, M32);
+  SetMem (M32, 16, 0xBB);
+  X86SetXmm (1, M32);
+  KAT_RUN (PBLENDW_REXR_XMM8);
+  if (!KatCompareXmm (8, mKatExpected_PBLENDW55)) {
+    KAT_FAIL (HIGH_PBLENDW_REXR, "%a", "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_PBLENDW_REXR);
+
+  KAT_BEGIN ();
+  SetMem (Got, 16, 0);
+  X86SetXmm (8, Got);
+  gGuestCurrent->Rax = 0xDEADBEEFULL;
+  KAT_RUN (PINSRD_REXR_XMM8);
+  X86GetXmm (8, Got);
+  if (Got[4] != 0xEF || Got[5] != 0xBE || Got[6] != 0xAD || Got[7] != 0xDE) {
+    KAT_FAIL (HIGH_PINSRD_REXR, "%a", "xmm8 lane1 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_PINSRD_REXR);
+
+  KAT_BEGIN ();
+  SetMem (Got, 16, 0);
+  X86SetXmm (8, Got);
+  gGuestCurrent->Rax = 0x1122334455667788ULL;
+  KAT_RUN (PINSRQ_REXR_XMM8);
+  X86GetXmm (8, Got);
+  if (Got[8] != 0x88 || Got[9] != 0x77 || Got[10] != 0x66 || Got[11] != 0x55 ||
+      Got[12] != 0x44 || Got[13] != 0x33 || Got[14] != 0x22 || Got[15] != 0x11) {
+    KAT_FAIL (HIGH_PINSRQ_REXR, "%a", "xmm8 lane1 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (HIGH_PINSRQ_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, Src);
+  KAT_RUN (PEXTRD_REXR_XMM8);
+  if (gGuestCurrent->Rax != 0xCCBBAA99ULL) {
+    KAT_FAIL (HIGH_PEXTRD_REXR, "rax=0x%lx expected 0xCCBBAA99", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (HIGH_PEXTRD_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, Src);
+  KAT_RUN (PEXTRQ_REXR_XMM8);
+  if (gGuestCurrent->Rax != 0x00FFEEDDCCBBAA99ULL) {
+    KAT_FAIL (HIGH_PEXTRQ_REXR, "rax=0x%lx expected 0x00FFEEDDCCBBAA99",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (HIGH_PEXTRQ_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (8, Hello);
+  X86SetXmm (1, World);
+  KAT_RUN (PCMPISTRI_REXR_XMM8);
+  if (gGuestCurrent->Rcx != mKatExpected_PCMPISTRI_idx) {
+    KAT_FAIL (HIGH_PCMPISTRI_REXR, "rcx=0x%lx expected %d", gGuestCurrent->Rcx,
+              mKatExpected_PCMPISTRI_idx);
+    return;
+  }
+  KAT_PASS (HIGH_PCMPISTRI_REXR);
+
+  //
+  // PCMPISTRM/PCMPESTRM write the mask to XMM0 - the destination is implicit,
+  // not the ModR/M.reg operand.  REX.R/REX.B extend the two SOURCE operands
+  // here, so the check reads XMM0.  (A run with the check on xmm8 failed:
+  // xmm8 still held A; the emulator was right.)
+  //
+  KAT_BEGIN ();
+  X86SetXmm (8, Abc);
+  X86SetXmm (1, Axc);
+  KAT_RUN (PCMPISTRM_REXR_XMM8);
+  if (!KatCompareXmm (0, mKatExpected_PCMPISTRM_xmm)) {
+    KAT_FAIL (HIGH_PCMPISTRM_REXR, "%a", "xmm0 mismatch (implicit destination)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (HIGH_PCMPISTRM_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (9, Hello);
+  X86SetXmm (2, World);
+  gGuestCurrent->Rax = 5;
+  gGuestCurrent->Rdx = 5;
+  KAT_RUN (PCMPESTRI_REXR_XMM9);
+  if (gGuestCurrent->Rcx != mKatExpected_PCMPISTRI_idx) {
+    KAT_FAIL (HIGH_PCMPESTRI_REXR, "rcx=0x%lx expected %d", gGuestCurrent->Rcx,
+              mKatExpected_PCMPISTRI_idx);
+    return;
+  }
+  KAT_PASS (HIGH_PCMPESTRI_REXR);
+
+  KAT_BEGIN ();
+  X86SetXmm (9, Hello);
+  X86SetXmm (2, World);
+  gGuestCurrent->Rax = 5;
+  gGuestCurrent->Rdx = 5;
+  KAT_RUN (PCMPESTRM_REXR_XMM9);
+  if (!KatCompareXmm (0, mKatExpected_PCMPESTRM_mem)) {
+    KAT_FAIL (HIGH_PCMPESTRM_REXR, "%a", "xmm0 mismatch (implicit destination)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (HIGH_PCMPESTRM_REXR);
 }
 
 //
@@ -4848,6 +5777,75 @@ KatXsaveopt (
     return;
   }
   KAT_PASS (XSAVEOPT64);
+
+  //
+  // (3) skip-freedom / coherence.  XSAVEOPT is permitted to skip components
+  // that are unchanged, and this implementation chooses to always write.  A
+  // guest's observable contract is not "the bytes are untouched": it is that
+  // every component XSTATE_BV claims is present and that an XRSTOR of the
+  // area yields the guest state.  Prove that contract across a repeated save
+  // into the same area: the second XSAVEOPT must leave the area describing
+  // the same state, and the XRSTOR must restore it.  (A guest may not modify
+  // the area between the saves; hardware's skip assumes it did not.)
+  //
+  KAT_BEGIN ();
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  KatXsaveSetXcr0_3 ();
+  X86SetXmm (0, Pattern0);
+  X86SetXmm (1, Pattern1);
+  SetMem (mKatXsaveArea, KAT_XSAVE_AREA_SIZE, KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 64);
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVEOPT_RBX,
+                                  sizeof (mKatInsn_XSAVEOPT_RBX));
+  if (EFI_ERROR (Status)) {
+    EmulatorClearTestControlState ();
+    KAT_FAIL (XSAVEOPT_SKIP_FREEDOM, "first XSAVEOPT status=%r", Status);
+    return;
+  }
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  Status = EmulatorEmulateStream (mKatInsn_XSAVEOPT_RBX,
+                                  sizeof (mKatInsn_XSAVEOPT_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVEOPT_SKIP_FREEDOM, "second XSAVEOPT status=%r", Status);
+    return;
+  }
+  Bv = *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+  if (Bv != 0x3) {
+    KAT_FAIL (XSAVEOPT_SKIP_FREEDOM,
+              "repeated XSAVEOPT XSTATE_BV=0x%lx expected 0x3", Bv);
+    return;
+  }
+  if ((CompareMem (mKatXsaveArea + KAT_XSAVE_XMM_OFF, Pattern0, 16) != 0) ||
+      (CompareMem (mKatXsaveArea + KAT_XSAVE_XMM_OFF + 16, Pattern1, 16) != 0)) {
+    KAT_FAIL (XSAVEOPT_SKIP_FREEDOM,
+              "%a", "repeated XSAVEOPT left the area describing a different state");
+    return;
+  }
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR64_RBX,
+                                  sizeof (mKatInsn_XRSTOR64_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVEOPT_SKIP_FREEDOM, "XRSTOR64 status=%r", Status);
+    return;
+  }
+  X86GetXmm (0, Got);
+  if (CompareMem (Got, Pattern0, 16) != 0) {
+    KAT_FAIL (XSAVEOPT_SKIP_FREEDOM, "%a", "XRSTOR64 did not restore the state");
+    return;
+  }
+  KAT_PASS (XSAVEOPT_SKIP_FREEDOM);
 }
 
 //
@@ -4927,6 +5925,93 @@ KatXsaveRegOperands (
     return;
   }
   KAT_PASS (XSAVEOPT_REG_OPERAND_NOT_MFENCE);
+}
+
+//
+// The XSAVE-family REX.B high-register forms: the area pointer is R11, not
+// RBX.  Oracle: scripts/kat_residual_probe.c (Haswell) for the encoding, and
+// the architectural contract the XSAVE KATs already pin (XSTATE_BV=3 and the
+// saved XMM image restore).  REX.B only changes the base register.
+//
+STATIC
+VOID
+KatHighRegsXsave (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  UINT8       Got[16];
+
+  KAT_BEGIN ();
+  KatXsaveSetXcr0_3 ();
+  X86SetXmm (0, State);
+  X86SetXmm (1, Rk);
+  SetMem (mKatXsaveArea, KAT_XSAVE_AREA_SIZE, KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 64);
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->R11 = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_REXB_R11,
+                                  sizeof (mKatInsn_XSAVE_REXB_R11));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (HIGH_XSAVE_REXB, "XSAVE [r11] status=%r", Status);
+    return;
+  }
+  if (*(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF) != 0x3) {
+    KAT_FAIL (HIGH_XSAVE_REXB, "XSTATE_BV=0x%lx expected 0x3",
+              *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF));
+    return;
+  }
+  KAT_PASS (HIGH_XSAVE_REXB);
+
+  KAT_BEGIN ();
+  KatXsaveSetXcr0_3 ();
+  X86SetXmm (0, State);
+  X86SetXmm (1, Rk);
+  SetMem (mKatXsaveArea, KAT_XSAVE_AREA_SIZE, KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 64);
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->R11 = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVEOPT_REXB_R11,
+                                  sizeof (mKatInsn_XSAVEOPT_REXB_R11));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (HIGH_XSAVEOPT_REXB, "XSAVEOPT [r11] status=%r", Status);
+    return;
+  }
+  if (*(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF) != 0x3) {
+    KAT_FAIL (HIGH_XSAVEOPT_REXB, "XSTATE_BV=0x%lx expected 0x3",
+              *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF));
+    return;
+  }
+  KAT_PASS (HIGH_XSAVEOPT_REXB);
+
+  KAT_BEGIN ();
+  KatXsaveSetXcr0_3 ();
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->R11 = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR_REXB_R11,
+                                  sizeof (mKatInsn_XRSTOR_REXB_R11));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (HIGH_XRSTOR_REXB, "XRSTOR [r11] status=%r", Status);
+    return;
+  }
+  X86GetXmm (0, Got);
+  if (CompareMem (Got, State, 16) != 0) {
+    KAT_FAIL (HIGH_XRSTOR_REXB, "%a", "XRSTOR [r11] did not restore xmm0");
+    return;
+  }
+  KAT_PASS (HIGH_XRSTOR_REXB);
 }
 
 //
@@ -6540,6 +7625,111 @@ KatSse41RowsEntry (
     return;
   }
   KAT_PASS (SSE41_KAT);
+}
+
+//
+// The V62 per-opcode high-register table: one REX.R and one REX.B register
+// form for every opcode in mSse41Table[], generated from the same Bochs oracle
+// as the base row.  The runner primes the high registers the row names and
+// reads its result from them; the low-register aliases are left poisoned so an
+// emulator that ignores a REX bit cannot pass by accident.
+//
+STATIC
+BOOLEAN
+KatSse41HighRows (
+  VOID
+  )
+{
+  UINTN       v;
+  UINTN       Failed;
+  EFI_STATUS  Status;
+
+  Failed = 0;
+  DEBUG ((DEBUG_INFO, "[KAT] %lu SSE4.1 high-register rows\n",
+          (UINT64)SSE41_HIGH_KAT_COUNT));
+  for (v = 0; v < SSE41_HIGH_KAT_COUNT; v++) {
+    CONST SSE41_KAT_ROW  *K = &mSse41HighKat[v];
+    UINT8                Got[16];
+    UINT32               Mxcsr;
+    BOOLEAN              Mismatch;
+
+    KAT_BEGIN ();
+    EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+    X86SetXmm (0, (UINT8 *)K->M);
+    switch (K->Form) {
+      case 0:                                   // two-XMM register form
+        X86SetXmm (K->Reg, (UINT8 *)K->A);
+        X86SetXmm (K->Rm, (UINT8 *)K->B);
+        break;
+      case 3:                                   // GPR source, XMM destination
+        X86SetXmm (K->Reg, (UINT8 *)K->A);
+        X86SetGpr64 ((X86_GPR)K->Rm, K->Gpr);
+        break;
+      case 4:                                   // XMM source, GPR destination
+        X86SetXmm (K->Reg, (UINT8 *)K->A);
+        X86SetGpr64 ((X86_GPR)K->Rm, 0);
+        break;
+      default:
+        Failed++;
+        continue;
+    }
+
+    EmulatorSetTestMxcsr (K->Mxcsr);
+    Status = EmulatorEmulateStream (K->Insn, K->InsnLen);
+    Mxcsr = EmulatorGetTestMxcsr ();
+    EmulatorClearTestMxcsr ();
+
+    Mismatch = FALSE;
+    if (EFI_ERROR (Status)) {
+      Mismatch = TRUE;
+    } else if (K->Form == 4) {
+      if (X86GetGpr64 ((X86_GPR)K->Rm) != K->OutGpr) {
+        Mismatch = TRUE;
+      }
+    } else {
+      X86GetXmm (K->Reg, Got);
+      if (CompareMem (Got, (VOID *)K->Out, sizeof (Got)) != 0) {
+        Mismatch = TRUE;
+      }
+    }
+    if ((Mxcsr & 0x3F) != K->Flags) {
+      Mismatch = TRUE;
+    }
+
+    if (Mismatch) {
+      Failed++;
+      if (Failed <= 5) {
+        DEBUG ((DEBUG_ERROR,
+                "[KAT]   sse41 high row %lu: status=%r form=%u rex=0x%02x "
+                "reg=%u rm=%u\n",
+                (UINT64)v, Status, (UINT32)K->Form, (UINT32)K->Rex,
+                (UINT32)K->Reg, (UINT32)K->Rm));
+      }
+    }
+  }
+
+  if (Failed != 0) {
+    DEBUG ((DEBUG_ERROR, "[KAT]   %lu of %lu SSE4.1 high-register rows failed\n",
+            (UINT64)Failed, (UINT64)SSE41_HIGH_KAT_COUNT));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO, "[KAT]   %lu SSE4.1 high-register rows match the Bochs oracle\n",
+          (UINT64)SSE41_HIGH_KAT_COUNT));
+  return TRUE;
+}
+
+STATIC
+VOID
+KatSse41HighRowsEntry (
+  VOID
+  )
+{
+  KAT_BEGIN ();
+  if (!KatSse41HighRows ()) {
+    KAT_FAIL (SSE41_HIGH_REGS, "%a", "row mismatch (first five above)");
+    return;
+  }
+  KAT_PASS (SSE41_HIGH_REGS);
 }
 
 //
@@ -9743,7 +10933,17 @@ EmulatorKAT (
   KatMovbeWidths ();
   KatRdrandWidths ();
   KatRdseedWidths ();
+  KatRdrandRdseedFaults ();
   KatCrc32Widths ();
+  //
+  // v62 residuals: MOVBE in a 16-bit CS, the REX.W Mod=3 fault forms, the 67
+  // address-size forms of the v61 memory operands, and the per-opcode
+  // high-register forms of the instructions outside the SSE4.1 table.
+  //
+  KatMovbeCs16 ();
+  KatXsaveRegOperandsRexW ();
+  KatAddr32Forms ();
+  KatHighRegsEmulated ();
   KatAesMemOps ();
   KatPclmulqdqMem ();
   KatCryptoMemAlign ();
@@ -9751,6 +10951,7 @@ EmulatorKAT (
   KatPinsrPextrMem ();
   KatPcmpxstrMem ();
   KatXsaveRegOperands ();
+  KatHighRegsXsave ();
   KatPcmpistri ();
   KatPcmpistriWord ();
   KatPcmpistriMore ();
@@ -9781,6 +10982,7 @@ EmulatorKAT (
   KatVm86LaunchMasks ();
   KatFlightSelfTrigger ();
   KatSse41RowsEntry ();
+  KatSse41HighRowsEntry ();
   KatSse41Coverage ();
   KatSse41AlignMovntdqa ();
   KatSse41AlignBlendps ();
