@@ -2979,10 +2979,35 @@ requires the `BIOS INT13` page and the before/after sets.
 
 ## The boot-menu feature arm (added 2026-12-12)
 
-`rig.yml`'s `bootmenu-features` is a **required** job.  It is the first arm that
-drives the boot manager's own screens with keys and asserts what each action
-did, instead of letting the 10 s timeout choose for it or booting a test-only
-autotest build that bypasses the keyboard.
+**Status: NOT in `rig.yml` yet - held back on 2026-12-12 with 7 of its 9
+scenarios measured green and 2 open.**  The job is on branch `land/all-pending`
+(PR #9) and is documented below so the work is not lost, but landing it in the
+required gate would have made a never-green job required: `release.yml` treats
+every job without `continue-on-error: true` as gating, so every release would
+have refused for up to 160 minutes and then failed.
+
+Measured on the current tree (run **49020024193**, job 15078671176): `screens`,
+`config`, `install`, `install-write`, `uninstall`, `verify-only` and
+`install-badword` **pass**.  Two do not:
+
+* `usb-kbd` - with `[U]` claimed on a machine whose only USB device is a
+  keyboard, the menu logs `USB native result blocks 2->2 new_blocks=0
+  volumes 1->1 entries=1` and `USB native FAILED - the native stack published no
+  volume`; the keys that follow then reach the countdown instead of the screens
+  (`[S]`/`[D]`/`[C]` never open, the timeout boots entry 1), and only 9 of the 12
+  keys are delivered.  This is a firmware state machine to fix (or the fixture
+  needs a USB mass-storage device so the claim publishes a volume), not a rig
+  fault: the injected keys are visible in the same log as
+  `timer reset ... by key scan=0x1` / `scan=0x2`.
+* `vtx` - never reached, because the job stops at the first failing scenario.
+
+Turn it on when those two are green, in the same commit that makes the job
+required.
+
+`rig.yml`'s `bootmenu-features` is designed as a **required** job.  It is the
+first arm that drives the boot manager's own screens with keys and asserts what
+each action did, instead of letting the 10 s timeout choose for it or booting a
+test-only autotest build that bypasses the keyboard.
 
 **How the keys reach the menu.**  Bochs patch 0003 tails a file named by
 `BX_KEYINJECT` and types appended bytes into the guest.  The injection map is
