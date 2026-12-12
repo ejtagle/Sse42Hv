@@ -1,4 +1,4 @@
-﻿# PRIVATE build of Sse42HvDxe from the v33 linked worktree.
+# PRIVATE build of Sse42HvDxe from the v33 linked worktree.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\build_v33.ps1 [-Target RELEASE] [-Profile prod|diag|lin|lindiag|base] [-Repo <path>]
 #
@@ -102,7 +102,6 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
     $armVal  = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
     Write-Output ("private DSC: profile={0} debug={1} ExitStats={2} HotPathTrace={3} LinuxDropIoApic={4} TestTriggerS3=FALSE KvmCompat=FALSE CpuGateFault=0" -f $Profile, $dbgVal, $statsVal, $statsVal, $linuxVal)
 } else {
     Write-Output "private DSC: profile=base (no PCD rewrites: the repo's own values)"

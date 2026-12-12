@@ -5,31 +5,44 @@ repository disagree, the repository is right.
 
 ## Which CPUs does it support?
 
-The gate (`CpuGate.h`, `ShouldRunHere()`) accepts **family 6 with model < 0x25**
-and **family 0xF (NetBurst) with model <= 6** as candidates, rejects a CPU that
-already advertises SSE4.2, and then requires VT-x and the VMX controls it needs
-**at runtime**.  Family/model is only a candidate filter: the deciding evidence is
-`CPUID.VMX`, `IA32_FEATURE_CONTROL` and the capability MSRs read on the actual
-part.  In practice that means 45 nm Core 2 (Penryn/Wolfdale: SSE4.1 native, the
-target), 65 nm Core 2 (Merom/Conroe/Kentsfield: the whole SSE4.1 set emulated),
-and NetBurst as an admitted but never-run family.  Nehalem and later are skipped
-because they already have SSE4.2.  The classic false positives - a T5500/T5600, a
-P7350, a Wolfdale E5xxx, a Celeron E3xxx - pass the family/model filter but often
-have VT-x fused off, and are refused rather than installed.  Table and evidence:
-[`README.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#6-supported-cpus).
+Two back-ends, selected at runtime from the CPUID vendor string; one image
+carries both, so "which CPUs" has two answers.
+
+**Intel (`GenuineIntel`).**  The gate (`CpuGate.h`, `ShouldRunHere()`) accepts
+**family 6 with model < 0x25** and **family 0xF (NetBurst) with model <= 6** as
+candidates, rejects a CPU that already advertises SSE4.2, and then requires VT-x
+and the VMX controls it needs **at runtime**.  Family/model is only a candidate
+filter: the deciding evidence is `CPUID.VMX`, `IA32_FEATURE_CONTROL` and the
+capability MSRs read on the actual part.  In practice that means 45 nm Core 2
+(Penryn/Wolfdale: SSE4.1 native, the target), 65 nm Core 2
+(Merom/Conroe/Kentsfield: the whole SSE4.1 set emulated), and NetBurst as an
+admitted but never-run family.  Nehalem and later are skipped because they
+already have SSE4.2.  The classic false positives - a T5500/T5600, a P7350, a
+Wolfdale E5xxx, a Celeron E3xxx - pass the family/model filter but often have
+VT-x fused off, and are refused rather than installed.
+
+**AMD (`AuthenticAMD`).**  K8 rev F and K10 with `CPUID.80000001H:ECX[2]`, long
+mode and a usable `VM_CR`: the SVM back-end installs.  It is **Bochs-only** - no
+K8/K10 board has run it and no OS has booted under it - so this is "the code is
+there and the gate selects it", not a hardware-support claim.  An AMD part whose
+firmware set `SVMDIS` **and** `LOCK` is refused by name; that refusal is
+code-enforced and cannot be exercised in Bochs.
+
+Anything else is refused by name.  Per-claim evidence: `README.md` §6 and
+[`docs/CAPABILITIES.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CAPABILITIES.md)
+("the two tracks").
 
 ## Does it support S3?
 
-Yes, as a feature to be armed, and only under VMX.  The FADT is parsed at driver
-entry and the PM1a_CNT port is trapped; with S3 armed the driver registers a PI
-S3 boot-script dispatch entry pointing at `S3VmxReArm` in the relocated image,
-re-enables VMX and re-launches the boot-script executor before the wake vector,
-and parks the APs in a stub below 1 MiB (FACS wake-vector takeover on firmware
-without the PI S3 stack).  The reason resume has to happen under VMX is in
-[Architecture](Architecture) §9.  But: the committed DSC defaults to
-`PcdSse42HvS3Enable=FALSE`, multi-vCPU S3 is refused unless
-`PcdSse42HvS3TestArm=TRUE`, every `WAKE-OK` result is from a Bochs rig, and **no
-S3 cycle on the board is recorded**
+Yes, unconditionally - there is no S3 build switch to arm.  The FADT is parsed at
+driver entry and the PM1a_CNT port is trapped; when the platform can service S3
+the driver registers a PI S3 boot-script dispatch entry pointing at `S3VmxReArm`
+in the relocated image, re-enables VMX and re-launches the boot-script executor
+before the wake vector, and parks the APs in a stub below 1 MiB (FACS
+wake-vector takeover on firmware without the PI S3 stack).  The reason resume has
+to happen under VMX is in [Architecture](Architecture) §9.  But: every
+`WAKE-OK` result is from a Bochs rig, **no S3 cycle on the board is recorded**,
+and real-hardware multi-vCPU resume is unvalidated
 ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)).
 
 ## Will it enable VT-x for me?
@@ -39,8 +52,8 @@ It tries, in three branches, and never pretends a branch succeeded:
 1. **The firmware left virtualization unlocked.**  The driver enables it itself
    in the CPU gate: Intel writes `IA32_FEATURE_CONTROL` with
    `VMXON-outside-SMX` and `LOCK` and **requires the read-back to show both
-   bits**; AMD clears `VM_CR.SVMDIS` when the build has an SVM backend and
-   verifies it.  No user interaction and no reboot.  A write that does not stick
+   bits**; on an AMD part the driver clears `VM_CR.SVMDIS` when it is unlockable
+   and verifies the read-back.  No user interaction and no reboot.  A write that does not stick
    is a refusal at the gate, not an anonymous `VMXON` failure.
 2. **The firmware locked it off.**  The boot menu's `[V]` flow reads the BIOS
    ROM through the read-only ladder, derives the setup bit from the image (AMI

@@ -1,12 +1,23 @@
-# S3 on real hardware is UNPROVEN — read before touching `PcdSse42HvS3Enable`
+# S3 on real hardware is UNPROVEN
 
-Status: **decision record, 2026-12-01; PCD status corrected 2026-12-06.**  The
-shipped default is `PcdSse42HvS3Enable = FALSE` (`Sse42HvDxe.dsc:220`,
-`Sse42HvDxe.dec:144`; the V38A audit P2-4 made it FALSE).  The S3 rig builds and
-the delivered hardware profile (`tools/build_hw.ps1 -Profile hw|s3test`) set it
-TRUE at build time.  The separate multi-vCPU gate `PcdSse42HvS3TestArm` is also
-FALSE in the committed DSC.  Real-hardware S3 is **not** claimed to work.  Do
-not describe it as working, and do not delete the rig test that guards it.
+> **2026-12-12 status: the PCDs this record is about no longer exist.**
+> `PcdSse42HvS3Enable` and `PcdSse42HvS3TestArm` were deleted because
+> `S3Resume.c` had come to read them only to print them: S3 is armed from
+> serviceability alone, and a multi-vCPU platform arms too because the resume
+> re-parks every AP.  The rule this document states is unchanged and is now
+> enforced by construction rather than by a flag: **real-hardware S3 is not
+> claimed to work, do not describe it as working, and do not delete the rig test
+> that guards it.**  Current status:
+> [`docs/CAPABILITIES.md`](../../../docs/CAPABILITIES.md).
+
+Status: **decision record, 2026-12-01; PCD status corrected 2026-12-06; PCDs
+removed 2026-12-12.**  Everything below that describes reading or setting
+`PcdSse42HvS3Enable` / `PcdSse42HvS3TestArm` is the record of the earlier policy;
+those PCDs are gone and S3 has no build switch.  The rigs now assert the
+behaviour (`S3 ARMED`, `S3 ENTRY: parking N AP(s)`), and
+`.github/scripts/prepare-ovmf.ps1` fails if either PCD comes back.  Real-hardware
+S3 is **not** claimed to work.  Do not describe it as working, and do not delete
+the rig test that guards it.
 
 ## What is verified
 

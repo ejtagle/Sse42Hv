@@ -1,5 +1,11 @@
 # The OS's post-SIPI wait as a clock for the ICR capture
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-10.  Worktree `tmp/icr-window-clock/repo` (branch
 `task/icr-readback`, `c480aa7`).  Scratch `G:\icr-window-clock`.  Everything
 below is measured in the local `BX_SUPPORT_SVM=1` Bochs

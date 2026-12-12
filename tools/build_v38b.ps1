@@ -118,7 +118,6 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
     $armVal  = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
 
     # Exit-path benchmark: count + form, and the compile gate itself.
     $benchVal  = $(if ($isBench) { "$BenchCount" } else { "0" })

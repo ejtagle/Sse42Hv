@@ -3305,7 +3305,7 @@ S3ResumePrepare (
   VmxFetchCacheFlushAll ();
 
   //
-  // S3 IS NOT OPTIONAL.
+  // S3 IS NOT OPTIONAL, AND IT HAS NO BUILD SWITCH.
   //
   // The user's directive is explicit: "if it works on the emulator, it is
   // not optional, it will always be compiled in".  The old
@@ -3315,23 +3315,26 @@ S3ResumePrepare (
   // happen, and refusing S3 entirely is not an option on a machine whose whole
   // purpose is to keep the OS running through a suspend.
   //
-  // The two PCDs stay DECLARED because the release build scripts and the OVMF
-  // rig assert their values, but they no longer gate anything: a build with
-  // either set FALSE behaves exactly like one with them TRUE.  The rig-only
-  // PcdSse42HvS3WakeChainPorts only ADDS the emulator's private port channel
-  // (0x4FA..0x4FD); it cannot disable the FACS hook either.
+  // Those two PCDs were DELETED on 2026-12-12.  Until then they stayed declared
+  // (and the release build scripts and the OVMF rig asserted their values) even
+  // though they gated nothing: after the "S3 with the hypervisor and all APs"
+  // round this function read them only to print them, so a build with either
+  // set FALSE behaved exactly like one with them TRUE.  A switch that cannot
+  // turn a boot-critical feature off is not an option; it only lets a release
+  // believe an untested S3 is "disabled".  The rig-only
+  // PcdSse42HvS3WakeChainPorts still only ADDS the emulator's private port
+  // channel (0x4FA..0x4FD); it cannot disable the FACS hook either.
   //
   // What actually decides whether S3 may sleep is SERVICEABILITY, below: with
   // no FACS, no park slot or no resume hook, S3Armed stays FALSE, \_S3 is
   // removed and an S3-typed SLP_EN write is dropped.  The gates only ever
   // chose between "the machine keeps running" and "the machine might sleep",
-  // and that choice is now made from evidence instead of a build flag.
+  // and that choice is made from evidence instead of a build flag.
   //
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3: unconditional arm - legacy PCDs ignored "
-          "(S3Enable=%d S3TestArm=%d, %lu vCPU(s)); serviceability decides\n",
-          (UINTN)FeaturePcdGet (PcdSse42HvS3Enable),
-          (UINTN)FeaturePcdGet (PcdSse42HvS3TestArm), (UINT64)NumCpus));
+          "[Sse42Hv] S3: unconditional arm (no S3 build switch exists), "
+          "%lu vCPU(s); serviceability decides\n",
+          (UINT64)NumCpus));
   if (NumCpus > 1) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3: multi-vCPU arm - every AP is parked before the "

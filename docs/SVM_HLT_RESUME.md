@@ -1,5 +1,11 @@
 # Guest `HLT` is an idle, not a stop: the section-18 fix
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 **Status.** Implemented in `hw/svm/Svm.c` (`SvmExitDispatch`, the `0x78` case),
 `hw/svm/Svm.h` (`SVM_VCPU.HltResumable`) and `hw/svm/SvmHost.c`
 (`SvmLaunchGuestPrepare`); proved in Bochs/OVMF with the CI launcher's

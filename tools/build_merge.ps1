@@ -11,9 +11,10 @@
 # Profiles:
 #   prod : production PCDs (LinuxDropIoApic=FALSE) - Windows/Clover.
 #   lin  : LinuxDropIoApic=TRUE - the Linux lifeboat rigs.
-#   rig  : lin + PcdSse42HvS3TestArm=TRUE - the S3 rigs.  The multi-vCPU S3
-#          arm is test-only (the shipped default refuses it), so the 2-CPU S3
-#          and the /init rigs that must keep reporting "S3 ARMED" use this.
+#   rig  : lin + the rig-only S3 wake-vector port channel - the S3 rigs.  S3
+#          itself has no build switch (armed from serviceability, whatever the
+#          profile), so the 2-CPU S3 and the /init rigs that must keep
+#          reporting "S3 ARMED" use this only for the 0x4FA..0x4FD announce.
 #
 # Artifacts: out\Sse42HvDxe_master_<profile>.efi + bochstest\Sse42HvDxe_master<profile>.efi
 param(
@@ -79,7 +80,6 @@ $txt = [regex]::Replace($txt, "(PcdSse42HvLinuxDropIoApic\|)(TRUE|FALSE)", "`${1
 $txt = [regex]::Replace($txt, "(PcdSse42HvForceX2ApicPlatform\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvTestTriggerS3\|)(TRUE|FALSE)", '${1}FALSE')
-$txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$s3armVal")
 $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
 [System.IO.File]::WriteAllText($dsc, $txt)

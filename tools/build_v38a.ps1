@@ -95,7 +95,6 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
     $armVal  = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
     #
     # V38A/P2-4: the SHIPPED DSC default is now FALSE (the DEC default).  The
     # rig that actually exercises the S3 cycle must re-arm it in its private
@@ -103,7 +102,6 @@ if ($Profile -ne "base") {
     # tests" separate instead of shipping the unsafe value to get test coverage.
     #
     $s3Val   = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3Enable\|)(TRUE|FALSE)", "`${1}$s3Val")
 
     Write-Output ("private DSC: profile={0} debug={1} propmask={2} ExitStats={3} LinuxDropIoApic={4} x2={5} S3Enable={6} S3TestArm={7}" -f `
         $Profile, $dbgVal, $propVal, $statsVal, $linuxVal, $x2Val, $s3Val, $armVal)

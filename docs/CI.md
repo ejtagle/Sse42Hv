@@ -1,8 +1,11 @@
 # Continuous integration: exactly what a green check proves
 
-This repository is a hypervisor for a **specific real CPU** (45/65 nm Core 2)
-whose only verified execution environment is **Bochs 3.1**, with two CPU
-models that answer different questions:
+This repository is a hypervisor for **two families of 2008-era CPU**, each with
+its own back-end inside one image: 45/65 nm Core 2 (Intel VT-x - the shipping
+target, and the only one a real board has run) and K8/K10 (AMD-V/SVM -
+Bochs-only, and selected at runtime from the CPUID vendor string).  Its only
+verified execution environment is **Bochs 3.1**, with CPU models that answer
+different questions:
 
 * `cpu: model=core2_penryn_t9600` is the **board-target** model: 45 nm Core 2,
   SSE4.1 present.  Every historical result in `README.md` §8 was measured on
@@ -12,6 +15,11 @@ models that answer different questions:
   by `hw/bochs` patch 0006: 65 nm Core 2 with no SSE4.1, no SSE4.2, no POPCNT
   and no XSAVE.  The `boot-merom` job runs the driver here, so every one of
   those features has to come from the emulator.  See "The Merom arm" below.
+* `cpu: model=turion64_tyler` (K8 rev G, no NPT) and
+  `cpu: model=phenom_8650_toliman` (K10, NPT) are the **AMD-V models**.  On these
+  the gate selects the SVM back-end and installs it; the `boot-amd` two-model arm
+  asserts that neither back-end runs on the wrong vendor.  There is no real
+  K8/K10 board, so these arms are the whole AMD evidence.
 
 The target board has never been recorded running the driver to a booted OS.
 CI cannot change that, and it is not meant to.  This page is the contract for
@@ -77,12 +85,15 @@ absence) instead of the old always-green name grep.
   the same build with a 100 MiB FAT32 stick mounts it as
   `FAT32 "USBTARGET" 100MiB` / 104,857,600 B (`DiskIo=5`, `Partition=2`).
 
-**The USB gate has its opener in this branch.**  The five USB drivers are depex-gated on `gSse42HvUsbNativePolicyProtocolGuid`, and the shipped boot manager handles `[U]`: `Sse42HvBootMenu.c` calls `UsbNativeClaimAndRescan()`, which installs the policy protocol through `Sse42HvUsbNativeClaim()` and dispatches the depex-gated drivers.  The end-to-end proof is in `hw/duet/README.md`, "The `[U]` path, end to end".  (An earlier revision of this section said this series carried the patch side only and that the menu action was on `feat/usb-native-harvest`, PR #5; that menu side landed with the one-image build.)  **NVMe is present, not proved.**  The FFS file and code path are in the volume,
+**The `[U]` opener is in this tree** (the claim action landed after this section was written: `hw/release/bootmenu/Sse42HvUsbProbe.c` installs `gSse42HvUsbNativePolicyProtocolGuid` from the menu's `[U]` action, which is what makes the five depex-gated USB drivers dispatchable, and `Sse42HvBootMenu.c` carries the `[U]` key and its one-way-door handling).  The USB stick in the proof below is still served by INT 13h, because the proof predates the opener; the board's `[U]` run is recorded in `docs/USB_NATIVE_HARVEST.md` and `docs/CAPABILITIES.md`.  **NVMe is present, not proved.**  The FFS file and code path are in the volume,
 but Bochs 3.1 has no NVMe model.  The BAR0 diagnostic extension (walk every
 `PciIo` handle, print vendor:device/class and every BAR type/base/length,
 compare with the root bridge's `Configuration()` descriptors) is the **follow-up**;
 until it runs on the board, NVMe works is not claimed.  The `[U]` native USB
-board test is likewise still the next step.
+board test is **done, partial**: the board's `[U]` enumerated the stick
+(`blk 11 -> 13`) and exposed the no-media `BlockSize=0` bug, which is fixed;
+no `SimpleFileSystem` bound, so no file system was reached
+(`docs/USB_NATIVE_HARVEST.md`).
 ## Current status (2026-12-09, release unblock: the Linux arm's screen)
 
 The `release` run **48323377239** was red at its gate: `verify` and `build`
@@ -409,7 +420,7 @@ boot result.
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 16-patch and DUET 13-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
-| `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_BACKEND 1` / `SSE42HV_SVM_SELFTEST 0` and the header `#error`s on a one-backend build; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the `-SvmSelftest` evidence build contains the same 8 and the M1..M3c markers the shipped image does not (the cascade is compiled in but not run) | nothing is booted here; the runtime half ("neither back-end executes on the wrong vendor") is the `boot-amd` arm of `rig.yml` |
+| `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_SELFTEST 0` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12; the arm now fails if it returns) and the header `#error`s on a build that drops the backend; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the `-SvmSelftest` evidence build contains the same 8 and the M1..M3c markers the shipped image does not (the cascade is compiled in but not run) | nothing is booted here; the runtime half ("neither back-end executes on the wrong vendor") is the `boot-amd` arm of `rig.yml` |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the thirteen-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the sixteen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed; the `boot-amd` two-model arm boots **one** firmware (`OVMF-ci-amd.fd`) on `core2_penryn_t9600` (VT-x selected, SVM entry counter **0**, KAT + VMLAUNCH + guest CPUID), on `turion64_tyler` with 3 vCPUs (SVM selected, **0** VMX initialisation/VMLAUNCH, install + AP park + VV scan/cache tiers) and on `p4_prescott_celeron_336` (no VT-x and no SVM: the named `no usable virtualization backend` refusal, native boot) | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
@@ -471,12 +482,17 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   no MADT), and the project's rule is that an S3 arm must be the 2-vCPU
   configuration.  The S3 cycle's gate is `boot-ovmf-s3` (required since
   2026-12-11, below); the OS-level `linux-s3` arm stays EXPERIMENTAL.
-* **S3 is now unconditional** (2026-12-11).  `PcdSse42HvS3Enable` and
-  `PcdSse42HvS3TestArm` are still declared because the build scripts and the
-  OVMF rig assert them, but **they gate nothing**: every build arms S3 whenever
-  the platform can service it, and the arm allows multiple vCPUs because the
-  resume re-parks every AP (`docs/S3_SVM_AP_RESUME.md`).  A reader who knows
-  only the old PCDs would assume the opposite.
+* **S3 is unconditional, and the S3 build switches are gone** (2026-12-11, PCDs
+  deleted 2026-12-12).  `PcdSse42HvS3Enable` and `PcdSse42HvS3TestArm` were
+  declared but **gated nothing**: every build arms S3 whenever the platform can
+  service it, and the arm allows multiple vCPUs because the resume re-parks
+  every AP (`docs/S3_SVM_AP_RESUME.md`).  `S3Resume.c` read them only to print
+  them, so both were removed from the DEC/DSC/INF together with the
+  `build-profiles.ps1` rewrites and the OVMF rig's per-variant settings.  What
+  replaces the rig's PCD assertion is an assertion of **absence**:
+  `prepare-ovmf.ps1` throws if the driver package re-declares either PCD, and
+  the S3 arms assert the behaviour (`S3 ARMED`, `S3 ENTRY: parking N AP(s)`).
+  A reader who knows only the old PCDs would assume the opposite.
 * **The unconditional arm is justified by a measured VT-x cycle, not by an
   intention** (`docs/S3_VTX_AP_RESUME.md`).  Both resume mechanisms the driver
   implements were measured end to end in Bochs: the FACS wake chain (the
@@ -661,8 +677,9 @@ vendor string (`Sse42HvBackend.h`, `ShouldRunHere()`).  What the workflow
 asserts, with the same `build-profiles.ps1` warning gate:
 
 * the committed policy is the one image: `SSE42HV_SVM_LAUNCH 1`,
-  `SSE42HV_SVM_BACKEND 1`, `SSE42HV_SVM_SELFTEST 0`, and
-  `SvmBuildFlags.h` still contains its `#error` invariant;
+  `SSE42HV_SVM_SELFTEST 0`, `SvmBuildFlags.h` still contains its `#error`
+  invariant, and the redundant `SSE42HV_SVM_BACKEND` (deleted 2026-12-12) is
+  absent - the step fails if it returns;
 * the shipped image contains **exactly 8** SVM instructions - three `vmrun`
   plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi` - and at least one
   `vmxon`/`vmlaunch` (the VT-x backend is still there);

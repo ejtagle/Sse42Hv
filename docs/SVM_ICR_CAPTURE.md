@@ -1,5 +1,11 @@
 # ICR capture with a real clock: PAUSE/RDTSC armed between the AP's INIT and the STARTUP sample
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-10.  Worktree `tmp/icr-capture/repo` (branch `task/icr-capture`,
 from `task/ap-park-phase-a` `867a446`: the EBS-wrapper park).  Scratch
 `G:\icr-capture`.  Every number below is Bochs/Bochs-SVM, `turion64_tyler`,

@@ -116,8 +116,6 @@ switch ($Variant) {
     "launcher" {
         $ForceX2Apic        = $true
         $LinuxDropIoApic    = $false
-        $S3Enable           = $false
-        $S3TestArm          = $false
         $S3WakeChainPorts   = $false
         $Verbose            = $null       # leave the DEC default (TRUE)
         $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
@@ -130,8 +128,6 @@ switch ($Variant) {
         # non-AMD CPU (CiVvIsAmd), so the SAME firmware boots on both models.
         $ForceX2Apic        = $true
         $LinuxDropIoApic    = $false
-        $S3Enable           = $false
-        $S3TestArm          = $false
         $S3WakeChainPorts   = $false
         $Verbose            = $null
         $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
@@ -141,8 +137,6 @@ switch ($Variant) {
     "linux" {
         $ForceX2Apic        = $false
         $LinuxDropIoApic    = $true
-        $S3Enable           = $true
-        $S3TestArm          = $true
         $S3WakeChainPorts   = $true
         # The verbose guest self-test asserts CPUID.1:ECX[21] (x2APIC), which
         # the xAPIC profile deliberately hides.  The private xAPIC rigs run
@@ -155,8 +149,6 @@ switch ($Variant) {
     "x2" {
         $ForceX2Apic        = $true
         $LinuxDropIoApic    = $true
-        $S3Enable           = $false
-        $S3TestArm          = $false
         $S3WakeChainPorts   = $false
         $Verbose            = $false
         $LoaderInf          = "Sse42Hv/SelfTest/SelfTest.inf"
@@ -168,8 +160,6 @@ switch ($Variant) {
         # firmware and the launcher firmware and compares every KAT label.
         $ForceX2Apic        = $true
         $LinuxDropIoApic    = $false
-        $S3Enable           = $false
-        $S3TestArm          = $false
         $S3WakeChainPorts   = $false
         $Verbose            = $null
         $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
@@ -182,8 +172,6 @@ switch ($Variant) {
         # x2APIC.  PcdAcpiS3Enable is TRUE for every variant already.
         $ForceX2Apic        = $false
         $LinuxDropIoApic    = $false
-        $S3Enable           = $true
-        $S3TestArm          = $true
         $S3WakeChainPorts   = $false
         $Verbose            = $false
         $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
@@ -201,8 +189,6 @@ switch ($Variant) {
         # emulator's substitute for the chipset reading the FACS waking vector.
         $ForceX2Apic        = $false
         $LinuxDropIoApic    = $false
-        $S3Enable           = $true
-        $S3TestArm          = $true
         $S3WakeChainPorts   = $true
         $S3ForceWakeChain   = $true
         $Verbose            = $false
@@ -213,7 +199,7 @@ switch ($Variant) {
     }
 }
 
-Write-Output "=== variant $Variant : x2=$ForceX2Apic linuxDropIoApic=$LinuxDropIoApic s3=$S3Enable/$S3TestArm/$S3WakeChainPorts verbose=$(if ($null -eq $Verbose) { 'default' } else { $Verbose }) loader=$LoaderStage ==="
+Write-Output "=== variant $Variant : x2=$ForceX2Apic linuxDropIoApic=$LinuxDropIoApic s3Ports=$S3WakeChainPorts verbose=$(if ($null -eq $Verbose) { 'default' } else { $Verbose }) loader=$LoaderStage ==="
 
 # ---------------------------------------------------------------------------
 # 1) Stage the repository as an EDK II package, plus the CI-only loader.
@@ -398,8 +384,17 @@ $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgV
 # rig has always used (its verbose self-test asserts x2APIC in CPUID).
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|" + $(if ($ForceX2Apic) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|" + $(if ($LinuxDropIoApic) { "TRUE" } else { "FALSE" })) $nl
-$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|" + $(if ($S3Enable) { "TRUE" } else { "FALSE" })) $nl
-$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|" + $(if ($S3TestArm) { "TRUE" } else { "FALSE" })) $nl
+# S3 has no build switch: PcdSse42HvS3Enable and PcdSse42HvS3TestArm were
+# deleted on 2026-12-12 because S3Resume.c read them only to print them, so
+# every arm below runs the S3 cycle with S3 armed from serviceability alone.
+# Assert the absence in the driver package so a re-introduction cannot silently
+# make this rig "prove" a configured S3 that is no longer configured.
+foreach ($driverFile in @('Sse42HvDxe.dec', 'Sse42HvDxe.dsc')) {
+    $driverText = Get-Content (Join-Path $RepoRoot $driverFile) -Raw
+    if ($driverText -match 'gSse42HvTokenSpaceGuid\.PcdSse42Hv(S3Enable|S3TestArm)\|') {
+        throw "$driverFile re-introduced an S3 build switch; S3 must be unconditional"
+    }
+}
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|" + $(if ($S3WakeChainPorts) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain|" + $(if ($S3ForceWakeChain) { "TRUE" } else { "FALSE" })) $nl
 if ($null -ne $Verbose) {
@@ -442,8 +437,8 @@ if ($dsc -notmatch '-Wno-maybe-uninitialized') {
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 Write-Output "patched ${dscPath}: variant $Variant PCDs + DEBUG_INFO + serial base 0x2F8"
 foreach ($probe in @(
-    'PcdSse42HvForceX2ApicPlatform', 'PcdSse42HvLinuxDropIoApic', 'PcdSse42HvS3Enable',
-    'PcdSse42HvS3TestArm', 'PcdSse42HvS3WakeChainPorts', 'PcdSse42HvVerbose',
+    'PcdSse42HvForceX2ApicPlatform', 'PcdSse42HvLinuxDropIoApic',
+    'PcdSse42HvS3WakeChainPorts', 'PcdSse42HvVerbose',
     'PcdSse42HvS3ForceWakeChain', 'PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable')) {
     Select-String -Path $dscPath -Pattern $probe | ForEach-Object {
         Write-Output ("PCD {0}: {1}" -f $probe, $_.Line.Trim())
@@ -689,8 +684,11 @@ function Assert-AutogenPcd {
 Assert-AutogenPcd $autogenText 'PcdSse42HvForceX2ApicPlatform' ([int]$ForceX2Apic) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvLinuxDropIoApic' ([int]$LinuxDropIoApic) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvExitDiag' ([int]$ExitDiag) $autogen.FullName
-Assert-AutogenPcd $autogenText 'PcdSse42HvS3Enable' ([int]$S3Enable) $autogen.FullName
-Assert-AutogenPcd $autogenText 'PcdSse42HvS3TestArm' ([int]$S3TestArm) $autogen.FullName
+# S3 is unconditional: there is no S3 PCD to assert.  The S3 arms assert the
+# behaviour instead ('S3 ARMED', 'S3 ENTRY: parking N AP(s)'), in assert-rig.ps1.
+if ($autogenText -match 'PcdSse42HvS3Enable|PcdSse42HvS3TestArm') {
+    throw "AutoGen still carries an S3 build switch; S3 must be unconditional"
+}
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3WakeChainPorts' ([int]$S3WakeChainPorts) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3ForceWakeChain' ([int]$S3ForceWakeChain) $autogen.FullName
 if ($null -ne $Verbose) {

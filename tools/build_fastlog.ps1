@@ -132,7 +132,6 @@ if ($A1 -ne "repo" -and $txt -match 'PcdSse42HvVm86OnlyIntrArming\|') {
 if ($A1 -ne "repo" -and $txt -notmatch 'PcdSse42HvVm86OnlyIntrArming\|') {
     throw "-A1 $A1 requested but this tree has no PcdSse42HvVm86OnlyIntrArming"
 }
-$txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvTestTriggerS3\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
 $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE')
