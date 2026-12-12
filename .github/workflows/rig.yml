@@ -39,7 +39,16 @@
 #                       wake-vector patch: the BSP suspends, OVMF's S3 resume
 #                       runs, the driver re-arms VMX from the boot-script
 #                       dispatch, the AP is parked and re-launched, and the
-#                       guest resumes with cpu1 back online.
+#                       guest resumes with cpu1 back online (EXPERIMENTAL).
+#   * The VT-x S3 cycle (boot-ovmf-s3, REQUIRED): two dedicated firmwares, one
+#     per resume mechanism, run the launcher's test-only S3 block (a 2-vCPU
+#     guest publishes its own FACS waking vector and writes SLP_TYP=S3|SLP_EN).
+#     The arm asserts that the SLP_EN exit is trapped and not resumed, every AP
+#     is parked and re-parked, the platform resets, VMX is rebuilt, and the
+#     guest is entered at its own stashed vector under the hypervisor - once
+#     through the legacy FACS wake chain (the shipping board's real condition)
+#     and once through OVMF's PI boot-script dispatch (S3VmxReArm).  The proof
+#     is docs/S3_VTX_AP_RESUME.md.
 #   * No triple fault / VM-entry failure / panic marker appears.
 #
 # What it does NOT prove: anything about real hardware, or that S3 works on a
