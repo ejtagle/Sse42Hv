@@ -174,7 +174,16 @@ runs at driver entry, before `VMXON`.
 |---|---|---|---|
 | baseline `ae8779f` | `8150CBBDFBA3E6B8ECF39E2DCE49638C7A0BC0B3F41AE6189D974375C6DBCEF1` | `core2_penryn_t9600` | `[KAT] === Summary: 174 passed, 0 failed ===` (static floor 170) |
 | v61, before the `Xsave.c` fix | `A663BB548CE57C7D65EF2CAD2F81E9579DFB12B02B2897029E0026DC8908B9CD` | `core2_penryn_t9600` | `211 passed, 1 failed`, first `XSAVE_REG_OPERAND_UD` |
-| v61 final | see commit / run log | `core2_penryn_t9600` and `core2_duo_merom_t7700` | `[KAT] === Summary: 215 passed, 0 failed ===` |
+| v61 final | `A894C6C7505665B394C7528435DBC29727CC66653F7BDF08AFE93E862BD8FE83` | `core2_penryn_t9600` | `[KAT] === Summary: 215 passed, 0 failed ===`; `[KAT] 72 emulated forms each have a passing vector` |
+| v61 final | same firmware | `core2_duo_merom_t7700` | `[KAT] === Summary: 215 passed, 0 failed ===` |
+
+The final run also prints, after the summary, the driver's own launch
+evidence on COM2 (`[Sse42Hv] exit-summary why=ebs total=199 ...`) and COM1
+reaches `CI-LAUNCHER: guest workload done - halting`, so the KAT additions did
+not disturb the deferred-launch path.  (The 1-CPU diag launcher's
+`AP proof FAIL` line is present in the baseline run too; it is the 2-CPU proof
+arm reporting on a 1-CPU rig, not a KAT result.)
+
 
 The final static registration is 188 `Kat*()` definitions, 182 called from
 `EmulatorKAT()`, **211 `KAT_PASS` sites**, run-time total 215 (the four
