@@ -98,26 +98,52 @@ for name in dev proc sys tmp; do
     mkdir -p "$OUT/initramfs/$name"
 done
 
+# The kernel's initramfs unpacker dispatches on the first two bytes of the
+# stream (1f 8b for gzip).  A redirection through a text-mode host pipeline
+# silently replaces those bytes, and the guest then reports only
+# "invalid magic at start of compressed archive" - after a two-minute boot.
+# Prove the artefact here, where the failure names the file and the bytes.
+check_initrd() {
+    local gz="$1" cpio="$2" magic
+    magic="$(od -An -tx1 -N2 "$gz" | tr -d ' \n')"
+    if [ "$magic" != "1f8b" ]; then
+        echo "$gz is not a gzip stream (first bytes $magic); it was produced" >&2
+        echo "through a text-mode pipeline.  Build it with a binary redirect:" >&2
+        echo "    gzip -9 -n -c $cpio > $gz" >&2
+        exit 1
+    fi
+    gzip -t "$gz"
+    if [ "$(od -An -tc -N6 "$cpio" | tr -d ' \n')" != "070701" ]; then
+        echo "$cpio is not a newc cpio archive" >&2
+        exit 1
+    fi
+    echo "initrd check: $(basename "$gz") is a gzip stream ($magic) over newc"
+}
+
 echo "=== packing the initramfs ==="
 python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-normal.cpio" \
     --dir dev --dir proc --dir sys --dir tmp \
     --file "init=$OUT/init"
 gzip -9 -n -c "$OUT/initramfs-normal.cpio" > "$OUT/initramfs-normal.cpio.gz"
+check_initrd "$OUT/initramfs-normal.cpio.gz" "$OUT/initramfs-normal.cpio"
 
 python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-s3.cpio" \
     --dir dev --dir proc --dir sys --dir tmp \
     --file "init=$OUT/init-s3"
 gzip -9 -n -c "$OUT/initramfs-s3.cpio" > "$OUT/initramfs-s3.cpio.gz"
+check_initrd "$OUT/initramfs-s3.cpio.gz" "$OUT/initramfs-s3.cpio"
 
 python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-1cpu.cpio" \
     --dir dev --dir proc --dir sys --dir tmp \
     --file "init=$OUT/init-1cpu"
 gzip -9 -n -c "$OUT/initramfs-1cpu.cpio" > "$OUT/initramfs-1cpu.cpio.gz"
+check_initrd "$OUT/initramfs-1cpu.cpio.gz" "$OUT/initramfs-1cpu.cpio"
 
 python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-s3-1cpu.cpio" \
     --dir dev --dir proc --dir sys --dir tmp \
     --file "init=$OUT/init-s3-1cpu"
 gzip -9 -n -c "$OUT/initramfs-s3-1cpu.cpio" > "$OUT/initramfs-s3-1cpu.cpio.gz"
+check_initrd "$OUT/initramfs-s3-1cpu.cpio.gz" "$OUT/initramfs-s3-1cpu.cpio"
 
 rm -rf "$OUT/initramfs"
 
