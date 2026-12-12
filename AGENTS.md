@@ -163,7 +163,7 @@ though they appear in current AMD documents:
 | `Cpuid.c`, `Msr.c`, `Apic.c`, `MadtX2Apic.c`, `Sipi.c`, `AcpiSleep.c`, `S3Resume.c`, `DxeMain.c` | shared CPUID/MSR/APIC policy, AP start, ACPI+S3, driver entry and the deferred launch |
 | `Emulator*.c/.h` | the instruction emulator, its KAT battery and the generated oracle tables |
 | `hw/duet/patches/` (13) + `hw/duet/README.md` | DUET FV/loader patches, the single-`BlockIo` rule, reproducibility |
-| `hw/bochs/patches/` (16) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |
+| `hw/bochs/patches/` (17) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |
 | `hw/release/bootmenu/` | boot manager, `[D]` diagnostics, `[V]`/`[U]` flows, installer entry points |
 | `hw/blobs/` + `hw/blobs/SHA256SUMS` | pinned FV/loader/boot-sector/hypervisor blobs — **the reproducibility contract** |
 | `hw/bios/` | ROM analyser and the read-only flash ladder |
@@ -249,8 +249,13 @@ though they appear in current AMD documents:
   launch; the same driver/image pass with an ATA disk (`README.md` §8).
 - Bochs stores reserved ICR bits where silicon reads them as zero
   (`docs/SVM_ICR_READBACK.md`); mask before comparing.
-- Bochs 3.1 has no NVMe model, so NVMe is present in the FV but unproved
-  (`hw/duet/README.md`).
+- Bochs 3.1 has no NVMe model upstream; **patch 0017** adds a small one and
+  proves the DUET `NvmExpressDxe` bind/read/write in Bochs (see
+  `hw/bochs/nvme/README.md`).  That is a model-backed boot-driver test, not a
+  real controller: MSI/MSI-X, resets, multiple namespaces and the board are
+  untested.  The arm runs on Bochs' rombios because SeaBIOS 1.16 exposes the
+  namespace through its own NVMe INT13h handler, which conflicts with the DUET
+  driver (reported, not worked around in the firmware).
 - SeaBIOS always offers EDD, so the CHS `INT 13h` path is compiled but never
   exercised (`hw/duet/README.md`).
 

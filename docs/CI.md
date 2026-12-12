@@ -8,7 +8,7 @@ verified execution environment is **Bochs 3.1**, with CPU models that answer
 different questions:
 
 * `cpu: model=core2_penryn_t9600` is the **board-target** model: 45 nm Core 2,
-  SSE4.1 present.  Every historical result in `README.md` §8 was measured on
+  SSE4.1 present.  Every historical result in `README.md` Â§8 was measured on
   it.  On this model SSE4.1 executes natively, so **the SSE4.1 emulator is
   bypassed and this model does not test it**.
 * `cpu: model=core2_duo_merom_t7700` is the **emulator-coverage** model, added
@@ -85,11 +85,11 @@ absence) instead of the old always-green name grep.
   the same build with a 100 MiB FAT32 stick mounts it as
   `FAT32 "USBTARGET" 100MiB` / 104,857,600 B (`DiskIo=5`, `Partition=2`).
 
-**The `[U]` opener is in this tree** (the claim action landed after this section was written: `hw/release/bootmenu/Sse42HvUsbProbe.c` installs `gSse42HvUsbNativePolicyProtocolGuid` from the menu's `[U]` action, which is what makes the five depex-gated USB drivers dispatchable, and `Sse42HvBootMenu.c` carries the `[U]` key and its one-way-door handling).  The USB stick in the proof below is still served by INT 13h, because the proof predates the opener; the board's `[U]` run is recorded in `docs/USB_NATIVE_HARVEST.md` and `docs/CAPABILITIES.md`.  **NVMe is present, not proved.**  The FFS file and code path are in the volume,
-but Bochs 3.1 has no NVMe model.  The BAR0 diagnostic extension (walk every
+**The `[U]` opener is in this tree** (the claim action landed after this section was written: `hw/release/bootmenu/Sse42HvUsbProbe.c` installs `gSse42HvUsbNativePolicyProtocolGuid` from the menu's `[U]` action, which is what makes the five depex-gated USB drivers dispatchable, and `Sse42HvBootMenu.c` carries the `[U]` key and its one-way-door handling).  The USB stick in the proof below is still served by INT 13h, because the proof predates the opener; the board's `[U]` run is recorded in `docs/USB_NATIVE_HARVEST.md` and `docs/CAPABILITIES.md`.  **NVMe is present; the boot driver is now proved in Bochs (patch 0017), not on a board.**  The DUET `NvmExpressDxe` binds, the namespace enumerates, and the installer writes and reads back through it (`hw/bochs/nvme/README.md`, and the section below); that is a model-backed proof, not a board result.  The BAR0 diagnostic extension (walk every
 `PciIo` handle, print vendor:device/class and every BAR type/base/length,
-compare with the root bridge's `Configuration()` descriptors) is the **follow-up**;
-until it runs on the board, NVMe works is not claimed.  The `[U]` native USB
+compare with the root bridge's `Configuration()` descriptors) is still the
+**board follow-up**; until it runs on the board, "NVMe works on the board" is
+not claimed.  The `[U]` native USB
 board test is **done, partial**: the board's `[U]` enumerated the stick
 (`blk 11 -> 13`) and exposed the no-media `BlockSize=0` bug, which is fixed;
 no `SimpleFileSystem` bound, so no file system was reached
@@ -337,7 +337,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
 | job | time | result |
 |---|---|---|
-| `build Bochs 3.1 + 16 patches` | 15 s (warm cache) | baseline + sixteen patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build Bochs 3.1 + 17 patches` | 15 s (warm cache) | baseline + seventeen patches applied, `configure && make`, POSIX channel smoke test passes |
 | `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
 | `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
 
@@ -422,7 +422,7 @@ boot result.
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 16-patch and DUET 13-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_SELFTEST 0` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12; the arm now fails if it returns) and the header `#error`s on a build that drops the backend; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the `-SvmSelftest` evidence build contains the same 8 and the M1..M3c markers the shipped image does not (the cascade is compiled in but not run) | nothing is booted here; the runtime half ("neither back-end executes on the wrong vendor") is the `boot-amd` arm of `rig.yml` |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the thirteen-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the sixteen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed; the `boot-amd` two-model arm boots **one** firmware (`OVMF-ci-amd.fd`) on `core2_penryn_t9600` (VT-x selected, SVM entry counter **0**, KAT + VMLAUNCH + guest CPUID), on `turion64_tyler` with 3 vCPUs (SVM selected, **0** VMX initialisation/VMLAUNCH, install + AP park + VV scan/cache tiers) and on `p4_prescott_celeron_336` (no VT-x and no SVM: the named `no usable virtualization backend` refusal, native boot) | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the seventeen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed; the `boot-amd` two-model arm boots **one** firmware (`OVMF-ci-amd.fd`) on `core2_penryn_t9600` (VT-x selected, SVM entry counter **0**, KAT + VMLAUNCH + guest CPUID), on `turion64_tyler` with 3 vCPUs (SVM selected, **0** VMX initialisation/VMLAUNCH, install + AP park + VV scan/cache tiers) and on `p4_prescott_celeron_336` (no VT-x and no SVM: the named `no usable virtualization backend` refusal, native boot) | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -443,11 +443,11 @@ loader's `ExitBootServices`?**
 > `cpu: model=core2_penryn_t9600` (board-target arms) or
 > `cpu: model=core2_duo_merom_t7700` (the `boot-merom` coverage arm); it proves
 > nothing about the target board, a real BIOS, or S3 on silicon.
-> `README.md` §8 remains authoritative.
+> `README.md` Â§8 remains authoritative.
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
 | **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
 
@@ -548,7 +548,7 @@ remains the COM1/COM2 text.
 1. **Bochs patches.** A fresh `git init` + `fetch --depth 1` of
    `github.com/bochs-emu/Bochs` at commit
    `8012eb41ac32fbab381307a0f2debe75a59902d9`; `sha256sum -c` on the patch
-   files; the sixteen patches from `hw/bochs/patches/series` are applied with
+   files; the seventeen patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly thirty-six existing files and add three, as
@@ -578,7 +578,7 @@ remains the COM1/COM2 text.
 6. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
-   accepted **only** while `NOTICE` §5 still records them as an open item.
+   accepted **only** while `NOTICE` Â§5 still records them as an open item.
 7. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
    calling convention it is written for and which ABI argument registers it
    uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
@@ -816,7 +816,7 @@ is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
 Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   sixteen patches, then `./configure && make` with the POSIX equivalent of the
+   seventeen patches, then `./configure && make` with the POSIX equivalent of the
    committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
    debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
    **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
@@ -941,7 +941,7 @@ are 32-bit, Prescott Celeron has no VT-x, and every model from Lynnfield
 onwards has SSE4.1 and SSE4.2 natively.  `hw/bochs/patches/0006` therefore
 adds `core2_duo_merom_t7700` (Core 2 Duo T7700, CPUID `6.F.B`): 64-bit, VT-x,
 SSE3/SSSE3, no SSE4.1, no SSE4.2, no POPCNT, no MOVBE, no XSAVE, no RDRAND.
-`hw/bochs/README.md` §3.7 is the model table and the provenance.
+`hw/bochs/README.md` Â§3.7 is the model table and the provenance.
 
 **What it proves, measured (local rig, 2026-12-08; the CI job runs the same
 two arms on every push).**
@@ -966,7 +966,7 @@ asserts the measured total against the source floor.
 
 **What it does not prove.**  No silicon: this is a reconstructed Bochs model,
 not a T7700 (no SMX/TXT, approximate cache/performance leaves), and the board
-is still unvalidated (`README.md` §8).  It also does not replace the Penryn
+is still unvalidated (`README.md` Â§8).  It also does not replace the Penryn
 arm: the board-target claim needs the model that matches the board.
 
 ### The two-model arm: one image, both back-ends (added 2026-12-12)
@@ -1105,6 +1105,40 @@ parameter - and the dump is the flash.  Neither proves real ICH7 silicon
 behaves the same way; the register facts remain unverified on the board and
 the reader's first hardware execution is still on the board.  The contract
 both sides honour is in `hw/bochs/README.md`, patch 0009.
+
+### The NVMe controller model and its boot-driver arm (added 2026-12-12)
+
+`hw/bochs/patches/0017-simple-nvme-controller.patch` adds a small NVMe 1.3
+controller (one PCI function, 16 KiB BAR0, admin + two I/O queue pairs, one
+512-byte namespace backed by a raw image, no MSI).  It is the first Bochs model
+the DUET `NvmExpressDxe` in `hw/duet/patches/0011` has ever run against.
+
+The arm is **manual**, not a `rig.yml` job: the workflow file is another task's
+area in this branch, and the additional image/menu build is ~5 minutes.  The
+script is `hw/bochs/nvme/run-nvme.ps1`; `hw/bochs/nvme/README.md` records the
+measured run and the model's limits.
+
+Measured (2026-12-12, local MSVC Bochs 3.1 + patch 0017, Bochs `rombios`):
+`autotest begin` -> `scan disk 1: 128 MiB style=GPT ...` with
+`Path : PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)`, then
+`autotest install verified=1 stage1=1 ... 1 written ... read-back verified`,
+`verdict=healthy`, `autotest done`; the model logged 91 writes; the backing
+image SHA256 changed and the rewritten ESP file and stage 1 were verified from
+the image after the run.  With `BX_NVME` unset the same arm logs
+`autotest no installable disk` and no NVMe marker - the must-fail.
+
+Two facts this arm measured and did not hide:
+
+* SeaBIOS 1.16 (`bios.bin-1.16.0`) exposes the namespace through its own NVMe
+  **INT13h** driver.  That path conflicts with the DUET NVMe driver (the same
+  I/O queue pair is driven by both) and, with an SMI in flight, Bochs' SMM/VMX
+  path storms.  The arm therefore runs on Bochs' `rombios`
+  (`bios/BIOS-bochs-latest`), which has no NVMe INT13h handler.  This is a
+  **firmware defect to report**, not a reason to change `hw/duet/patches/`.
+* The model is not a controller: no MSI/MSI-X (polling only), one namespace,
+  two I/O queues, no resets/async events/log pages/SGL/metadata.  A green arm
+  proves the boot driver against this model, not against real silicon.
+
 ### The VT-x S3 cycle is a required gate (2026-12-11)
 
 `boot-ovmf-s3` is a **required** `rig` job.  It boots two firmware variants in
@@ -1116,15 +1150,15 @@ are in [`S3_VTX_AP_RESUME.md`](S3_VTX_AP_RESUME.md); this section is the gate.
 hypervisor.  A build that boots but cannot suspend has removed a feature, which
 the project forbids unless supporting it is *proved* impossible.  The emulator
 now shows the cycle completing on both mechanisms, so S3 is a precondition, not
-an option — and the unconditional arm (`S3ResumePrepare` no longer reads the two
+an option â€” and the unconditional arm (`S3ResumePrepare` no longer reads the two
 legacy PCDs) is justified by that measurement.
 
 **The two firmware variants** (`ovmf-s3` job, `prepare-ovmf.ps1`):
 
 | variant | firmware | driver path |
 |---|---|---|
-| `s3legacy` | OVMF with its PI S3 stack, plus the **rig-only** `PcdSse42HvS3ForceWakeChain=TRUE` | the FACS wake chain — the branch the legacy-BIOS board takes (its firmware has no `EFI_S3_SAVE_STATE_PROTOCOL`).  The PCD defaults FALSE in every shipped build and only selects which proved mechanism a rig models. |
-| `s3launcher` | OVMF with its PI S3 stack (PCD FALSE) | `EFI_BOOT_SCRIPT_DISPATCH_OPCODE` → `S3VmxReArm` during OVMF's S3 resume. |
+| `s3legacy` | OVMF with its PI S3 stack, plus the **rig-only** `PcdSse42HvS3ForceWakeChain=TRUE` | the FACS wake chain â€” the branch the legacy-BIOS board takes (its firmware has no `EFI_S3_SAVE_STATE_PROTOCOL`).  The PCD defaults FALSE in every shipped build and only selects which proved mechanism a rig models. |
+| `s3launcher` | OVMF with its PI S3 stack (PCD FALSE) | `EFI_BOOT_SCRIPT_DISPATCH_OPCODE` â†’ `S3VmxReArm` during OVMF's S3 resume. |
 
 Both embed `CiLauncher` built with the test-only `CI_LAUNCHER_S3` block: after
 `ExitBootServices`, as the hypervisor's guest, it copies its own resume blob to a
@@ -1291,7 +1325,7 @@ What the run actually shows:
    publishes its last five lines, which is the panic screen's `GDTR/IDTR`
    tail).  A Linux x86-64 vmlinux is linked with `ENTRY(phys_startup_64)` and
    `phys_startup_64 = ABSOLUTE(startup_64 - __START_KERNEL_map)`, so its ELF
-   `e_entry` is **physical** Ã¢â‚¬â€ `0x10000000` for
+   `e_entry` is **physical** ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â `0x10000000` for
    `CONFIG_PHYSICAL_START=0x10000000`, exactly what the loader printed.
    `BootVmlinux()` then subtracted the kernel-map base from it, so the jump
    went to `0x90000000`: outside the guest's 1 GiB of RAM and covered by no
@@ -1977,7 +2011,7 @@ accidental fallback.  The fourth proves the driver's own refusal record reaches
 the screen.
 
 **Run 47810115178: the USB arm never reached the image (2026-12-07).**
-`gate` Ã¢Å“â€œ, `image` Ã¢Å“â€œ, `probe` Ã¢Å“â€” (`PROBE (USB, gate)`, exit code 1), `publish`
+`gate` ÃƒÂ¢Ã…â€œÃ¢â‚¬Å“, `image` ÃƒÂ¢Ã…â€œÃ¢â‚¬Å“, `probe` ÃƒÂ¢Ã…â€œÃ¢â‚¬â€ (`PROBE (USB, gate)`, exit code 1), `publish`
 skipped; the second run of the same commit (`47813117051`) failed the same
 way.  The probe job ran 11:46:18-11:51:39: checkout, the `apt` install, the
 cached Bochs restore and the 25 s OHCI smoke test account for roughly a
@@ -2068,7 +2102,7 @@ from any keystore and no secret is stored.
 
 ## The KAT total: why it is measured, not hard-coded
 
-`README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
+`README.md` Â§8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
 POPCNT table, so `EmulatorKAT.c` contains 195 `Kat*()` definitions, 189 of
@@ -2365,7 +2399,7 @@ the day a Windows-guest question comes up.
 
 Same rule as everywhere else in this file: a green `winpe` run is an
 **emulated** result.  It does not say the target board boots Windows, that the
-driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
+driver is correct on silicon, or that S3 works.  `README.md` Â§8 remains the
 authoritative list of what is and is not verified.
 
 ## The GPT/ESP install arm (added 2026-12-07)
@@ -2472,7 +2506,7 @@ the replacement bytes are generated from the image's own file.
 (`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
 design consequence of the files the installer writes; the rig is legacy-BIOS
 only - see "One ESP, two boot chains" in `hw/install/README.md`), a 4K-native
-disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
+disk, or BitLocker (the rig's disk has none).  `README.md` Â§8 and
 `hw/install/README.md` remain authoritative for the unverified list.
 
 **The active-partition convention is not a gap.**  The legacy firmware loads
@@ -2677,7 +2711,7 @@ back to `label-only` and the arm goes red saying so.
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
-  rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
+  rows in `README.md` Â§8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
 * **Every boot-matrix cell is emulated.**  Including the release-candidate
@@ -2895,7 +2929,7 @@ driver's COM2 log is what the assertions parse.  That switch is what made
 the loader failure in this file visible: without it, a kernel that never
 booted looked exactly like a loader that never dispatched.
 
-`README.md` §8 remains the authoritative list of what is and is not verified.
+`README.md` Â§8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI
 claim is wrong.
 
