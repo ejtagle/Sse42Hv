@@ -90,14 +90,14 @@ on:
     # and 4 (console) are one dispatch input away and the release gate cannot
     # require them until they are observed - see docs/CI.md.
     - cron: "17 5 * * *"
-  push:
-    # Every push to master also runs this arm, because the release gate now
-    # requires a green Windows-guest run for the SAME commit: a nightly-only
-    # arm cannot gate a release that names a newer commit.  It runs in
-    # parallel with verify/build/rig and is the long pole; the release gate
-    # waits for it (release.yml, "the four gates").  Measured whole-arm cost is
-    # in docs/CI.md, "Cost, measured".
-    branches: [master]
+  # The per-push trigger is NOT enabled.  It was added with this branch so the
+  # release gate would require a green Windows-guest run for the same commit,
+  # but that arm has never been green: its required assertion ("driver KAT,
+  # Windows loader handoff, WinPE console if reached, no crash") failed on
+  # every run measured (2026-12-08 66 min, 2026-12-11 67 min, and two short
+  # failures), so making it per-push would turn every release into a 160-minute
+  # wait for a known-red arm.  It stays workflow_dispatch + nightly until the
+  # arm is green (docs/CI.md, "The Windows guest").
 
 permissions:
   contents: read
@@ -162,7 +162,7 @@ jobs:
       # checkout can rewrite them to CRLF (core.autocrlf); normalise to LF and
       # verify the hashes before applying, so a mangled patch fails loudly
       # instead of producing a mysterious build error.
-      - name: Verify and apply the harness patches (15)
+      - name: Verify and apply the harness patches (17)
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |

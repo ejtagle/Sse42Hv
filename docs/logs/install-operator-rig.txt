@@ -1,4 +1,4 @@
-﻿# tools/install_operator_rig.py, single-disk mode, run 2026-12-12 on
+# tools/install_operator_rig.py, single-disk mode, run 2026-12-12 on
 # 7a85100 (the tree that fixes BackupBeforeWrite to copy the TARGET's files).
 # Shipped menu 272608 B sha256 ed0f0441ac67c18f... and prod driver 774912 B
 # sha256 7f75939a632607a9..., built from that commit; Bochs 3.1 + the 17-patch
@@ -58,7 +58,7 @@ PASS  boot B: V on the installed disk reports healthy
 --- install screen: the shipped [A] table ---
   SSE42HV-INSTALL: scan disk 0: 128 MiB style=GPT esp=1 uefi=yes verdict=healthy - the source volume is this same ESP: file contents were not independently compared (boot the stick to
   SSE42HV-INSTALL: disks=1
-  SSE42HV-INSTALL: | Sse42Hv INSTALL - this screen WRITES 
+  SSE42HV-INSTALL: | Sse42Hv INSTALL - this screen WRITES
   SSE42HV-INSTALL: uninstall status=Success verified=0 detail=restored: MBR code bytes yes, ESP boot sector yes, 3 file(s); verdict is now stage 1 missing
 PASS  boot B: typed UNINSTALL accepted
 PASS  boot B: InstallUninstall reported success and restored both
