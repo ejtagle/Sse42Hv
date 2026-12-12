@@ -1,7 +1,7 @@
 /** @file
   AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE instruction emulator.
 
-  These instructions are not advertised in CPUID (see Cpuid.c, which clears
+  These instructions are hidden from CPUID (see Cpuid.c, which clears
   every one of these bits) and are not present on a Core 2 host.  They are
   emulated only as a safety net: when software executes one without checking
   CPUID, it #UDs and the VM-exit dispatcher routes it here via EmulateOne.
