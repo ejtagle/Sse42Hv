@@ -49,6 +49,14 @@
 #     through the legacy FACS wake chain (the shipping board's real condition)
 #     and once through OVMF's PI boot-script dispatch (S3VmxReArm).  The proof
 #     is docs/S3_VTX_AP_RESUME.md.
+#   * The two-model arm (boot-amd, REQUIRED): the SAME firmware image is booted
+#     on core2_penryn_t9600 (VT-x: KAT, launch, CPUID overlay, guest workload),
+#     on turion64_tyler with 3 vCPUs (AMD-V: install, AP park, the VV scan and
+#     cache tiers) and on p4_prescott_celeron_336 (x86-64 with no VT-x and no
+#     SVM: a named fail-closed refusal).  The logs must show SELECTED=VMX with
+#     SVM-entry-calls=0 on Intel, SELECTED=SVM with VMX-entry-calls=0 on AMD,
+#     and no backend line at all on the third.  This is the runtime half of the
+#     one-image invariant; svm-profiles.yml proves what is compiled in.
 #   * No triple fault / VM-entry failure / panic marker appears.
 #
 # What it does NOT prove: anything about real hardware, or that S3 works on a
@@ -133,8 +141,10 @@ jobs:
           # v4 added the pinned SeaBIOS to the artifact (the boot-menu arm
           # boots the release image as a legacy-BIOS disk, so it needs it);
           # v5 adds the UHCI/OHCI/EHCI USB models and the rest of the
-          # config.h parity flags.
-          key: bochs-${{ runner.os }}-v5-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
+          # config.h parity flags; v6 adds --enable-svm: the ONE image now
+          # carries both back-ends, and the boot-amd arm runs the same driver on
+          # an AMD CPU model.  SVM support is inert on every Intel model.
+          key: bochs-${{ runner.os }}-v6-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
 
       - name: Fetch the pinned Bochs baseline
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -188,6 +198,7 @@ jobs:
             --enable-cpu-level=6 \
             --enable-x86-64 \
             --enable-vmx=2 \
+            --enable-svm \
             --enable-smp \
             --enable-debugger \
             --disable-debugger-gui \
@@ -651,7 +662,7 @@ jobs:
           # The per-variant tee below opens its log before pwsh runs and
           # prepare-ovmf.ps1 is what normally creates this directory.
           mkdir -p out/ci-rig
-          for variant in launcher linux x2 diag; do
+          for variant in launcher linux x2 diag amd; do
             echo "=== $variant ==="
             # Our package only: a stale AutoGen.h would compile the previous
             # variant's PCDs into the driver.  prepare-ovmf.ps1 re-checks the
@@ -697,7 +708,7 @@ jobs:
               echo "::error title=OVMF $variant: NO DXEFV::expected $fv"
               exit 1
             fi
-            if [ "$variant" = "launcher" ] || [ "$variant" = "diag" ]; then expect=CiLauncher; else expect=SelfTest; fi
+            if [ "$variant" = "launcher" ] || [ "$variant" = "diag" ] || [ "$variant" = "amd" ]; then expect=CiLauncher; else expect=SelfTest; fi
             if ! grep -a -q "$expect" "$fv"; then
               echo "::error title=OVMF $variant: $expect NOT IN DXEFV::the module was built but is absent from the DXE firmware volume"
               grep -a -o -E 'CiLauncher|SelfTest|Sse42HvDxe' "$fv" | sort | uniq -c || true
@@ -709,6 +720,7 @@ jobs:
           test -f out/ci-rig/OVMF-ci-linux.fd
           test -f out/ci-rig/OVMF-ci-x2.fd
           test -f out/ci-rig/OVMF-ci-diag.fd
+          test -f out/ci-rig/OVMF-ci-amd.fd
 
       # The boot-menu arm puts this exact loader on the payload disk and lets
       # the *release image's menu* start it.  Publishing it with the firmware
@@ -1108,6 +1120,159 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rig-output-merom
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # TWO-MODEL ARM: ONE IMAGE, BOTH BACK-ENDS (added 2026-12-12).
+  #
+  # The driver is ONE image that carries both back-ends and selects one at
+  # runtime from the CPUID vendor string (Sse42HvBackend.h, ShouldRunHere()).
+  # svm-profiles.yml can only prove what is compiled in; this arm is the
+  # runtime half, and it is the test that answers "nothing broke in the
+  # merging phase" for both paths:
+  #
+  #   intel - `core2_penryn_t9600`, 1 vCPU: the VT-x path.  KAT, deferred
+  #           VMLAUNCH, guest CPUID overlay, guest workload.  COM2 must say
+  #           SELECTED=VMX and SVM-entry-calls=0, and must contain no SVM line.
+  #   amd   - `turion64_tyler`, 3 vCPUs: the AMD-V path.  Install, AP pre-stage
+  #           and park, the VV scan tier and the VV cache tier (needs a second
+  #           AP, hence 3 vCPUs), and the guest workload.  COM2 must say
+  #           SELECTED=SVM and VMX-entry-calls=0, and must contain no VMX
+  #           initialisation or VMLAUNCH line at all.
+  #
+  # It is literally ONE firmware: out/ci-rig/OVMF-ci-amd.fd (the launcher
+  # variant with the test-only VV-cascade payload, which skips itself on a
+  # non-AMD CPU).  Both boots run that same file, and the job asserts its
+  # sha256 against the one the `ovmf` job published.
+  # ---------------------------------------------------------------------------
+  boot-amd:
+    name: one image on two CPU models - VMX on Penryn, SVM on Turion (Linux)
+    needs: [bochs, ovmf]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (built with --enable-svm)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Run the SAME firmware on three CPU models
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          sha256sum rig/ovmf/OVMF-ci-amd.fd
+          run_one() {
+            model="$1"; cpu="$2"; out="$3"
+            cp rig/ovmf/OVMF-ci-amd.fd rig/ovmf/OVMF.fd
+            bash .github/scripts/run-rig.sh --cpu "$cpu" --mode launcher \
+              --cpu-model "$model" \
+              --marker "CI-LAUNCHER: guest workload done" --timeout 420 \
+              2>&1 | tee "rig/run-$out.log"
+            mkdir -p "rig/$out"
+            for f in com1.out com2.out bochs.log; do
+              if [ -f "rig/$f" ]; then cp "rig/$f" "rig/$out/$f"; fi
+            done
+          }
+          run_one core2_penryn_t9600 1 intel
+          run_one turion64_tyler 3 amd
+          # The third model is the fail-closed case: x86-64, no VT-x, no SVM.
+          run_one p4_prescott_celeron_336 1 neither
+
+      - name: Assert one image, three outcomes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors = @()
+          function Get-Log([string]$p) { if ([IO.File]::Exists($p)) { return [IO.File]::ReadAllText($p) } else { return '' } }
+          function Need($text, $what, $pattern) {
+            if ($text -notmatch $pattern) { $script:errors += "MISSING: $what (pattern: $pattern)" }
+          }
+          function Forbid($text, $what, $pattern) {
+            if ($text -match $pattern) { $script:errors += "FORBIDDEN: $what (pattern: $pattern)" }
+          }
+
+          $i2 = Get-Log 'rig/intel/com2.out'
+          $i1 = Get-Log 'rig/intel/com1.out'
+          $Need $i2 'Intel: the gate selected VT-x'     '\[Sse42Hv\] backend: gate SELECTED=VMX'
+          $Need $i2 'Intel: the launch is VT-x'          '\[Sse42Hv\] backend: launch SELECTED=VMX'
+          $Need $i2 'Intel: KAT battery completed'       '\[KAT\] === Summary: \d+ passed, 0 failed ==='
+          $Need $i2 'Intel: VMX initialisation'          '\[Sse42Hv\] initialising VMX'
+          $Need $i2 'Intel: deferred VMLAUNCH'           'launching BSP guest \(VMLAUNCH, deferred\)'
+          $Need $i2 'Intel: ExitBootServices bookkeeping' 'ExitBootServices: host state is in reserved memory'
+          $Need $i1 'Intel: guest workload finished'     'CI-LAUNCHER: guest workload done'
+          Need $i2 'Intel: SVM entry counter is zero'    'SELECTED=VMX VMX-entry-calls=\d+ SVM-entry-calls=0'
+          Forbid $i2 'Intel: no SVM path line'           '\[Sse42Hv\] SVM'
+          Forbid $i2 'Intel: no SVM S3 publisher'        'S3-SVM'
+          Forbid $i2 'Intel: no launch failure'          'deferred launch FAILED'
+
+          $a2 = Get-Log 'rig/amd/com2.out'
+          $a1 = Get-Log 'rig/amd/com1.out'
+          $Need $a2 'AMD: the gate selected SVM'         '\[Sse42Hv\] backend: gate SELECTED=SVM'
+          $Need $a2 'AMD: the backend installed'         'the SVM backend is INSTALLED'
+          $Need $a2 'AMD: deferred launch armed'         'SVM: deferred launch ARMED'
+          $Need $a2 'AMD: host identity map proved'      'SVM identity map: PASS'
+          $Need $a2 'AMD: ExitBootServices handoff'      'SVM: ExitBootServices handoff'
+          $Need $a2 'AMD: VMRUN succeeded'               'SVM: deferred launch returned SUCCESS'
+          $Need $a2 'AMD: APs parked'                    '\[AP-PARKED\]'
+          $Need $a2 'AMD: VV scan tier'                  '\[AP-VV\] source=Scan'
+          $Need $a2 'AMD: VV cache tier'                 '\[AP-VV\] source=Cache'
+          $Need $a2 'AMD: doorbell disarmed'             '\[AP-VV-DB\] drop'
+          $Need $a1 'AMD: cascade mode 1'                'CI-LAUNCHER: VV cascade mode 1'
+          $Need $a1 'AMD: scan tier PASS'                'scan tier - AP1 started at the scanned VV'
+          $Need $a1 'AMD: cache tier PASS'               'cache tier - AP2 started from the cached VV'
+          $Need $a1 'AMD: guest workload finished'       'CI-LAUNCHER: guest workload done'
+          Need $a2 'AMD: VMX entry counter is zero'      'SELECTED=SVM VMX-entry-calls=0'
+          Forbid $a2 'AMD: no VMX initialisation'        'initialising VMX'
+          Forbid $a2 'AMD: no VMLAUNCH'                  'VMLAUNCH'
+          Forbid $a2 'AMD: no VmxInitialize'             'VmxInitialize'
+          Forbid $a2 'AMD: no SVM refusal'               'SVM: REFUSE'
+          Forbid $a2 'AMD: no launch failure'            'deferred launch FAILED'
+
+          $n2 = Get-Log 'rig/neither/com2.out'
+          $n1 = Get-Log 'rig/neither/com1.out'
+          $Need $n2 'neither: named no-VT-x refusal'     'CPU gate: REFUSE - CPUID.1H:ECX.VMX=0'
+          $Need $n2 'neither: no usable backend summary' 'no usable virtualization backend'
+          Forbid $n2 'neither: no VMX init'              'initialising VMX'
+          Forbid $n2 'neither: no SVM install'           'SVM: deferred launch ARMED'
+          Forbid $n2 'neither: no launch'                'launching BSP guest'
+          if ($n1 -match 'guest workload done') { $errors += 'FORBIDDEN: neither: the guest workload ran on a CPU with no backend' }
+
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Output ("::error title=TWO-MODEL ASSERTION::" + $_) }
+            Write-Output ("TWO-MODEL: FAILED (" + $errors.Count + " assertion(s))")
+            exit 1
+          }
+          Write-Output '::notice title=TWO-MODEL::Intel=VMX (SVM-entry-calls=0), AMD=SVM (VMX-entry-calls=0), Prescott=refused; one firmware'
+
+      - name: Publish the evidence
+        if: always()
+        shell: bash
+        run: |
+          for d in intel amd neither; do
+            echo "::notice title=TWO-MODEL $d::com2 $(wc -c < rig/$d/com2.out 2>/dev/null || echo 0) B, com1 $(wc -c < rig/$d/com1.out 2>/dev/null || echo 0) B"
+          done
+          if [ -f rig/intel/com2.out ]; then
+            echo "::notice title=TWO-MODEL backend lines::$(grep -a 'backend:' rig/intel/com2.out rig/amd/com2.out 2>/dev/null | tr '\n' ' ' | cut -c1-1900)"
+          fi
+
+      - name: Upload the two-model evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-two-model
           path: rig/
           if-no-files-found: warn
           retention-days: 14

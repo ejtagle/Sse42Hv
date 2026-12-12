@@ -1,4 +1,4 @@
-# The AMD-V (SVM) profile gate.
+# The one-image / both-back-ends gate.
 #
 # Why this workflow exists: phase 5's M3c code sat outside
 # `#if SSE42HV_SVM_LAUNCH` and called launch-only encoders, so the SHIPPED
@@ -7,19 +7,27 @@
 # master and pull requests only, and the branch that carried the defect was
 # neither.  It was found on a rebase, which is one commit too late.
 #
-# This arm builds BOTH profiles for every push or pull request that touches
-# `hw/svm/` (or the files that wire it in), and asserts the property the
-# gating is supposed to provide:
+# The compile-time gating is GONE (2026-12-12): the driver is ONE image that
+# carries both back-ends and selects one at runtime from the CPUID vendor
+# string (Sse42HvBackend.h, DxeMain.c ShouldRunHere()).  The invariant this arm
+# asserts is therefore:
 #
-#   * `SSE42HV_SVM_LAUNCH=0` compiles warning-free and contains ZERO SVM
-#     instructions (`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi`);
-#   * `SSE42HV_SVM_LAUNCH=1` compiles warning-free and contains at least one
-#     `vmrun`, i.e. the exclusion above is a real negative/positive pair and
-#     not a build that silently dropped the backend.
+#   * the committed policy is both back-ends compiled in
+#     (`SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`, `SSE42HV_SVM_SELFTEST 0`)
+#     and the headers refuse any other combination;
+#   * the shipped image compiles warning-free and contains EXACTLY the 8 SVM
+#     instructions the AMD-V backend needs - three `vmrun` plus `vmmcall`,
+#     `vmload`, `vmsave`, `stgi`, `clgi` - and at least one `vmxon`/`vmlaunch`
+#     from the VT-x backend;
+#   * the same image also carries the M1..M3c evidence cascade, but does NOT run
+#     it (the `-SvmSelftest` build does; its markers are present only in that
+#     build).  That keeps "compiled in" and "executed on every boot" separate.
 #
-# A compile error in either profile fails the job; a shipped image with an SVM
-# instruction fails the job.  Nothing is booted here - rig.yml owns emulator
-# evidence.
+# A compile error in either build fails the job; a shipped image without the 8
+# SVM instructions (backend compiled out) or with a different count (a new SVM
+# instruction was added without updating the invariant) fails the job.  The
+# runtime half - neither back-end executes on the wrong vendor - is the
+# two-model arm in rig.yml (`boot-amd`), and nothing is booted here.
 
 name: svm-profiles
 
@@ -30,6 +38,8 @@ on:
       - 'Sse42HvDxe.inf'
       - 'Sse42HvDxe.dsc'
       - 'DxeMain.c'
+      - 'Vmx.c'
+      - 'Sse42HvBackend.h'
       - 'VmxHost.c'
       - '.github/scripts/build-profiles.ps1'
       - '.github/workflows/svm-profiles.yml'
@@ -39,6 +49,8 @@ on:
       - 'Sse42HvDxe.inf'
       - 'Sse42HvDxe.dsc'
       - 'DxeMain.c'
+      - 'Vmx.c'
+      - 'Sse42HvBackend.h'
       - 'VmxHost.c'
       - '.github/scripts/build-profiles.ps1'
       - '.github/workflows/svm-profiles.yml'
@@ -56,8 +68,8 @@ env:
   EDK2_TAG: edk2-stable202611
 
 jobs:
-  both-profiles:
-    name: build SSE42HV_SVM_LAUNCH=0 and =1, assert the SVM instructions
+  one-image:
+    name: build the one image, assert both back-ends and the 8 SVM instructions
     runs-on: windows-2022
     timeout-minutes: 25
 
@@ -139,17 +151,19 @@ jobs:
             throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
           }
 
-      # The committed default is the shipped gate; assert it rather than
-      # assuming build-profiles.ps1 picked it up.
-      - name: The committed default is SSE42HV_SVM_LAUNCH 0
+      # The committed policy is the one image: both back-ends in, self-test out.
+      # Assert it rather than assuming build-profiles.ps1 picked it up.
+      - name: The committed policy is both back-ends in one image
         shell: pwsh
         run: |
           $flags = Get-Content hw/svm/SvmBuildFlags.h -Raw
-          if ($flags -notmatch '#define\s+SSE42HV_SVM_LAUNCH\s+0') {
-            throw "SvmBuildFlags.h does not default SSE42HV_SVM_LAUNCH to 0"
+          foreach ($pair in @(@('SSE42HV_SVM_LAUNCH','1'), @('SSE42HV_SVM_BACKEND','1'), @('SSE42HV_SVM_SELFTEST','0'))) {
+            $pat = '#define\s+' + $pair[0] + '\s+' + $pair[1]
+            if ($flags -notmatch $pat) { throw "SvmBuildFlags.h does not default $($pair[0]) to $($pair[1])" }
           }
+          if ($flags -notmatch '#error') { throw "SvmBuildFlags.h lost its compile-time invariant (#error on a one-backend build)" }
 
-      - name: Build the shipped profile (SSE42HV_SVM_LAUNCH=0)
+      - name: Build the shipped image (one image, both back-ends)
         shell: pwsh
         run: |
           ./.github/scripts/build-profiles.ps1 `
@@ -158,20 +172,24 @@ jobs:
             -OutDir out/svm-prod `
             -Profiles prod
 
-      - name: Build the launch profile (SSE42HV_SVM_LAUNCH=1)
+      - name: Build the AMD evidence image (same back-ends + the M1..M3c cascade)
         shell: pwsh
         run: |
           ./.github/scripts/build-profiles.ps1 `
             -EdkRoot (Resolve-Path edk2).Path `
             -RepoRoot (Resolve-Path .).Path `
-            -OutDir out/svm-launch `
+            -OutDir out/svm-evidence `
             -Profiles prod `
-            -SvmLaunch
+            -SvmSelftest
 
-      # The whole point of the arm.  A shipped image with an SVM instruction
-      # means the guard moved the wrong way; a launch image without one means
-      # the backend was compiled out of the build that is supposed to carry it.
-      - name: Assert 0 SVM instructions shipped, >=1 in the launch image
+      # The whole point of the arm.  A shipped image without the 8 SVM
+      # instructions means the AMD-V backend was compiled out (the old
+      # SSE42HV_SVM_LAUNCH=0 world creeping back); a count other than 8 means a
+      # new SVM instruction was added and the invariant in AGENTS.md /
+      # docs/CAPABILITIES.md / docs/CI.md was not re-measured.  The self-test
+      # markers must exist only in the evidence image: "compiled in" and
+      # "executed on every AMD boot" are different claims.
+      - name: Assert the 8 SVM instructions, the VMX backend, and the selftest gating
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -179,39 +197,53 @@ jobs:
           if (-not $objdump) { $objdump = "C:\Program Files\LLVM\bin\llvm-objdump.exe" }
           if (-not (Test-Path $objdump)) { throw "llvm-objdump not found" }
 
-          function Get-SvmHits([string]$pe) {
+          function Get-Hits([string]$pe, [string]$rx) {
             $dis = & $objdump -d --no-show-raw-insn $pe
             if ($LASTEXITCODE -ne 0) { throw "llvm-objdump failed on $pe" }
-            return @($dis | Select-String -Pattern '\b(vmrun|vmload|vmsave|vmmcall|stgi|clgi)\b')
+            return @($dis | Select-String -Pattern $rx)
+          }
+          function Get-Svm([string]$pe) {
+            return Get-Hits $pe '\b(vmrun|vmload|vmsave|vmmcall|stgi|clgi)\b'
+          }
+          function Get-MnemonicCount($hits, [string]$m) {
+            return @($hits | Where-Object { $_.Line -match ('\b' + $m + '\b') }).Count
           }
 
           $prod = "out/svm-prod/Sse42HvDxe_prod.efi"
-          $launch = "out/svm-launch/Sse42HvDxe_prod.efi"
-          foreach ($p in @($prod, $launch)) {
-            if (-not (Test-Path $p)) { throw "missing image: $p" }
-          }
+          $evid = "out/svm-evidence/Sse42HvDxe_prod.efi"
+          foreach ($p in @($prod, $evid)) { if (-not (Test-Path $p)) { throw "missing image: $p" } }
 
-          $prodHits = Get-SvmHits (Resolve-Path $prod).Path
-          $launchHits = Get-SvmHits (Resolve-Path $launch).Path
-          $launchVmrun = @($launchHits | Where-Object { $_.Line -match '\bvmrun\b' })
+          $prodSvm = Get-Svm (Resolve-Path $prod).Path
+          $evidSvm = Get-Svm (Resolve-Path $evid).Path
+          $prodVmx = Get-Hits (Resolve-Path $prod).Path '\b(vmxon|vmlaunch)\b'
 
-          Write-Output "shipped: $((Get-Item $prod).Length) B, $($prodHits.Count) SVM instruction(s)"
-          $prodHits | ForEach-Object { Write-Output ("  shipped hit: " + $_.Line.Trim()) }
-          Write-Output "launch:  $((Get-Item $launch).Length) B, $($launchHits.Count) SVM instruction(s), $($launchVmrun.Count) vmrun"
-          $launchHits | ForEach-Object { Write-Output ("  launch hit: " + $_.Line.Trim()) }
+          $expected = [ordered]@{ vmrun = 3; vmmcall = 1; vmload = 1; vmsave = 1; stgi = 1; clgi = 1 }
+          $measured = [ordered]@{}
+          foreach ($m in $expected.Keys) { $measured[$m] = Get-MnemonicCount $prodSvm $m }
 
-          if ($prodHits.Count -ne 0) {
-            throw "shipped profile contains $($prodHits.Count) SVM instruction(s); SSE42HV_SVM_LAUNCH is not guarding them"
+          Write-Output "shipped:  $((Get-Item $prod).Length) B, $($prodSvm.Count) SVM instruction(s), $($prodVmx.Count) VMX instruction(s)"
+          foreach ($m in $measured.Keys) { Write-Output "  $m = $($measured[$m]) (expected $($expected[$m]))" }
+          Write-Output "evidence: $((Get-Item $evid).Length) B, $($evidSvm.Count) SVM instruction(s)"
+
+          if ($prodSvm.Count -ne 8) { throw "shipped image has $($prodSvm.Count) SVM instructions; the one-image invariant is exactly 8" }
+          foreach ($m in $expected.Keys) {
+            if ($measured[$m] -ne $expected[$m]) { throw "shipped image has $($measured[$m]) $m; expected $($expected[$m])" }
           }
-          if ($launchHits.Count -lt 1 -or $launchVmrun.Count -lt 1) {
-            throw "launch profile has no VMRUN; the launch build is not compiling the backend"
-          }
-          "### SVM profiles" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          if ($prodVmx.Count -lt 1) { throw "shipped image has no vmxon/vmlaunch; the VT-x backend is not compiled in" }
+          if ($evidSvm.Count -ne 8) { throw "evidence image has $($evidSvm.Count) SVM instructions; expected the same 8 (the selftest adds no SVM instruction)" }
+
+          $prodText = [System.IO.File]::ReadAllText((Resolve-Path $prod).Path)
+          $evidText = [System.IO.File]::ReadAllText((Resolve-Path $evid).Path)
+          $marker = 'SVM M3a: PASS'
+          if ($prodText.Contains($marker)) { throw "shipped image contains the M3a selftest marker; the evidence cascade is not gated by SSE42HV_SVM_SELFTEST" }
+          if (-not $evidText.Contains($marker)) { throw "evidence image lacks the M3a selftest marker; -SvmSelftest did not compile the cascade in" }
+
+          "### One image, both back-ends" | Out-File -Append $env:GITHUB_STEP_SUMMARY
           "" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "| profile | bytes | SVM instructions |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "|---|---|---|" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "| shipped (SSE42HV_SVM_LAUNCH=0) | $((Get-Item $prod).Length) | $($prodHits.Count) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "| launch (SSE42HV_SVM_LAUNCH=1) | $((Get-Item $launch).Length) | $($launchHits.Count) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| image | bytes | SVM instructions | vmrun | vmxon/vmlaunch | selftest cascade |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "|---|---|---|---|---|---|" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| shipped | $((Get-Item $prod).Length) | $($prodSvm.Count) | $($measured['vmrun']) | $($prodVmx.Count) | compiled, not run |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| AMD evidence | $((Get-Item $evid).Length) | $($evidSvm.Count) | $(Get-MnemonicCount $evidSvm 'vmrun') | - | run at the gate |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
 
       - name: Keep cached edk2 free of this commit's build outputs
         if: always()
@@ -219,12 +251,12 @@ jobs:
         run: |
           if (Test-Path edk2\Build) { Remove-Item -Recurse -Force edk2\Build }
 
-      - name: Upload both profiles
+      - name: Upload both builds
         uses: actions/upload-artifact@v4
         with:
-          name: Sse42HvDxe-svm-profiles
+          name: Sse42HvDxe-one-image
           path: |
             out/svm-prod/
-            out/svm-launch/
+            out/svm-evidence/
           if-no-files-found: error
           retention-days: 14

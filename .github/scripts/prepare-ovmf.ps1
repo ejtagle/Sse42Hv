@@ -49,7 +49,7 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [string]$OutDir = "out/ci-rig",
     [string]$PackageName = "Sse42Hv",
-    [ValidateSet("launcher", "linux", "x2", "diag", "s3launcher", "s3legacy")]
+    [ValidateSet("launcher", "linux", "x2", "diag", "s3launcher", "s3legacy", "amd")]
     [string]$Variant = "launcher",
     [string]$Toolchain = "CLANGPDB",
     [string]$PythonCommand = "",
@@ -57,12 +57,21 @@ param(
     [switch]$BuildBaseTools,
     [switch]$SkipSubmodules,
     #
-    # AMD-V bring-up builds: assemble the SVM instruction wrappers and run the
-    # minimal VMRUN test from the AMD branch of the CPU gate (see
-    # docs/SVM_DESIGN.md).  Off in every rig profile: the test executes VMRUN
-    # and is only for the SVM harness, not for the Intel boot matrix.
+    # AMD-V evidence build: run the M1..M3c self-test cascade from the AMD gate
+    # before installing the backend (see docs/SVM_DESIGN.md).  Off in every rig
+    # profile by default - the shipped image always carries both back-ends, but
+    # a normal boot does not re-prove the emulator.  -SvmLaunch is the old name
+    # of this switch and still works.
     #
+    [switch]$SvmSelftest,
     [switch]$SvmLaunch,
+    #
+    # AMD two-model arm: build the CI loader with CI_LAUNCHER_VV_CASCADE=1, the
+    # test-only block that plays the OS's INIT-SIPI sequence against the parked
+    # APs and asserts the VV scan/cache tiers (docs/SVM_AP_CASCADE.md).  It is
+    # only meaningful on an AMD CPU model; the Intel arms never pass it.
+    #
+    [switch]$LauncherVvCascade,
     #
     # Build the driver with the DIAGNOSTIC PCD set (PcdDebugPropertyMask=0x7,
     # ERROR|INFO printing, ExitStats/HotPathTrace/ExitDiag, and
@@ -113,6 +122,21 @@ switch ($Variant) {
         $Verbose            = $null       # leave the DEC default (TRUE)
         $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
         $LoaderStage        = "CiLauncher"
+    }
+    "amd" {
+        # The two-model arm's firmware: the launcher variant with the test-only
+        # VV cascade payload (CI_LAUNCHER_VV_CASCADE=1).  The driver is the same
+        # one image the `launcher` variant embeds; the block skips itself on a
+        # non-AMD CPU (CiVvIsAmd), so the SAME firmware boots on both models.
+        $ForceX2Apic        = $true
+        $LinuxDropIoApic    = $false
+        $S3Enable           = $false
+        $S3TestArm          = $false
+        $S3WakeChainPorts   = $false
+        $Verbose            = $null
+        $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
+        $LoaderStage        = "CiLauncher"
+        $LauncherVvCascade  = $true
     }
     "linux" {
         $ForceX2Apic        = $false
@@ -222,12 +246,12 @@ if (Test-Path $svmSrc) {
         Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
     }
 }
-if ($SvmLaunch) {
+if ($SvmSelftest -or $SvmLaunch) {
     $driverFlags = Join-Path (Join-Path $pkg "Sse42HvDxe") "SvmBuildFlags.h"
     $flags = [System.IO.File]::ReadAllText($driverFlags)
-    $flags = $flags.Replace("#define SSE42HV_SVM_LAUNCH   0", "#define SSE42HV_SVM_LAUNCH   1")
+    $flags = $flags.Replace("#define SSE42HV_SVM_SELFTEST 0", "#define SSE42HV_SVM_SELFTEST 1")
     [System.IO.File]::WriteAllText($driverFlags, $flags)
-    Write-Output "AMD-V bring-up build: SSE42HV_SVM_LAUNCH=1 (VMRUN test enabled)"
+    Write-Output "AMD-V evidence build: SSE42HV_SVM_SELFTEST=1 (M1..M3c run before install)"
 }
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force
@@ -254,6 +278,28 @@ if ($LauncherS3) {
         [System.IO.File]::WriteAllText($launcherInf, $launcherText)
     }
     Write-Output "S3 launcher build: $launcherDefs (guest publishes its FACS vector and suspends)"
+}
+if ($LauncherVvCascade) {
+    #
+    # The AMD two-model arm's payload: the test-only VV cascade block.  It is a
+    # compile-time mode inside CiLauncher.c (CI_LAUNCHER_VV_CASCADE, default 0),
+    # so pass it through the STAGED INF the same way the S3 mode is passed, and
+    # append to an existing [BuildOptions] line instead of adding a second one.
+    #
+    $launcherInf = Join-Path (Join-Path $pkg "CiLauncher") "CiLauncher.inf"
+    $launcherText = [System.IO.File]::ReadAllText($launcherInf)
+    if ($launcherText -match 'CLANGPDB:\*_\*_X64_CC_FLAGS') {
+        $launcherText = [regex]::Replace($launcherText,
+            '(?m)^(\s*CLANGPDB:\*_\*_X64_CC_FLAGS\s*=\s*)(.*)$',
+            '${1}${2} -DCI_LAUNCHER_VV_CASCADE=1')
+        $launcherText = [regex]::Replace($launcherText,
+            '(?m)^(\s*GCC:\*_\*_X64_CC_FLAGS\s*=\s*)(.*)$',
+            '${1}${2} -DCI_LAUNCHER_VV_CASCADE=1')
+    } else {
+        $launcherText = $launcherText.TrimEnd() + "`n`n[BuildOptions]`n  CLANGPDB:*_*_X64_CC_FLAGS = -DCI_LAUNCHER_VV_CASCADE=1`n  GCC:*_*_X64_CC_FLAGS = -DCI_LAUNCHER_VV_CASCADE=1`n"
+    }
+    [System.IO.File]::WriteAllText($launcherInf, $launcherText)
+    Write-Output "VV cascade launcher build: -DCI_LAUNCHER_VV_CASCADE=1"
 }
 $selfTestSrc = Join-Path $RepoRoot "harness"
 foreach ($name in @("SelfTest.c", "SelfTest.inf", "BootProtocolAsm.S")) {
@@ -365,7 +411,7 @@ if ($null -ne $Verbose) {
 # variants: the arms exist to find out where an OS loader stops, and "the guest
 # printed nothing" is not an answer.  The launcher arm keeps it off so its log
 # stays line-comparable with the historical runs.
-$ExitDiag = ($Variant -ne "launcher")
+$ExitDiag = ($Variant -notin @("launcher", "amd"))
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvExitDiag|" + $(if ($ExitDiag) { "TRUE" } else { "FALSE" })) $nl
 
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {

@@ -1,0 +1,202 @@
+# Two-model rig evidence: one firmware image, three CPU models.
+#
+# Source: local headless Bochs 3.1.devel built from the pinned baseline +
+#   hw/bochs/patches/0001..0016 with BX_SUPPORT_SVM=1 (Windows/MSVC,
+#   2026-12-12).  OVMF rig firmware OVMF-ci-amd.fd (launcher variant with
+#   -DCI_LAUNCHER_VV_CASCADE=1), sha256 
+48DB4FBA35AE50D1961A651E8A409ADFF83D0A8C85ECB5CA8E5E85F649B68FDA
+,
+#   4194304 B - the SAME file used for all three runs.
+#   The driver is the one-image driver built from this tree.
+# CPU model: 
+turion64_tyler
+, count=
+3
+; COM
+2
+.
+# Date: 2026-12-12.  Commit: the one-image change on top of e71deb7.
+#
+# Trimmed: firmware/BDS noise removed; every driver, [KAT] and [AP-*] line and
+# every launcher milestone is kept verbatim.  Full captures are workflow
+# artifacts (rig-output-two-model).
+
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU gate: AMD K8 rev G (Turion 64 X2 / Athlon 64 X2), family 15 (0xF) model 0x68 stepping 0x2, 64-bit=1, hardware SSE4.2=0
+[Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=1; CPUID.8000000AH rev=1 NASID=64 EDX=0x0 (NPT=0 LBR=0 SVMLock=0 NRIP=0 VMCBClean=0 FlushByASID=0 DecodeAssist=0)
+[Sse42Hv] CPU gate: AMD-V VM_CR=0x0 (SVMDIS=0 LOCK=0) EFER=0x500 (SVME=0)
+[Sse42Hv] CPU gate: AMD-V already enabled by firmware: VM_CR.SVMDIS=0, EFER.SVME=0
+[Sse42Hv] CPU gate: AMD-V hardware is usable (K8 rev G (Turion 64 X2 / Athlon 64 X2), NPT=0, NRIP=0, decode-assist=0); SSE42HV_SVM_BACKEND=1, SSE42HV_SVM_SELFTEST=0 - installing the AMD-V backend (the VT-x path is not entered on an AMD CPU)
+[Sse42Hv] SVM: identity map at 0x3FB60000 (0..4 GiB, 2 MiB pages, 4 tables)
+[Sse42Hv] SVM: launch copy orig=0x3EC15000 new=0x3EAFF000 size=0x116000, identity PML4=0x3FB60000 (both EfiReservedMemoryType, below 4 GiB)
+[Sse42Hv] SVM: relocated call PASS - probe ran at 0x3EB0E581, copy 0x3EAFF000..0x3EC15000, original 0x3EC24576; SvmDeferredLaunch 0x3EC24745 relocates to 0x3EB0E745
+[AP-VV-INVALIDATE] boot
+[Sse42Hv] SVM AP: CPU1 APIC 1 pre-staged - EFER.SVME=1 read back, VMCB=0x3F92B000 HSAVE=0x3F92C000 built, EFER restored so the firmware keeps running this AP natively until EBS
+[Sse42Hv] SVM AP: CPU2 APIC 2 pre-staged - EFER.SVME=1 read back, VMCB=0x3F913000 HSAVE=0x3F914000 built, EFER restored so the firmware keeps running this AP natively until EBS
+[Sse42Hv] SVM AP: low memory - EBDA base 0x0 (BDA 0x40E=0x0000, BDA 0x413=0 KiB), usable ceiling 0xA0000; loader image/page tables 0x73000..0x99000 excluded; park stub at 0x9E000 (SIPI vector 0x9E), canary at 0x9F000 (SIPI vector 0x9F), 2 parameter entr(i[Sse42Hv] SVM AP: 2 AP(s) pre-staged; park runs after the firmware's ExitBootServices handshake returns
+[Sse42Hv] SVM AP: NMI doorbell armed - sender APIC ID 0, host IDT limit 0xFFF fits the 4 KiB gate copy
+[Sse42Hv] gBS->ExitBootServices hooked (original 0x3FE71DC4) - launch point: this ExitBootServices call (deferred)
+[Sse42Hv] SVM: deferred launch ARMED - relocated copy 0x3EAFF000, identity PML4 0x3FB60000, ExitBootServices trigger installed
+[Sse42Hv] SVM identity map: PASS - host CR3 0x3FC01000 -> 0x3FB60000 (identity PML4), guest installed CR3 0x3F94D000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5, exit-path rip=0x3EC5836B (in copy=0)
+[Sse42Hv] S3-SVM: preparing the FACS wake chain from the AMD-V gate (3 CPU(s), with MP services)
+[Sse42Hv] S3: unconditional arm - legacy PCDs ignored (S3Enable=0 S3TestArm=0, 3 vCPU(s)); serviceability decides
+[Sse42Hv] S3: multi-vCPU arm - every AP is parked before the sleep and re-parked on resume; real-hardware multi-vCPU resume remains UNVALIDATED
+[Sse42Hv] S3: the AMD-V backend owns the launch - using the FACS wake chain (the PI boot-script path cannot re-arm VMRUN)
+[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (Not Found) - this firmware has no PI S3 boot-script stack, so the PI resume path cannot re-arm the hypervisor; trying the FACS wake chain instead
+[Sse42Hv] S3 wake: page 0x9D000 (stub 0x9D000, block 0x9D200, gdt 0x9D280), identity PML4 0x0, wake-guest PDPT 0x0
+[Sse42Hv] S3-SVM: wake chain prepared - page 0x9D000, 3 CPU(s); the FACS is cached at ReadyToBoot and published into the relocated copy
+[Sse42Hv] S3: no valid RSDP in the config table
+[Sse42Hv] S3 wake: FADT not found (call 1)
+[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot
+[Sse42Hv] backend: gate SELECTED=SVM VMX-entry-calls=0 SVM-entry-calls=3 (each back-end refuses to run unless it is the selected one)
+[Sse42Hv] CPU gate: ACCEPT - AMD K8 rev G (Turion 64 X2 / Athlon 64 X2), AMD-V usable, the SVM backend is INSTALLED and the guest launch is deferred to ExitBootServices
+[Sse42Hv] backend: gate SELECTED=SVM VMX-entry-calls=0 SVM-entry-calls=3 (each back-end refuses to run unless it is the selected one)
+[Sse42Hv] entry: AMD-V (SVM) backend installed - returning before the VT-x machine model (no VMCS, no VMXON, no VMX AP bring-up)
+[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, calling SvmDeferredLaunch through the relocated address 0x3EB0E745 (DXE image 0x3EC24745, copy base 0x3EAFF000)
+[Sse42Hv] SVM: launch quiesce - firmware timer period=0 (Success), draining pending notifications in root mode
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=4 size=4
+[Sse42Hv] MADT pin: disabled processor entry APIC ID 1 (this VMM does not virtualize it)
+[Sse42Hv] MADT pin: disabled processor entry APIC ID 2 (this VMM does not virtualize it)
+[Sse42Hv] ACPI checksum: MADT pin len=0x6A stored=0xFB sum=0x00
+[Sse42Hv] SVM: guest CPU pin - MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 2 AP entr(ies); the guest will see 1 CPU(s), all virtualized
+[Sse42Hv] SVM AP invariant: launch allowed - guest_visible=1 (BSP), machine CPUs=3, APs pre-staged=2, every other CPU is excluded by the MADT pin and will be parked at the EBS notification
+[Sse42Hv] SVM: deferred launch - entry rip=0x3EB0E77E (in copy=1), guest rip=0x0 cr3=0x3FC01000, guest CPUs=1 (MADT-pinned), host identity CR3=0x3FB60000, VMCB=0x3F943000, exit path copy=0x3EAFF000..0x3EC15000
+[Sse42Hv] SVM: launch prepare - guest rip=0x3EB0EDBD rsp=0x3FE6E480 rflags=0x46 cr0=0x80010033 cr3=0x3FC01000 cr4=0x668 efer=0x1500 tpr=0
+[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x3FE6E300, guest rip at exit=0x3EC22D47; caller-stack frame would be 0x3FE6E3F0..0x3FE6E478, overwritten bytes=0x178; host frame 0x3F95AE78..0x3F95AF00, overlap=0x0; canonical exitcode=0x7B recorded=0x[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x7B - exit path rip=0x3EB4236B (in copy=1, copy 0x3EAFF000..0x3EC15000), HSAVE rip=0x3EB00487, host CR3=0x3FB60000, guest CR3=0x3FC01000
+[Sse42Hv] SVM: CPU0 I/O #1 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #2 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #3 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #4 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #5 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #6 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #7 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #8 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #9 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #10 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #11 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #12 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #13 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #14 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #15 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #16 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #17 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #18 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #19 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #20 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #21 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #22 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #23 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #24 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #25 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #26 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #27 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #28 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #29 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #30 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #31 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #32 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #33 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #34 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #35 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #36 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #37 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #38 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #39 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #40 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #41 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #42 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #43 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #44 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #45 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #46 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #47 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #48 IN port=0x2FD size=1 value=0x20 len=1 rip=0x3EC22D47 exitinfo1=0x2FD0211
+[Sse42Hv] SVM: CPU0 I/O #49 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #50 OUT port=0x3F8 size=1 value=0x4D len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #51 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #52 OUT port=0x3F8 size=1 value=0x70 len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #53 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #54 OUT port=0x3F8 size=1 value=0x49 len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #55 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #56 OUT port=0x3F8 size=1 value=0x6E len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #57 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #58 OUT port=0x3F8 size=1 value=0x69 len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #59 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #60 OUT port=0x3F8 size=1 value=0x74 len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #61 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #62 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #63 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3F0ECDB2 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #64 OUT port=0x3F8 size=1 value=0x68 len=1 rip=0x3F0ECFF3 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 per-exit I/O logging capped at 64 exits; the handler keeps counting
+[AP-EBS]
+[Sse42Hv] SVM: CPU0 I/O #2 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #3 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #4 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #5 OUT port=0x3F8 size=1 value=0x49 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #6 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #7 OUT port=0x3F8 size=1 value=0x2D len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #8 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #9 OUT port=0x3F8 size=1 value=0x4C len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #10 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #11 OUT port=0x3F8 size=1 value=0x41 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #12 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #13 OUT port=0x3F8 size=1 value=0x55 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #14 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #15 OUT port=0x3F8 size=1 value=0x4E len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #16 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #17 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #18 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #19 OUT port=0x3F8 size=1 value=0x48 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #20 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #21 OUT port=0x3F8 size=1 value=0x45 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #22 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #23 OUT port=0x3F8 size=1 value=0x52 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #24 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #25 OUT port=0x3F8 size=1 value=0x3A len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #26 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #27 OUT port=0x3F8 size=1 value=0x20 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #28 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #29 OUT port=0x3F8 size=1 value=0x45 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #30 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #31 OUT port=0x3F8 size=1 value=0x78 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #32 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #33 OUT port=0x3F8 size=1 value=0x69 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #34 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #35 OUT port=0x3F8 size=1 value=0x74 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #36 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #37 OUT port=0x3F8 size=1 value=0x42 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #38 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #39 OUT port=0x3F8 size=1 value=0x6F len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #40 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #41 OUT port=0x3F8 size=1 value=0x6F len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #42 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #43 OUT port=0x3F8 size=1 value=0x74 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #44 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #45 OUT port=0x3F8 size=1 value=0x53 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #46 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #47 OUT port=0x3F8 size=1 value=0x65 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #48 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #49 OUT port=0x3F8 size=1 value=0x72 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #50 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #51 OUT port=0x3F8 size=1 value=0x76 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #52 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #53 OUT port=0x3F8 size=1 value=0x69 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #54 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #55 OUT port=0x3F8 size=1 value=0x63 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #56 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #57 OUT port=0x3F8 size=1 value=0x65 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #58 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #59 OUT port=0x3F8 size=1 value=0x73 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #60 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #61 OUT port=0x3F8 size=1 value=0x20 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #62 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #63 OUT port=0x3F8 size=1 value=0x72 len=1 rip=0x3ED51127 exitinfo1=0x3F80210
+[Sse42Hv] SVM: CPU0 I/O #64 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3ED50C12 exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 per-exit I/O logging capped at 64 exits; the handler keeps counting
+[Sse42Hv] SVM M3: payload CPUID.40000000H reached - launch exits=1416 (cpuid=35 io=1371 msr=10 other=0), io bytes=137, guest eax=0x60F82 ebx=0x10800 ecx=0x2001 edx=0x1789FBFF
+[AP-VV] source=Scan os=windows pa=0x0009C000 vv=0x0000009C scans=0x00000001 icr_reads=0x00000000
+[AP-VV] source=Scan origin=Scan vv=0x0000009C ap=0x00000001 scans=0x00000001 icr_reads=0x00000000
+[AP-VV-DB] keep resolved=0x00000002 cpus=0x00000003
+[AP-ICR-NMI] doorbell takes=0x00000001
+[AP-VV] source=Cache origin=Scan vv=0x0000009C ap=0x00000002 scans=0x00000001 icr_reads=0x00000000
+[AP-VV-DB] drop resolved=0x00000006 cpus=0x00000003

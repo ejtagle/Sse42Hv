@@ -38,6 +38,7 @@
 #include "Msr.h"         // MsrBitmapSetup()
 #include "VmxExit.h"     // VmxTraceModeEvent()
 #include "Sse42HvRefusal.h"
+#include "Sse42HvBackend.h"
 
 VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
 
@@ -1585,6 +1586,32 @@ VmxInitializeForCpu (
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return EFI_INVALID_PARAMETER;
   }
+
+  //
+  // ONE IMAGE, BOTH BACK-ENDS (Sse42HvBackend.h).  This function is the point
+  // where a CPU commits to VT-x (the first CR4.VMXE write / VMXON / VMLAUNCH).
+  // If the CPU gate selected AMD-V, no VMX instruction may be executed here:
+  // refuse by name instead.  On a K8 the VMCB backend is the only one whose
+  // instructions exist, so this is a correctness backstop, not a formality -
+  // and it makes "the VMX path does not execute on AMD" a property of the code
+  // rather than of the dispatch that happens to call it.
+  //
+  if (gSse42HvBackend != Sse42HvBackendVmx) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VMX: REFUSE - VmxInitializeForCpu entered with the %a "
+            "backend selected; no VMX instruction was executed on this CPU\n",
+            Sse42HvBackendName (gSse42HvBackend)));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageCpuGate,
+      "VMX path on the wrong backend",
+      EFI_UNSUPPORTED,
+      "the VT-x path was entered while the %a backend was selected; the CPU "
+      "gate must select one backend and only that one may execute",
+      Sse42HvBackendName (gSse42HvBackend)
+      );
+    return EFI_UNSUPPORTED;
+  }
+  gSse42HvVmxEntryCalls++;
 
   Ctx = &gVmxContext[CpuIndex];
 

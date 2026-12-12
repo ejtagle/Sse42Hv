@@ -1,0 +1,35 @@
+# Two-model rig evidence: one firmware image, three CPU models.
+#
+# Source: local headless Bochs 3.1.devel built from the pinned baseline +
+#   hw/bochs/patches/0001..0016 with BX_SUPPORT_SVM=1 (Windows/MSVC,
+#   2026-12-12).  OVMF rig firmware OVMF-ci-amd.fd (launcher variant with
+#   -DCI_LAUNCHER_VV_CASCADE=1), sha256 
+48DB4FBA35AE50D1961A651E8A409ADFF83D0A8C85ECB5CA8E5E85F649B68FDA
+,
+#   4194304 B - the SAME file used for all three runs.
+#   The driver is the one-image driver built from this tree.
+# CPU model: 
+core2_penryn_t9600
+, count=
+1
+; COM
+1
+.
+# Date: 2026-12-12.  Commit: the one-image change on top of e71deb7.
+#
+# Trimmed: firmware/BDS noise removed; every driver, [KAT] and [AP-*] line and
+# every launcher milestone is kept verbatim.  Full captures are workflow
+# artifacts (rig-output-two-model).
+
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+ICI-LAUNCHER: ExitBootServices returned
+CI-LAUNCHER: guest CPUID.40000000H eax=0x0000000040000001 ebx=0x0000000034657353 ecx=0x0000000044764832 edx=0x0000000000006578
+CI-LAUNCHER: guest MADT: enabled=1 of 1 processor entr(ies), bsp_id=0 ids=0E
+CI-LAUNCHER: guest CPUID.1H:ECX=0x84B8639D SSE4.2=1
+CI-LAUNCHER: guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4
+CI-LAUNCHER: AP proof FAIL - see the MADT/CPUID/instruction lines above
+CI-LAUNCHER: VV cascade SKIP - not an AMD CPU
+CI-LAUNCHER: guest workload done - halting

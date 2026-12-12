@@ -188,7 +188,7 @@ final answer, not an open TODO.
   not decoded.
 * **Real flash** - the ICH7/AMD SB/nVidia MCP readers have only run against Bochs
   models; real ROM Armor, GPIO routing, part size and timing are unproven.
-* **The AMD-V backend** - not shipping (`SSE42HV_SVM_BACKEND=0`); no OS boot and
+* **The AMD-V backend** - Bochs-only (runtime-selected from one image); no OS boot and
   no K8/K10 board.  The phased bring-up runs in Bochs only: the deferred launch
   reaches the M3 marker on 1 and 2 CPUs (809 / 1171; the pre-pin 810/1164 moved,
   I/O-only boot timing, design §16.5.1), and the launch VMCB intercepts `#UD`,

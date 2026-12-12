@@ -38,17 +38,29 @@ than a lost round.
 
 - Tested board: **ASUS P5G41T-M LX, E7500 (Penryn core), G41 + ICH7, AMI legacy
   BIOS, no UEFI, no serial port. This is the Intel VT-x board.**
-- On it: `SSE42HV_SVM_BACKEND=0` (`hw/svm/SvmBuildFlags.h`), the AMD gate is
-  false, the shipped profile contains **0 SVM instructions**, and
-  `SvmExitDispatch` is compiled inside the single `#if SSE42HV_SVM_LAUNCH` block
-  of `hw/svm/Svm.c` — so it **never executes there**.
-- Therefore **a real defect in SVM code cannot explain a symptom on that board.**
-  A whole round was lost to concluding exactly that about `HLT`
-  (`docs/SVM_HLT_RESUME.md` "Scope"; `docs/SVM_DESIGN.md` §18).
+- **One image, both back-ends** (2026-12-12). `hw/svm/SvmBuildFlags.h` sets
+  `SSE42HV_SVM_LAUNCH 1` and `SSE42HV_SVM_BACKEND 1` and `#error`s on a
+  one-backend build; the CPU gate (`Sse42HvBackend.h`, `ShouldRunHere()` in
+  `DxeMain.c`) picks the backend at runtime from the CPUID vendor string:
+  GenuineIntel -> VT-x, AuthenticAMD -> SVM, anything else -> a named refusal.
+  The shipped profile is therefore **no longer "0 SVM instructions"**: it
+  contains **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`)
+  plus the VT-x instructions. That number is measured, not asserted from memory
+  (`docs/CI.md`, "the one-image gate").
+- On the board the gate selects VT-x, so `SvmEnable()` is never reached and the
+  SVM entry counter stays 0; on an AMD part `VmxInitializeForCpu()` is never
+  reached and the VMX counter stays 0. Each back-end also refuses by name if it
+  is entered when it is not the selected one. Both facts are measured in Bochs
+  on `core2_penryn_t9600` and `turion64_tyler` (`docs/logs/two-model-*.txt`).
+- Therefore **a real defect in SVM code still cannot explain a symptom on that
+  board** - now because the runtime gate never selects the SVM path, not because
+  the code was compiled out. A whole round was lost to concluding the opposite
+  about `HLT` (`docs/SVM_HLT_RESUME.md` "Scope"; `docs/SVM_DESIGN.md` §18).
 - **Rule.** Before attributing a symptom to code, establish which backend ran on
-  the machine that showed it: board vs rig, profile, and the gate's own line in
-  the log. If the symptom came from the P5G41T-M LX, it is VT-x, shared code, or
-  the firmware chain — never the SVM dispatcher.
+  the machine that showed it: board vs rig, the gate's own
+  `[Sse42Hv] backend: ... SELECTED=` line, and the refusal record. If the
+  symptom came from the P5G41T-M LX, it is VT-x, shared code, or the firmware
+  chain — never the SVM dispatcher.
 
 ## 3. Hardware facts that make "obvious" designs impossible here
 
@@ -151,10 +163,12 @@ though they appear in current AMD documents:
 ## 7. Build, test, release
 
 - **Gates:** `verify` (invariants, no build), `build` (five profiles + the DUET
-  FV rebuild), `rig` (Bochs/OVMF/SeaBIOS emulated boots), `svm-profiles` (both
-  AMD profiles, runs only when `hw/svm/**` or its wiring changes). `release`
-  consumes the first three and publishes only when all three are green for the
-  same commit (`.github/workflows/`).
+  FV rebuild), `rig` (Bochs/OVMF/SeaBIOS emulated boots, including the
+  `boot-amd` two-model arm), `svm-profiles` (the one-image gate: exactly 8 SVM
+  instructions, both back-ends, the selftest gating; runs only when
+  `hw/svm/**` or its wiring changes). `release` consumes the first three and
+  publishes only when all three are green for the same commit
+  (`.github/workflows/`).
 - **Local invariants**, all runnable without a build:
   `python3 tools/bios/test_vtx_analyser.py` (analyser matrix),
   `.github/scripts/check_manifest.py`, `tools/kat_registration.py`,
@@ -165,11 +179,17 @@ though they appear in current AMD documents:
   `python3 tools/fv_block_producers.py hw/blobs/duet/fv/DUETEFIMAINFV.Fv`, and
   `git -c core.whitespace=cr-at-eol diff --check <base>..HEAD` (CRLF is the repo
   convention; `*.patch` files are exempt).
-- **Profiles.** Shipped `SSE42HV_SVM_LAUNCH=0`: **0** SVM instructions. Launch
-  `=1`: **8** — three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`,
-  `clgi`. `.github/workflows/svm-profiles.yml` asserts 0 and "≥1 `vmrun`", not
-  the 8; assert the 8 yourself with `llvm-objdump -d` and report the counts.
-  Byte sizes are not fingerprints (the build id is embedded).
+- **Profiles — one image, both back-ends.** The committed policy is
+  `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`, `SSE42HV_SVM_SELFTEST 0`,
+  and `SvmBuildFlags.h` `#error`s on a build that drops either backend. The
+  shipped prod image therefore contains **8** SVM instructions — three `vmrun`
+  plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi` — and 2 `vmxon` + 3
+  `vmlaunch`. `.github/workflows/svm-profiles.yml` asserts exactly 8, the
+  mnemonic breakdown, the presence of the VT-x instructions, and that the
+  M1..M3c cascade is compiled in but not run (its markers appear only in the
+  `-SvmSelftest` build). Re-measure with `llvm-objdump -d`; do not copy the
+  numbers from a document. Byte sizes are not fingerprints (the build id is
+  embedded).
 - **The FV is the reproducibility contract; the loader is not.**
   `DUETEFIMAINFV.Fv` is byte-reproducible at a different path; `Efildr20` is
   path-dependent because its PE debug records embed absolute source paths
