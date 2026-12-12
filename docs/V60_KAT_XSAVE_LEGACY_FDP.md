@@ -195,7 +195,8 @@ powershell -File .github/scripts/prepare-ovmf.ps1 `
 
 ## 5. What the next board run should print
 
-With the KAT complete (174/174) and VMXON succeeding, the boot manager's status
+With the KAT complete (215/215 since V61 added the emulated-form coverage
+vectors; this round's battery was 174/174) and VMXON succeeding, the boot manager's status
 row should read:
 
 ```

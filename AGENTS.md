@@ -158,7 +158,8 @@ though they appear in current AMD documents:
 - **Local invariants**, all runnable without a build:
   `python3 tools/bios/test_vtx_analyser.py` (analyser matrix),
   `.github/scripts/check_manifest.py`, `tools/kat_registration.py`,
-  `tools/kat_row_counts.py`, `tools/asm_abi_check.py`,
+  `tools/kat_row_counts.py`, `tools/kat_form_coverage.py`,
+  `tools/asm_abi_check.py`,
   `tools/loader_entry_check.py`, `tools/wiki_check.py`,
   `.github/scripts/check_spdx.py`,
   `python3 tools/fv_block_producers.py hw/blobs/duet/fv/DUETEFIMAINFV.Fv`, and

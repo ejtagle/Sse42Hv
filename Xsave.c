@@ -888,10 +888,17 @@ XsaveSave (
   }
   if (In->Mod == 3) {
     //
-    // XSAVE / XSAVEOPT require a memory operand - register-direct
-    // form is a #UD on real hardware.
+    // 0F AE /4 with Mod=3 is an unassigned encoding and hardware raises #UD
+    // for it - measured on an Intel i7-4790 (Haswell, CR4.OSXSAVE=1):
+    // `0f ae e0` (#UD, Windows 0xC000001D); scripts/kat_fault_probe.c.
+    // EFI_UNSUPPORTED is the "not one of my opcodes" result, which the #UD
+    // dispatcher re-injects as #UD.  EFI_DEVICE_ERROR would inject #GP(0)
+    // instead and hand the guest the wrong exception class.
     //
-    return EFI_DEVICE_ERROR;
+    // The /6 Mod=3 encoding is MFENCE, not XSAVEOPT, so it is not ours either
+    // (that path reaches this same test and must also return UNSUPPORTED).
+    //
+    return EFI_UNSUPPORTED;
   }
 
   if ((In->MemAddr & 63) != 0) return EFI_DEVICE_ERROR;
@@ -995,7 +1002,14 @@ XsaveRestore (
     return EFI_UNSUPPORTED;
   }
   if (In->Mod == 3) {
-    return EFI_DEVICE_ERROR;
+    //
+    // 0F AE /5 with Mod=3 is LFENCE, not XRSTOR (measured on the same i7-4790:
+    // `0f ae e8` executes with no fault; scripts/kat_fault_probe.c).  LFENCE
+    // runs natively on every supported host, so this emulator should never see
+    // it; if it does, do not claim the encoding - return EFI_UNSUPPORTED so
+    // the #UD dispatcher re-injects #UD, never a fabricated #GP(0).
+    //
+    return EFI_UNSUPPORTED;
   }
 
   if ((In->MemAddr & 63) != 0) return EFI_DEVICE_ERROR;

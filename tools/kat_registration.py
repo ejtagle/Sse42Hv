@@ -15,10 +15,10 @@ script's parent directory, so a fresh checkout needs no arguments; pass a path
 to audit another tree.
 
 The number of KAT_PASS call sites printed here is a LOWER BOUND on the runtime
-"[KAT] === Summary: N passed ===" total: four tests are table-driven and emit
-one PASS per row, so the run-time total is higher than the static site count
-(171 vs the 167 sites at the time of writing).  The rig uses the site count as
-the floor it asserts against instead of hard-coding a total that goes stale.
+"[KAT] === Summary: N passed ===" total: the KAT_PCMPXSTR_GROUP macro is one
+call site that expands to six runtime labels, so the run-time total is higher
+than the static site count.  The rig uses the site count as the floor it
+asserts against instead of hard-coding a total that goes stale.
 """
 import os
 import re
