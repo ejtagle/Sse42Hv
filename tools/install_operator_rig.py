@@ -616,9 +616,21 @@ def select_target(run_obj, want_mib, since):
     if len(matches) != 1:
         return None
     row = matches[0]
+    #
+    # Bochs patch 0003 reads the injection file as raw bytes: 0x12 is the Down
+    # scan code (\\D in hw/release/probe_menu_features.py's escape map), 0x11 is
+    # Up.  A literal "down" is just four ASCII characters the firmware ignores,
+    # which is how the first run of this arm selected nothing.
+    #
+    # The sleep is not cosmetic: `disks=N` is logged *before* the table is
+    # painted and the key loop starts, so a Down in that window is delivered to
+    # no one (measured: 'a', 0x12, 'v' were written, `verify-only disk=0` came
+    # back).  Two seconds is one full paint.
+    #
+    time.sleep(2.0)
     for _ in range(row):
-        run_obj.key("down")
-        time.sleep(0.35)
+        run_obj.key(b"\x12".decode("latin-1"))
+        time.sleep(0.8)
     probe_since = offset(run_obj)
     run_obj.key("v")
     wait_new(run_obj, r"SSE42HV-INSTALL: verify-only disk=", probe_since,
@@ -672,13 +684,16 @@ def two_disk_backup_proof(argv):
     pre_dir = os.path.join(OUT, "two-disk-pre")
     os.makedirs(pre_dir, exist_ok=True)
     target_menu = os.path.join(pre_dir, "target-BOOTX64.EFI")
-    stick_menu = os.path.join(pre_dir, "stick-BOOTX64.EFI")
     if not extract(TARGET, MENU_PATH, target_menu):
         raise SystemExit("the target has no %s" % MENU_PATH)
-    if not extract(STICK, MENU_PATH, stick_menu):
-        raise SystemExit("the stick has no %s" % MENU_PATH)
     target_bytes = read_bytes(target_menu)
-    stick_bytes = read_bytes(stick_menu)
+    #
+    # The stick is an MBR FAT32 image (mk_bootusb), which patch_espfile.py - a
+    # GPT reader - cannot open, so the stick's copy of the menu is taken from
+    # the file mk_bootusb was given: it writes --bootmenu verbatim to
+    # \EFI\BOOT\BOOTX64.EFI (the build log lists it at lba=5632).
+    #
+    stick_bytes = read_bytes(argv.menu)
     check("two-disk: the target's loader differs from the stick's copy",
           target_bytes != stick_bytes,
           "target %d B %s / stick %d B %s"

@@ -531,6 +531,30 @@ def wait_ready(run: Run, args) -> bool:
     return False
 
 
+def support_pages(run, label: str) -> int:
+    """The [S] screen's page count, waited for and parsed once.
+
+    `wait("support begin")` can return on a partially flushed line: Bochs
+    writes COM1 through a buffered FILE*, so "support begin text-mode" and
+    " cols=78 pages=1" can land in two writes.  The first hosted run that hit
+    the window crashed on `.group(1)` of a None match (job 150763041393's
+    sibling, run 49016106694), which aborts every later scenario in the job.
+    So: wait for the COMPLETE header, parse it once, and record a problem
+    instead of raising when it still does not match.
+    """
+    if not run.wait(r"support begin (text-mode cols=\d+|mode=\S+ cols=\d+) pages=\d+",
+                    20, label):
+        run.problems.append("%s: the support header never completed" % label)
+        return 0
+    text = run.capture()
+    match = re.search(r"support begin mode=\S+ cols=\d+ pages=(\d+)", text) or \
+        re.search(r"support begin text-mode cols=\d+ pages=(\d+)", text)
+    if not match:
+        run.problems.append("%s: the support header carries no page count" % label)
+        return 0
+    return int(match.group(1))
+
+
 def scenario_screens(args) -> list:
     """Every screen action reachable from the menu, in one interactive boot."""
     run = Run(args, args.tag, image=args.image, target=args.target)
@@ -552,11 +576,10 @@ def scenario_screens(args) -> list:
         run.expect("the countdown was reset by a key", r"timer reset to \d+ s at \d+ms by key scan=0x0 char=0x73")
         if re.search(r"support begin text-mode", run.capture()):
             run.expect("support opened in text mode", r"support begin text-mode cols=78 pages=[1-9]\d*")
-            pages = int(re.search(r"support begin text-mode cols=78 pages=(\d+)", run.capture()).group(1))
         else:
             run.expect("support opened with a page count",
                        r"support begin mode=\S+ cols=\d+ pages=[1-9]\d*")
-            pages = int(re.search(r"support begin mode=\S+ cols=\d+ pages=(\d+)", run.capture()).group(1))
+        pages = support_pages(run, "support")
         for page in range(pages):
             run.screen("support page %d footer" % (page + 1),
                        "Page %d of %d" % (page + 1, pages))
@@ -573,7 +596,11 @@ def scenario_screens(args) -> list:
         run.problems.append("diagnostics: [D] did not open the screen")
     else:
         run.expect("diagnostics header", r"diag screen begin pages=\d+ lines=\d+")
-        pages = int(re.search(r"diag screen begin pages=(\d+)", run.capture()).group(1))
+        run.wait(r"diag screen begin pages=\d+ lines=\d+", 30, "diag-header")
+        match = re.search(r"diag screen begin pages=(\d+)", run.capture())
+        pages = int(match.group(1)) if match else 0
+        if not match:
+            run.problems.append("diagnostics: the header carries no page count")
         for page in range(pages):
             if not run.wait(r"diag screen page=%d of=%d" % (page + 1, pages), 30,
                             "diag-page-%d" % (page + 1)):
@@ -1220,11 +1247,10 @@ def scenario_usb_kbd(args) -> list:
     else:
         if re.search(r"support begin text-mode", run.capture()):
             run.expect("support opened in text mode", r"support begin text-mode cols=78 pages=[1-9]\d*")
-            pages = int(re.search(r"support begin text-mode cols=78 pages=(\d+)", run.capture()).group(1))
         else:
             run.expect("support opened with a page count",
                        r"support begin mode=\S+ cols=\d+ pages=[1-9]\d*")
-            pages = int(re.search(r"support begin mode=\S+ cols=\d+ pages=(\d+)", run.capture()).group(1))
+        pages = support_pages(run, "support")
         for page in range(pages):
             run.screen("support page %d footer" % (page + 1), "Page %d of %d" % (page + 1, pages))
             run.type_byte(0x20)
@@ -1239,7 +1265,11 @@ def scenario_usb_kbd(args) -> list:
         run.problems.append("usb-kbd: [D] did not open the screen")
     else:
         run.expect("diagnostics header", r"diag screen begin pages=\d+ lines=\d+")
-        pages = int(re.search(r"diag screen begin pages=(\d+)", run.capture()).group(1))
+        run.wait(r"diag screen begin pages=\d+ lines=\d+", 30, "diag-header")
+        match = re.search(r"diag screen begin pages=(\d+)", run.capture())
+        pages = int(match.group(1)) if match else 0
+        if not match:
+            run.problems.append("diagnostics: the header carries no page count")
         for page in range(pages):
             if not run.wait(r"diag screen page=%d of=%d" % (page + 1, pages), 30,
                             "diag-page-%d" % (page + 1)):
