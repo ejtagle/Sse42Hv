@@ -576,6 +576,37 @@ typedef struct {
   BOOLEAN               WakeGuestMode;      ///< TRUE while the OS wake vector runs as our guest
   BOOLEAN               WakeVm86Phase;      ///< TRUE while the wake guest is still in VM86
   //
+  // RING-0 REAL-MODE VIEW (S3 PI 16-bit FACS transfer).
+  //
+  // A firmware that hands control to a 16-bit OS waking vector follows the
+  // architecture: it clears CR0.PE and then keeps executing privileged
+  // instructions (rdmsr/wrmsr on EFER, mov cr4) that are legal in real mode
+  // because real mode is CPL 0.  VM86 is not that machine - it substitutes
+  // CPL 3, where they #GP - so the transfer must NOT be turned into a VM86
+  // guest.  WakeRealMode marks the guest state VmxEnterWakeReal builds:
+  // the 16-bit protected-mode guest VmxLeaveWakeGuest already uses for the
+  // other direction (PE=1), with a CR0 read shadow that says PE=0.  The CPU
+  // executes at CPL 0 with the real PE|PG forced (CR0_FIXED0, no Unrestricted
+  // Guest), while `mov r, cr0` returns exactly what the guest wrote.
+  //
+  // The state cannot model a real-mode SELECTOR by itself - protected mode
+  // resolves selectors through the (deliberately emptied) GDT - so a #GP in
+  // this phase is routed to VmxWakeRealModeGp, which either hands the far
+  // transfer to the wake guest's proven VM86 entry (VmxEnterWakeVm86Vector)
+  // or halts.  It is never skipped.
+  //
+  BOOLEAN               WakeRealMode;       ///< TRUE while the ring-0 real-mode transfer view is live
+  //
+  // PI S3: set by S3VmxReArm once the BSP is re-launched as a guest, and
+  // consumed by the FIRST CR0 write after it.  BootScriptExecutorDxe then
+  // either calls AsmTransferControl (FACS.FirmwareWakingVector, a 16-bit real
+  // mode entry: `mov cr0` with PE=0) or AsmDisablePaging64 / SwitchStack (a
+  // 32/64-bit entry: PE stays 1).  A PE=0 write in this window is that
+  // transfer and takes the ring-0 view; anything else clears the flag, so a
+  // later firmware thunk still gets the VM86 thunk machinery it needs.
+  //
+  BOOLEAN               S3WakeTransferArmed;///< TRUE from the PI re-arm to the first post-resume CR0 write
+  //
   // V32: TRUE while this CPU's VMCS has PIN_EXTERNAL_INTERRUPT_EXITING and
   // EXIT_CTRL_ACK_INTR_ON_EXIT armed.  Those two are armed ONLY while a VM86
   // phase runs (GuestVm86Mode / SipiVm86Guest / WakeVm86Phase); every other

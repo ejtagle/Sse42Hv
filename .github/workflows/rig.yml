@@ -1786,7 +1786,7 @@ jobs:
   # re-arms VMX from the boot-script dispatch.
   # ---------------------------------------------------------------------------
   boot-linux-s3:
-    name: boot Linux 2-vCPU S3 guest - EXPERIMENTAL, not required (S3 cycle unverified)
+    name: boot Linux 2-vCPU S3 guest - EXPERIMENTAL until the AP half of the PI resume is closed (docs/S3_PI_16BIT_TRANSFER.md section 7)
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 25
