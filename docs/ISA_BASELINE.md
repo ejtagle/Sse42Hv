@@ -112,7 +112,7 @@ instruction cannot execute.
 | SSE4.2 (`PCMP*STR*`, `CRC32`) | `CPUID.01H:ECX.SSE4_2[20]` | **no** | no | no | **no** - guest-only, emulated |
 | POPCNT | `CPUID.01H:ECX.POPCNT[23]` | **no** | no | no | **no** - guest-only, emulated |
 | MOVBE | `CPUID.01H:ECX.MOVBE[22]` | **no** | no | no | **no** - guest-only, emulated |
-| AES-NI, PCLMULQDQ | `CPUID.01H:ECX.AESNI[25]`, `PCLMULQDQ[1]` | **no** | no | no | **no** - not advertised, not emulated |
+| AES-NI, PCLMULQDQ | `CPUID.01H:ECX.AESNI[25]`, `PCLMULQDQ[1]` | **no** | no | no | **no** - hidden from CPUID, emulated as a safety net |
 | XSAVE/XRSTOR/XGETBV/XSETBV | `CPUID.01H:ECX.XSAVE[26]` (XGETBV also needs `OSXSAVE[27]` + `CR4.OSXSAVE`) | **no** | no | no | **no** - guest XSAVE is emulated |
 | AVX (`VEX`-encoded instructions) | `CPUID.01H:ECX.AVX[28]` + XSAVE/OSXSAVE/XCR0 | **no** | no | no | **no** - VEX is never valid |
 | FMA, F16C | `CPUID.01H:ECX.FMA[12]`, `F16C[29]` | **no** | no | no | **no** |

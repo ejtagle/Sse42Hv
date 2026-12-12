@@ -383,19 +383,34 @@ reversal condition - a hide is not automatically a collision:
 | State | Why the bit is where it is | Which bits | What would change it |
 |---|---|---|---|
 | **1. Publish** | The OS **requires** it and cannot substitute for it. | SSE4.1/4.2, POPCNT, XSAVE/OSXSAVE. | Nothing - there is no choice. |
-| **2. Hide for performance, and still emulate** | The OS does not require it and applications have their own implementations, assumed faster than the emulated path, so publishing the bit would steer them onto this driver's emulated path.  The emulation stays as a **safety net** for software that runs the instruction without checking CPUID, which would otherwise `#UD`. | AES-NI, PCLMULQDQ, MOVBE, RDRAND. | A **performance** decision, so it is reversible: expose it when *"the emulation is measured fast enough that advertising it does not cost performance"*.  That is a **silicon** measurement; Bochs is not a performance model and cannot decide it. |
+| **2. Hide for performance, and still emulate** | The OS does not require it and applications have their own implementations, which are much faster than a path that takes a VM exit per instruction, so publishing the bit would steer them onto this driver's emulated path.  The emulation stays as a **safety net** for software that runs the instruction without checking CPUID, which would otherwise `#UD`. | AES-NI, PCLMULQDQ, MOVBE, RDRAND. | A **performance** decision, so it is reversible - but only by a path that removes the per-instruction exit: the instruction executes natively on the host, an architectural or hardware assist, or a VMM mechanism that lets it through.  A faster emulator cannot qualify, because the exit remains on the path. |
 | **3. Hide for conflict** | Publishing it would break the OS, the machine, or the promise the bit itself makes: a **named** collision. | VMX (no nesting), PDCM (no MSR `0x345`), x2APIC (no IOMMU; measured `0x5C`), PCID and TSC_DEADLINE (promised, then contradicted or `#GP`), RDSEED (an entropy promise the DRBG cannot keep). | Remove the named collision. |
 | **4. Absent** | The silicon does not have it and no mechanism exists behind it. | V_NMI, AVIC, AVX/AVX-512 beyond XCR0 `0x3`. | A CPU/board that has it **and** a backend that can hold its state. |
 
 A tier-2 hide and a tier-3 hide are different claims.  Tier 3 is **correctness**:
 publishing the bit without removing its collision is a bug.  Tier 2 is
-**performance**: publishing it is not wrong, only (assumed) slower, so the
-reversal needs a measurement rather than a fix.  The tier-2 premise has **not**
-been measured on silicon - the exit-cost figure the tree records is ~204 µs per
-emulated `PCMPISTRI` exit under Bochs ([§8](#8-project-status)), which the tree
-itself calls an emulator instruction-count measurement, not silicon performance.
-"Assumed slower" is therefore an assumption, stated as one, and no silicon
-measurement of this exit path exists.
+**performance**, and the performance claim is not an assumption: it is
+arithmetic.  Every instruction of a hidden feature that a program executes is
+trapped, so it costs **at least one VM exit**; a VM exit/entry round trip costs
+thousands of cycles on any implementation of the architecture, while the native
+instruction it stands in for costs a handful.  The comparison is decided by the
+exit, not by the emulator's efficiency, and the tree's recorded exit figure
+points the same way: **204.1 µs of host wall time per emulated `PCMPISTRI` exit**
+on the Bochs/OVMF rig, with 28,174 guest emulated ticks per exit
+([`docs/V35_EXIT_PROFILE.md`](docs/V35_EXIT_PROFILE.md) §3).  That figure is a
+Bochs measurement, not silicon, and is cited only as corroboration - the
+conclusion **does not require a silicon measurement to hold**.  A silicon
+measurement would quantify the gap, not decide it.
+
+One consequence is stated in full in
+[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md): with the tier-2 instruction sets
+hidden, a byte sequence that raised `#UD` on a real Penryn can now execute.
+That is architecturally acceptable, because `#UD` on an unimplemented opcode is
+**not a contract**: CPUs evolve by adding instructions, so no OS may rely on a
+specific encoding staying invalid, and software must test the CPUID bit.  What
+*would* be a deviation is changing the behaviour of a **documented** instruction,
+or returning a wrong result from one - that is a correctness bug, and the KATs
+exist to catch it.
 
 The hides in force, their collision or performance reason and what would expose
 each one are tabulated, with its tier, in
@@ -1320,12 +1335,16 @@ AES-NI, PCLMULQDQ, MOVBE and RDRAND are emulated but deliberately not
 advertised (`NOTICE` §2).  This is a **performance** decision, not a missing
 mechanism: the OS does not require them, applications carry their own
 implementations, and publishing the bits would make those applications take the
-driver's emulated path - a VM exit per instruction.  The emulation stays in the
-tree as a **safety net** for software that runs the instruction without checking
-CPUID, which would otherwise `#UD`.  It is reversible by measurement, not by a
-fix (see the four-state taxonomy in
-[§2](#the-design-contract-add-preserve-hide)), and that measurement has not been
-made on silicon.  RDSEED is the different case: emulated from the same DRBG but
+driver's emulated path - at least one VM exit per instruction, against a handful
+of cycles for the native instruction.  The emulation stays in the tree as a
+**safety net** for software that runs the instruction without checking CPUID,
+which would otherwise `#UD`.  The bits become publishable only when the
+per-instruction exit is removed - native execution on a host that has the
+feature, an architectural or hardware assist, or a VMM pass-through - not when
+the emulator gets faster, because the exit stays on the path (see the four-state
+taxonomy in [§2](#the-design-contract-add-preserve-hide)).  No silicon
+measurement is needed to reach that conclusion; one would only quantify the gap.
+RDSEED is the different case: emulated from the same DRBG but
 architecturally an entropy source, and the fallback is not one, so its bit stays
 clear for a reason of correctness, not performance.  The guest is not lied to
 about being virtualized:
