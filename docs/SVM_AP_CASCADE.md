@@ -460,7 +460,7 @@ exits:
   no `STGI` was added to the AP park path; GIF/EFER.SVME semantics unchanged.
 * `hw/blobs` is untouched (the DUET volume is unaffected; the cascade is
   `hw/svm` C code and a rig-only launcher block).
-* The Bochs series is still the 16 patches (`G:\ap-bringup\bochs-svm` is the
+* The Bochs series was then the 16 patches (it is 17 since patch 0017, 2026-12-12) (`G:\ap-bringup\bochs-svm` is the
   tree used; no Bochs patch was added).
 
 ---

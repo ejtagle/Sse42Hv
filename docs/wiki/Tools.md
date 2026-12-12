@@ -85,7 +85,7 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a **sixteen-patch series** against
+3.1.devel**.  The source edits are carried as a **seventeen-patch series** against
 a pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone
@@ -147,7 +147,7 @@ Each one fixes a concrete failure:
 | `0008` INT13 single path | exposes every BIOS drive through INT 13h as `EFI_BLOCK_IO_PROTOCOL` + `BLOCK_IO2` (EDD AH=41h/48h/42h/43h with the CHS fallback), read-write, no cache, and (in 0008 alone) removes the native USB/ATA/SCSI/floppy stacks from the volume; 0010/0011 re-add them under the dedup rule below.  This is the path that mounts the volume the board's BIOS actually booted from |
 | `0009` legacy-USB handoff PCD | restores `PcdTurnOffUsbLegacySupport|TRUE`: `EhciDxe` and `UhciDxe` perform the UEFI-over-legacy handoff only when that FeaturePcd is true, and `MdeModulePkg.dec` defaults it to false.  The shipped volume contains no USB driver, so it is dormant until one is added back |
 | `0010` native USB on request | re-adds `UhciDxe`, `EhciDxe`, `UsbBusDxe`, `UsbKbDxe`, `UsbMassStorageDxe`, each `[Depex]`-gated on `gSse42HvUsbNativePolicyProtocolGuid`, so DXE Core leaves them undispatched until the boot manager claims the controllers.  Rewrites `EhcClearLegacySupport()` to the Clover sequence (SMI disable, stale OS-owned clear, OS claim, wait, force-clear) and fails the binding closed if the BIOS will not release the controller |
-| `0011` ATA/SCSI/NVMe + dedup | re-adds `SataControllerDxe`, `AtaAtapiPassThru`, `AtaBusDxe`, `ScsiBusDxe`, `ScsiDiskDxe` and `NvmExpressDxe`, so an internal disk has a native path and the installer has a target even when the BIOS refuses `INT 13h AH=43h`.  `Int13Dedup.c` keeps **one BlockIo per physical medium**: it reads sector 0 through INT 13h and from each of the four legacy ATA channels, and suppresses the INT 13h drive when the 512 bytes and the capacity match (native wins).  A drive with no native match - the USB stick behind the BIOS's legacy emulation - stays exposed through INT 13h.  NVMe is present but has never been exercised: Bochs has no NVMe model |
+| `0011` ATA/SCSI/NVMe + dedup | re-adds `SataControllerDxe`, `AtaAtapiPassThru`, `AtaBusDxe`, `ScsiBusDxe`, `ScsiDiskDxe` and `NvmExpressDxe`, so an internal disk has a native path and the installer has a target even when the BIOS refuses `INT 13h AH=43h`.  `Int13Dedup.c` keeps **one BlockIo per physical medium**: it reads sector 0 through INT 13h and from each of the four legacy ATA channels, and suppresses the INT 13h drive when the 512 bytes and the capacity match (native wins).  A drive with no native match - the USB stick behind the BIOS's legacy emulation - stays exposed through INT 13h.  NVMe is present, and patch 0017 adds a Bochs NVMe model that `hw/bochs/nvme/` uses to prove the driver's bind/read/write; no physical controller has been driven |
 
 Two details are worth knowing before rebuilding:
 

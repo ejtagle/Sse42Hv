@@ -25,7 +25,7 @@ the repo, or retained as an asset — only hashes and conclusions are recorded
 `BX_SUPPORT_SVM=1`, `turion64_tyler`, 3 CPUs, `ips=1e9`.  No product code was
 changed; `SSE42HV_SVM_BACKEND` remains 0, the refusal is untouched, the shipped
 image remains 0 SVM instructions and the launch image 8 (the merged baseline,
-`docs/SVM_AP_PHASE_A.md` §4), and the Bochs series remains the 16 patches.
+`docs/SVM_AP_PHASE_A.md` §4), and the Bochs series was then the 16 patches (17 since patch 0017, 2026-12-12).
 
 **One-line answer.**  Both operating systems keep **one** trampoline in
 reserved physical memory per boot (normally below 1 MiB) and never move it:

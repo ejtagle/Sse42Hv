@@ -75,7 +75,7 @@ decide it; none of them is a hardware result.
 |---|---|---|
 | The driver compiles as five profiles, warning-free, on Windows | green in CI (`build.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | The driver boots under OVMF/Bochs, KAT `269/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 265 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| Repository invariants: 16-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| Repository invariants: 17-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green at `a555ded` | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | AMD-V (SVM) | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12) and the CPU gate installs it on a usable AMD-V part (8 SVM instructions in the shipped image); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171 - the pre-pin 810/1164 moved, I/O only, §16.5.1) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the guest sees 1 CPU by design; `Enabled=0` honoured by a real OS is inferred; no OS boot, no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs (CI run 48290850820); **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
@@ -98,7 +98,7 @@ decide it; none of them is a hardware result.
 | [Emulated instructions](Emulated-instructions) | the instruction set as a table by encoding, what the KAT pins, and the KAT parity status per backend |
 | [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, the single INT 13h path and the SPI reader rungs |
 | [Installing](Installing) | the install flow summarised, with a link to the authoritative procedure |
-| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 16-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
+| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 17-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
 | [Verification](Verification) | what CI proves, which job covers which risk, the corpus and SPI results, and the known gaps |
 | [Limitations](Limitations) | the honest list: what has not run, what is emulated, and what the design cannot do |
 | [FAQ](FAQ) | CPUs, S3, VT-enable, virtual TPM/Secure Boot, EPT, blank disks, Windows updates, disk safety |
