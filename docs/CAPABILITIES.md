@@ -10,37 +10,137 @@ timing - §16.5.1 of the design).  The phase-5b material (the general GIF
 re-arm, the 864 -> 810 fix and the VT-x APIC-identity fix) is unchanged; the
 Phoenix/TrustedCore material remains at analysis version 5 (`15c523a`) and the
 date of the last release it names.  Every number below names the file or run
-that measured it.
+that measured it.  Refreshed again on 2026-12-11: the design contract, the
+two-track status and the hide table are new, and the board results that exist
+are labelled as such instead of being folded into the emulation evidence.
 
-Nothing here has run on hardware: **no CMOS write, no `rdmsr` confirmation and
-no real flash read has been performed.**  The target board has never reached an
-OS, and no result below is a board result.
+## The contract the project is built on
 
-## The three states
+The goal is the author's own, and it is a constraint on every change, not a
+slogan:
+
+> *"allow booting adding the missing features, trying not to remove or hide
+> anything that the hardware already offered, unless it is impossible to offer,
+> or it collides with making newer OSes boot and work reliably"*
+
+> *"It adds missing features, does not remove them (unless it is absolutely
+> impossible to support them, but, until now, that was never the case)"*
+
+Read as a contract, it has **three tiers**, each with its own check:
+
+| Tier | What it covers | How a change is checked |
+|---|---|---|
+| **1. Add** | What the OS requires and the hardware lacks: SSE4.2, POPCNT and XSAVE/OSXSAVE everywhere, SSE4.1 on 65 nm parts. | The boot KAT replays oracle-pinned vectors for every emulated instruction (the SSE4.1 and PCMPxSTRx tables are generated from a separate model and audited against hardware), the guest self-test runs in VMX non-root, and then an OS accepts the CPUID bits and boots.  A bit is advertised only when the mechanism behind it exists - see the "withdrawn" list in `Cpuid.c`. |
+| **2. Preserve** | Everything the machine already had: S3, every CPU, USB, the BIOS's INT13 path, the ACPI tables (MADT/DSDT/SSDT/FACS), SMBIOS, the ACPI MCFG/IOMMU surface (none on this platform), device enumeration. | The feature still works **with the hypervisor active**: the same marker, log line or screen as the bare machine produced, with the backend named.  The observable for each one is named in §2 and in the two-track table below. |
+| **3. Hide** | Only what collides with booting or reliability, and only with the collision written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy: that is why PCID and TSC_DEADLINE were withdrawn (masked) on 2026-12-11 rather than left advertised-but-unhonoured. |
+
+The hides actually in force, their collisions and what would expose each one are
+tabulated in "The hides, and why" below.
+
+### No impossibility has been accepted
+
+Every apparent impossibility so far was resolved without giving up a feature the
+project needs - by finding the mechanism, or by moving the claim to where it is
+true:
+
+| apparent impossibility | what resolved it |
+|---|---|
+| SVM has no SIPI/`STARTUP` intercept | `INIT` **is** interceptable (`00Ch` bit 3, exit `0x63`), and the parked AP is started from the sender's resolved `VV` (scan -> cache -> capture -> pin).  The follow-up SIPI being dropped is the designed behaviour, `[AP-INIT-63-SIPIDROP]` (`docs/SVM_DESIGN.md` §16.1, `docs/SVM_AP_CASCADE.md`). |
+| no IOMMU, therefore no x2APIC | x2APIC is a **platform** claim, made only where the MADT and the APIC MSRs really are x2APIC (the opt-in `x2` profile); the shipped profile keeps the firmware's type-0 MADT and the real `0xFEE00000` page, and its guest word has bit 21 clear.  On G41 with Windows the claim is a measured collision (`0x5C` `HAL_INITIALIZATION_FAILED`, component `"Iommu"`): a justified tier-3 hide, because the platform cannot provide remapping - a hardware fact, not a missing mechanism in the driver (`Sse42HvDxe.dec`, `hw/docs/project/WIN_IOMMU_5C_FIX.md`). |
+| the AP's start vector cannot be read on demand | the sender's ICR write is captured on **one** exit (`docs/SVM_ICR_CAPTURE.md`; "one exit buys the capture", `docs/SVM_ICR_CLOCK.md`), and the cascade falls back if it is missed. |
+| S3 on SVM | the FACS waking-vector hook and a **package-reset** model: the reset is not "resumed", the stub rebuilds `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA`, re-parks every AP, invalidates the `VV` cache and `VMRUN`s at the guest's own stashed vector (`docs/S3_SVM_AP_RESUME.md` §2-§3). |
+
+So **a claim of impossibility needs evidence, not a failed attempt**; and by the
+same rule "the bit is clear" is never evidence that a hide is correct - the
+collision has to be named.
+
+## The two tracks
+
+The two backends are not the same track and must not be read as one.  This is
+the per-track status; every cell names its evidence class.
+
+| | **Intel VT-x** - the board actually used: ASUS P5G41T-M LX, E7500 (Penryn), G41 + ICH7, AMI legacy BIOS | **AMD-V (SVM)** - the other target: K8 rev F / K10 |
+|---|---|---|
+| **hypervisor launches** | **proved on hardware**.  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where that path was validated - `docs/logs/README.md` calls it "the board-proven VT-x path", and `docs/V60_KAT_XSAVE_LEGACY_FDP.md` records the board's own driver run and KAT gate.  The launch itself has no committed capture: **board-observed** (†). | **Bochs only**.  `VMRUN` on the K8/K10 models; the shipped driver compiles the backend out (`SSE42HV_SVM_BACKEND=0`) and refuses on AMD-V (`docs/SVM_DESIGN.md` §15.12-§16.5). |
+| **CPUID overlay** | **proved on hardware**.  The board's own `CPUID.1:ECX` word (`0x0408E3BD`) is recorded from the `[D]` page; its set bits include `VMX`, `PDCM`, `CX16`, `SSE4.1` and `XSAVE`, while SSE4.2 and POPCNT are clear.  The driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`Cpuid.c`, commits `d0509aa`, `4667135`).  That the guest word was observed on the board is board-observed (†). | **Bochs only**.  The guest word is measured through a real VM exit (`docs/CI.md`), never on silicon. |
+| **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture; see "Not verified" in `README.md` §8. | **never attempted**.  No OS has booted under SVM; the guest-side proof is a synthetic launcher (`docs/SVM_DESIGN.md` §16). |
+| **APs under the hypervisor** | **VT-x park path**.  The APs are brought up and parked in VMX non-root at driver entry, and the OS's own INIT-SIPI bring-up runs through the SIPI emulation (`README.md` §4.4, `docs/V40_CPU1_ONLINE.md`).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade**.  Scan -> cache -> capture -> pin, all four tiers proved in Bochs/OVMF, including a decoy the scan must reject (`docs/SVM_AP_CASCADE.md` §4, `docs/logs/svm-ap-cascade-*.txt`). |
+| **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm (`docs/S3_SVM_AP_RESUME.md` §2-§3.5; `docs/CI.md`, 2026-12-11).  **The VT-x cycle is being proved now** and is not in this tree.  No real-hardware S3 on any backend. | **full cycle proved in Bochs**: suspend, platform reset, `VM_CR`/`EFER.SVME`/`HSAVE` rebuild, AP re-park, `VMRUN` at the guest's stashed vector (`docs/S3_SVM_AP_RESUME.md` §4, `docs/logs/s3-svm-ap-resume-*.txt`). |
+| **native USB** | **produced block devices**.  The board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind - `BlockSize=0` on the no-media LUN - and that is fixed (commit `2a56b09`); **no file system yet** (`part` unchanged, no `SimpleFileSystem`; `docs/USB_NATIVE_HARVEST.md`, `docs/USB_NATIVE_RELEASE_NOTES.md`). | **the same code**.  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
+
+**† Board-observed, not yet captured.**  Seen on the P5G41T-M LX in a board
+session, with no committed photograph or log yet.  It is the weakest evidence
+class here and is marked rather than upgraded: the recorded board results are
+the ones in the next table, and a cell becomes board-verified when a capture
+lands.  It is not a release claim.
+
+### Board results recorded in this tree
+
+| result | where |
+|---|---|
+| the published legacy-BIOS image ran on the board; the CPU gate passed and the KAT refused 1 of 174 checks (`XSAVE_LEGACY_FDP`) because the vector was architecturally invalid; the vector was fixed and replayed on another Intel part | `docs/V60_KAT_XSAVE_LEGACY_FDP.md` |
+| the board's `CPUID.1:ECX` is `0x0408E3BD` (host word; decodes to `VMX ... PDCM ... SSE4.1 XSAVE`, with SSE4.2 and POPCNT clear) | commit `87c664b`, `hw/release/bootmenu/Sse42HvBootMenu.c` |
+| native USB `[U]`: block devices appear (`blk 11 -> 13`), partition unchanged, no `SimpleFileSystem`; the `BlockSize=0` no-media bug this exposed is fixed | commit `2a56b09`, `docs/USB_NATIVE_HARVEST.md` |
+| the board's INT13 driver published a drive - the reported board screen is analysed here, and the quote itself is the evidence (the drive number is inferred) | `docs/INT13_BOARD_PROBE.md` §1-§2 |
+| all five ICH7 USB functions answer and are published as `PciIo` handles (`1d fn0-7=PPPP---P`, BARs assigned) | `docs/PCI_USB_ENUMERATION.md`, "Board result" |
+
+Still absent from the tree: a board CMOS write, a real `rdmsr` confirmation, a
+real flash read, an S3 cycle, and a completed OS boot.
+
+## The evidence states
 
 | State | What it means |
 |---|---|
 | **Shipping** | The code is in the released `Sse42Hv_BootUSB.img` / driver profiles and is exercised on the release path. |
+| **Board-verified** | Observed on the physical target board and recorded in a committed doc or log (the table above).  A **board-observed** (†) result - seen in a session, not yet captured - is weaker and is always marked. |
 | **Emulation-proven** | It executed in Bochs 3.1 and produced the measured bytes or markers.  A model is not silicon. |
-| **Unproven on hardware** | It has not run on a real board, or it ran but the observation was not made.  This is the state of every hardware claim. |
+| **Unproven on hardware** | It has not run on a real board, or it ran but the observation was not made. |
 
-A row can be Shipping and Emulation-proven at the same time; it is still
-Unproven on hardware.  **No row is proven on hardware.**
+A row can be Shipping and Emulation-proven at the same time.  Board evidence is
+a separate axis, listed per track above; a row with no board entry at all is
+unproven on hardware, and "emulation-proven" never upgrades to "board-verified"
+by itself.
+
+## The hides, and why
+
+Every deliberate CPUID hide in `Cpuid.c` (plus the two that are not hides but
+are often mistaken for them).  A hide is a tier-3 decision: it is allowed only
+with a collision or an impossibility, and the last column says what is still
+open.
+
+| # | Hidden | Where | Why (collision / impossibility) | What would need to be true to expose it | Review |
+|---|---|---|---|---|---|
+| 1 | **VMX**, `CPUID.01H:ECX[5]` | `Cpuid.c`, `CpuidGuestEcx()` | No nesting.  A guest that sees VMX executes `VMXON`, which exits with reason 20 and has no handler; Windows 11 gates Hyper-V/VBS on the bit and would try.  The silicon **does** offer it: the board's own word `0x0408E3BD` sets bit 5. | A nested-VMX implementation (VMXON intercept + a software VMCS) proved with a guest that actually uses it.  First-generation VT-x has no EPT/VPID/UG, so this is a project, not a flag. | justified (tier 3, collision recorded) |
+| 2 | **PDCM**, `CPUID.01H:ECX[15]`, and leaf `0AH` zeroed | `Cpuid.c` | Promises `IA32_PERF_CAPABILITIES` (MSR `0x345`), which this virtual CPU does not implement; leaf `0AH` is zeroed for the same reason (no PMU).  The board **does** offer it (bit 15 set in `0x0408E3BD`). | MSR `0x345` plus a PMU model (leaf `0AH` and the counters it advertises), KAT-covered. | justified |
+| 3 | **PCID**, `CPUID.01H:ECX[17]` | `Cpuid.c` (2026-12-11) | CR4.PCIDE is cleared unconditionally by the VM-entry repair, so a guest that trusted the bit would read back a CR4 that contradicts CPUID - the "OS told it exists, then it did not" class of bug.  Not offered by the board (PCID starts at Nehalem, and the gate rejects every part that has SSE4.2 in hardware). | CR4.PCIDE virtualization *and* the TLB tagging it promises; there is no VPID, so every CR3 write already exits. | justified; defence in depth (no accepted host reports it) |
+| 4 | **TSC_DEADLINE**, `CPUID.01H:ECX[24]` | `Cpuid.c` (2026-12-11) | Promises MSR `0x6E0`, which is not emulated; `0x6E0` sits inside the `0x600..0x6FF` pass-through window, so the write reaches real silicon, #GPs, and the guest is handed a #GP on a register CPUID said existed.  Not offered by the board (Haswell+). | MSR `0x6E0` emulated per vCPU, with the timer path proved. | justified; defence in depth |
+| 5 | **x2APIC**, `CPUID.01H:ECX[21]` | `Cpuid.c`, `Apic.c`, `Sse42HvDxe.dec` | It is a **platform** claim, not a capability.  The shipped profile keeps the firmware's type-0 MADT and drives the real `0xFEE00000` LAPIC page, so bit 21 is clear.  On G41 (no VT-d, no IOMMU) a Windows HAL that sees native x2APIC makes interrupt remapping mandatory and bugchecks `0x5C` `HAL_INITIALIZATION_FAILED`, component `"Iommu"` (measured in 25H2 with the production PDB).  The CPU does not report x2APIC on this board; the opt-in `x2` profile claims it for the Linux rigs, with the KVM-compat vendor string. | A virtual IOMMU / interrupt-remapping unit for a Windows guest, or a target OS that does not require remapping for x2APIC (the Linux `x2` profile is that case and stays opt-in). | justified; exposing it to Windows on this board is blocked by the HAL's rule, not by a missing emulation |
+| 6 | **AVX**, `01H:ECX[28]`/`07H:EBX[5]`, and **AVX-512**, `01H:ECX[16]` plus the leaf-7 EBX family and AMX bits | `Cpuid.c`, `Xsave.c` | XCR0 is `0x3` (x87+SSE), the XSAVE area is 576 B and `XSETBV` of bit 2/3 raises #GP.  Promising AVX would promise YMM/ZMM state the emulator cannot hold.  Not offered by the board. | YMM/ZMM state in `gGuestCurrent`, an XSAVE area for it, XCR0 mask and `CPUID.0DH` components, and an exit budget a hot path can afford. | justified |
+| 7 | **AES-NI** `01H:ECX[25]`, **PCLMULQDQ** `01H:ECX[1]` | `Cpuid.c` (`EmulatorCrypto.c` keeps the emulation) | **Not a preserve-tier hide**: the silicon never offered them.  They are emulated and crypto-KAT-covered but not advertised, on the rule that an unadvertised instruction is never used on a hot path, whereas a promised one is a VM exit per use.  The stated reason - "a promised-but-incomplete emulation is a bugcheck" - does **not name which part is incomplete**. | A complete, oracle-pinned emulation plus a measured exit cost.  If it is complete, the contract's "add, do not remove" argues for exposing it. | **gap to review** (rationale is generic) |
+| 8 | **RDRAND** `01H:ECX[30]`, **RDSEED** `07H:EBX[18]` | `Cpuid.c` | Not offered by the board.  Both are emulated from an HMAC-SHA-256 DRBG seeded from `EFI_RNG_PROTOCOL`; RDSEED is architecturally an entropy source and the fallback is not one, so no promise. | A trusted architectural entropy source.  RDRAND alone could be exposed with a measured exit cost. | justified (RDSEED semantics cannot be honoured); RDRAND is a **review** item |
+| 9 | **MOVBE**, `01H:ECX[22]` | `Cpuid.c` (emulated in `EmulatorCrypto.c`) | Not offered by the board; emulated.  Same generic rationale as AES/PCLMUL - the specific incompleteness is not named anywhere in the tree. | A complete emulation and a measured exit cost. | **gap to review** |
+| 10 | **APERF/MPERF**, `CPUID.06H:ECX[0..1]` | `Cpuid.c` | The MSRs are not implemented (reads are synthesised as 0) and do not exist on the Wolfdale platform this virtual CPU claims; on the x2APIC-only Clover rig this was a measured livelock - 4 exits per tick, half of them the two APERF/MPERF RDMSRs (`Cpuid.c` leaf `06H` comment; the "PM: RTC time" storm is also described in `DxeMain.c`).  **No design doc records this measurement** - a gap in this table's sourcing, not in the hide. | Real APERF/MPERF counts and an exit budget. | justified (measured collision) |
+| 11 | **PMU**, leaf `0AH` | `Cpuid.c` | No architectural PMU is implemented. | A PMU model. | justified |
+| 12 | **XSAVE state components 2..63**, `XSAVEC`/`XGETBV(1)`/`XSAVES`, leaf `0DH` | `Cpuid.c`, `Xsave.c` | XCR0 `0x3`; those instructions are not emulated and must keep `#UD`-ing rather than be promised. | Emulation of those instructions and components. | justified |
+| 13 | **Leaf `0CH`** (reserved) and out-of-range leaves | `Cpuid.c` | Intel leaves above the host's max echo the highest leaf's data; the handler answers zero so the OS sees "absent", not garbage.  Not a hardware feature. | n/a | justified |
+| 14 | **SSE4.1**, `01H:ECX[19]` | `Cpuid.c` via `PcdSse42HvHideSse41` | **Not a policy hide**: a diagnostic A/B (SSE4.2 without SSE4.1).  Default `FALSE`, and every build script forces `FALSE`. | Already exposed in every shipped build. | n/a (test-only) |
+| 15 | **V_NMI / AVIC** | `hw/svm/Svm.h`, `docs/SVM_ICR_NMI.md` | **Not a hide**: K8/K10 have neither AVIC nor `V_NMI`, so there is nothing to hide or expose. | A CPU/board that implements them and a backend that virtualizes them. | absent on the target |
+| 16 | hypervisor leaf `0x40000001` feature word = 0 | `Cpuid.c` | **Not a hide of hardware**: the driver has no paravirtual interface, and claiming one would send the guest down a path that does not exist. | Implementing a PV interface. | n/a (honesty) |
 
 ## 1. By platform
 
 | Platform | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
-| **Intel VT-x** (Core 2, 45/65 nm; NetBurst admitted by the gate) | **Yes.** `prod`/`lin`/`diag`/`x2`/`s3test` profiles build the VMX backend; the release image boots it through DUET on a legacy BIOS and through OVMF on UEFI. | **Yes.** Driver entry, KAT `174/0`, deferred `VMLAUNCH` inside `ExitBootServices`, guest CPUID vendor leaf, Linux 6.10 to `/init`, WinPE 25H2 console (OVMF), GPT/ESP install/repair/uninstall, Merom model with every emulated instruction trapped.  Evidence: [`README.md` §8](../README.md#8-project-status), [`docs/CI.md`](CI.md). | **Yes.** No board has run the driver to an OS.  The furthest board point is DUET's `WELCOME TO EFI WORLD!`; the PCI-VGA thunk fault is a candidate for the black screen, not an observation. |
+| **Intel VT-x** (Core 2, 45/65 nm; NetBurst admitted by the gate) | **Yes.** `prod`/`lin`/`diag`/`x2`/`s3test` profiles build the VMX backend; the release image boots it through DUET on a legacy BIOS and through OVMF on UEFI. | **Yes.** Driver entry, KAT `174/0`, deferred `VMLAUNCH` inside `ExitBootServices`, guest CPUID vendor leaf, Linux 6.10 to `/init`, WinPE 25H2 console (OVMF), GPT/ESP install/repair/uninstall, Merom model with every emulated instruction trapped.  Evidence: [`README.md` §8](../README.md#8-project-status), [`docs/CI.md`](CI.md). | **Partly.** The board **has** run the driver and the VT-x path (`docs/V60_KAT_XSAVE_LEGACY_FDP.md`; "the board-proven VT-x path" in `docs/logs/README.md`), and this round it reached Windows' boot logo and then hung - undiagnosed, board-observed (†), no capture.  No completed OS boot.  The older high-water mark, DUET's `WELCOME TO EFI WORLD!`, and the PCI-VGA thunk candidate for the black screen are in [`README.md` §8](../README.md#8-project-status). |
 | **AMD-V / SVM** (K8 rev F, K10) | **No.** `hw/svm/SvmBuildFlags.h` sets `SSE42HV_SVM_BACKEND=0`; the shipped driver detects usable AMD-V, logs it, and refuses rather than installing an Intel-shaped backend.  The code is merged through the OS-AP CPU-set pin (§16 of the design) but is not a shipping backend. | **Yes, in Bochs.** Phases 1-5b and the OS-AP round ran on the K8/K10 models: minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, the 100/100 length decoder, M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps, the deferred launch and the **M3 payload marker on 1 and 2 CPUs** (`launch exits=809 (9/796/4)` and `=1171 (20/1142/9)`; the pre-pin 810/1164 moved, I/O only - §16.5.1), `MpInitChangeApLoopCallback() done!` on 2 CPUs.  The launch VMCB now intercepts `#UD` (`BIT6`), so the M2 emulation path applies to the launch guest: the guest-side proof reads `enabled=1 of 2` MADT entries, sees `CPUID.1H:ECX[20]=0` and still gets `popcnt(0x12345678)=13` / `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` from the emulator, then prints `AP proof PASS`.  **Before that fix the launch VMCB had `InterceptExceptions=0`: M3 demonstrated the launch, not emulation on the launched CPU.**  The VT-x 2-CPU arm completes too (`why=ebs total=155`, `MpInitChangeApLoopCallback() done!`, marker).  The BSP-GIF gap is closed with the invariant **GIF=1 whenever firmware runs**.  Evidence: [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5, [`docs/logs/svm-k8-osap-*.txt`](logs/). | **Yes.** No K8/K10 board has run it and no OS has booted on it.  Still unproven: that a production OS honours `Enabled=0` on type-0/type-9 MADT entries and never starts the APs (the guest-side proof is a synthetic launcher; the OS-honours-`Enabled=0` claim is **inferred** from ACPI semantics, not measured); that the native APs stay parked after EBS; NMI/SMI delivery (not directly injectable; only the timer path is measured); the VT-x LAPIC-base assumption (`0xFEE00000`, not relocated); and **any board result**.  Full AP virtualization (option 2: per-AP VMCB, virtual x2APIC, SIPI trap) is **designed and costed, not implemented**; the launch virtualizes the BSP only. |
 
 ## 2. By component
 
 | Component | Shipping | Emulation-proven (evidence) | Unproven on hardware |
 |---|---|---|---|
-| **Instruction emulator** (SSE4.1, SSE4.2, POPCNT, XSAVE/OSXSAVE) | **Yes.** The reason the product exists; compiled into every driver profile. | **Yes.** Boot KAT `174 passed, 0 failed` (static floor 170) on Penryn and on the Merom model; 1,048 SSE4.1 oracle rows, 1,049 PCMPxSTRx rows and the 17-row POPCNT table replayed before `VMXON`; guest self-test `15 passed, 0 failed` in VMX non-root; POPCNT/CRC32 through the SVM path in Bochs.  Evidence: [`docs/CI.md`](CI.md), [Emulated instructions](wiki/Emulated-instructions.md). | **Yes.** The emulator has never executed on the target silicon; its answers are oracle-pinned, not board-pinned. |
+| **Instruction emulator** (SSE4.1, SSE4.2, POPCNT, XSAVE/OSXSAVE) | **Yes.** The reason the product exists; compiled into every driver profile. | **Yes.** Boot KAT `174 passed, 0 failed` (static floor 170) on Penryn and on the Merom model; 1,048 SSE4.1 oracle rows, 1,049 PCMPxSTRx rows and the 17-row POPCNT table replayed before `VMXON`; guest self-test `15 passed, 0 failed` in VMX non-root; POPCNT/CRC32 through the SVM path in Bochs.  Evidence: [`docs/CI.md`](CI.md), [Emulated instructions](wiki/Emulated-instructions.md). | **Partly.** The KAT itself has run on the board and caught an invalid vector (`XSAVE_LEGACY_FDP`, `docs/V60_KAT_XSAVE_LEGACY_FDP.md`).  Whether the guest path serviced instructions on silicon is board-observed only through this round's boot-logo result (†); it is not independently captured.  The answers are oracle-pinned, not board-pinned. |
 | **Installer** (`A` on the boot menu) | **Yes.** `hw/install` is compiled into the boot manager and writes the GPT/ESP chain. | **Yes.** Bochs/SeaBIOS arms: install to a zeroed GPT disk, structural read-back, boot from the installed disk with no stick, repair is a no-op, uninstall restores the code area, FAT16 refused, 4K/BitLocker/hybrid refused.  Evidence: [`hw/install/README.md`](../hw/install/README.md), [`docs/CI.md`](CI.md). | **Yes.** No real Windows-created ESP has been installed to; no board has run it. |
-| **Boot menu** (`Sse42HvBootMenu.efi`) | **Yes.** `\EFI\BOOT\BOOTX64.EFI` in the release image. | **Yes.** Driver-first fail-closed, `DRIVER FAILED` path, volume/entry table, deep rescan (`ConnectAllDrivers()` + `RemountVolumes()`), `[O]`/`[Y]` hypervisor-bypass override, `[V]` VT-enable screen, configuration round trip.  Evidence: [`hw/release/bootmenu/Sse42HvBootMenu.c`](../hw/release/bootmenu/Sse42HvBootMenu.c), [`docs/CI.md`](CI.md). | **Yes.** Not run on the board; the board's own IGD VGA BIOS return is unobserved. |
+| **Boot menu** (`Sse42HvBootMenu.efi`) | **Yes.** `\EFI\BOOT\BOOTX64.EFI` in the release image. | **Yes.** Driver-first fail-closed, `DRIVER FAILED` path, volume/entry table, deep rescan (`ConnectAllDrivers()` + `RemountVolumes()`), `[O]`/`[Y]` hypervisor-bypass override, `[V]` VT-enable screen, configuration round trip.  Evidence: [`hw/release/bootmenu/Sse42HvBootMenu.c`](../hw/release/bootmenu/Sse42HvBootMenu.c), [`docs/CI.md`](CI.md). | **Partly.** The menu has run on the board: the reported screen is analysed in [`docs/INT13_BOARD_PROBE.md`](INT13_BOARD_PROBE.md), and the PCI/USB frame was photographed ([`docs/PCI_USB_ENUMERATION.md`](PCI_USB_ENUMERATION.md)).  The board's own IGD VGA BIOS return is unobserved. |
 | **VT-enable flow** (`[V]`, then `[Y]`) | **Yes.** In the boot manager; the only writer is behind `[Y]`. | **Yes.** CI job `enable-virtualization flow - offer, write, cold reset, next-boot report` passed all 8 arms at run **48290850820** (job `148278215299`, commit `240d005`): offer, one-bit + checksum write, read-back, cold reset, `reverted` report, second-process `took effect` report, checksum-mismatch refusal, `ALREADY_ATTEMPTED`, decline, TOCTOU refusal and failed-read-back restore, all with zero writes on the refusal arms.  Local byte evidence is [`docs/logs/vtx-enable-bochs-local.txt`](logs/vtx-enable-bochs-local.txt). | **Yes.** No board has been written.  The offer is best-effort by design and the firmware may revert it; no CMOS byte and no `rdmsr(0x3A)` has been observed on hardware. |
 | **BIOS ROM analyser** (`hw/bios/vtx_rom_analyse.c`) | **Yes.** Compiled into the boot manager for the `[V]` flow; read-only. | **Yes.** **Four firmware families** (analysis version 5): **AMI AMIBIOS8** (setup token → MSR-`0x3A` writer), **Award 6.00PG item record** (the 25-byte record in the F-segment), **Award record-offset route** (`_ITEM.BIN`/`_EN_CODE.BIN` and the embedded page table, from the image alone) and **Phoenix/TrustedCore** (the WinPhlash `.WPH` image, BCP module chain, LZINT and the `TEMPLAT`/`STRINGS` setup item).  Intel corpus: 1287 in-scope legacy images / 1288 cores, 10 vendors: **1228 images (1229 cores, 95.4%) answer** with a derived CMOS bank/index/bit/mask and checksum status; **59 refuse** for six named reasons (13 evidenced true negatives, 2 defective ORIG images, 44 named gaps); AMI 740/740 checksum-covered, Award 399 covered and 90 checksum-free; 11 hidden-item images classified as `hidden`, not absent.  The K8/K10 batch answers **33 of 34** AMD ROMs.  **TrustedCore is implemented and refuses with evidence; it does not derive a bit.**  On the three HP `sp48125` images (34 decoded modules each, 21 LZINT) the real `Virtualization Technology` item (Phoenix `TEMPLAT` 20-byte chain, token `0x0120`, title via `STRPACK-BIOS`) is followed to its consumer, which writes MSR **`0xC0011000`** bit 12 (the K7-era microcode-control MSR), not `VM_CR` (`0xC0010114`): neither `mov ecx,0xC0010114` nor the immediate `14 01 01 C0` occurs in the 34 modules or in the raw 1 MiB.  The result is **`REFUSED_TC_GATE_NOT_VM_CR`**, detail `token 0x0120 -> MSR 0xC0011000, not VM_CR 0xC0010114`, so the earlier "HP locks AMD-V with `SVMDIS\|LOCK`" statement is **not supported by these images** and no bit is guessed.  Evidence: [`docs/VTX_ROM_CORPUS_VALIDATION.md`](VTX_ROM_CORPUS_VALIDATION.md) §13-§15, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md), [`docs/AMD_SVM_K8K10_BATCH_2026.md`](AMD_SVM_K8K10_BATCH_2026.md) §0.1. | **Yes.** The derived bit has never been compared with a live setup menu; no ROM here is vendor firmware on the board under test.  The refusal reasons are proved from the images, not from a board. |
 | **SPI flash reader** (`VtxReadRom()`, rungs 0-3) | **Yes.** Compiled into the boot manager with `VTX_ROM_READ_ENABLE`; read-only. | **Yes.** Rung 0 alias parser; rung 1 ICH7, rung 2 AMD SB, rung 3 nVidia MCP each executed in Bochs with the **unmodified** reader; each 1 MiB dump is byte-identical to its synthetic flash (`sha256 41fc069c...fdddf`), and a deliberate program opcode is refused.  Evidence: [`docs/SPI_ROM_BACKENDS.md`](SPI_ROM_BACKENDS.md) §5, [`hw/bochs/README.md`](../hw/bochs/README.md) §0009-0010. | **Yes.** No real ICH7/SB/MCP silicon has been read; the register facts are from flashrom/coreboot and are marked `[unverified]` on any particular board. |
@@ -152,10 +252,17 @@ VGA BIOS return; the K8/K10 Kit CPU actually having SVM enabled; and the
 firmware's USB stack seeing the same disk the BIOS handed to DUET.  Each is the
 experiment of the first board session, not a hidden assumption.
 
+The same applies in the other direction: **board-observed (†) is not
+board-verified.**  An observation with no committed capture is a lead, and it is
+marked so that "it once worked on my desk" cannot become a support claim in the
+next round of edits.
+
 ## 5. Read next
 
 * [Project status](../README.md#8-project-status) - the authoritative
-  "verified / not verified" tables.
+  "verified / not verified" tables, and the two-track status.
+* [The design contract](../README.md#the-design-contract-add-preserve-hide) -
+  the same three tiers, in the front page's words.
 * [The VT-x ROM analyser](VTX_ROM_ANALYSER.md) -the derivation and every
   refusal.
 * [Phoenix/TrustedCore: the fourth core](TRUSTEDCORE_VTX_ANALYSIS.md) - what the
