@@ -192,14 +192,19 @@ defect.
    in a **ring-0 real-mode view** built from the same 16-bit protected-mode
    state `VmxLeaveWakeGuest` uses, and its real-mode far jump hands over to the
    one VM86 wake-guest entry both chains share.  Measured with the real
-   kernel: `S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1`, `GUEST: DONE`; the
-   same round found and fixed the AP park page being reused by OVMF's S3
-   wakeup buffer (`S3RepublishParkSlots`, plus a dummy reservation of the top page
-   below 1 MiB).  What is NOT fixed: OVMF's S3-resume PEI SIPIs the APs itself,
-   and the hypervisor launches that firmware SIPI as an OS trampoline, so the AP
-   triple-faults in firmware code and never comes back (`CPU1 failed to report
-   alive state`).  The `boot-linux-s3` arm therefore stays `continue-on-error`.
-   Full record, including the audit of this defect class:
+   kernel: `S3INIT: WAKE-OK`; the same round found and fixed the AP park page
+   being reused by OVMF's S3 wakeup buffer (`S3RepublishParkSlots`, plus a
+   dummy reservation of the top page below 1 MiB).  What is NOT fixed: OVMF's
+   own `EndOfS3Resume` starts the APs and waits for every one of them with no
+   timeout (`PeiMpLib.c`), our hypervisor launches that firmware SIPI as an OS
+   trampoline, the AP dies at the firmware's page-table switch, and CPU1 never
+   comes back (`CPU1 failed to report alive state`).  The approved "drop the
+   firmware's SIPI and leave the AP parked" fix was implemented and measured to
+   stall the whole resume in that wait, and was reverted; the `boot-linux-s3` arm
+   therefore stays `continue-on-error`, and the required S3 gate stays
+   `boot-ovmf-s3` (both chains re-checked green on the reverted tree).  Full
+   record, including the window design that was measured and reverted, and the
+   audit of this defect class:
    [`docs/S3_PI_16BIT_TRANSFER.md`](S3_PI_16BIT_TRANSFER.md).
 
 

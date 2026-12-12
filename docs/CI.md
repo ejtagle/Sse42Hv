@@ -489,9 +489,12 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   success.  `boot-linux-s3` adds the OS half of the same cycle on top: a real
   Linux guest through OVMF's 16-bit transfer, which only a kernel that publishes
   `FIRMWARE_WAKING_VECTOR` alone (Linux does) takes.  Its OS half passes; the AP
-  half of the PI resume is open (`docs/S3_PI_16BIT_TRANSFER.md` section 7), so
-  the arm is still `continue-on-error` and the required gate stays
-  `boot-ovmf-s3`.
+  half is open (`docs/S3_PI_16BIT_TRANSFER.md` section 7), so the arm is still
+  `continue-on-error` and the required gate stays `boot-ovmf-s3`.  The fix this
+  round implemented for the AP half - drop the firmware's own S3-resume SIPI
+  while the transfer window is armed and leave the AP parked - was measured to
+  stall the resume (`NotifyOnEndOfS3Resume` waits for every AP with no timeout)
+  and was reverted: a required `boot-ovmf-s3` PI arm would have gone red with it.
 
 **Budgets.**  `bootmenu-linux` is on the per-push path: the image build runs on
 `windows-2022` in parallel with the existing jobs and reuses `build.yml`'s edk2
@@ -2717,7 +2720,8 @@ back to `label-only` and the arm goes red saying so.
   gating, and `boot-amd` runs the Turion model with 3 vCPUs.  The earlier
   single-vCPU launcher is no longer the only required launch; the
   `boot-linux-x2apic` and `boot-linux-s3` arms remain experimental
-  (`continue-on-error: true`).
+  (`continue-on-error: true`) - `boot-linux-s3`'s AP half is still open
+  (`docs/S3_PI_16BIT_TRANSFER.md` section 7).
 * **The board's own PCI *VGA* firmware.**  This was the repository's blind
   spot; the topology is now fixed and covered by the required
   `bootmenu-pcivga` job, but the option ROM there is Bochs's VGA BIOS, not the
