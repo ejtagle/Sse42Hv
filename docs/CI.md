@@ -27,30 +27,35 @@ The short version:
 > x2APIC and S3 arms remain experimental.  See "The Linux guest booted" and
 > "The Linux console reaches the adapter" below.
 
-## Current status (2026-12-11): the unified DUET volume and one BlockIo per medium
+## Current status (2026-12-12): the unified DUET volume and one BlockIo per medium
 
 The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
 ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
-`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`
-(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,888 B used by the 54 FFS files
-plus the volume header, 14,688 B free) and the committed `Efildr20` is
-`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`
+`056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC`
+(**1,114,112 B, 17 x 64 KiB blocks**, 1,053,902 B used by the 54 FFS files
+plus the volume header, 60,210 B free) and the committed `Efildr20` is
+`7145F2322537E7BA9E41AD0644105A38E74524F309D041B8003C1BD73A2C3152`
 (495,616 B).  The five native USB drivers (86,364 B) and the six ATA/SCSI/NVMe
 drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the used
-prefix is 50,848 B over - and **no driver was dropped**: GenFds emitted the next whole
+prefix is 70,862 B over - and **no driver was dropped**: GenFds emitted the next whole
 block.  The loader is 495,616 B (12 KiB larger than the 483,328 B nine-patch one):
 the boot page table moved from `0x70000` to `0x73000` (`GenPage.c` and the one
 immediate pair in each of `St16_64.com`, `St32_64.com`, `Start64.com`) when
-OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,290 B,
-1,750 B under that offset, and the table at `0x93000` still ends at `0x99000`.
+OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 470,596 B,
+444 B under that offset, and the table at `0x93000` still ends at `0x99000`.
 
 **The dedup rule is enforced in the firmware, not in the menu.**
-`DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and from
-each of the four legacy ATA channels (IDENTIFY DEVICE + READ SECTORS, the
-`NvAtaFindStore` comparison plus the capacity check).  A full match means the
-native stack owns the medium, so the INT 13h drive is not published; a drive
-with no native match stays exposed through INT 13h.  `tools/fv_block_producers.py`
+`DuetPkg/Int13BlockIoDxe/Int13Dedup.c` identifies the device by the firmware's
+own identity: the EDD 3.0 hardware path (PCI bus/device/function + ATA channel +
+master/slave) matched against the native BlockIo's UEFI device path, and, only
+where the firmware supplies no path (NVMe, AHCI SATA), a bijectively-unique
+media identity (capacity + sector 0 + last sector).  Ambiguous pairings are
+refused, so a duplicate is possible but a real second device is never hidden.
+A matched drive is not published through INT 13h - native wins; a drive with no
+native match (the legacy-USB stick, whose native stack is depex-gated until
+`[U]`) stays exposed.  The decision runs at `EndOfDxe` when PciBus has not
+been dispatched yet, which is still before `BdsLibConnectAll`.  `tools/fv_block_producers.py`
 now parses the committed volume's FFS GUIDs and asserts the intended producer
 set (INT 13h + native ATA/SCSI/NVMe, the five gated USB drivers, exactly five
 policy-GUID depex sections, the dedup strings and the pruned producers'
@@ -59,8 +64,23 @@ absence) instead of the old always-green name grep.
 **Measured in Bochs 3.1 + SeaBIOS 1.16.0 with the committed loader** (the
 `hw/duet/README.md` "Bochs proof" section has the full COM1 extracts):
 
+* **the NVMe dual-view arm (2026-12-12, Bochs + the patch-0017 model + SeaBIOS
+  1.16): one BlockIo for the namespace.**  SeaBIOS exposes the NVMe namespace
+  through its own INT 13h handler, so this is the arm the old ATA-channel rule
+  could not see.  The dedup trace is `native=2`, `disk 0x80 == native PCI
+  00:01:01 ATA ch=0 dev=0` (structural), `disk 0x81 == native media (capacity
+  262144, sector 0 and last)` (media) and `suppressed=2 exposed=0`; the
+  installer scans exactly two disks and its selected path is
+  `PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)` (the native view), installs
+  `verified=1 stage1=1` with a read-back, and the NVMe model logs 92 writes
+  with **no** `SQ1 tail ... out of range`.  The USB host controllers are
+  disabled in that rig because SeaBIOS's legacy-USB SMI stream wedges Bochs'
+  SMM+VMX path; that is a model limit, recorded in
+  `hw/duet/dedup-rig/run-seabios-nvme.ps1`.
 * two ATA disks -> **two volumes**, `hd0p1` and `hd1p1`, not four; the dedup
-  trace is `suppressed=2 exposed=0`;
+  trace is `suppressed=2 exposed=0` (measured with the previous 16-block
+  volume; the structural path is the same code and is exercised by the ATA boot
+  disk in the NVMe arm above);
 * the install autotest scans exactly two disks and selects the GPT target with
   `Path : PciRoot(0x0)/Pci(0x1,0x1)/Ata(Secondary,Master,0x0)` (the native
   `ScsiDisk` path, not `VenHw(...81)`), then installs `verified=1` and re-scans
@@ -701,13 +721,13 @@ The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
 to the committed blob.  After the thirteen-patch unification (master 0001-0009 +
 native USB 0010 + ATA/SCSI/NVMe and the dedup rule 0011 + OHCI 0012 + the
 PCI function-0 scan 0013) the pinned volume is
-`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`
-(**1,048,576 B, 16 x 64 KiB blocks**), with `Efildr20`
-`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`
+`056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC`
+(**1,114,112 B, 17 x 64 KiB blocks**), with `Efildr20`
+`7145F2322537E7BA9E41AD0644105A38E74524F309D041B8003C1BD73A2C3152`
 (495,616 B) and `Efildr20Pure`
-`0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42`
-(469,290 B).  The unified set does **not** fit the old 15-block envelope: the
-used prefix is 1,033,888 B, 50,848 B over the 983,040 B of blocks, and no driver
+`C09358027C665213E4C4F5D798B681CC5C84763EC3249B3D06F825D4265F5223`
+(470,596 B).  The unified set does **not** fit the old 15-block envelope: the
+used prefix is 1,053,902 B, 70,862 B over the 983,040 B of blocks, and no driver
 was dropped to close that gap.  The loader is 12 KiB larger than the
 nine-patch one because the extra compressed payload needed the boot page table
 moved from `0x70000` to `0x73000` (patch 0011 carries that offset in `GenPage`

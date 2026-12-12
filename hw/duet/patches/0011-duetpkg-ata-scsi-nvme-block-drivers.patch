@@ -105,7 +105,7 @@ index 75626b86..dbc24342 100644
  
      #
 diff --git a/DuetPkg/DuetPkg.fdf b/DuetPkg/DuetPkg.fdf
-index af0883d5..94c6686b 100644
+index af0883d5..1e745158 100644
 --- a/DuetPkg/DuetPkg.fdf
 +++ b/DuetPkg/DuetPkg.fdf
 @@ -93,12 +93,25 @@ INF  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
@@ -140,7 +140,7 @@ index af0883d5..94c6686b 100644
    #
    # ISA support that remains is input/console only (PS/2 keyboard, serial).
    #
-@@ -111,9 +124,13 @@ INF  MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+@@ -111,9 +124,18 @@ INF  MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
  INF  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
  INF  DuetPkg/BiosVideoThunkDxe/BiosVideo.inf
    #
@@ -150,15 +150,20 @@ index af0883d5..94c6686b 100644
 +  # Storage: the BIOS's INT 13h handler is the fallback producer and the only
 +  # path to a medium the native stack cannot see (the USB stick behind the
 +  # BIOS's legacy USB emulation).  It enumerates every drive and reads through
-+  # real-mode INT 13h.  One BlockIo per physical medium: when sector 0 also
-+  # reads back byte-identically from a legacy ATA channel, this driver does
-+  # not publish the drive - the native ATA/SCSI stack wins - so the same disk
-+  # cannot appear twice.  A drive with no native match stays exposed here.
++  # real-mode INT 13h.  One BlockIo per physical medium: the drive's EDD 3.0
++  # hardware path is matched against the native BlockIo's UEFI device path
++  # (same PCI function, ATA channel and device selector); where the firmware
++  # gives no path, capacity plus sector 0 plus the last sector identify the
++  # medium only when the pairing is unique.  A matched drive is not published
++  # here - the native stack wins - so the same disk cannot appear twice.  A
++  # drive with no native match stays exposed here; an ambiguous pairing is
++  # refused, leaving both views (a duplicate is recoverable, a hidden device
++  # is not).
    #
  INF  DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf
  
 diff --git a/DuetPkg/DuetPkgX64.dsc b/DuetPkg/DuetPkgX64.dsc
-index 25631908..a776d976 100644
+index 25631908..ac8e52c8 100644
 --- a/DuetPkg/DuetPkgX64.dsc
 +++ b/DuetPkg/DuetPkgX64.dsc
 @@ -274,12 +274,25 @@
@@ -193,7 +198,7 @@ index 25631908..a776d976 100644
    #
    # ISA support that remains is input/console only (PS/2 keyboard, serial).
    #
-@@ -297,11 +310,14 @@
+@@ -297,11 +310,18 @@
    DuetPkg/BiosVideoThunkDxe/BiosVideo.inf
  
    #
@@ -206,18 +211,22 @@ index 25631908..a776d976 100644
 +  # path to a medium the native stack cannot see (the USB stick behind the
 +  # BIOS's legacy USB emulation).  It enumerates every drive (EDD AH=41h/48h,
 +  # CHS AH=08h fallback) and reads through AH=42h/AH=02h.  One BlockIo per
-+  # physical medium: when sector 0 also reads back byte-identically from a
-+  # legacy ATA channel, this driver does not publish the drive - the native
-+  # ATA/SCSI stack wins - so the same disk cannot appear twice.  A drive with
-+  # no native match stays exposed here.
++  # physical medium: the drive's EDD 3.0 hardware path is matched against the
++  # native BlockIo's UEFI device path (same PCI function, ATA channel and
++  # device selector); where the firmware gives no path, capacity plus sector 0
++  # plus the last sector identify the medium only when the pairing is unique.
++  # A matched drive is not published here - the native stack wins - so the
++  # same disk cannot appear twice.  A drive with no native match stays exposed
++  # here; an ambiguous pairing is refused, leaving both views (a duplicate is
++  # recoverable, a hidden device is not).
    #
    DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf
  
 diff --git a/DuetPkg/Int13BlockIoDxe/Int13BlockIo.c b/DuetPkg/Int13BlockIoDxe/Int13BlockIo.c
-index d81a2c2e..3c636b23 100644
+index d81a2c2e..534cdaf9 100644
 --- a/DuetPkg/Int13BlockIoDxe/Int13BlockIo.c
 +++ b/DuetPkg/Int13BlockIoDxe/Int13BlockIo.c
-@@ -2,10 +2,12 @@
+@@ -2,10 +2,13 @@
    INT 13h block I/O: enumerate the BIOS disk drives and publish each one as
    EFI_BLOCK_IO_PROTOCOL / EFI_BLOCK_IO2_PROTOCOL.
  
@@ -228,54 +237,251 @@ index d81a2c2e..3c636b23 100644
 +  INT 13h is the fallback path and the only path to a medium the native stack
 +  cannot see (the USB stick behind the BIOS's legacy USB emulation).  The
 +  native ATA/SCSI/NVMe stack is present too; Int13Dedup.c keeps one BlockIo
-+  per physical medium by not publishing a drive whose sector 0 also reads
-+  back from a legacy ATA channel.  DiskIo and Partition consume the block
-+  devices installed here and FatPkg mounts their volumes.
++  per physical medium by comparing the two views of the device (EDD 3.0
++  hardware path vs the native UEFI device path, then unique media identity).
++  DiskIo and Partition consume the block devices installed here and FatPkg
++  mounts their volumes.
  
    Copyright (c) 1999 - 2011, Intel Corporation. All rights reserved.<BR>
    Copyright (c) 2026 Eduardo Jose Tagle. All rights reserved.<BR>
-@@ -220,6 +222,16 @@ Int13PublishDrive (
-   if (!Int13ProbeDrive (Dev)) {
-     return FALSE;
-   }
-+  //
-+  // One BlockIo per physical medium: when the same sector 0 is reachable on
-+  // a legacy ATA channel, the native ATA/SCSI stack (patch 0011) publishes
-+  // it, so do not publish the INT 13h copy.  A drive with no native match
-+  // (the USB stick behind the BIOS's legacy USB emulation) is published:
-+  // INT 13h is the only path that can read it.
-+  //
-+  if (Int13DedupNativeMatch (Dev)) {
-+    return FALSE;
-+  }
+@@ -201,25 +204,22 @@ Int13ProbeDrive (
+ }
+ 
+ /**
+-  Probe one drive and, if it is usable, install its device path, BlockIo and
+-  BlockIo2 protocols on a new handle.
++  Install the device path, BlockIo and BlockIo2 protocols of a probed drive
++  that the dedup left to INT 13h.
+ 
+   @param  Dev  Instance to publish.
+ 
+   @retval TRUE   The drive was published.
+-  @retval FALSE  The drive was absent, unusable, or could not be installed.
++  @retval FALSE  The drive could not be installed.
+ **/
+ STATIC
+ BOOLEAN
+-Int13PublishDrive (
++Int13InstallDrive (
+   IN OUT INT13_BLOCK_IO_DEV  *Dev
+   )
+ {
+   EFI_STATUS  Status;
+ 
+-  if (!Int13ProbeDrive (Dev)) {
+-    return FALSE;
+-  }
    Int13BuildDevicePath (Dev);
  
    Status = gBS->InstallMultipleProtocolInterfaces (
-@@ -325,9 +337,19 @@ Int13BlockIoInitialize (
+@@ -238,14 +238,116 @@ Int13PublishDrive (
+ }
+ 
+ /**
+-  Driver entry point: prepare the real-mode thunk and enumerate the BIOS
+-  drives, publishing one block device per usable drive.
++  Probe one drive into an instance and capture the INT 13h view of its medium.
++
++  The capture MUST happen before the native controllers are connected: the
++  BIOS owns the hardware at this point, and after a native driver binds the
++  controller the legacy handler can stop answering.  The captured sectors are
++  the media half of the dedup identity.
++
++  @param  Dev  Instance to probe.
++
++  @retval TRUE   The drive is usable; Media and the dedup fingerprint are
++                 filled in.
++  @retval FALSE  The drive is absent or unusable.
++**/
++STATIC
++BOOLEAN
++Int13ProbeInto (
++  IN OUT INT13_BLOCK_IO_DEV  *Dev
++  )
++{
++  if (!Int13ProbeDrive (Dev)) {
++    return FALSE;
++  }
++  Int13DedupCaptureMedium (Dev);
++  return TRUE;
++}
++
++//
++// The probed drives and the deferred dedup completion.  The probes and the
++// INT 13h media capture happen in the driver entry (the BIOS still owns the
++// hardware); the decision and the protocol installation happen either right
++// there, when the PCI bus is already enumerated, or from the EndOfDxe event
++// when the dispatcher has not reached PciBus yet (on this firmware
++// PciBusNoEnumerationDxe is dispatched after this driver).
++//
++STATIC INT13_BLOCK_IO_DEV  *mPending[INT13_MAX_DRIVES];
++STATIC UINTN               mPendingCount;
++STATIC BOOLEAN             mResolved;
++
++/**
++  Install every pending drive the dedup left to INT 13h, then close the trace.
++**/
++STATIC
++VOID
++Int13FinishPending (
++  VOID
++  )
++{
++  INT13_BLOCK_IO_DEV  *Dev;
++  UINTN               Index;
++
++  if (mResolved) {
++    return;
++  }
++  mResolved = TRUE;
++
++  for (Index = 0; Index < mPendingCount; Index++) {
++    Dev = mPending[Index];
++    if (Dev->DedupSuppress) {
++      FreePool (Dev);
++      continue;
++    }
++    if (!Int13InstallDrive (Dev)) {
++      FreePool (Dev);
++    }
++  }
++
++  Int13DedupSummary ();
++  Int13TraceUpdate ();
++}
++
++/**
++  EndOfDxe completion: BdsDxe signals the event once every firmware-volume
++  driver has been dispatched, so PciBus exists, the PCI bus can be enumerated
++  and the native BlockIo views can be compared.  It runs before BDS connects
++  the block consumers, so the handles installed here get DiskIo, Partition and
++  FAT exactly like any other producer.
++**/
++STATIC
++VOID
++EFIAPI
++Int13DedupEndOfDxe (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  gBS->CloseEvent (Event);
++
++  if (mResolved || (mPendingCount == 0)) {
++    return;
++  }
++
++  (VOID) Int13DedupResolve (mPending, mPendingCount);
++  Int13FinishPending ();
++}
++
++/**
++  Driver entry point: prepare the real-mode thunk, probe the BIOS drives and
++  publish one block device per usable drive the native stack does not own.
++
++  The INT 13h media capture runs here, while the BIOS still owns the hardware.
++  The dedup decision needs the native BlockIo views, and PCI is not always
++  enumerated this early, so the decision and the installation may be finished
++  from the EndOfDxe event (see Int13DedupEndOfDxe above).
+ 
+   @param  ImageHandle  Handle of this driver image.
+   @param  SystemTable  Pointer to the system table.
+ 
+-  @retval EFI_SUCCESS    At least one drive was published.
+-  @retval EFI_NOT_FOUND  No usable INT 13h drive; nothing was published.
++  @retval EFI_SUCCESS    The drives were probed; publication is complete or
++                         deferred to EndOfDxe.
++  @retval EFI_NOT_FOUND  No usable INT 13h drive.
+   @retval Others         The thunk or the below-1MB buffers could not be set up.
+ **/
+ EFI_STATUS
+@@ -259,8 +361,8 @@ Int13BlockIoInitialize (
+   INT13_BLOCK_IO_DEV        *Dev;
+   THUNK_CONTEXT             *ThunkContext;
+   EFI_LEGACY_8259_PROTOCOL  *Legacy8259;
++  EFI_EVENT                 EndOfDxeEvent;
+   UINTN                     DriveNumber;
+-  UINTN                     DeviceCount;
+ 
+   Legacy8259 = NULL;
+   Status = gBS->LocateProtocol (&gEfiLegacy8259ProtocolGuid, NULL, (VOID **) &Legacy8259);
+@@ -289,7 +391,8 @@ Int13BlockIoInitialize (
+     return Status;
+   }
+ 
+-  DeviceCount = 0;
++  mPendingCount = 0;
++  mResolved     = FALSE;
+ 
+   for (DriveNumber = INT13_FIRST_FLOPPY_DRIVE; DriveNumber <= INT13_LAST_FLOPPY_DRIVE; DriveNumber++) {
+     Dev = AllocateZeroPool (sizeof (INT13_BLOCK_IO_DEV));
+@@ -301,8 +404,8 @@ Int13BlockIoInitialize (
+     Dev->ThunkContext = ThunkContext;
+     Dev->DriveNumber  = (UINT8) DriveNumber;
+ 
+-    if (Int13PublishDrive (Dev)) {
+-      DeviceCount++;
++    if (Int13ProbeInto (Dev) && (mPendingCount < INT13_MAX_DRIVES)) {
++      mPending[mPendingCount++] = Dev;
+     } else {
+       FreePool (Dev);
+     }
+@@ -318,18 +421,45 @@ Int13BlockIoInitialize (
+     Dev->ThunkContext = ThunkContext;
+     Dev->DriveNumber  = (UINT8) DriveNumber;
+ 
+-    if (Int13PublishDrive (Dev)) {
+-      DeviceCount++;
++    if (Int13ProbeInto (Dev) && (mPendingCount < INT13_MAX_DRIVES)) {
++      mPending[mPendingCount++] = Dev;
+     } else {
+       FreePool (Dev);
      }
    }
  
-+  Int13DedupSummary ();
-+
-   Int13TraceUpdate ();
- 
-   if (DeviceCount == 0) {
-+    //
-+    // Every drive this firmware saw is owned by the native stack.  That is
-+    // the designed outcome, not a failure: the native drivers publish them
-+    // when BDS connects the controllers.
-+    //
-+    if (Int13DedupSuppressedCount () != 0) {
-+      return EFI_SUCCESS;
-+    }
+-  Int13TraceUpdate ();
+-
+-  if (DeviceCount == 0) {
++  if (mPendingCount == 0) {
++    Int13DedupSummary ();
++    Int13TraceUpdate ();
      return EFI_NOT_FOUND;
    }
++
++  //
++  // One BlockIo per physical medium.  A complete PCI view lets the decision be
++  // made now; otherwise it is made at EndOfDxe, still before BDS connects the
++  // block consumers.
++  //
++  if (Int13DedupResolve (mPending, mPendingCount)) {
++    Int13FinishPending ();
++    return EFI_SUCCESS;
++  }
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  Int13DedupEndOfDxe,
++                  NULL,
++                  &gEfiEndOfDxeEventGroupGuid,
++                  &EndOfDxeEvent
++                  );
++  if (EFI_ERROR (Status)) {
++    //
++    // No way to wait for the bus: publish every drive unmerged.  A duplicate
++    // is recoverable; leaving the firmware with no block device is not.
++    //
++    Int13FinishPending ();
++  }
++
    return EFI_SUCCESS;
+ }
+ 
 diff --git a/DuetPkg/Int13BlockIoDxe/Int13BlockIo.h b/DuetPkg/Int13BlockIoDxe/Int13BlockIo.h
-index ae479f5a..2cd3743d 100644
+index ae479f5a..91e388e7 100644
 --- a/DuetPkg/Int13BlockIoDxe/Int13BlockIo.h
 +++ b/DuetPkg/Int13BlockIoDxe/Int13BlockIo.h
-@@ -6,12 +6,17 @@
+@@ -6,12 +6,19 @@
  
    DUET normally brings its own USB (UHCI/EHCI) and ATA/AHCI stacks.  On a
    board whose legacy USB emulation owns the controller before DXE starts those
@@ -288,25 +494,79 @@ index ae479f5a..2cd3743d 100644
 +  and reads and writes through the BIOS (INT 13h AH=42h/43h, or AH=02h/03h CHS
    when the extended calls are absent) using a bounce buffer below 1 MB.
  
-+  The native ATA/SCSI/NVMe stack is present as well (patch 0011).  A drive
-+  whose sector 0 also reads back byte-identically from a legacy ATA channel is
-+  not published here: the native stack owns that medium ("one BlockIo per
-+  physical medium", Int13Dedup.c).  A drive with no native match - the legacy
-+  USB stick - is published, because INT 13h is the only path that can read it.
++  The native ATA/SCSI/NVMe stack is present as well (patch 0011).  A drive is
++  not published here when the native stack owns the same medium ("one BlockIo
++  per physical medium", Int13Dedup.c): the EDD 3.0 hardware path identifies an
++  ATA/ATAPI port structurally and, where the firmware gives no path, capacity
++  plus sector 0 plus the last sector identify the medium when the pairing is
++  unique.  A drive with no native match - the legacy USB stick - is published,
++  because INT 13h is the only path that can read it.
 +
    The device is read-write.  A boot manager that can only read cannot save its
    configuration, install to a disk or persist DUET's \EFIVAR.BIN, and a
    read-only BlockIo makes every consumer downstream read-only (that is exactly
-@@ -331,6 +336,24 @@ Int13BlockIo2FlushBlocksEx (
+@@ -42,10 +49,13 @@
+ 
+ #include <Uefi.h>
+ 
++#include <Guid/EventGroup.h>
++
+ #include <Protocol/BlockIo.h>
+ #include <Protocol/BlockIo2.h>
+ #include <Protocol/DevicePath.h>
+ #include <Protocol/Legacy8259.h>
++#include <Protocol/PciIo.h>
+ 
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+@@ -182,6 +192,31 @@ typedef struct {
+   UINT8                       MaxSector;
+ 
+   UINT8                       LastStatus;
++
++  //
++  // EDD 3.0 hardware path (AH=48h with the T13 buffer size).  When the BIOS
++  // supplies one it is the structural identity Int13Dedup.c compares against
++  // the native BlockIo's UEFI device path: PCI bus/device/function, the ATA
++  // channel and the master/slave selector.  A BIOS that does not answer the
++  // EDD 3.0 form leaves EddPathValid FALSE and the dedup falls back to media
++  // identity (or refuses to merge).
++  //
++  BOOLEAN                     EddPathValid;
++  UINT8                       EddPciBus;
++  UINT8                       EddPciDevice;
++  UINT8                       EddPciFunction;
++  UINT8                       EddAtaChannel;   // 0 primary, 1 secondary
++  UINT8                       EddAtaSlave;     // 0 master, 1 slave
++
++  //
++  // The INT 13h view of the medium, captured before the native drivers take
++  // the hardware over: sector 0, the last sector and whether both reads
++  // succeeded.  512-byte sectors only; any other size is "no media identity".
++  //
++  BOOLEAN                     DedupMediaOk;
++  BOOLEAN                     DedupSuppress;   // a native view owns the medium
++  UINT8                       DedupFirst[512];
++  UINT8                       DedupLast[512];
+ } INT13_BLOCK_IO_DEV;
+ 
+ #define INT13_BLOCK_IO_FROM_THIS(a) \
+@@ -331,6 +366,30 @@ Int13BlockIo2FlushBlocksEx (
    IN OUT EFI_BLOCK_IO2_TOKEN     *Token
    );
  
 +//
 +// Native-block dedup (Int13Dedup.c, patch 0011).
 +//
++VOID
++Int13DedupCaptureMedium (
++  IN OUT INT13_BLOCK_IO_DEV  *Dev
++  );
++
 +BOOLEAN
-+Int13DedupNativeMatch (
-+  IN INT13_BLOCK_IO_DEV  *Dev
++Int13DedupResolve (
++  IN OUT INT13_BLOCK_IO_DEV  **Devs,
++  IN     UINTN               Count
 +  );
 +
 +UINTN
@@ -323,10 +583,10 @@ index ae479f5a..2cd3743d 100644
  // Real-mode thunk (LegacyThunk.c).
  //
 diff --git a/DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf b/DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf
-index 8e3de305..769bfdd9 100644
+index 8e3de305..f05b101f 100644
 --- a/DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf
 +++ b/DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf
-@@ -4,9 +4,12 @@
+@@ -4,9 +4,13 @@
  #  DiskIo/Partition/FAT stack can mount the volumes the firmware booted from.
  #
  #  This module replaces the single-drive DuetPkg/BiosBlockIoDxe experiment.
@@ -336,13 +596,14 @@ index 8e3de305..769bfdd9 100644
 +#  The native USB stack stays depex-gated and the native ATA/SCSI/NVMe stack
 +#  is present, so both can publish BlockIo.  This driver therefore applies
 +#  the one-BlockIo-per-physical-medium rule in Int13Dedup.c: a drive whose
-+#  sector 0 is also reachable on a legacy ATA channel is left to the native
-+#  stack, and a drive with no native match (a legacy-USB stick) is published
-+#  here.  INT 13h remains the fallback and the only path to that stick.
++#  EDD 3.0 hardware path (or, with no path, whose capacity and sector 0 and
++#  last sector uniquely) matches a native BlockIo is left to the native stack,
++#  and a drive with no native match (a legacy-USB stick) is published here.
++#  INT 13h remains the fallback and the only path to that stick.
  #
  #  Copyright (c) 1999 - 2011, Intel Corporation. All rights reserved.<BR>
  #  Copyright (c) 2026 Eduardo Jose Tagle. All rights reserved.<BR>
-@@ -27,6 +30,7 @@
+@@ -27,6 +31,7 @@
    Int13BlockIo.h
    Edd.h
    Int13BlockIo.c
@@ -350,38 +611,86 @@ index 8e3de305..769bfdd9 100644
    Int13Read.c
    Int13Trace.c
    LegacyThunk.c
+@@ -46,11 +51,16 @@
+   MemoryAllocationLib
+   PrintLib
+ 
++[Guids]
++  gEfiEndOfDxeEventGroupGuid
++
+ [Protocols]
+   gEfiBlockIoProtocolGuid
+   gEfiBlockIo2ProtocolGuid
+   gEfiDevicePathProtocolGuid
+   gEfiLegacy8259ProtocolGuid
++  gEfiPciIoProtocolGuid
++  gEfiPciRootBridgeIoProtocolGuid
+ 
+ [Depex]
+   gEfiLegacy8259ProtocolGuid
 diff --git a/DuetPkg/Int13BlockIoDxe/Int13Dedup.c b/DuetPkg/Int13BlockIoDxe/Int13Dedup.c
 new file mode 100644
-index 00000000..8115e468
+index 00000000..b9b5af4b
 --- /dev/null
 +++ b/DuetPkg/Int13BlockIoDxe/Int13Dedup.c
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,727 @@
 +/** @file
-+  One BlockIo per physical medium: keep the native ATA/SCSI or NVMe disk and
-+  suppress the INT 13h copy of the same medium.
++  One BlockIo per physical medium: keep the native ATA/SCSI or NVMe BlockIo
++  and suppress the INT 13h view of the same medium.
 +
 +  The unified firmware volume has two block producers: this INT 13h driver
 +  (what the BIOS serves) and the native IDE/SATA/ATA/SCSI -> ScsiDisk stack
 +  (and NVMe) added by patch 0011.  A disk the BIOS also exposes through
 +  INT 13h is then reachable twice - once as VenHw(...BIOS drive...) and once
-+  as PciRoot(...)/Ata(...) - and every consumer (PartitionDxe, FatPkg, the
-+  installer) sees two media where there is one.
++  as PciRoot(...)/Ata(...) or .../NVMe(...) - and every consumer
++  (PartitionDxe, FatPkg, the installer) sees two media where there is one.
 +
-+  The identity rule is content, not a device path: read sector 0 through
-+  INT 13h, then read sector 0 from each of the four legacy ATA channels with
-+  PIO and compare 512 bytes.  That is the same comparison
-+  DuetPkg/FSVariable/NvRuntimeFlush.c uses in NvAtaFindStore() to prove which
-+  ATA channel owns the variable store, extended with the capacity check so
-+  two different media that happen to share their first sector are not merged.
++  The old rule compared only the four legacy IDE channels, so it could not
++  see an NVMe namespace the firmware exposes through its own INT 13h handler
++  (SeaBIOS 1.16 does exactly that), nor a SATA disk behind an AHCI controller
++  (the legacy ports do not decode in AHCI mode).  Those drives stayed
++  published twice, and both views drove the same controller queue pair: the
++  NVMe model logged "SQ1 tail 69 out of range (2 entries)" after DUET
++  re-created qid 1.  The identity rule is now the one the firmware itself
++  provides, in two levels:
 +
-+  A match means the native stack will publish this medium, so the INT 13h
-+  drive is not published: native wins.  No match means INT 13h is the only
-+  path that can read the medium (a USB stick behind the BIOS's legacy USB
-+  emulation, or a disk whose controller is not in the native set), so the
-+  INT 13h drive is published.  The boot stick is exactly that case.
++  1. STRUCTURAL (authoritative).  INT 13h AH=48h can return the EDD 3.0
++     hardware path of the drive.  For an ATA/ATAPI drive it carries the PCI
++     bus/device/function of the controller and the ATA channel, and the
++     device selector (master/slave).  The native BlockIo handle's UEFI
++     device path carries the same facts as Pci(bus,device,function) plus
++     Ata(primary/secondary, master/slave, lun).  Equal fields mean the same
++     controller port and device selector; two devices cannot occupy one port,
++     so this can never merge two distinct media.  If the firmware hands the
++     same path to two drives the comparison is ambiguous and neither is
++     merged.
 +
-+  The probe is read-only (IDENTIFY DEVICE and READ SECTORS) and runs before
-+  the native stack binds, so it does not depend on any native driver.
++  2. MEDIA (fallback, only when the firmware supplied no hardware path).
++     Capacity, sector 0 and the last sector must all match a native handle,
++     and the pairing must be unique in BOTH directions: the INT 13h drive
++     must have exactly one native candidate, that native handle must have
++     exactly one INT 13h candidate, and neither side may already be claimed.
++     "Exactly one match, else refuse" - an ambiguous pairing leaves both
++     views published, because a duplicate is recoverable and hiding a real
++     second device is not.  A device with no native candidate at all (the
++     USB stick behind the BIOS's legacy USB emulation) is always published
++     through INT 13h.
++
++  Why the media fallback cannot merge two identical sticks: the native USB
++  stack is `[Depex]`-gated on gSse42HvUsbNativePolicyProtocolGuid and stays
++  undispatsched until the boot manager's [U] action, so at this point a USB
++  stick has no native BlockIo at all - both sticks are INT 13h-only and are
++  both published.  The only native producers that can exist here are ATA,
++  SATA and NVMe, whose device paths are matched structurally where the
++  firmware gives a path, and media-matched only under the bijective rule.
++
++  The decision is made before this driver publishes anything, but after the
++  native controllers are connected: the INT 13h media is read first (the
++  BIOS still owns the hardware), then the storage controllers are connected
++  so the native stack publishes what it can bind, and only then are the two
++  views compared.  If the native driver does not bind, no native handle
++  exists, so the INT 13h view is kept - the fallback is never removed on a
++  promise.
 +
 +  Copyright (c) 2026 Eduardo Jose Tagle. All rights reserved.<BR>
 +  This program and the accompanying materials are licensed and made available
@@ -392,386 +701,629 @@ index 00000000..8115e468
 +#include "Int13BlockIo.h"
 +
 +//
-+// The four legacy ATA channels.  The native stack drives the same hardware
-+// through AtaAtapiPassThruDxe; these ports are the identity probe only.
++// The native BlockIo table.  A firmware volume with more than this many
++// native whole-disk handles is out of scope; extra handles are ignored, which
++// can only leave a duplicate published (the safe direction).
 +//
-+#define INT13_ATA_REG_DATA          0x00
-+#define INT13_ATA_REG_ERROR         0x01
-+#define INT13_ATA_REG_SECCOUNT      0x02
-+#define INT13_ATA_REG_LBA0          0x03
-+#define INT13_ATA_REG_LBA1          0x04
-+#define INT13_ATA_REG_LBA2          0x05
-+#define INT13_ATA_REG_DEVSEL        0x06
-+#define INT13_ATA_REG_STATUS        0x07
-+#define INT13_ATA_REG_COMMAND       0x07
++#define INT13_DEDUP_MAX_NATIVE   16
++#define INT13_DEDUP_SECTOR       512
 +
-+#define INT13_ATA_STATUS_BSY        0x80
-+#define INT13_ATA_STATUS_DRDY       0x40
-+#define INT13_ATA_STATUS_DF         0x20
-+#define INT13_ATA_STATUS_DRQ        0x08
-+#define INT13_ATA_STATUS_ERR        0x01
++#define INT13_DEDUP_PCI_CLASS_MASS_STORAGE  0x01
 +
-+#define INT13_ATA_COMMAND_IDENTIFY        0xEC
-+#define INT13_ATA_COMMAND_READ_SECTORS    0x20
++typedef struct {
++  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
++  BOOLEAN                IsAta;
++  BOOLEAN                IsSata;
++  BOOLEAN                IsNvme;
++  UINT8                  PciBus;
++  UINT8                  PciDevice;
++  UINT8                  PciFunction;
++  UINT8                  AtaChannel;   // ATAPI PrimarySecondary / SATA HBA port
++  UINT8                  AtaSlave;     // ATAPI SlaveMaster
++  UINT32                 BlockSize;
++  UINT64                 Capacity;     // LastBlock + 1
++  BOOLEAN                Claimed;
++  BOOLEAN                MediaRead;
++  BOOLEAN                MediaOk;
++  UINT8                  First[INT13_DEDUP_SECTOR];
++  UINT8                  Last[INT13_DEDUP_SECTOR];
++} INT13_DEDUP_NATIVE;
 +
-+#define INT13_ATA_POLL_LIMIT        500000
++STATIC INT13_DEDUP_NATIVE  mNative[INT13_DEDUP_MAX_NATIVE];
++STATIC UINTN               mNativeCount;
++STATIC UINTN               mNativeOverflow;
 +
-+#define INT13_ATA_PRIMARY_BASE      0x1F0
-+#define INT13_ATA_PRIMARY_ALT       0x3F6
-+#define INT13_ATA_SECONDARY_BASE    0x170
-+#define INT13_ATA_SECONDARY_ALT     0x376
++STATIC UINTN               mDedupSuppressed;
++STATIC UINTN               mDedupExposed;
++STATIC UINTN               mDedupStructural;
++STATIC UINTN               mDedupMedia;
 +
-+STATIC UINTN    mDedupSuppressed;
-+STATIC UINTN    mDedupExposed;
 +//
-+// One legacy ATA channel can back at most one INT 13h drive.  Two
-+// different media can share sector 0 and capacity (two disks made by the
-+// same image builder have an identical protective MBR), so the channel
-+// that already matched a drive is skipped: without this, a second drive
-+// with the same first sector would be matched to the FIRST channel and
-+// suppressed even when it has no native producer of its own.
++// 8-byte aligned scratch for a BlockIo read: the protocol's IoAlign is
++// usually zero but the scratch keeps the copy safe for the common 2/4/8
++// alignments.  A device that demands more alignment refuses the read, and a
++// read that fails is simply "no media identity" (the fail-safe branch).
 +//
-+STATIC BOOLEAN  mDedupChannelClaimed[4];
++STATIC UINT64  mSectorScratch[INT13_DEDUP_SECTOR / sizeof (UINT64)];
 +
 +/**
-+  Wait until the selected ATA device clears BSY.
++  Record one INT 13h line on the port-0xE9 console.
 +
-+  @param[in]  Base    Command block base port.
-+  @param[out] Status  Last status read (optional).
-+
-+  @retval EFI_SUCCESS      The device is not busy.
-+  @retval EFI_DEVICE_ERROR No device behind those ports (status 0xFF).
-+  @retval EFI_TIMEOUT      BSY never cleared.
-+**/
-+STATIC
-+EFI_STATUS
-+Int13AtaWaitNotBusy (
-+  IN  UINT16  Base,
-+  OUT UINT8   *Status OPTIONAL
-+  )
-+{
-+  UINT32  Index;
-+  UINT8   Sr;
-+
-+  for (Index = 0; Index < INT13_ATA_POLL_LIMIT; Index++) {
-+    Sr = IoRead8 ((UINTN) Base + INT13_ATA_REG_STATUS);
-+    if (Sr == 0xFF) {
-+      if (Status != NULL) {
-+        *Status = Sr;
-+      }
-+      return EFI_DEVICE_ERROR;
-+    }
-+    if ((Sr & INT13_ATA_STATUS_BSY) == 0) {
-+      if (Status != NULL) {
-+        *Status = Sr;
-+      }
-+      return EFI_SUCCESS;
-+    }
-+  }
-+  if (Status != NULL) {
-+    *Status = IoRead8 ((UINTN) Base + INT13_ATA_REG_STATUS);
-+  }
-+  return EFI_TIMEOUT;
-+}
-+
-+/**
-+  Wait until the selected ATA device is ready to transfer a PIO sector.
-+**/
-+STATIC
-+EFI_STATUS
-+Int13AtaWaitDrq (
-+  IN  UINT16  Base,
-+  OUT UINT8   *Status OPTIONAL
-+  )
-+{
-+  UINT32  Index;
-+  UINT8   Sr;
-+
-+  for (Index = 0; Index < INT13_ATA_POLL_LIMIT; Index++) {
-+    Sr = IoRead8 ((UINTN) Base + INT13_ATA_REG_STATUS);
-+    if (Sr == 0xFF) {
-+      if (Status != NULL) {
-+        *Status = Sr;
-+      }
-+      return EFI_DEVICE_ERROR;
-+    }
-+    if ((Sr & INT13_ATA_STATUS_BSY) == 0) {
-+      if ((Sr & (INT13_ATA_STATUS_ERR | INT13_ATA_STATUS_DF)) != 0) {
-+        if (Status != NULL) {
-+          *Status = Sr;
-+        }
-+        return EFI_DEVICE_ERROR;
-+      }
-+      if ((Sr & INT13_ATA_STATUS_DRQ) != 0) {
-+        if (Status != NULL) {
-+          *Status = Sr;
-+        }
-+        return EFI_SUCCESS;
-+      }
-+    }
-+  }
-+  if (Status != NULL) {
-+    *Status = IoRead8 ((UINTN) Base + INT13_ATA_REG_STATUS);
-+  }
-+  return EFI_TIMEOUT;
-+}
-+
-+/**
-+  Four ATA status port reads, the standard 400 ns settle delay.
++  @param[in]  Format  AsciiSPrint format.
++  @param[in]  ...     Its arguments.
 +**/
 +STATIC
 +VOID
-+Int13AtaDelay400 (
-+  IN UINT16  Base,
-+  IN UINT16  AltBase
++Int13DedupPrint (
++  IN CONST CHAR8  *Format,
++  ...
 +  )
 +{
-+  (VOID) IoRead8 ((UINTN) Base + INT13_ATA_REG_STATUS);
-+  (VOID) IoRead8 ((UINTN) AltBase);
-+  (VOID) IoRead8 ((UINTN) AltBase);
-+  (VOID) IoRead8 ((UINTN) AltBase);
++  VA_LIST  Marker;
++  CHAR8    Line[INT13_VGA_COLUMNS + 64];
++
++  VA_START (Marker, Format);
++  AsciiVSPrint (Line, sizeof (Line), Format, Marker);
++  VA_END (Marker);
++  Int13E9Print (Line);
 +}
 +
 +/**
-+  Select an ATA master/slave device on a channel.
++  Walk a native device path and extract the facts the EDD 3.0 hardware path
++  also carries.
++
++  Only a path with a PCI node is accepted: the comparison needs the
++  controller's bus/device/function.  A media node (partition, file) means
++  this is not a whole-disk BlockIo and it is rejected.
++
++  @param[in]   DevicePath  The native handle's device path.
++  @param[out]  Native      Filled in with the PCI/ATA/NVMe facts.
++
++  @retval TRUE   The path names a whole PCI-attached ATA/SATA/NVMe device.
++  @retval FALSE  Not a native whole-disk storage path.
 +**/
 +STATIC
-+EFI_STATUS
-+Int13AtaSelect (
-+  IN UINT16  Base,
-+  IN UINT16  AltBase,
-+  IN UINT8   Drive
++BOOLEAN
++Int13DedupParseNativePath (
++  IN  EFI_DEVICE_PATH_PROTOCOL  *DevicePath,
++  OUT INT13_DEDUP_NATIVE        *Native
 +  )
 +{
-+  IoWrite8 (
-+    (UINTN) Base + INT13_ATA_REG_DEVSEL,
-+    (UINT8) (0xA0 | ((Drive != 0) ? 0x10 : 0x00))
-+    );
-+  Int13AtaDelay400 (Base, AltBase);
-+  return Int13AtaWaitNotBusy (Base, NULL);
-+}
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  BOOLEAN                   HasPci;
 +
-+/**
-+  Issue IDENTIFY DEVICE and return the 256-word identify block.
-+**/
-+STATIC
-+EFI_STATUS
-+Int13AtaIdentify (
-+  IN  UINT16  Base,
-+  IN  UINT16  AltBase,
-+  IN  UINT8   Drive,
-+  OUT UINT16  *Identify
-+  )
-+{
-+  UINT32  Index;
-+  UINT8   Sr;
-+
-+  if (EFI_ERROR (Int13AtaSelect (Base, AltBase, Drive))) {
-+    return EFI_DEVICE_ERROR;
++  if (DevicePath == NULL) {
++    return FALSE;
 +  }
 +
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_SECCOUNT, 0);
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_LBA0, 0);
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_LBA1, 0);
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_LBA2, 0);
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_COMMAND, INT13_ATA_COMMAND_IDENTIFY);
-+  Int13AtaDelay400 (Base, AltBase);
++  HasPci = FALSE;
++  for (Node = DevicePath; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++    if (DevicePathNodeLength (Node) < sizeof (EFI_DEVICE_PATH_PROTOCOL)) {
++      return FALSE;
++    }
 +
-+  if (EFI_ERROR (Int13AtaWaitNotBusy (Base, &Sr))) {
-+    return EFI_DEVICE_ERROR;
-+  }
-+  if ((Sr == 0x00) || ((Sr & (INT13_ATA_STATUS_ERR | INT13_ATA_STATUS_DF)) != 0)) {
-+    return EFI_DEVICE_ERROR;
-+  }
-+  if ((Sr & INT13_ATA_STATUS_DRQ) == 0) {
-+    if (EFI_ERROR (Int13AtaWaitDrq (Base, &Sr))) {
-+      return EFI_DEVICE_ERROR;
++    if (DevicePathType (Node) == MEDIA_DEVICE_PATH) {
++      //
++      // A partition (HD()) or a file path: not the whole medium.
++      //
++      return FALSE;
++    }
++
++    if ((DevicePathType (Node) == HARDWARE_DEVICE_PATH) &&
++        (DevicePathSubType (Node) == HW_PCI_DP)) {
++      Native->PciFunction = ((PCI_DEVICE_PATH *) Node)->Function;
++      Native->PciDevice   = ((PCI_DEVICE_PATH *) Node)->Device;
++      HasPci              = TRUE;
++      continue;
++    }
++
++    if ((DevicePathType (Node) == MESSAGING_DEVICE_PATH) &&
++        (DevicePathSubType (Node) == MSG_ATAPI_DP)) {
++      Native->IsAta      = TRUE;
++      Native->AtaChannel = ((ATAPI_DEVICE_PATH *) Node)->PrimarySecondary;
++      Native->AtaSlave   = ((ATAPI_DEVICE_PATH *) Node)->SlaveMaster;
++      continue;
++    }
++
++    if ((DevicePathType (Node) == MESSAGING_DEVICE_PATH) &&
++        (DevicePathSubType (Node) == MSG_SATA_DP)) {
++      Native->IsSata = TRUE;
++      continue;
++    }
++
++    if ((DevicePathType (Node) == MESSAGING_DEVICE_PATH) &&
++        (DevicePathSubType (Node) == MSG_NVME_NAMESPACE_DP)) {
++      Native->IsNvme = TRUE;
++      continue;
 +    }
 +  }
 +
-+  for (Index = 0; Index < 256; Index++) {
-+    Identify[Index] = IoRead16 ((UINTN) Base + INT13_ATA_REG_DATA);
-+  }
-+
-+  if (EFI_ERROR (Int13AtaWaitNotBusy (Base, NULL))) {
-+    return EFI_DEVICE_ERROR;
-+  }
-+  return EFI_SUCCESS;
++  return (BOOLEAN) (HasPci && (Native->IsAta || Native->IsSata || Native->IsNvme));
 +}
 +
 +/**
-+  Extract the addressable sector count from an IDENTIFY block.
++  Read a native handle's sector 0 and last sector once.
++
++  @param[in,out]  Native  Entry whose media state is filled in.
 +**/
 +STATIC
-+EFI_STATUS
-+Int13AtaCapacity (
-+  IN  UINT16  *Identify,
-+  OUT UINT64  *Capacity
++VOID
++Int13DedupReadNative (
++  IN OUT INT13_DEDUP_NATIVE  *Native
 +  )
 +{
-+  if ((Identify[49] & 0x0200) == 0) {
-+    return EFI_UNSUPPORTED;
++  EFI_STATUS  Status;
++
++  if (Native->MediaRead) {
++    return;
++  }
++  Native->MediaRead = TRUE;
++  Native->MediaOk   = FALSE;
++
++  if ((Native->BlockIo == NULL) || (Native->BlockIo->Media == NULL)) {
++    return;
++  }
++  if (!Native->BlockIo->Media->MediaPresent || Native->BlockIo->Media->ReadOnly) {
++    //
++    // A read-only medium is not merged: the native view could not replace
++    // the INT 13h one for a consumer that writes.
++    //
++    return;
++  }
++  if ((Native->BlockIo->Media->BlockSize != INT13_DEDUP_SECTOR) ||
++      (Native->BlockIo->Media->LastBlock == 0)) {
++    return;
 +  }
 +
-+  if ((Identify[83] & 0x0400) != 0) {
-+    *Capacity = ((UINT64) Identify[100]) |
-+                ((UINT64) Identify[101] << 16) |
-+                ((UINT64) Identify[102] << 32) |
-+                ((UINT64) Identify[103] << 48);
-+  } else {
-+    *Capacity = ((UINT64) Identify[60]) | ((UINT64) Identify[61] << 16);
++  Status = Native->BlockIo->ReadBlocks (
++                             Native->BlockIo,
++                             Native->BlockIo->Media->MediaId,
++                             0,
++                             INT13_DEDUP_SECTOR,
++                             mSectorScratch
++                             );
++  if (EFI_ERROR (Status)) {
++    return;
 +  }
++  CopyMem (Native->First, mSectorScratch, INT13_DEDUP_SECTOR);
 +
-+  if (*Capacity == 0) {
-+    return EFI_UNSUPPORTED;
++  Status = Native->BlockIo->ReadBlocks (
++                             Native->BlockIo,
++                             Native->BlockIo->Media->MediaId,
++                             Native->BlockIo->Media->LastBlock,
++                             INT13_DEDUP_SECTOR,
++                             mSectorScratch
++                             );
++  if (EFI_ERROR (Status)) {
++    return;
 +  }
-+  return EFI_SUCCESS;
++  CopyMem (Native->Last, mSectorScratch, INT13_DEDUP_SECTOR);
++
++  Native->BlockSize = Native->BlockIo->Media->BlockSize;
++  Native->Capacity  = (UINT64) Native->BlockIo->Media->LastBlock + 1;
++  Native->MediaOk   = TRUE;
 +}
 +
 +/**
-+  Read one 512-byte sector with ATA PIO.
++  Collect every native whole-disk BlockIo the firmware volume produced.
++
++  The native controllers are connected first (only the mass-storage PCI
++  functions), so a driver that can bind has bound by the time this runs.  The
++  count is kept in a fixed table; overflow is logged and only means "no
++  identity for the extra handles" (duplicates stay, nothing is hidden).
++
++  @retval TRUE   The PCI view is complete: the root bridge(s) enumerated and
++                 the BlockIo table reflects every native producer that can
++                 bind now.
++  @retval FALSE  The PCI bus has not been enumerated yet (PciBus is dispatched
++                 after this driver on this firmware).  Nothing was decided; the
++                 caller must retry from the EndOfDxe event.
 +**/
 +STATIC
-+EFI_STATUS
-+Int13AtaReadSector (
-+  IN  UINT16  Base,
-+  IN  UINT16  AltBase,
-+  IN  UINT8   Drive,
-+  IN  UINT32  Lba,
-+  OUT UINT8   *Buffer
++BOOLEAN
++Int13DedupCollectNative (
++  VOID
 +  )
 +{
-+  UINT32  Word;
-+  UINT8   Sr;
++  EFI_STATUS            Status;
++  EFI_HANDLE            *Handles;
++  UINTN                 HandleCount;
++  UINTN                 PciIoCount;
++  UINTN                 Index;
++  EFI_PCI_IO_PROTOCOL   *PciIo;
++  UINT8                 BaseClass;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++  EFI_BLOCK_IO_PROTOCOL     *BlockIo;
++  INT13_DEDUP_NATIVE        *Native;
 +
-+  if (EFI_ERROR (Int13AtaSelect (Base, AltBase, Drive))) {
-+    return EFI_DEVICE_ERROR;
++  //
++  // Enumerate the PCI bus first.  This driver is dispatched before BDS, so
++  // the PciIo handles the native stack binds do not exist until the root
++  // bridge has been connected once.  Connect it NON-recursively: PciBus
++  // enumerates the functions and installs PciIo, but no device driver starts.
++  //
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiPciRootBridgeIoProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  if (EFI_ERROR (Status)) {
++    Int13DedupPrint ("INT13: DEDUP collect: no root bridge handles (%r)\r\n", Status);
++    return FALSE;
++  }
++  Int13DedupPrint ("INT13: DEDUP collect: pci roots=%d\r\n", HandleCount);
++  for (Index = 0; Index < HandleCount; Index++) {
++    Status = gBS->ConnectController (Handles[Index], NULL, NULL, FALSE);
++    if (EFI_ERROR (Status)) {
++      Int13DedupPrint ("INT13: DEDUP collect: root connect status=%r\r\n", Status);
++    }
++  }
++  FreePool (Handles);
++
++  //
++  // A root bridge whose PciBus driver binding has not been dispatched yet
++  // yields no PciIo: the native view is incomplete and nothing may be merged.
++  //
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiPciIoProtocolGuid,
++                  NULL,
++                  &PciIoCount,
++                  &Handles
++                  );
++  if (EFI_ERROR (Status) || (PciIoCount == 0)) {
++    Int13DedupPrint ("INT13: DEDUP collect: PCI view incomplete - deferring to EndOfDxe\r\n");
++    if (!EFI_ERROR (Status)) {
++      FreePool (Handles);
++    }
++    return FALSE;
++  }
++  Int13DedupPrint ("INT13: DEDUP collect: pciio=%d\r\n", PciIoCount);
++  for (Index = 0; Index < PciIoCount; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiPciIoProtocolGuid, (VOID **) &PciIo);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    Status = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint8, 0x0B, 1, &BaseClass);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    if (BaseClass != INT13_DEDUP_PCI_CLASS_MASS_STORAGE) {
++      continue;
++    }
++    gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
++  }
++  FreePool (Handles);
++
++  //
++  // Enumerate the block handles that appeared.  Our own handles do not exist
++  // yet, so every handle with a native storage path is a native view.
++  //
++  mNativeCount    = 0;
++  mNativeOverflow = 0;
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiBlockIoProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  if (EFI_ERROR (Status)) {
++    Int13DedupPrint ("INT13: DEDUP collect: no blockio handles (%r)\r\n", Status);
++    return TRUE;
++  }
++  Int13DedupPrint ("INT13: DEDUP collect: blockio=%d\r\n", HandleCount);
++
++  for (Index = 0; Index < HandleCount; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, (VOID **) &DevicePath);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **) &BlockIo);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    if (BlockIo->Media == NULL) {
++      continue;
++    }
++    if (BlockIo->Media->LogicalPartition) {
++      continue;
++    }
++
++    if (mNativeCount >= INT13_DEDUP_MAX_NATIVE) {
++      mNativeOverflow++;
++      continue;
++    }
++
++    Native = &mNative[mNativeCount];
++    ZeroMem (Native, sizeof (*Native));
++    Native->BlockIo  = BlockIo;
++    Native->Claimed  = FALSE;
++    Native->MediaRead = FALSE;
++    if (!Int13DedupParseNativePath (DevicePath, Native)) {
++      continue;
++    }
++    if ((BlockIo->Media->BlockSize != INT13_DEDUP_SECTOR) ||
++        (BlockIo->Media->LastBlock == 0) ||
++        (BlockIo->Media->LastBlock == 0xFFFFFFFFFFFFFFFFULL)) {
++      continue;
++    }
++    Int13DedupReadNative (Native);
++    mNativeCount++;
 +  }
 +
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_SECCOUNT, 1);
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_LBA0, (UINT8) (Lba & 0xFF));
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_LBA1, (UINT8) ((Lba >> 8) & 0xFF));
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_LBA2, (UINT8) ((Lba >> 16) & 0xFF));
-+  IoWrite8 (
-+    (UINTN) Base + INT13_ATA_REG_DEVSEL,
-+    (UINT8) (0xE0 | ((Drive != 0) ? 0x10 : 0x00) | ((Lba >> 24) & 0x0F))
-+    );
-+  Int13AtaDelay400 (Base, AltBase);
-+  IoWrite8 ((UINTN) Base + INT13_ATA_REG_COMMAND, INT13_ATA_COMMAND_READ_SECTORS);
-+  Int13AtaDelay400 (Base, AltBase);
-+
-+  if (EFI_ERROR (Int13AtaWaitDrq (Base, &Sr))) {
-+    return EFI_DEVICE_ERROR;
-+  }
-+
-+  for (Word = 0; Word < 256; Word++) {
-+    UINT16  Data;
-+
-+    Data = IoRead16 ((UINTN) Base + INT13_ATA_REG_DATA);
-+    Buffer[Word * 2]     = (UINT8) (Data & 0xFF);
-+    Buffer[Word * 2 + 1] = (UINT8) (Data >> 8);
-+  }
-+
-+  if (EFI_ERROR (Int13AtaWaitNotBusy (Base, &Sr))) {
-+    return EFI_DEVICE_ERROR;
-+  }
-+  if ((Sr & (INT13_ATA_STATUS_ERR | INT13_ATA_STATUS_DF)) != 0) {
-+    return EFI_DEVICE_ERROR;
-+  }
-+  return EFI_SUCCESS;
++  FreePool (Handles);
++  return TRUE;
 +}
 +
 +/**
-+  Decide whether a native block producer will publish this INT 13h drive.
++  Capture the INT 13h view of one probed drive: sector 0 and the last sector.
 +
-+  Sector 0 is read twice: once through the BIOS (the medium as INT 13h sees
-+  it) and once per legacy ATA channel (the medium as the native stack will
-+  see it).  A byte-identical 512-byte sector plus an equal capacity is the
-+  identity.  The comparison is deliberately the NvAtaFindStore() shape: full
-+  sector content, no heuristic, no device-path guess.
++  This runs before the native controllers are connected, while the BIOS still
++  owns the hardware.  A drive whose sector size is not 512, or whose reads
++  fail, simply has no media identity; structural identity is unaffected.
 +
-+  @param[in]  Dev  Drive that has just been probed (Media is filled in).
++  @param[in,out]  Dev  Probed drive.
++**/
++VOID
++Int13DedupCaptureMedium (
++  IN OUT INT13_BLOCK_IO_DEV  *Dev
++  )
++{
++  Dev->DedupMediaOk = FALSE;
 +
-+  @retval TRUE   The medium is reachable through a legacy ATA channel, so
-+                 the native stack owns it; do not publish the INT 13h copy.
-+  @retval FALSE  No native match; INT 13h is the only path, publish it.
++  if (Dev->SectorSize != INT13_DEDUP_SECTOR) {
++    return;
++  }
++  if (Dev->Media.LastBlock == 0) {
++    return;
++  }
++
++  if (EFI_ERROR (Int13ReadBlocks (Dev, 0, INT13_DEDUP_SECTOR, Dev->DedupFirst))) {
++    return;
++  }
++  if (EFI_ERROR (Int13ReadBlocks (Dev, Dev->Media.LastBlock, INT13_DEDUP_SECTOR, Dev->DedupLast))) {
++    return;
++  }
++  Dev->DedupMediaOk = TRUE;
++}
++
++/**
++  Structural identity: does the native handle name the EDD hardware path of
++  this INT 13h drive?
++
++  Only the ATA/ATAPI EDD interface path is mappable to a UEFI device path
++  (PCI bus/device/function + channel + device selector).  An NVMe path has no
++  EDD counterpart, and an AHCI SATA port has none either - both fall through
++  to media identity.
++
++  @param[in]  Dev     INT 13h drive.
++  @param[in]  Native  Native handle.
++
++  @retval TRUE   Same controller, same channel, same device selector.
++**/
++STATIC
++BOOLEAN
++Int13DedupStructuralMatch (
++  IN INT13_BLOCK_IO_DEV   *Dev,
++  IN INT13_DEDUP_NATIVE   *Native
++  )
++{
++  if (!Dev->EddPathValid || !Native->IsAta) {
++    return FALSE;
++  }
++  if ((Dev->EddPciBus != Native->PciBus) ||
++      (Dev->EddPciDevice != Native->PciDevice) ||
++      (Dev->EddPciFunction != Native->PciFunction)) {
++    return FALSE;
++  }
++  if (Dev->EddAtaChannel != Native->AtaChannel) {
++    return FALSE;
++  }
++  if (Dev->EddAtaSlave != Native->AtaSlave) {
++    return FALSE;
++  }
++  return TRUE;
++}
++
++/**
++  Media identity: same sector size, same capacity, same sector 0 and same
++  last sector.
++
++  @param[in]  Dev     INT 13h drive (DedupMediaOk must be TRUE).
++  @param[in]  Native  Native handle (MediaOk must be TRUE).
++
++  @retval TRUE   Byte-identical medium identity.
++**/
++STATIC
++BOOLEAN
++Int13DedupMediaMatch (
++  IN INT13_BLOCK_IO_DEV   *Dev,
++  IN INT13_DEDUP_NATIVE   *Native
++  )
++{
++  if (!Dev->DedupMediaOk || !Native->MediaOk) {
++    return FALSE;
++  }
++  if ((UINT32) Dev->SectorSize != Native->BlockSize) {
++    return FALSE;
++  }
++  if (((UINT64) Dev->Media.LastBlock + 1) != Native->Capacity) {
++    return FALSE;
++  }
++  if (CompareMem (Dev->DedupFirst, Native->First, INT13_DEDUP_SECTOR) != 0) {
++    return FALSE;
++  }
++  if (CompareMem (Dev->DedupLast, Native->Last, INT13_DEDUP_SECTOR) != 0) {
++    return FALSE;
++  }
++  return TRUE;
++}
++
++/**
++  Decide, for every probed INT 13h drive, whether a native BlockIo is the
++  same medium.
++
++  Structural identity is applied first and claims its native handle.  Media
++  identity is applied only to the drives left unmatched, and only when the
++  pairing is unique in both directions.  Anything ambiguous stays published.
++
++  @param[in,out]  Devs   Probed drives.
++  @param[in]      Count  Number of probed drives.
++
++  @retval TRUE   The native view was complete and the decisions are final
++                 (Dev->DedupSuppress is set on every drive).
++  @retval FALSE  PCI had not been enumerated yet; nothing was decided and the
++                 caller must retry from the EndOfDxe event.
 +**/
 +BOOLEAN
-+Int13DedupNativeMatch (
-+  IN INT13_BLOCK_IO_DEV  *Dev
++Int13DedupResolve (
++  IN OUT INT13_BLOCK_IO_DEV  **Devs,
++  IN     UINTN               Count
 +  )
 +{
-+  STATIC CONST struct {
-+    UINT16  Base;
-+    UINT16  AltBase;
-+    UINT8   Drive;
-+    CHAR8   Name[16];
-+  } Channels[4] = {
-+    { INT13_ATA_PRIMARY_BASE,   INT13_ATA_PRIMARY_ALT,   0, "1F0:master" },
-+    { INT13_ATA_PRIMARY_BASE,   INT13_ATA_PRIMARY_ALT,   1, "1F0:slave"  },
-+    { INT13_ATA_SECONDARY_BASE, INT13_ATA_SECONDARY_ALT, 0, "170:master" },
-+    { INT13_ATA_SECONDARY_BASE, INT13_ATA_SECONDARY_ALT, 1, "170:slave"  }
-+  };
-+  UINT8   Expected[512];
-+  UINT8   Actual[512];
-+  UINT16  Identify[256];
-+  UINT64  Capacity;
-+  UINT64  ExpectedCapacity;
-+  UINTN   Index;
-+  CHAR8   Line[INT13_VGA_COLUMNS + 40];
++  UINTN  Index;
++  UINTN  Candidate;
++  UINTN  DevMatches[INT13_MAX_DRIVES];
++  UINTN  NativeMatches[INT13_DEDUP_MAX_NATIVE];
 +
-+  if ((Dev->Media.BlockSize != 512) || (Dev->Media.LastBlock == 0)) {
-+    return FALSE;
-+  }
-+  ExpectedCapacity = (UINT64) Dev->Media.LastBlock + 1;
-+
-+  if (EFI_ERROR (Int13ReadBlocks (Dev, 0, sizeof (Expected), Expected))) {
-+    return FALSE;
-+  }
-+
-+  for (Index = 0; Index < 4; Index++) {
-+    if (mDedupChannelClaimed[Index]) {
-+      continue;
-+    }
-+    if (EFI_ERROR (Int13AtaIdentify (Channels[Index].Base, Channels[Index].AltBase, Channels[Index].Drive, Identify))) {
-+      continue;
-+    }
-+    if (EFI_ERROR (Int13AtaCapacity (Identify, &Capacity))) {
-+      continue;
-+    }
-+    if (Capacity != ExpectedCapacity) {
-+      continue;
-+    }
-+    if (EFI_ERROR (Int13AtaReadSector (Channels[Index].Base, Channels[Index].AltBase, Channels[Index].Drive, 0, Actual))) {
-+      continue;
-+    }
-+    if (CompareMem (Expected, Actual, sizeof (Expected)) != 0) {
-+      continue;
-+    }
-+
-+    mDedupChannelClaimed[Index] = TRUE;
-+    mDedupSuppressed++;
-+    AsciiSPrint (
-+      Line,
-+      sizeof (Line),
-+      "INT13: DEDUP disk 0x%02x == ATA %a (%ld sectors) - native BlockIo wins\r\n",
-+      Dev->DriveNumber,
-+      Channels[Index].Name,
-+      Capacity
-+      );
-+    Int13E9Print (Line);
++  if (Count == 0) {
 +    return TRUE;
 +  }
 +
-+  mDedupExposed++;
-+  AsciiSPrint (
-+    Line,
-+    sizeof (Line),
-+    "INT13: DEDUP disk 0x%02x no legacy ATA match - INT13 exposes it (USB/legacy medium)\r\n",
-+    Dev->DriveNumber
++  if (!Int13DedupCollectNative ()) {
++    return FALSE;
++  }
++
++  Int13DedupPrint (
++    "INT13: DEDUP identity native=%d drives=%d (structural EDD path, then media)\r\n",
++    mNativeCount,
++    Count
 +    );
-+  Int13E9Print (Line);
-+  return FALSE;
++
++  //
++  // Level 1: structural identity (authoritative).
++  //
++  for (Index = 0; Index < Count; Index++) {
++    Devs[Index]->DedupSuppress = FALSE;
++    if (!Devs[Index]->EddPathValid) {
++      continue;
++    }
++    for (Candidate = 0; Candidate < mNativeCount; Candidate++) {
++      if (mNative[Candidate].Claimed) {
++        continue;
++      }
++      if (!Int13DedupStructuralMatch (Devs[Index], &mNative[Candidate])) {
++        continue;
++      }
++      mNative[Candidate].Claimed = TRUE;
++      Devs[Index]->DedupSuppress = TRUE;
++      mDedupStructural++;
++      mDedupSuppressed++;
++      Int13DedupPrint (
++        "INT13: DEDUP disk 0x%02x == native PCI %02x:%02x:%02x ATA ch=%d dev=%d - native BlockIo wins\r\n",
++        Devs[Index]->DriveNumber,
++        Devs[Index]->EddPciBus,
++        Devs[Index]->EddPciDevice,
++        Devs[Index]->EddPciFunction,
++        Devs[Index]->EddAtaChannel,
++        Devs[Index]->EddAtaSlave
++        );
++      break;
++    }
++  }
++
++  //
++  // Level 2: media identity for the drives the firmware gave no structural
++  // path for.  Count the candidates in both directions and merge only a
++  // mutually-unique pair ("exactly one match, else refuse").
++  //
++  for (Index = 0; Index < Count; Index++) {
++    DevMatches[Index] = 0;
++    if (Devs[Index]->DedupSuppress || !Devs[Index]->DedupMediaOk) {
++      continue;
++    }
++    for (Candidate = 0; Candidate < mNativeCount; Candidate++) {
++      if (mNative[Candidate].Claimed || !mNative[Candidate].MediaOk) {
++        continue;
++      }
++      if (Int13DedupMediaMatch (Devs[Index], &mNative[Candidate])) {
++        DevMatches[Index]++;
++      }
++    }
++  }
++
++  for (Candidate = 0; Candidate < mNativeCount; Candidate++) {
++    NativeMatches[Candidate] = 0;
++    if (mNative[Candidate].Claimed || !mNative[Candidate].MediaOk) {
++      continue;
++    }
++    for (Index = 0; Index < Count; Index++) {
++      if (Devs[Index]->DedupSuppress || !Devs[Index]->DedupMediaOk) {
++        continue;
++      }
++      if (Int13DedupMediaMatch (Devs[Index], &mNative[Candidate])) {
++        NativeMatches[Candidate]++;
++      }
++    }
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    if (Devs[Index]->DedupSuppress) {
++      continue;
++    }
++    if (DevMatches[Index] != 1) {
++      continue;
++    }
++    for (Candidate = 0; Candidate < mNativeCount; Candidate++) {
++      if (mNative[Candidate].Claimed || !mNative[Candidate].MediaOk) {
++        continue;
++      }
++      if (!Int13DedupMediaMatch (Devs[Index], &mNative[Candidate])) {
++        continue;
++      }
++      if (NativeMatches[Candidate] != 1) {
++        continue;
++      }
++      mNative[Candidate].Claimed = TRUE;
++      Devs[Index]->DedupSuppress = TRUE;
++      mDedupMedia++;
++      mDedupSuppressed++;
++      Int13DedupPrint (
++        "INT13: DEDUP disk 0x%02x == native media (capacity %ld, sector 0 and last) - native BlockIo wins\r\n",
++        Devs[Index]->DriveNumber,
++        (UINT64) Devs[Index]->Media.LastBlock + 1
++        );
++      break;
++    }
++  }
++
++  //
++  // Everything left is INT 13h-only.  Name it: the USB stick behind the
++  // BIOS's legacy USB emulation is exactly this case, and an ambiguous
++  // media pairing also stays here on purpose.
++  //
++  for (Index = 0; Index < Count; Index++) {
++    if (Devs[Index]->DedupSuppress) {
++      continue;
++    }
++    mDedupExposed++;
++    if (Devs[Index]->EddPathValid) {
++      Int13DedupPrint (
++        "INT13: DEDUP disk 0x%02x no native match on its EDD path - INT13 exposes it\r\n",
++        Devs[Index]->DriveNumber
++        );
++    } else {
++      Int13DedupPrint (
++        "INT13: DEDUP disk 0x%02x no native match - INT13 exposes it (USB/legacy medium)\r\n",
++        Devs[Index]->DriveNumber
++        );
++    }
++  }
++
++  return TRUE;
 +}
 +
 +/**
@@ -796,17 +1348,51 @@ index 00000000..8115e468
 +  VOID
 +  )
 +{
-+  CHAR8  Line[INT13_VGA_COLUMNS + 40];
-+
-+  AsciiSPrint (
-+    Line,
-+    sizeof (Line),
++  Int13DedupPrint (
 +    "INT13: DEDUP summary suppressed=%d exposed=%d (one BlockIo per physical medium)\r\n",
 +    mDedupSuppressed,
 +    mDedupExposed
 +    );
-+  Int13E9Print (Line);
++  Int13DedupPrint (
++    "INT13: DEDUP identity structural=%d media=%d native=%d overflow=%d\r\n",
++    mDedupStructural,
++    mDedupMedia,
++    mNativeCount,
++    mNativeOverflow
++    );
 +}
+diff --git a/DuetPkg/Int13BlockIoDxe/Int13Read.c b/DuetPkg/Int13BlockIoDxe/Int13Read.c
+index 7f86b4b2..e2cd8459 100644
+--- a/DuetPkg/Int13BlockIoDxe/Int13Read.c
++++ b/DuetPkg/Int13BlockIoDxe/Int13Read.c
+@@ -249,6 +249,27 @@ Int13GetDriveParameters (
+ 
+   CopyMem (&Parameters, mParams, sizeof (Parameters));
+ 
++  //
++  // EDD 3.0 hardware path, when the BIOS answered the T13 form.  It is the
++  // structural identity Int13Dedup.c compares with the native BlockIo's UEFI
++  // device path: PCI bus/device/function, the ATA channel (Controller) and the
++  // device selector (Ata.Master).  Fill only the ATA/ATAPI shape; an interface
++  // type this driver cannot map (SCSI, USB, ...) leaves the path invalid and
++  // the dedup refuses to use it.
++  //
++  Dev->EddPathValid = FALSE;
++  if ((Parameters.Key == 0xBEDD) &&
++      (Parameters.DevicePathLength >= 36) &&
++      (CompareMem (Parameters.HostBusType, "PCI ", 4) == 0) &&
++      (CompareMem (Parameters.InterfaceType, "ATA     ", 8) == 0)) {
++    Dev->EddPathValid   = TRUE;
++    Dev->EddPciBus      = Parameters.InterfacePath.Pci.Bus;
++    Dev->EddPciDevice   = Parameters.InterfacePath.Pci.Device;
++    Dev->EddPciFunction = Parameters.InterfacePath.Pci.Function;
++    Dev->EddAtaChannel  = Parameters.InterfacePath.Pci.Controller;
++    Dev->EddAtaSlave    = Parameters.DevicePath.Ata.Master;
++  }
++
+   if (Parameters.PhysicalSectors == 0) {
+     return FALSE;
+   }
 diff --git a/DuetPkg/Int13BlockIoDxe/Int13Trace.c b/DuetPkg/Int13BlockIoDxe/Int13Trace.c
 index 1fe99f8a..8e7a65bf 100644
 --- a/DuetPkg/Int13BlockIoDxe/Int13Trace.c

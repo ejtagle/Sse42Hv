@@ -61,7 +61,7 @@ param(
     [Parameter(Mandatory = $true)][string]$NasmDir,
     [Parameter(Mandatory = $true)][string]$OutDir,
     [string]$VsInstall = "",
-    [string]$ExpectedFvSha256 = "7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF",
+    [string]$ExpectedFvSha256 = "056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC",
     [string]$BuildTarget = "RELEASE",
     [string]$ToolChain = "VS2015x86"
 )

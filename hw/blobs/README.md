@@ -31,9 +31,9 @@ because rebuilding requires the private EDK2 environment described in
 
 | file | bytes | role |
 |---|---|---|
-| `fv/DUETEFIMAINFV.Fv` | 1,048,576 | RELEASE DUET firmware volume (GenFds + PostBuild output; 16 x 64 KiB blocks) |
+| `fv/DUETEFIMAINFV.Fv` | 1,114,112 | RELEASE DUET firmware volume (GenFds + PostBuild output; 17 x 64 KiB blocks) |
 | `fv/Efildr20` | 495,616 | 32-bit DUET EFI loader (`mkduet.py` copies this as `EFILDR20`; page table at `0x73000`) |
-| `fv/Efildr20Pure` | 469,290 | pure loader used by the CSM image (under the `0x73000` page-table offset) |
+| `fv/Efildr20Pure` | 470,596 | pure loader used by the CSM image (444 B under the `0x73000` page-table offset) |
 | `launcher/Sse42HvLauncher.efi` | 9,152 | `\EFI\BOOT\BOOTX64.EFI` launcher that loads and starts `Sse42HvDxe.efi` before bootmgfw |
 | `launcher/NvTest_pad.efi` | 9,152 | test-only NV-variable probe app (never in the shipped FV) |
 | `bootsector/Mbr.com` | 512 | DUET MBR; `mkduet.py` grafts the partition table |
@@ -42,22 +42,27 @@ because rebuilding requires the private EDK2 environment described in
 | `bootsector/bootsect.com`, `bs16.com` | 512 each | stock DUET boot-sector stages, for comparison |
 | `bootsector/Start32.com` | 4,096 | stock 32-bit start stage |
 
-The FV and `Efildr20` were rebuilt on 2026-12-11 with the **unified thirteen-patch
+The FV and `Efildr20` were rebuilt on 2026-12-12 with the **unified thirteen-patch
 series** (master 0001-0009, native USB on request 0010, ATA/SCSI/NVMe and the
 one-BlockIo-per-medium dedup rule 0011, OHCI 0012, the PCI function-0 scan 0013),
 plus the no-media LUN, zero-`BlockSize` and FAT logical-sector-size corrections
-in 0010.  They are now
-`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF` (1,048,576 B,
-16 x 64 KiB blocks - the six native storage drivers and the five gated USB
-drivers do not fit the old 15-block envelope; no driver was dropped) and
-`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6` (495,616 B);
+in 0010.  Patch 0011 now applies the dedup by **device identity** (EDD 3.0
+hardware path against the native device path, then a uniquely-paired media
+identity) and defers the decision to `EndOfDxe` when PciBus has not been
+dispatched yet.  They are now
+`056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC` (1,114,112 B,
+17 x 64 KiB blocks, 54 FFS files: 1,053,830 B of FFS bodies + 72 B of volume
+header, 60,210 B free) and
+`7145F2322537E7BA9E41AD0644105A38E74524F309D041B8003C1BD73A2C3152` (495,616 B);
 `Efildr20Pure` is
-`0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42` (469,290 B).
+`C09358027C665213E4C4F5D798B681CC5C84763EC3249B3D06F825D4265F5223` (470,596 B),
+444 B under the offset.  The previous pin was
+`7E12BCDE...D6329EF` (1,114,112 B, 16 blocks) /
+`3E01A64B...516DD6` (495,616 B) / `0F994CF8...984E42` (470,596 B); the identity
+dedup and its EndOfDxe deferral push the volume to a seventeenth block.
 The loader is 495,616 B because the page table sits at `0x73000` (absolute
 `0x93000`, ending at `0x99000`) instead of the nine-patch `0x70000`; patch 0011
 carries that offset in `GenPage` and in the three `St*_64.com` boot stubs.
-`Efildr20Pure` is 469,290 B, 1,750 B under the offset, so this round did not
-need another move.
 The release gate assembles the boot image from this `Efildr20` plus the
 driver/menu built by the same commit and records the image hash in the release;
 it is no longer pinned here because it is not a DUET artifact.  The previous
@@ -133,7 +138,7 @@ validated fallback; the board's high-water mark is plain DUET reaching
 
 ## Why these and not the images
 
-Each file above is <= 1,048,576 bytes except the Clover `CLOVERX64.EFI` files
+Each file above is <= 1,114,112 bytes except the Clover `CLOVERX64.EFI` files
 (<= 926,752) and the FV (1 MiB). Committing them adds ~6.3 MB to git, which is
 acceptable; committing the 610 MB-1 GB images would not be. The images are
 recorded by SHA256 and rebuild recipe in `MANIFEST.md` / `MANIFEST.sha256`

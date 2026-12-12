@@ -368,27 +368,76 @@ Re-adds the native internal-disk stack and adds the dedup rule:
 | `MdeModulePkg/Bus/Scsi/ScsiDiskDxe` | 28,060 | SCSI disk -> `EFI_BLOCK_IO_PROTOCOL` |
 | `MdeModulePkg/Bus/Pci/NvmExpressDxe` | 28,188 | NVMe controller -> `EFI_BLOCK_IO_PROTOCOL` |
 
-**The dedup rule.**  Both INT 13h and the native stack can see the same ATA
+**The dedup rule.**  Both INT 13h and the native stack can see the same
 medium, and publishing both gives one physical disk two `BlockIo` instances
 (two caches, two partition scans, an installer that cannot tell which target
-is the real one).  `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` (new file, called
-from `Int13PublishDrive()` before the protocols are installed) reads sector 0
-through INT 13h, then issues IDENTIFY DEVICE and READ SECTORS to each of the
-four legacy ATA channels and compares the 512 bytes.  That is the
-`NvAtaFindStore()` comparison from `FSVariable/NvRuntimeFlush.c` with the
-capacity check added, so two media that merely share their first sector are
-not merged.  One legacy ATA channel can back at most one INT 13h drive, so a
-channel that already matched a drive is skipped: without that, two disks made
-by the same image builder (identical protective MBR, identical capacity) both
-matched the FIRST channel, and a third medium visible only through INT 13h
-would have been suppressed for the wrong reason.  A full match means the native stack will publish the medium:
-the INT 13h drive is **not** published - native wins.  A drive with no match
-(the USB stick behind the BIOS's legacy USB emulation, or a controller not in
-the native set) is published through INT 13h, because that is the only path
-that can read it.  The probe is read-only and runs before the native stack
-binds, so it depends on no native driver.  The trace is explicit:
-`INT13: DEDUP disk 0x80 == ATA 1F0:master (...) - native BlockIo wins` and
-`INT13: DEDUP summary suppressed=2 exposed=0 (one BlockIo per physical medium)`.
+is the real one).  The old rule compared only the four legacy ATA channels,
+so it could not see an NVMe namespace the firmware exposes through its own
+INT 13h handler (SeaBIOS 1.16 does exactly that) nor a SATA disk behind an
+AHCI controller (the legacy ports do not decode in AHCI mode); those stayed
+published twice.
+
+`DuetPkg/Int13BlockIoDxe/Int13Dedup.c` now identifies the *device* instead
+of a channel, in two levels:
+
+1. **Structural (authoritative).**  INT 13h AH=48h returns the EDD 3.0
+   hardware path when the BIOS has one.  For an ATA/ATAPI drive it carries
+   the PCI bus/device/function, the ATA channel and the master/slave
+   selector.  The native `BlockIo` handle's UEFI device path carries the
+   same facts as `Pci(bus,device,function)` plus
+   `Ata(primary/secondary, master/slave, lun)`.  Equal fields mean the
+   same controller port and device selector; two devices cannot occupy one
+   port, so this level can never merge two distinct media.  If a BIOS handed
+   the same path to two drives the comparison is ambiguous and neither is
+   merged.  SeaBIOS 1.16 reports no EDD path for NVMe (`fill_edd()` falls
+   through to the generic case), and no mapping from AHCI ports to EDD
+   channels exists, so both fall to level 2.
+2. **Media (fallback only when no hardware path was supplied).**  Capacity,
+   sector 0 and the last sector must all match a native handle, and the
+   pairing must be unique in **both** directions: the INT 13h drive must have
+   exactly one native candidate, that native handle exactly one INT 13h
+   candidate, and neither may already be claimed.  "Exactly one match, else
+   refuse": an ambiguous pairing leaves both views published, because a
+   duplicate is recoverable and hiding a real second device is not.
+
+This cannot merge two identical sticks: the native USB stack is
+`[Depex]`-gated on `gSse42HvUsbNativePolicyProtocolGuid` and stays
+undispatched until the boot manager's `[U]` action, so at this point a USB
+stick has **no** native `BlockIo` at all.  Two sticks are both INT 13h-only
+and both get published.  The only native producers that can exist here are
+ATA, SATA and NVMe; ATA is matched structurally and NVMe/SATA by a bijective
+media pairing.
+
+**Ordering.**  The entry point probes every drive and reads sector 0 and the
+last sector through INT 13h immediately - the BIOS still owns the hardware.
+The native views are needed for the decision, but this firmware's
+`PciBusNoEnumerationDxe` is dispatched *after* `Int13BlockIoDxe`; on
+SeaBIOS the entry point therefore sees no PCI root bridge handles.  The
+driver finishes from the `gEfiEndOfDxeEventGroupGuid` callback instead,
+which BdsDxe signals after every FV driver is dispatched and **before**
+`BdsLibConnectAll`, so PciBus, the native storage drivers and
+Partition/FAT all still bind the handles this driver installs.  When the PCI
+bus is already enumerated at entry the decision is made there and no event is
+needed; when the event cannot be registered the driver publishes every drive
+unmerged (fail-safe).
+
+The trace is explicit, from the SeaBIOS 1.16 NVMe rig:
+
+`
+INT13: DEDUP collect: no root bridge handles (Not Found)
+INT13: DEDUP collect: pci roots=1
+INT13: DEDUP collect: pciio=6
+INT13: DEDUP collect: blockio=4
+INT13: DEDUP identity native=2 drives=2 (structural EDD path, then media)
+INT13: DEDUP disk 0x80 == native PCI 00:01:01 ATA ch=0 dev=0 - native BlockIo wins
+INT13: DEDUP disk 0x81 == native media (capacity 262144, sector 0 and last) - native BlockIo wins
+INT13: DEDUP summary suppressed=2 exposed=0 (one BlockIo per physical medium)
+INT13: DEDUP identity structural=1 media=1 native=2 overflow=0
+`
+
+A drive with no native match (the USB stick behind the BIOS's legacy USB
+emulation) prints `INT13: DEDUP disk 0x.. no native match - INT13 exposes it`
+and stays published, because INT 13h is the only path that can read it.
 
 ### `0012-duetpkg-ohci-usb-host-controller.patch`
 
@@ -447,26 +496,26 @@ The full reasoning, the Clover diff and the Bochs control are in
 
 | | nine-patch | + block drivers only | **unified 0001-0013** |
 |---|---:|---:|---:|
-| `DUETEFIMAINFV.Fv` | 851,968 (13 x 64 KiB) | 983,040 (15) | **1,048,576 (16)** |
-| used / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,033,888 / 14,688** |
+| `DUETEFIMAINFV.Fv` | 851,968 (13 x 64 KiB) | 983,040 (15) | **1,114,112 (17)** |
+| used / free | 811,542 / 40,192 | 922,526 / 60,256 | **1,053,902 / 60,210** |
 | `Efildr20` | 483,328 | 483,328 | **495,616** |
-| `Efildr20Pure` | 398,794 | 432,701 | **469,290** |
+| `Efildr20Pure` | 398,794 | 432,701 | **470,596** |
 | `DUETEFIMAINFV.z` | 302,454 | 336,421 | **372,960** |
-| FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`7E12BCDE...D6329EF`** |
+| FV SHA256 | `585DFC37...FB0892` | `E5FADBAE...C6DFE354` | **`056768D7...089C62DC`** |
 
-The 16th block is arithmetic, not waste: 1,033,888 FFS bytes exceed 983,040
-by 50,848, and **six** USB drivers (109,128 B: UHCI 16,652, EHCI 19,852, OHCI
+The 17th block is arithmetic, not waste: 1,053,902 FFS bytes exceed 983,040
+by 70,862, and **six** USB drivers (109,128 B: UHCI 16,652, EHCI 19,852, OHCI
 22,764, UsbBus 20,236, UsbKb 15,436, UsbMassStorage 14,188), six storage
-producers (110,984 B) and the INT 13h driver with its dedup object (18,004 B)
+producers (110,984 B) and the INT 13h driver with its identity-dedup object (38,228 B)
 are all in the volume.  GenFds emits the smallest whole number of blocks;
-14,688 B of the 1,048,576 are free.  The loader's page table sits at
+60,210 B of the 1,114,112 are free.  The loader's page table sits at
 `0x73000` because OHCI pushed `Efildr20Pure` from 461,805 B to 469,136 B, past
 the `0x71000` offset the earlier build had chosen; patch 0011 carries
 `EFI_PAGE_BASE_OFFSET_IN_LDR = 0x73000` (`GenPage.c` plus the
 `0x93000`/`0x73000` immediate pair in each of `St16_64.com`, `St32_64.com` and
 `Start64.com`), so the table sits at `0x93000` and ends at `0x99000` - still
 `0x7000` below the `0xA0000` VGA/EBDA hole.  The 0013 round grew the pure loader
-to 469,227 B; this round rebuilds it at 469,290 B (61 B smaller), leaving 1,750 B
+to 469,227 B; this round rebuilds it at 470,596 B (61 B smaller), leaving 444 B
 of headroom under the offset.  `Efildr20` is not
 byte-reproducible across build roots (its PE debug records carry the absolute
 edk2 source path); the **FV is**, and two clean builds at different paths
@@ -506,7 +555,7 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
 * **`DUETEFIMAINFV.Fv` is path-independent and reproducible.**  Two clean
   `edk2-stable201808` trees at different absolute paths, with the same
   thirteen patches and toolchain, build the same
-  `7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`
+  `056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC`
   volume and the same `DUETEFIMAINFV.z`.
 * **`Efildr20` is path-dependent.**  `PostBuild` LZMA-compresses the
   standalone `DxeCore.efi` / `DxeIpl.efi`, and their PE debug records embed
@@ -562,7 +611,7 @@ until it runs on the board, "NVMe works" is not claimed.
 ### The Bochs proof of the unified volume
 
 The release image assembled from this FV (the committed `Efildr20`
-`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`,
+`7145F2322537E7BA9E41AD0644105A38E74524F309D041B8003C1BD73A2C3152`,
 495,616 B, with the menu and driver built from source) was booted in Bochs 3.1
 + SeaBIOS 1.16.0 (`core2_penryn_t9600`, 1 GiB, `ips=200000000`, the pinned
 `tmp/roms/bios.bin-1.16.0` and `VGABIOS-lgpl-latest.bin`) through the committed
@@ -746,7 +795,7 @@ stick's whole-disk `BlockIo`, `blk05` the `HD(1)` partition child, and
 autotest completes with `verified=1 ... verdict=healthy`, so the block-driver
 work's ATA control still passes with the dedup rule active.  The loader's 4 KiB
 page-table move (`0x70000 -> 0x73000`) is exercised by every one of these
-boots: the 1,048,576-byte FV is decompressed after `GenPage` placed the table at
+boots: the 1,114,112-byte FV is decompressed after `GenPage` placed the table at
 `0x91000`, and BDS reaches the menu; the loader hash tested is the committed
 `3E01A64B...` blob.
 
@@ -915,15 +964,15 @@ recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02): `build_duet_rel.cmd`
 compiled the modules and exited 1 at its own GenFds step as documented, then
 `build_fv.cmd`/`build_fv_ci.ps1` produced
 `Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
-`3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`
+`7145F2322537E7BA9E41AD0644105A38E74524F309D041B8003C1BD73A2C3152`
 (`DUETEFIMAINFV.Fv`
-`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`,
-**1,048,576 bytes, 16 x 64 KiB blocks**; `Efildr20Pure`
-`0F994CF88BBB8035E4968BABDE2A998A3E3A3BB0C1AC1DA18B7D5E0B1C984E42`,
-469,290 bytes).  The volume needs the 16th block: the FFS files total
-1,033,888 B used, 50,848 B more than the 15-block 983,040 B envelope, and all thirteen
+`056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC`,
+**1,114,112 bytes, 17 x 64 KiB blocks**; `Efildr20Pure`
+`C09358027C665213E4C4F5D798B681CC5C84763EC3249B3D06F825D4265F5223`,
+470,596 bytes).  The volume needs the 16th block: the FFS files total
+1,053,902 B used, 70,862 B more than the 15-block 983,040 B envelope, and all thirteen
 drivers are present.  The loader is 495,616 B (not 483,328): the boot page
-table moved from `0x70000` to `0x73000` so the 469,290-byte pure loader fits
+table moved from `0x70000` to `0x73000` so the 470,596-byte pure loader fits
 under it, with the table still ending at `0x99000`.  That loader is what is
 committed in `hw/blobs/duet/fv`; the release image is assembled from it by the
 release gate, and this host booted the assembled image through SeaBIOS as an
@@ -944,7 +993,7 @@ The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
 run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
 `edk2-stable201808` at `cb5f4f45`, applies the thirteen patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
-`7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`**.  The same
+`056768D7E8C3B6698AE472111703284C1B7695265C6E0A54D7A2723C089C62DC`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
 14.29, NASM 3.02) from two clean trees at different paths.  `Efildr20` is
 uploaded with the FV, but its hash is not the reproducibility contract:
@@ -1020,8 +1069,8 @@ needed for the build themselves. They are not build inputs.
 
 [`../blobs/duet`](../blobs/duet) contains the irreplaceable small outputs:
 
-* `fv/DUETEFIMAINFV.Fv` (1,048,576 B), `fv/Efildr20` (495,616 B),
-  `fv/Efildr20Pure` (469,290 B);
+* `fv/DUETEFIMAINFV.Fv` (1,114,112 B), `fv/Efildr20` (495,616 B),
+  `fv/Efildr20Pure` (470,596 B);
 * `launcher/Sse42HvLauncher.efi` (9,152 B) and `launcher/NvTest_pad.efi`
   (9,152 B);
 * `bootsector/` - `Mbr.com`, upstream `bs32.com`, the patched
