@@ -27,6 +27,17 @@
 #              arms.
 #   x2       : x2APIC platform profile + LinuxDropIoApic, harness/SelfTest.
 #              Used by the x2APIC Linux arm.
+#   s3launcher : xAPIC, S3 armed, CiLauncher built with the test-only S3 block
+#              (CI_LAUNCHER_S3): the launcher publishes its OWN FACS waking
+#              vector and writes SLP_TYP=S3|SLP_EN.  The PI S3 stack is kept, so
+#              the resume runs OVMF's boot script and the driver's
+#              EFI_BOOT_SCRIPT_DISPATCH_OPCODE entry (S3VmxReArm).
+#   s3legacy : the same guest, but the firmware is built WITHOUT
+#              S3SaveStateDxe, i.e. with no EFI_S3_SAVE_STATE_PROTOCOL.  That is
+#              the production condition on the legacy-BIOS board, and it makes
+#              the driver take the FACS wake-chain branch; the rig-only port
+#              channel (PcdSse42HvS3WakeChainPorts) is on so Bochs restarts at
+#              the stub the driver published.
 #
 # The edk2 tree must be checked out at the pinned commit (EDK2_SHA in
 # .github/workflows/rig.yml).  On Windows its BaseTools are expected to be
@@ -38,7 +49,7 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [string]$OutDir = "out/ci-rig",
     [string]$PackageName = "Sse42Hv",
-    [ValidateSet("launcher", "linux", "x2", "diag")]
+    [ValidateSet("launcher", "linux", "x2", "diag", "s3launcher", "s3legacy")]
     [string]$Variant = "launcher",
     [string]$Toolchain = "CLANGPDB",
     [string]$PythonCommand = "",
@@ -141,6 +152,41 @@ switch ($Variant) {
         $LoaderStage        = "CiLauncher"
         $DiagProfile        = $true
     }
+    "s3launcher" {
+        # The S3 cycle with the PI boot-script dispatch resume.  xAPIC: the
+        # launcher/verbose self-test assert the xAPIC profile, and S3 needs no
+        # x2APIC.  PcdAcpiS3Enable is TRUE for every variant already.
+        $ForceX2Apic        = $false
+        $LinuxDropIoApic    = $false
+        $S3Enable           = $true
+        $S3TestArm          = $true
+        $S3WakeChainPorts   = $false
+        $Verbose            = $false
+        $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
+        $LoaderStage        = "CiLauncher"
+        $LauncherS3         = $true
+        $LauncherS3Mode32   = $true
+    }
+    "s3legacy" {
+        # The S3 cycle with the FACS wake-chain resume.  OVMF still carries its
+        # PI S3 modules (removing S3SaveStateDxe breaks QemuFwCfgS3Dxe, which
+        # looks the protocol up at EndOfDxe), so the driver is told - by a
+        # rig-only PCD that defaults FALSE in every shipped build - to treat
+        # this firmware as one with no PI S3 stack.  That is the legacy-BIOS
+        # condition the VT-x board really has.  The private port channel is the
+        # emulator's substitute for the chipset reading the FACS waking vector.
+        $ForceX2Apic        = $false
+        $LinuxDropIoApic    = $false
+        $S3Enable           = $true
+        $S3TestArm          = $true
+        $S3WakeChainPorts   = $true
+        $S3ForceWakeChain   = $true
+        $Verbose            = $false
+        $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
+        $LoaderStage        = "CiLauncher"
+        $LauncherS3         = $true
+        $LauncherS3Mode32   = $false
+    }
 }
 
 Write-Output "=== variant $Variant : x2=$ForceX2Apic linuxDropIoApic=$LinuxDropIoApic s3=$S3Enable/$S3TestArm/$S3WakeChainPorts verbose=$(if ($null -eq $Verbose) { 'default' } else { $Verbose }) loader=$LoaderStage ==="
@@ -189,6 +235,25 @@ Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
 $launcherSrc = Join-Path (Join-Path (Join-Path $RepoRoot "hw") "ci") "launcher"
 Get-ChildItem $launcherSrc -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "CiLauncher") -Force
+}
+if ($LauncherS3) {
+    #
+    # CI_LAUNCHER_S3 is a test-only block (default 0 in the committed image):
+    # the launcher publishes its own FACS waking vector and writes
+    # SLP_TYP=S3|SLP_EN.  CI_LAUNCHER_S3_32 selects the 32-bit protected-mode
+    # blob, the form OVMF enters when X_FIRMWARE_WAKING_VECTOR is non-zero.
+    # Pass them through the STAGED INF's [BuildOptions], so the committed module
+    # stays at its defaults and no global flag leaks into other modules.
+    #
+    $launcherDefs = "-DCI_LAUNCHER_S3=1"
+    if ($LauncherS3Mode32) { $launcherDefs += " -DCI_LAUNCHER_S3_32=1" }
+    $launcherInf = Join-Path (Join-Path $pkg "CiLauncher") "CiLauncher.inf"
+    $launcherText = [System.IO.File]::ReadAllText($launcherInf)
+    if ($launcherText -notmatch 'CI_LAUNCHER_S3') {
+        $launcherText = $launcherText.TrimEnd() + "`n`n[BuildOptions]`n  CLANGPDB:*_*_X64_CC_FLAGS = $launcherDefs`n  GCC:*_*_X64_CC_FLAGS = $launcherDefs`n"
+        [System.IO.File]::WriteAllText($launcherInf, $launcherText)
+    }
+    Write-Output "S3 launcher build: $launcherDefs (guest publishes its FACS vector and suspends)"
 }
 $selfTestSrc = Join-Path $RepoRoot "harness"
 foreach ($name in @("SelfTest.c", "SelfTest.inf", "BootProtocolAsm.S")) {
@@ -290,6 +355,7 @@ $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoAp
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|" + $(if ($S3Enable) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|" + $(if ($S3TestArm) { "TRUE" } else { "FALSE" })) $nl
 $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|" + $(if ($S3WakeChainPorts) { "TRUE" } else { "FALSE" })) $nl
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain|" + $(if ($S3ForceWakeChain) { "TRUE" } else { "FALSE" })) $nl
 if ($null -ne $Verbose) {
     $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|" + $(if ($Verbose) { "TRUE" } else { "FALSE" })) $nl
 }
@@ -332,7 +398,7 @@ Write-Output "patched ${dscPath}: variant $Variant PCDs + DEBUG_INFO + serial ba
 foreach ($probe in @(
     'PcdSse42HvForceX2ApicPlatform', 'PcdSse42HvLinuxDropIoApic', 'PcdSse42HvS3Enable',
     'PcdSse42HvS3TestArm', 'PcdSse42HvS3WakeChainPorts', 'PcdSse42HvVerbose',
-    'PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable')) {
+    'PcdSse42HvS3ForceWakeChain', 'PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable')) {
     Select-String -Path $dscPath -Pattern $probe | ForEach-Object {
         Write-Output ("PCD {0}: {1}" -f $probe, $_.Line.Trim())
     }
@@ -580,6 +646,7 @@ Assert-AutogenPcd $autogenText 'PcdSse42HvExitDiag' ([int]$ExitDiag) $autogen.Fu
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3Enable' ([int]$S3Enable) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3TestArm' ([int]$S3TestArm) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3WakeChainPorts' ([int]$S3WakeChainPorts) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvS3ForceWakeChain' ([int]$S3ForceWakeChain) $autogen.FullName
 if ($null -ne $Verbose) {
     Assert-AutogenPcd $autogenText 'PcdSse42HvVerbose' ([int]$Verbose) $autogen.FullName
 }

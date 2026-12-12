@@ -55,8 +55,6 @@
 #include <Guid/EventGroup.h>
 #include <Guid/Acpi.h>
 
-#include "CiS3Blob.h"
-
 #define CI_COM1_BASE  0x3F8
 
 //
@@ -81,6 +79,27 @@
 //
 #ifndef CI_LAUNCHER_S3
 #define CI_LAUNCHER_S3  0
+#endif
+
+//
+// Which FACS waking-vector FORM the blob is entered in.  OVMF's S3 resume
+// takes the 32-bit protected-mode transfer (AsmDisablePaging64, CS=0x10) when
+// X_FIRMWARE_WAKING_VECTOR is non-zero and the 16-bit real-mode transfer
+// (AsmTransferControl) when it is zero.  The legacy FACS wake-chain branch never
+// asks the firmware: the hypervisor's own stub enters the 32-bit field in VM86.
+//
+// 0 (default): CiS3Resume.nasm   - 16-bit real-mode blob.
+// 1 (rig s3launcher build only): CiS3Resume32.nasm - 32-bit protected-mode blob,
+//              the mode OVMF actually selects from the FACS fields above.
+//
+#ifndef CI_LAUNCHER_S3_32
+#define CI_LAUNCHER_S3_32  0
+#endif
+
+#if CI_LAUNCHER_S3_32
+#include "CiS3Blob32.h"
+#else
+#include "CiS3Blob.h"
 #endif
 
 #if CI_LAUNCHER_S3

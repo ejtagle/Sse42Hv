@@ -301,6 +301,23 @@ gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse|FALSE|BOOLEAN|0x00000023
   gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|FALSE|BOOLEAN|0x0000000A
 
   #
+  # RIG SCAFFOLDING: force the FACS wake-chain branch even when the firmware
+  # publishes EFI_S3_SAVE_STATE_PROTOCOL.  FALSE (shipped default): the resume
+  # mechanism is chosen from the firmware's own capabilities - the PI
+  # boot-script dispatch when the protocol exists, the FACS wake chain when it
+  # does not (the legacy-BIOS/DUET condition the VT-x board really has).
+  #
+  # TRUE: only the S3-cycle rig sets it.  It exists because OVMF always
+  # publishes the S3 save-state protocol, so without it the wake-chain branch -
+  # the one the shipping legacy board actually takes - could never be measured
+  # in the emulator.  It cannot enable S3 on its own (serviceability still
+  # decides) and it cannot make a released image take a branch its firmware
+  # would not take: the default is FALSE.  It does not replace a gate; it
+  # selects which of the two PROVED resume mechanisms a rig models.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain|FALSE|BOOLEAN|0x0000001A
+
+  #
   # KVM COMPATIBILITY SHIM (docs/X2APIC_KVM_COMPAT.md).  FALSE (default): the
   # hypervisor tells the truth - CPUID.40000000H carries this driver's own
   # vendor signature and CPUID.40000001H carries a zero feature word, so a

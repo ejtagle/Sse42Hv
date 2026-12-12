@@ -1,0 +1,35 @@
+# VT-x S3 - PI boot-script dispatch (2 vCPUs)
+
+Local Bochs 3.1.devel run, OVMF/CLANGPDB, Intel VT-x, 2 vCPUs, 1 GiB,
+no disk.  Firmware `OVMF-ci-s3launcher.fd` 4,194,304 B
+sha256 `33C125EF620EA75CC7746541059F0032A8A13B2808981E33422AD772D022CE6F`.  Driver built from the same sources as this
+commit (AE8779F base + the S3 VT-x change); see docs/S3_VTX_AP_RESUME.md.
+
+## COM1 - the guest's own stream
+
+CI-LAUNCHER: S3 test - FACS+0x0C=0x0x000000000009E000 FACS+0x18=0x0x000000000009E000 - the guest's own waking vector
+Enter S3 PEIM
+BootScriptExecuteDispatch - 0x3EB762DE
+S3BootScriptDone - Success
+S3ResumeBootOs() Stack Base: 0x3FF8D3A0, Stack Size: 0x80
+Transfer to 32bit OS waking vector - 9E000
+RV346573534476483200006578M334E4753
+
+## COM2 - the driver's stream (firmware DEBUG shares this port)
+
+[KAT] === Summary: 174 passed, 0 failed ===
+[Sse42Hv] S3 ARMED: dispatch hook at 0x3EB762DE, park page 0x9F000, 1 AP slot(s), 2 CPU(s)
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x2401 (size 2) SLP_TYP=1 S3=1 S5=0 armed=1 chain=0 slptyp=1/1 class=1 facs=0x0 page=0x0
+[Sse42Hv] S3 ENTRY: parking 1 AP(s) before BSP teardown
+[Sse42Hv] S3 entry: 1/1 AP(s) parked (0 configuration or IPI failure(s))
+[Sse42Hv] S3 entry: BSP VMX off, issuing real sleep OUT 0x2401 -> port 0xB004
+[Sse42Hv] S3 RESUME: boot-script dispatch - re-arming the hypervisor
+[Sse42Hv] S3 resume: 1/1 AP(s) parked under the hypervisor
+[Sse42Hv] S3 resume: BSP re-launched into VMX non-root - wake vector will run as a guest
+[Sse42Hv] S3 resume: guest rsp=0x3FB50E30 caller=0x3FB33C0D
+
+## Bochs log
+
+06314060983i[ACPI  ] ACPI control: suspend to ram
+06314060983i[ACPI  ] ACPI: no firmware waking vector reported - S3 behaves as a cold reset
+

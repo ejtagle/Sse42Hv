@@ -19,6 +19,17 @@
 #                 must request ACPI S3, the hypervisor must run its park /
 #                 re-arm chain, the machine must resume, and cpu1 must be back
 #                 online.
+#   vtx-s3-legacy the VT-x S3 cycle on the LEGACY FACS wake-chain branch (a
+#                 firmware with no PI S3 stack, the shipping board's condition):
+#                 the guest publishes its own waking vector, the SLP_EN trap
+#                 stashes and patches both FACS fields, the real OUT sleeps, the
+#                 reset starts at the driver's stub, VMX is rebuilt, the AP is
+#                 re-parked and the guest is entered at its own vector in VM86.
+#   vtx-s3-pi     the same cycle on the PI boot-script branch: OVMF's S3 resume
+#                 replays the boot script, calls the registered dispatch entry
+#                 (S3VmxReArm), which rebuilds VMX, re-parks the APs and
+#                 re-launches the BSP; OVMF then transfers to the guest's own
+#                 FACS waking vector, which runs under the hypervisor.
 #
 #   powershell -File .github\scripts\assert-rig.ps1 `
 #       -Com1 out\ci-rig\com1.out -Com2 out\ci-rig\com2.out `
@@ -30,7 +41,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Com2,
     [Parameter(Mandatory = $true)][string]$BochsLog,
     [string]$KatAudit = "",
-    [ValidateSet("launcher", "linux-2cpu", "linux-x2apic", "linux-s3")]
+    [ValidateSet("launcher", "linux-2cpu", "linux-x2apic", "linux-s3",
+                 "vtx-s3-legacy", "vtx-s3-pi")]
     [string]$Mode = "launcher"
 )
 
@@ -60,8 +72,10 @@ trap {
 }
 
 $errors = New-Object System.Collections.Generic.List[string]
-$linuxMode = $Mode -ne "launcher"
-$expectedCpus = if ($linuxMode) { 2 } else { 1 }
+$launcherMode  = $Mode -eq "launcher"
+$s3LaunchMode  = $Mode -in @("vtx-s3-legacy", "vtx-s3-pi")
+$linuxMode     = (-not $launcherMode) -and (-not $s3LaunchMode)
+$expectedCpus  = if ($linuxMode -or $s3LaunchMode) { 2 } else { 1 }
 
 function Read-Text([string]$Path) {
     # .NET APIs, not Test-Path/Get-Content: the latter go through the
@@ -171,14 +185,14 @@ Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host st
 Forbid "deferred launch failure"    $com2 'deferred launch FAILED'
 Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
-if (-not $linuxMode) {
+if ($launcherMode) {
     #
     # The verbose guest self-test runs in VMX non-root and is part of the
     # launcher arm's claim: it is exactly the CPUID.0BH.1 check whose
     # hard-coded EAX == 4 killed the boot on the single-vCPU rig.  The Linux
     # arms use the private rigs' xAPIC profile, where PcdSse42HvVerbose is
     # FALSE because the self-test asserts CPUID.1:ECX[21] (x2APIC), which the
-    # xAPIC profile hides.
+    # xAPIC profile hides.  The S3 rigs are xAPIC too and keep it FALSE.
     #
     Need "verbose guest self-test"  $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
 }
@@ -200,18 +214,21 @@ Forbid "VM-entry failure"      $com2 'VM-entry failure'
 Forbid "FATAL-HALT"            $com2 'FATAL-HALT'
 Forbid "bochs panic"           $log  '>>PANIC<<|BX_PANIC|triple fault|VM-entry failure'
 
-if (-not $linuxMode) {
+if ($launcherMode -or $s3LaunchMode) {
     # -----------------------------------------------------------------------
-    # The launcher: ReadyToBoot hook, EBS handoff, and the post-VMLAUNCH guest
-    # workload.  The CPUID vendor values are the driver's own "Sse42HvDxe"
-    # signature; a failed VMLAUNCH would return the host CPU's values instead.
+    # The launcher family: ReadyToBoot hook, EBS handoff, and the post-VMLAUNCH
+    # guest workload.  The CPUID vendor values are the driver's own
+    # "Sse42HvDxe" signature; a failed VMLAUNCH would return the host CPU's
+    # values instead.  The S3 arms suspend instead of finishing the workload.
     # -----------------------------------------------------------------------
     Need "launcher DXE entry"          $com1 'CI-LAUNCHER: DXE driver entry reached'
     Need "launcher RTB armed"          $com1 'CI-LAUNCHER: ReadyToBoot notification armed'
     Need "launcher RTB call"           $com1 'CI-LAUNCHER: ReadyToBoot - calling ExitBootServices'
     Need "launcher EBS returned"       $com1 'CI-LAUNCHER: ExitBootServices returned'
     Need "guest CPUID vendor leaf"     $com1 'guest CPUID\.40000000H eax=0x[0-9A-F]{16} ebx=0x0000000034657353 ecx=0x0000000044764832 edx=0x0000000000006578'
-    Need "guest workload finished"     $com1 'CI-LAUNCHER: guest workload done'
+    if ($launcherMode) {
+        Need "guest workload finished"     $com1 'CI-LAUNCHER: guest workload done'
+    }
 } else {
     # -----------------------------------------------------------------------
     # The Linux arms.  COM1 is the guest console; the loader is
@@ -351,6 +368,75 @@ if (-not $linuxMode) {
 }
 
 # ---------------------------------------------------------------------------
+# The VT-x S3 cycle (both resume mechanisms).  These are the milestones the
+# AMD-V proof established (docs/S3_SVM_AP_RESUME.md section 4), asserted here on
+# the Intel backend: guest publishes its own FACS waking vector and writes
+# SLP_TYP=S3|SLP_EN; the policy traps it and stashes/overwrites both FACS
+# fields; every AP is parked; the real OUT is executed and the exit is NOT
+# resumed; the platform resets; the wake chain rebuilds VMX, re-parks the APs
+# and ENTERS the guest at its own vector; the guest runs under the hypervisor
+# and idles in HLT.
+# ---------------------------------------------------------------------------
+if ($s3LaunchMode) {
+    Need "S3 armed for this boot"        $com2 'S3 ARMED'
+    Need "guest published its vector"    $com1 'CI-LAUNCHER: S3 test - FACS\+0x0C=0x0x[0-9A-Fa-f]+ FACS\+0x18=0x0x'
+    Need "guest requested S3"            $com1 'CI-LAUNCHER: S3 test - writing SLP_TYP=S3\|SLP_EN'
+    Need "SLP_EN classified as S3"       $com2 'S3 IO: OUT 0xB004 <- 0x2401 .*armed=1 .*class=1'
+    Need "AP parked before teardown"     $com2 'S3 ENTRY: parking 1 AP\(s\)'
+    Need "every AP reported parked"      $com2 'S3 entry: 1/1 AP\(s\) parked'
+    Need "real sleep OUT issued"         $com2 'S3 entry: BSP VMX off, issuing real sleep OUT 0x2401'
+    Need "platform suspended"            $log  'ACPI control: suspend to ram'
+    # The guest's own resume blob, entered at the vector it published, under the
+    # hypervisor's CPUID leaf ('R' | 'V' + Sse42HvDxe vendor | 'M' + S3GN).
+    Need "guest entered at its vector"   $com1 'RV346573534476483200006578M334E4753'
+    # The PI arm's blob HLTs in 32-bit protected mode, which is a normal HLT
+    # exit with no dedicated INFO line in a shipped debug mask; the legacy arm
+    # (below) has an explicit VM86 HLT idle line to assert.
+    Forbid "SLP_EN write resumed"        $com2 'S3 ENTRY: wake chain refused|S3 entry: platform did not suspend'
+    Forbid "S3 re-arm failure"           $com2 'S3-REARM-FAIL|S3 wake/re-arm failed'
+    Forbid "guest triple fault"          $com2 'GUEST TRIPLE FAULT'
+
+    if ($Mode -eq "vtx-s3-legacy") {
+        # -------------------------------------------------------------------
+        # The production branch on the target board: the firmware has no PI S3
+        # stack, so the driver owns the FACS waking vector.  The rig forces the
+        # branch with the default-FALSE PCD; the firmware's own S3 modules stay
+        # in place because removing S3SaveStateDxe breaks QemuFwCfgS3Dxe.
+        # -------------------------------------------------------------------
+        Need "wake-chain branch taken"      $com2 'rig-forced wake chain|no EFI_S3_SAVE_STATE_PROTOCOL'
+        Need "guest vector read from FACS"  $com2 'S3 wake: FACS=0x[0-9A-Fa-f]+ len=0x[0-9A-Fa-f]+ ver=[0-9]+ guest FWV=0x[0-9A-Fa-f]+'
+        Need "both FACS fields stashed"     $com2 'published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed'
+        Need "stub breadcrumbs AMG4PEC3LK"  $com1 'AMG4PEC3LK'
+        Need "stage-3 wake entry entered"   $com2 'S3 WAKE: stage 3 \(C\) entered'
+        Need "VMX rebuilt after the reset"  $com2 'S3 WAKE: block: vmxon=0x[0-9A-Fa-f]+ vmcs=0x[0-9A-Fa-f]+'
+        Need "AP re-parked after the reset" $com2 'S3 WAKE: 1/1 AP\(s\) parked under the hypervisor'
+        Need "guest entered in VM86"        $com2 'S3 WAKE: VMLAUNCH -> VM86 guest at CS:IP = [0-9A-Fa-f]{4}:0000 \(linear 0x[0-9A-Fa-f]+\), the OS.s own wake vector'
+        Need "Bochs resumed at the stub"    $log  'cpu reset: S3 resume, waking vector 0x'
+        Need "HLT idle in the VM86 guest"   $com2 'S3 WAKE: HLT idle at rip=0x[0-9A-Fa-f]+'
+        # The S3 wake guest's idle HLT must be EMULATED, not skipped: the old
+        # skip policy produced 46,000+ '#GP at rip=0x52' sites in one wake.
+        Forbid "VM86 HLT skip flood"        $com2 'VM86: unhandled #GP|VM86: still skipping #GP'
+    }
+
+    if ($Mode -eq "vtx-s3-pi") {
+        # -------------------------------------------------------------------
+        # The PI boot-script branch: OVMF's S3 resume replays the script, calls
+        # the registered DISPATCH entry (S3VmxReArm), which rebuilds VMX,
+        # re-parks the APs and re-launches the BSP as a guest; OVMF then
+        # transfers to the guest's own FACS vector (32-bit form, paging off).
+        # -------------------------------------------------------------------
+        Need "PI dispatch registered"       $com2 'S3: PI dispatch hook registered'
+        Need "boot script reached dispatch" $com1 'BootScriptExecuteDispatch'
+        Need "S3VmxReArm ran"               $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
+        Need "AP re-parked after the reset" $com2 'S3 resume: 1/1 AP\(s\) parked under the hypervisor'
+        Need "BSP re-launched as a guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
+        Need "firmware transferred to OS"   $com1 'Transfer to 32bit OS waking vector - [0-9A-Fa-f]+'
+        Need "Bochs cold-reset S3 path"     $log  'ACPI: no firmware waking vector reported'
+        Forbid "PI path used the FACS hook" $com2 'S3 IO: .*chain=1|S3 wake: published stub'
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Publishable evidence: the key driver/loader/guest lines and the run status,
 # written to a file that the always-run annotation step reads.  The append-only
 # error list is written unconditionally (empty means the assertion passed).
@@ -411,6 +497,10 @@ $claim = if ($Mode -eq "launcher") {
     "KAT $katTotal/0, Linux 6.10 guest booted under VMX from the loader's initramfs (kernel accepted boot_params, RAMDISK, Run /init), 2 CPUs online, framebuffer console on the VESA LFB, no crash markers"
 } elseif ($Mode -eq "linux-x2apic") {
     "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
+} elseif ($Mode -eq "vtx-s3-legacy") {
+    "KAT $katTotal/0, VT-x 2-vCPU S3 through the LEGACY FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, 1/1 AP parked, platform reset, stub rebuilt VMX, AP re-parked, guest entered at its own vector in VM86 and idle in HLT"
+} elseif ($Mode -eq "vtx-s3-pi") {
+    "KAT $katTotal/0, VT-x 2-vCPU S3 through the PI boot-script dispatch: SLP_EN trapped and not resumed, 1/1 AP parked, platform reset, OVMF replayed the script and called S3VmxReArm, VMX rebuilt, AP re-parked, BSP re-launched, firmware transferred to the guest's own FACS vector under VMX"
 } else {
     "KAT $katTotal/0, Linux 6.10 guest, 2-vCPU ACPI S3 suspend/resume through the Bochs wake-vector patch, AP parked and cpu1 back online, no crash markers"
 }
@@ -439,6 +529,24 @@ if ($linuxMode) {
     if ($fbcon.Success) { $evidence += $fbcon.Value }
     $rd = [regex]::Match($com1, 'RAMDISK: \[mem[^\r\n]*')
     if ($rd.Success) { $evidence += $rd.Value }
+}
+if ($s3LaunchMode) {
+    foreach ($pattern in @(
+        'S3 IO: OUT 0xB004 <- 0x2401[^\r\n]*',
+        'S3 wake: published stub[^\r\n]*',
+        'S3 entry: 1/1 AP\(s\) parked[^\r\n]*',
+        'S3 WAKE: stage 3 \(C\) entered[^\r\n]*',
+        'S3 WAKE: 1/1 AP\(s\) parked under the hypervisor[^\r\n]*',
+        'S3 WAKE: VMLAUNCH -> VM86 guest[^\r\n]*',
+        'S3 WAKE: HLT idle[^\r\n]*',
+        'S3 resume: 1/1 AP\(s\) parked under the hypervisor[^\r\n]*',
+        'S3 resume: BSP re-launched into VMX non-root[^\r\n]*',
+        'Transfer to 32bit OS waking vector[^\r\n]*')) {
+        $m = [regex]::Match($com2 + "`n" + $com1, $pattern)
+        if ($m.Success) { $evidence += $m.Value }
+    }
+    $blob = [regex]::Match($com1, 'RV346573534476483200006578M334E4753')
+    if ($blob.Success) { $evidence += ("guest resume blob: " + $blob.Value) }
 }
 $notice = ("KAT " + $katTotal + "/0 " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
 Write-Output ("::notice title=RIG PASS (" + $Mode + ")::" + $notice)

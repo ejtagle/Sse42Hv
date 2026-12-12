@@ -289,6 +289,13 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|FALSE
 
   #
+  # RIG ONLY: force the FACS wake-chain resume branch even when the firmware
+  # publishes EFI_S3_SAVE_STATE_PROTOCOL.  FALSE everywhere a shipped image is
+  # built - the resume mechanism is chosen from the firmware's capabilities.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain|FALSE
+
+  #
   # S3 END-TO-END TEST (temporary): 2 s after ReadyToBoot the driver writes
   # S3 SLP_TYP|SLP_EN to PM1a_CNT itself, so a full suspend -> firmware S3
   # resume (S3Resume2Pei + preserved boot script) -> hypervisor re-arm cycle
