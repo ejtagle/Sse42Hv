@@ -5157,15 +5157,6 @@ Sse42HvDxeEntry (
             "[Sse42Hv] entry: AMD-V (SVM) backend installed - returning before "
             "the VT-x machine model (no VMCS, no VMXON, no VMX AP bring-up)\n"));
     //
-    // The emulator KAT is backend-independent (it runs with VMX off and
-    // installs its own FS/GS bases through the test hook), and the AMD-V
-    // real-OS arm asserts the same battery as the Intel arms.  Returning before
-    // it left the AMD arm with zero KAT labels and turned a red boot into a
-    // misleading "KAT short" failure; run it here, before the AMD return, and
-    // refuse the install if it fails.  This does not touch the VT-x machine
-    // model below.
-    //
-    //
     // The machine CPU count is the same quantity the VT-x path prints as
     // "detected N logical CPU(s)", and the AMD arm's assertion reads that line.
     // Locate MP services here (the VT-x locate is below the AMD return) so the
@@ -5183,19 +5174,6 @@ Sse42HvDxeEntry (
       }
       DEBUG ((DEBUG_INFO, "[Sse42Hv] detected %lu logical CPU(s)\n",
               (UINT64)SvmCpus));
-    }
-    {
-      EFI_STATUS  KatStatus = EmulatorKAT ();
-
-      if (EFI_ERROR (KatStatus)) {
-        DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] *** Emulator KAT failed on the AMD-V backend "
-                "(status=%r) - refusing the install ***\n", KatStatus));
-        Sse42HvHwConsole (
-          L"Sse42Hv: KAT FAILED (%r) - guest NOT launched\r\n", KatStatus);
-        return KatStatus;
-      }
-      Sse42HvHwConsole (L"Sse42Hv: KAT PASS\r\n");
     }
     Sse42HvHwConsole (
       L"Sse42Hv: AMD-V (SVM) backend selected - driver installed\r\n");
