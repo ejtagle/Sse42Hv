@@ -2,17 +2,18 @@
 #
 # Trigger and gating (docs/CI.md, "The release gate"):
 #
-#   * This workflow runs on `workflow_run` for the three existing gates, not on
-#     `push`, because the gates are three separate workflows and a release must
-#     only happen after ALL of them are green for the SAME commit.  A single
-#     workflow with `needs:` would mean moving verify.yml/build.yml/rig.yml
-#     into this file, which would change what those gates are and how their
-#     required checks are named.
+#   * This workflow runs on `workflow_run` for the four per-push gates, not on
+#     `push`, because the gates are separate workflows and a release must only
+#     happen after ALL of them are green for the SAME commit.  A single
+#     workflow with `needs:` would mean moving verify.yml/build.yml/rig.yml/
+#     winpe.yml into this file, which would change what those gates are and how
+#     their required checks are named.
 #   * `gate` re-checks it instead of trusting the triggering event: for each
-#     of verify, build and rig it reads the run's JOBS and requires `success`
-#     from the REQUIRED jobs only.  A job is non-gating when its workflow marks
-#     it `continue-on-error: true` or when its name explicitly says
-#     EXPERIMENTAL; the run's aggregate `conclusion` is printed but never used
+#     of verify, build, rig and winpe it reads the run's JOBS and requires
+#     `success` from the REQUIRED jobs only.  A job is non-gating when its
+#     workflow marks it `continue-on-error: true` or when its name explicitly
+#     says EXPERIMENTAL; the run's aggregate `conclusion` is printed but never
+#     used
 #     as a verdict.  That distinction matters in both directions: a run is
 #     `success` while its experimental arms are red, and a run can be
 #     non-`success` for a reason that does not touch a required job.  The log
@@ -40,7 +41,7 @@ name: release
 
 on:
   workflow_run:
-    workflows: [verify, build, rig]
+    workflows: [verify, build, rig, winpe]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -101,7 +102,9 @@ jobs:
   gate:
     name: gate - the required jobs of the three gates must be green for the same commit
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Up to ~2 h: the Windows-guest arm is the long pole and this gate waits
+    # for it rather than releasing without it (docs/CI.md).
+    timeout-minutes: 160
     outputs:
       sha: ${{ steps.decide.outputs.sha }}
       tag: ${{ steps.decide.outputs.tag }}
@@ -165,8 +168,8 @@ jobs:
           import time
 
           repo, sha, summary_path = sys.argv[1], sys.argv[2], sys.argv[3]
-          WORKFLOWS = ("verify", "build", "rig")
-          MAX_ATTEMPTS = 40
+          WORKFLOWS = ("verify", "build", "rig", "winpe")
+          MAX_ATTEMPTS = 280
           SLEEP_SECONDS = 30
 
 

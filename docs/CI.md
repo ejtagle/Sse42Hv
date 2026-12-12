@@ -2923,3 +2923,173 @@ cause.  `docs/INT13_BOARD_PROBE.md` records the proof, the limits
 The release probe requires `VOLDIAG handles: BlockIo=[1-9]` and
 `VOLDIAG volumes opened=[1-9]`; the `bootmenu-pcivga` diagautotest arm
 requires the `BIOS INT13` page and the before/after sets.
+
+## The boot-menu feature arm (added 2026-12-12)
+
+`rig.yml`'s `bootmenu-features` is a **required** job.  It is the first arm that
+drives the boot manager's own screens with keys and asserts what each action
+did, instead of letting the 10 s timeout choose for it or booting a test-only
+autotest build that bypasses the keyboard.
+
+**How the keys reach the menu.**  Bochs patch 0003 tails a file named by
+`BX_KEYINJECT` and types appended bytes into the guest.  The injection map is
+letters (the emulator case-folds), digits, space, Enter, Tab, Backspace, Esc,
+`+`/`-`, the cursor keys Up/Down/Left/Right/Home/End/PageUp/PageDown, and two
+control bytes that select the delivery path (`0x01` = the device dispatcher,
+i.e. a USB keyboard if one is attached; `0x02` = the 8042 directly).  The
+probe spells them `\\U \\D \\L \\R \\H \\E \\P \\N`, `\\+`, `\\-`, `\\1`, `\\2`.
+Patch 0003 also writes one `keyinject-route: key=... usb_handled=N` line per
+key to stderr when `BX_KEYINJECT` is set and a removable keyboard is attached,
+so a scenario can assert which path took each key.
+
+**Why the menu is in text mode here.**  The menu paints a VBE/GOP graphical
+menu when a graphics protocol exists and the 80x25 text console otherwise.
+The graphical painter cannot be read from a headless run (no OCR), while the
+text painter writes every row to ConOut, which is COM1.  The arm therefore uses
+the legacy-only VGA topology (no `slot1=pcivga`, the same `pci:` line as
+`bootmenu-gate`): the menu logs `gfx menu skipped - no GOP/VBE graphics mode`
+and every row the operator would see is in the capture.  This is the menu's own
+text, not a screenshot.
+
+**Scenarios and what each asserts** (`hw/release/probe_menu_features.py`):
+
+| scenario | keys | asserted outcome |
+|---|---|---|
+| `screens` | `s`, space Ã— pages, `d`, space Ã— pages, `r`, `c`, `3`, Enter, Enter | the **first** key proves the countdown reset (`timer reset to N s ... by key scan=0x0 char=0x73`); `[S]` opens and every page footer `Page k of N` and its `support line=` content is painted; `[D]` pages through **every** page the build reports (`diag screen page=k of=N`, 3 pages / 55 lines measured on 2026-12-12) and the page text carries `VOLDIAG: BlockIo=`, `VOLDIAG: blockio int13=`, the `same=` media comparison, `BIOS INT13 - live per-drive probe`, `USB CONTROLLERS - PCI config reads only` and the INT13 census/producer lines; `[R]` runs both halves and reports `rescan done ... refused=0 failed=0`, `entries=N after rescan`, `countdown armed after rescan`; `[C]` saves `Timeout=3` through `ConfigSave` (`config: saved ... timeout=3 default=`, `SAVED to \SSE42HV\BOOTMENU.CFG`); the final Enter starts the listed entry (`boot path=\shellx64.efi`) and the **payload's own** marker `SSE42HV-PROBE-PAYLOAD: started` appears.  The timeout path is forbidden, so the boot cannot be the timer's. |
+| `config` | `c`, `3`, Enter on boot 1; nothing on boot 2 | the same medium is booted twice; boot 2 must print `config: loaded ... BOOTMENU.CFG (N bytes)` and `config: Timeout=3 s`, and the settings screen must open with `settings begin timeout=3`.  Persistence is asserted across a cold boot, not "a screen said saved". |
+| `install` | `a`, `v`, `i` | `[A]` opens the read-only table (`begin (read-only scan)`, `disks=2`), names the boot disk as `not installable` and the GPT target as `stage 1 missing`, prints the write set (`Writes: 446 bytes at LBA 0, the ESP boot sector, four files`); `[V]` verifies the selected disk (`verify-only verdict=`, `contents bytes=`); `[I]` on the boot disk is **refused by name** and `install begin disk=` is forbidden.  The target image is then re-parsed off-line with `mkgptdisk.py --verify --require absent`, so a hidden write would fail the arm. |
+| `install-write` | `a`, `\D`, `\U`, `\N`, `\P`, `\D`, `i`, `INSTALL`, Enter, space, `r` | the **operator write path**, driven only by keys.  Each cursor key is asserted against the on-screen `Selected : disk N` row in the capture *after* that key (the row repaints, so a whole-file match would pass on the first paint).  It then asserts the typed confirmation reached `install begin disk=1` (**never** `disk=0`, the stick), `install status=Success verified=1`, `detail=... 2 written ... read-back verified`, and the re-scan row `Verdict : healthy`.  After the guest is killed the target is re-parsed **offline**: stage 1 in LBA 0 equals the committed stage-1 bytes, the protective MBR table is unchanged, the ESP boot sector is this build's GPT VBR with `BPB_HiddSec == ESP StartLBA`, the four ESP files equal the stick's bytes (`\EFIVAR.BIN` keeps its pre-install bytes), and the three `\SSE42HV\backup` byte ranges equal the pre-install bytes. |
+| `uninstall` | `a`, `\D`, `u`, `UNINSTALL`, Enter, space, `r` | `[U]` restores the pre-install bytes: `uninstall begin disk=1`, `uninstall status=Success verified=1`, `restored MBR yes`, `restored boot sector yes`, `restored files 2`, then `Verdict : stage 1 missing` on the re-scan.  Offline: the MBR code area is zeroes again, the table/VBR/four files equal the pristine input, and `mkgptdisk.py --verify --require absent` passes. |
+| `verify-only` | `a`, `\D`, `v` | `[V]` verifies the selected disk (`verify-only disk=1`, `contents bytes=N ... compared=1 differ=0`), prints `VERIFY ONLY (no write was performed)`, and no `install begin`/`uninstall begin` appears.  Offline: the whole target image's sha256 is unchanged (the workflow re-checks it with `sha256sum`, and `mkgptdisk --require absent`). |
+| `install-badword` | `a`, `\D`, `i`, `INSTALLX`, Enter, Esc | the guard rejects the word it did not ask for (`confirmation word did not match`), `install begin` is **forbidden**, `confirmation cancelled` records the cancel.  Offline: the whole image sha256 is unchanged and `mkgptdisk --require absent` passes - the must-fail case proves the guard works rather than merely existing. |
+| `usb-kbd` | `u`, `y` (8042, opens the depex gate), then `\1`, `\D`, `\U`, `s`, space x pages, `d`, space x pages, `c`, `3`, Enter, Enter | the same menu driven through **`UsbKbDxe` -> `ConSplitter`** instead of the 8042.  The menu's own key trace names the scan code it received (`timer reset ... by key scan=0x2 char=0x0` for Down, `0x1` for Up); `[S]` pages, `[D]` pages, `[C]` saves `Timeout=3`; Enter starts the payload (`SSE42HV-PROBE-PAYLOAD: started`) and the timeout path is forbidden.  The routing record must show `usb_handled=1` for every key after the switch and **zero** `usb_handled=0`, and the emulator log must show the `USB/PS2 Keyboard` device. |
+| `vtx` | `v` | `[V]` evaluates a decision and refuses without an offer (`requested without an offer: HYPERVISOR_ACTIVE`, or `screen begin decision=`), and `vtx-enable: WRITE byte` / `COLD RESET now` are forbidden.  The write/read-back/revert/cold-reset NVRAM flow stays with the required `bootmenu-vtx` arm, which needs a synthetic ROM offer. |
+
+Every probe records `keys_sent` and fails if fewer keys were typed than the
+scenario sends, so a firmware that silently ignores injection cannot pass by
+asserting only what it painted itself.
+
+**The operator write path, and why it needed a cursor key.**  The install
+screen's selection starts at disk 0 and moves only on
+Up/Down/PageUp/PageDown (`ShowInstall` in `Sse42HvBootMenu.c`; `+`/`-` are the
+*main menu's* selection aliases, not the install table's).  On the CI fixture
+disk 0 is the boot stick, which the installer correctly refuses to write, so
+before patch 0003 carried cursor keys the keyboard-driven arm could only prove
+the table, the verify and the **refusal**.  Patch 0003 now injects the cursor
+keys, and `install-write` types the operator's real sequence.  It does not
+replace the required `bootmenu-gpt` arm: that one calls the same `InstallApply`
+through the test-only entry point and covers the repair and content-mismatch
+variants.  The two are complementary - one proves the engine, the other proves
+the operator path.
+
+**Measured backup semantics (2026-12-12).**  `BackupBeforeWrite()` copies each
+file it is about to replace from the **volume the menu booted from** (the
+stick), not from the target: its comment says that is "the only copy that
+exists before the install".  So `[U]` restores this build's copy of
+`\EFILDR20`, `\Sse42HvDxe.efi` and `\EFI\BOOT\BOOTX64.EFI`; it does **not**
+put back a foreign loader (for example `bootmgfw.efi`) that the disk carried
+before.  The probe asserts the implemented behaviour and its offline check
+names it, so a future change to "back up the target's bytes" will fail
+`install-write`'s `\SSE42HV\backup\files\...` assertions and have to update the
+documented contract deliberately.  This is a property of the installer, not of
+the keyboard rig; it is called out because "uninstall" on a disk that carried
+another boot manager is not a full undo.
+
+**The USB keyboard.**  `usb-kbd` is the only arm that does not use the 8042 for
+the menu keys.  Bochs' `usb_kbd` model registers itself with the device
+dispatcher as the removable keyboard, so a key injected after `\1` is consumed
+by the USB HID model and never reaches the 8042.  The guest side is therefore
+`UsbKbDxe` -> `ConSplitter` -> the menu's `WaitForKey` loop.  Three independent
+things are asserted: the menu *acts* on the keys (support/diag/settings/Enter),
+the menu's own key trace names the received scan code, and the emulator's
+`keyinject-route:` record says `usb_handled=1` for every key after the switch.
+The 8042 is still used for the two keys that open `[U]`, because the native USB
+stack - `UsbKbDxe` included - is `[Depex]`-gated on the policy protocol that
+`[U]` installs (`hw/duet/patches/0010`, `hw/duet/README.md`).  That is a
+property of the shipped image, not a test shortcut, and the arm says so.
+
+**Failure evidence for this arm.**  Two runs on 2026-12-12:
+
+* **It caught a real defect.**  `[D]`'s page builder emitted an 84-column row
+  (`diag line too long (84 > 79)`) on the shipped profile: the INT13 skip
+  message did not fit `MENU_COLS`.  The arm's `no 'diag line too long' row`
+  forbid went red on the release-candidate image.  The row was shortened
+  (`Sse42HvInt13Probe.c`, `skipped: no INT13 driver (no BIOS disk view)`), and
+  the assertion stays - the next overlong row fails the gate.
+* **It goes red when the menu cannot reach the screen under test.**  Booting a
+  menu stick with **no** payload entry (`mk_bootusb.py` without `--extra`)
+  makes the menu halt at `no bootable media`; the probe never sees `menu ready`
+  and the scenario fails with `menu: no 'menu ready' marker within Ns`, not
+  with a pass.  An earlier probe revision that evaluated rows before Bochs
+  flushed COM1 also failed, which is why every assertion in the probe is
+  evaluated against the **final** capture after the emulator exits.
+
+**Failure evidence for the operator write path and the USB arm (2026-12-12).**
+
+* **The cursor key was the stated blocker, and the arm proves it.**  With a
+  Bochs whose patch 0003 has no cursor mapping (the build that existed before
+  this change), `install-write` fails on the very first key:
+  `Down moves the selection to disk 1: the screen never repainted 'Selected :
+  disk 1' after the key`.  The scenario stops there (`finish_now`, so nothing
+  is typed at a confirmation), and the offline re-parse reports stage 1
+  zeroes, the unchanged ESP boot sector and no backup: the destructive path
+  really was unreachable without the key.
+* **The USB arm fails when the USB keyboard is absent.**  The same scenario
+  with `usb_kbd` not attached still drives the whole menu - the keys fall
+  through to the 8042 - and fails on exactly the two routing assertions:
+  `the emulated USB keyboard is attached to the UHCI controller [bochs-log]:
+  missing /USB/PS2 Keyboard/` and `OFFLINE the emulator routed every key after
+  the switch to the USB keyboard (usb_handled=1 lines=0)`.  That the menu still
+  works is the reason the routing assertion exists: without it an 8042 run
+  would look exactly like a USB run.
+* **The must-fail confirmation case.**  `install-badword` is green with the
+  guard and the whole-image sha256 unchanged; the identical flow with the
+  accepted word is `install-write`, which writes.  The only difference is
+  whether `install begin` appears, so a guard that accepted the wrong word
+  turns this arm red on `install begin` and on the offline sha256.
+
+**Measured cost, local, QEMU-free Bochs 3.1, 300 MIPS, text console.**
+`screens` 75 s, `install` 44 s, `vtx` 37 s, `config` 83 s (two boots).  The CI
+job runs at 400 MIPS and allows 600 s per boot.
+
+**Measured cost of the operator and USB arms (2026-12-12, 400 MIPS, this
+host under load).**  `install-write` 102 s, `uninstall` 161 s, `verify-only`
+98 s, `install-badword` 97 s, `usb-kbd` 84 s, all green.  The job allows 900 s
+per boot for these because the install itself reads and writes ~1.2 MiB and
+re-digests it for the read-back.
+
+## The four-gate release (2026-12-12)
+
+`release.yml` now requires the **four** per-push gates for the same commit:
+`verify`, `build`, `rig` (which includes `bootmenu-features`, `bootmenu-gpt`,
+`bootmenu-gate`, `bootmenu-vtx`, `boot-ovmf-s3` and `boot-linux-2cpu`) and
+`winpe`.  The gate still reads each run's **jobs** and requires `success` from
+the required ones only; a job is non-gating only if its YAML says
+`continue-on-error: true` or its name says EXPERIMENTAL.  A missing, red or
+still-running required job refuses the release; the wait bound is 280 attempts
+(about 2 h 20 min) because the Windows-guest arm is the long pole.
+
+`winpe.yml` therefore also runs on **push to master** (nightly and
+`workflow_dispatch` stay).  A nightly-only arm cannot gate a release that names
+a newer commit; running it on the push puts it in parallel with the other three
+gates and the release waits for it.  The arm's own gate is still stages 1-2 (the
+depth measured on the hosted runner).  Stages 3 (Windows loader at
+`ExitBootServices`) and 4 (`WINPE-CONSOLE-REACHED`) remain dispatch inputs and
+are **not** required yet: no hosted run has reached stage 3 or 4 in this job,
+and the deepest recorded run stops after BDS starts the Windows Boot Manager
+(`docs/logs/bootmenu-winpe-run-47867737029-*.txt`).  Making those stages
+required is a one-line input change once a run observes them; until then a red
+WinPE *console* arm cannot block a release because it does not exist as a
+required assertion, and that is the one part of the directive this gate does not
+yet cover.
+
+**Image sourcing is unchanged and still legal.**  The Linux guest is built from
+the pinned kernel.org tarball `v6.10.14` (SHA256 in `rig.yml`) with a config
+fragment; Linux is GPL-2.0-only, redistributable, and the built `bzImage`/
+`initramfs` live only in the Actions cache keyed by tag+fragment+script.  The
+Windows guest caches **only** the two public Microsoft ADK installer
+bootstrappers (`adksetup.exe`, `adkwinpesetup.exe`, ~2 MB each); `copype` and
+the DISM injection build the media on the runner, the BOOT.WIM/disk image are
+deleted before the job ends, and the upload step names six text files and fails
+if any `*.wim`/`*.img`/`*.iso` exists.  Nothing derived from Microsoft's payload
+is committed, cached, uploaded or encrypted.
