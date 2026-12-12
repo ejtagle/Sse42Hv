@@ -235,6 +235,7 @@
     <ClCompile Include="..\iodev\pci.cc" />
     <ClCompile Include="..\iodev\pci2isa.cc" />
     <ClCompile Include="..\iodev\pci_ide.cc" />
+    <ClCompile Include="..\iodev\nvme.cc" />
     <ClCompile Include="..\iodev\pic.cc" />
     <ClCompile Include="..\iodev\pit.cc" />
     <ClCompile Include="..\iodev\pit82c54.cc" />
@@ -268,6 +269,7 @@
     <ClInclude Include="..\iodev\pci.h" />
     <ClInclude Include="..\iodev\pci2isa.h" />
     <ClInclude Include="..\iodev\pci_ide.h" />
+    <ClInclude Include="..\iodev\nvme.h" />
     <ClInclude Include="..\iodev\pic.h" />
     <ClInclude Include="..\iodev\pit.h" />
     <ClInclude Include="..\iodev\pit82c54.h" />

@@ -1,0 +1,1522 @@
+diff --git a/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj b/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj
+index bffa5ed..5665ad1 100644
+--- a/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj
++++ b/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj
+@@ -235,6 +235,7 @@
+     <ClCompile Include="..\iodev\pci.cc" />
+     <ClCompile Include="..\iodev\pci2isa.cc" />
+     <ClCompile Include="..\iodev\pci_ide.cc" />
++    <ClCompile Include="..\iodev\nvme.cc" />
+     <ClCompile Include="..\iodev\pic.cc" />
+     <ClCompile Include="..\iodev\pit.cc" />
+     <ClCompile Include="..\iodev\pit82c54.cc" />
+@@ -268,6 +269,7 @@
+     <ClInclude Include="..\iodev\pci.h" />
+     <ClInclude Include="..\iodev\pci2isa.h" />
+     <ClInclude Include="..\iodev\pci_ide.h" />
++    <ClInclude Include="..\iodev\nvme.h" />
+     <ClInclude Include="..\iodev\pic.h" />
+     <ClInclude Include="..\iodev\pit.h" />
+     <ClInclude Include="..\iodev\pit82c54.h" />
+diff --git a/bochs/iodev/Makefile.in b/bochs/iodev/Makefile.in
+index 0e683af..c258e78 100644
+--- a/bochs/iodev/Makefile.in
++++ b/bochs/iodev/Makefile.in
+@@ -88,6 +88,7 @@ OBJS_THAT_CAN_BE_PLUGINS = \
+   ioapic.o \
+   @BUSM_OBJS@ \
+   @PCI_OBJS@ \
++  nvme.o \
+   @GAME_OBJS@ \
+   @IODEBUG_OBJS@
+ 
+@@ -284,6 +285,10 @@ pci_ide.o: pci_ide.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
+  ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+  ../gui/gui.h ../pc_system.h pci.h pci_ide.h
++nvme.o: nvme.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
++ ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
++ ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
++ ../gui/gui.h ../pc_system.h pci.h nvme.h
+ pic.o: pic.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h ../logio.h \
+  ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+@@ -425,6 +430,10 @@ pci_ide.lo: pci_ide.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
+  ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+  ../gui/gui.h ../pc_system.h pci.h pci_ide.h
++nvme.lo: nvme.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
++ ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
++ ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
++ ../gui/gui.h ../pc_system.h pci.h nvme.h
+ pic.lo: pic.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h ../logio.h \
+  ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+diff --git a/bochs/iodev/devices.cc b/bochs/iodev/devices.cc
+index acf7248..15e231e 100644
+--- a/bochs/iodev/devices.cc
++++ b/bochs/iodev/devices.cc
+@@ -287,6 +287,10 @@ void bx_devices_c::init(BX_MEM_C *newmem)
+   if (pci.enabled) {
+     // Plugin enables primary and secondary IDE channel if necessary
+     PLUG_load_plugin(pci_ide, PLUGTYPE_STANDARD);
++    // Sse42Hv harness NVMe controller (patch 0017).  Compiled in
++    // unconditionally and registered only when BX_NVME=1 at run time, so an
++    // arm without the device is the machine it was before.
++    PLUG_load_plugin(nvme, PLUGTYPE_STANDARD);
+   }
+ #endif
+   if (is_harddrv_enabled()) {
+diff --git a/bochs/iodev/nvme.cc b/bochs/iodev/nvme.cc
+new file mode 100644
+index 0000000..69462ce
+--- /dev/null
++++ b/bochs/iodev/nvme.cc
+@@ -0,0 +1,1293 @@
++/////////////////////////////////////////////////////////////////////////
++// $Id$
++/////////////////////////////////////////////////////////////////////////
++//
++//  Sse42Hv harness NVMe controller model (patch 0017)
++//
++//  Why this exists
++//  ---------------
++//  The DUET firmware volume carries MdeModulePkg/Bus/Pci/NvmExpressDxe
++//  (hw/duet patch 0011), but Bochs 3.1 ships no NVMe controller at all, so
++//  that driver had never executed anywhere.  This device is a small NVMe 1.3
++//  function that is just large enough for a boot driver to bind, enumerate
++//  the single namespace and read/write it.  It is a harness capability, in
++//  the same spirit as patch 0009's ICH7 SPI controller - not an upstream
++//  Bochs feature and not a claim about real NVMe silicon.
++//
++//  It is deliberately NOT a general NVMe model.  Everything it implements is
++//  in the tables below; everything else answers with an NVMe status code
++//  instead of pretending to work.
++//
++//  What it implements (NVMe 1.3, section 3 registers, section 4 admin
++//  command set, section 5 NVM command set):
++//
++//    PCI      one function, vendor 1b36:0010, class 010802, BAR0 64-bit
++//             memory, 16 KiB.  No MSI/MSI-X, no PCIe capability, no PM.
++//    Regs     CAP, VS, INTMS/INTMC (stored, no effect), CC, CSTS, NSSR,
++//             AQA, ASQ, ACQ; SQ0/CQ0 and SQ1..2/CQ1..2 tail/head doorbells.
++//    Admin    Identify (CNS 0 namespace, CNS 1 controller), Create/Delete
++//             I/O CQ, Create/Delete I/O SQ, Set Features (FID 01h/02h/06h/
++//             07h), Get Features (FID 01h/02h/06h/07h).  Everything else is
++//             "Invalid Command Opcode" / "Invalid Field in Command".
++//    NVM      Read (02h), Write (01h), Flush (00h) on queue id 1 and 2.
++//    Queues   admin qid 0 + two I/O queue pairs (qid 1 and 2).  The stock
++//             edk2-stable201808 NvmExpressDxe creates both (blocking and
++//             async); the async pair is created and accepted but only qid 1
++//             carries this rig's I/O.
++//    NS       exactly one namespace, 512-byte logical blocks, NSZE = image
++//             size / 512, no metadata, no protection information.
++//
++//  Deliberately absent (and therefore untested by this model)
++//  ----------------------------------------------------------
++//    * MSI/MSI-X and all interrupt delivery.  The driver polls; no vector is
++//      ever raised.  A real controller's interrupt path is not exercised.
++//    * Controller resets (CC.EN 0->1 is handled; a real controller reset,
++//      the CC.EN 1->0 quiesce, NSSR, and recovery from a command timeout are
++//      not), async event requests, abort, keep-alive, firmware download,
++//      format NVM, namespace management/attachment, security send/receive.
++//    * Get Log Page, SMART/health, error log.
++//    * More than one namespace, namespace ids other than 1.
++//    * Metadata, end-to-end protection, SGLs, fused commands, compare,
++//      write-uncorrectable, write-zeroes, dataset management, reservations.
++//    * Volatile write cache (VWC=0; every Write reaches the file before the
++//      completion is posted).
++//    * Multiple controllers, SR-IOV, boot partitions, CMB/PMR, 64-bit
++//      doorbell stride other than 0, MMIO accesses wider than 8 bytes.
++//    * Queue sizes above MQES (1023, i.e. 1024 entries), or more than two
++//      I/O queues.  A guest asking for more gets the two the model has.
++//
++//  Presence is an environment opt-in, the same style as patch 0009:
++//
++//      BX_NVME=1  BX_NVME_IMG=<raw image path>
++//
++//  With BX_NVME unset the function is not registered at all, so a rig can
++//  run the exact same firmware with and without the device (the must-fail
++//  control arm).  The backing file is opened read/write and must be a raw
++//  image whose size is a non-zero multiple of 512 bytes.
++//
++//  This library is free software; you can redistribute it and/or
++//  modify it under the terms of the GNU Lesser General Public
++//  License as published by the Free Software Foundation; either
++//  version 2 of the License, or (at your option) any later version.
++//
++//  This library is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++//  Lesser General Public License for more details.
++//
++//  You should have received a copy of the GNU Lesser General Public
++//  License along with this library; if not, write to the Free Software
++//  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301 USA
++/////////////////////////////////////////////////////////////////////////
++
++#include "bochs.h"
++#include "iodev.h"
++#include "pci.h"
++#include "nvme.h"
++
++#if BX_SUPPORT_PCI
++
++#define LOG_THIS theNvme->
++
++bx_nvme_c *theNvme = NULL;
++
++// ---------------------------------------------------------------------------
++// NVMe constants (NVMe 1.3)
++// ---------------------------------------------------------------------------
++
++// CAP: MQES=1023, CQR=1, AMS=0 (round robin), TO=15 (7.5 s),
++// DSTRD=0 (4-byte doorbells), NSSRS=0, CSS=1 (NVM command set),
++// MPSMIN=0 (4 KiB), MPSMAX=0 (4 KiB).
++static const Bit64u nvme_cap =
++  0x3ffULL | (1ULL << 16) | (0x0fULL << 24) | (1ULL << 37);
++
++#define NVME_VS              0x00010300  // NVMe 1.3
++
++#define NVME_REG_CAP         0x0000
++#define NVME_REG_VS          0x0008
++#define NVME_REG_INTMS       0x000c
++#define NVME_REG_INTMC       0x0010
++#define NVME_REG_CC          0x0014
++#define NVME_REG_CSTS        0x001c
++#define NVME_REG_NSSR        0x0020
++#define NVME_REG_AQA         0x0024
++#define NVME_REG_ASQ         0x0028
++#define NVME_REG_ACQ         0x0030
++
++// CC fields
++#define NVME_CC_EN           (1U << 0)
++#define NVME_CC_CSS_SHIFT    4
++#define NVME_CC_MPS_SHIFT    7
++#define NVME_CC_AMS_SHIFT    11
++#define NVME_CC_SHN_SHIFT    14
++#define NVME_CC_IOSQES_SHIFT 16
++#define NVME_CC_IOCQES_SHIFT 20
++
++// CSTS fields
++#define NVME_CSTS_RDY        (1U << 0)
++#define NVME_CSTS_CFS        (1U << 1)
++#define NVME_CSTS_SHST_SHIFT 2
++
++// Admin opcodes (NVMe 1.3 figure 87)
++#define NVME_ADMIN_DELETE_SQ  0x00
++#define NVME_ADMIN_CREATE_SQ  0x01
++#define NVME_ADMIN_GET_LOG    0x02
++#define NVME_ADMIN_DELETE_CQ  0x04
++#define NVME_ADMIN_CREATE_CQ  0x05
++#define NVME_ADMIN_IDENTIFY   0x06
++#define NVME_ADMIN_ABORT      0x08
++#define NVME_ADMIN_SET_FEAT   0x09
++#define NVME_ADMIN_GET_FEAT   0x0a
++#define NVME_ADMIN_ASYNC_EVT  0x0c
++#define NVME_ADMIN_FW_DOWN    0x11
++#define NVME_ADMIN_FORMAT     0x80
++#define NVME_ADMIN_SEC_SEND   0x81
++#define NVME_ADMIN_SEC_RECV   0x82
++
++// NVM opcodes
++#define NVME_IO_FLUSH         0x00
++#define NVME_IO_WRITE         0x01
++#define NVME_IO_READ          0x02
++
++// Generic command status codes (NVMe 1.3 figure 91)
++#define NVME_SC_SUCCESS       0x00
++#define NVME_SC_INVALID_OPC   0x01
++#define NVME_SC_INVALID_FIELD 0x02
++#define NVME_SC_INTERNAL      0x06
++#define NVME_SC_INVALID_NS    0x0b
++#define NVME_SC_LBA_RANGE     0x80
++#define NVME_SC_WRITE_PROTECT 0x82
++
++// Features (NVMe 1.3 section 5.12)
++#define NVME_FEAT_ARBITRATION 0x01
++#define NVME_FEAT_POWER_MGMT  0x02
++#define NVME_FEAT_WRITE_CACHE 0x06
++#define NVME_FEAT_NUM_QUEUES  0x07
++
++// The two I/O queues the edk2-stable201808 driver creates: qid 1 is the
++// blocking queue, qid 2 the async one.  Both exist because the driver's
++// NvmeCreateIoCompletionQueue()/NvmeCreateIoSubmissionQueue() loops over
++// qids 1 and 2 and fails the whole controller init if either create fails.
++#define NVME_IO_QUEUES        2
++
++// ---------------------------------------------------------------------------
++// Little-endian helpers (the command/queue structures are byte images; no
++// unaligned casts, so this compiles the same on MSVC and gcc)
++// ---------------------------------------------------------------------------
++
++static Bit16u nvme_rd16(const Bit8u *p)
++{
++  return (Bit16u)(p[0] | ((Bit16u)p[1] << 8));
++}
++
++static Bit32u nvme_rd32(const Bit8u *p)
++{
++  return (Bit32u)p[0] | ((Bit32u)p[1] << 8) |
++         ((Bit32u)p[2] << 16) | ((Bit32u)p[3] << 24);
++}
++
++static Bit64u nvme_rd64(const Bit8u *p)
++{
++  return (Bit64u)nvme_rd32(p) | ((Bit64u)nvme_rd32(p + 4) << 32);
++}
++
++static void nvme_wr16(Bit8u *p, Bit16u v)
++{
++  p[0] = (Bit8u)(v & 0xff);
++  p[1] = (Bit8u)((v >> 8) & 0xff);
++}
++
++static void nvme_wr32(Bit8u *p, Bit32u v)
++{
++  p[0] = (Bit8u)(v & 0xff);
++  p[1] = (Bit8u)((v >> 8) & 0xff);
++  p[2] = (Bit8u)((v >> 16) & 0xff);
++  p[3] = (Bit8u)((v >> 24) & 0xff);
++}
++
++static void nvme_wr64(Bit8u *p, Bit64u v)
++{
++  nvme_wr32(p, (Bit32u)(v & 0xffffffff));
++  nvme_wr32(p + 4, (Bit32u)(v >> 32));
++}
++
++static void nvme_copy_ascii(Bit8u *dst, unsigned len, const char *src)
++{
++  unsigned i;
++  for (i = 0; i < len && src[i] != '\0'; i++) {
++    dst[i] = (Bit8u)src[i];
++  }
++  for (; i < len; i++) {
++    dst[i] = ' ';
++  }
++}
++
++static bool nvme_file_seek(FILE *f, Bit64u offset)
++{
++#if defined(_MSC_VER)
++  return _fseeki64(f, (__int64)offset, SEEK_SET) == 0;
++#elif defined(WIN32)
++  return fseeko64(f, (off64_t)offset, SEEK_SET) == 0;
++#else
++  return fseeko(f, (off_t)offset, SEEK_SET) == 0;
++#endif
++}
++
++static Bit64u nvme_file_size(FILE *f)
++{
++#if defined(_MSC_VER)
++  if (_fseeki64(f, 0, SEEK_END) != 0) return 0;
++  return (Bit64u)_ftelli64(f);
++#elif defined(WIN32)
++  if (fseeko64(f, 0, SEEK_END) != 0) return 0;
++  return (Bit64u)ftello64(f);
++#else
++  if (fseeko(f, 0, SEEK_END) != 0) return 0;
++  return (Bit64u)ftello(f);
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Device object
++// ---------------------------------------------------------------------------
++
++PLUGIN_ENTRY_FOR_MODULE(nvme)
++{
++  if (mode == PLUGIN_INIT) {
++    theNvme = new bx_nvme_c();
++    BX_REGISTER_DEVICE_DEVMODEL(plugin, type, theNvme, BX_PLUGIN_NVME);
++  } else if (mode == PLUGIN_FINI) {
++    delete theNvme;
++    theNvme = NULL;
++  } else if (mode == PLUGIN_PROBE) {
++    return (int)PLUGTYPE_STANDARD;
++  } else if (mode == PLUGIN_FLAGS) {
++    return PLUGFLAG_PCI;
++  }
++  return 0;
++}
++
++bx_nvme_c::bx_nvme_c()
++{
++  put("nvme", "NVME");
++  enabled = false;
++  state_registered = false;
++  image_readonly = false;
++  image = NULL;
++  image_bytes = 0;
++  nsze = 0;
++  reg_cc = 0;
++  reg_csts = 0;
++  reg_aqa = 0;
++  reg_intms = 0;
++  reg_intmc = 0;
++  reg_asq = 0;
++  reg_acq = 0;
++  io_read_count = 0;
++  io_write_count = 0;
++  memset(regs, 0, sizeof(regs));
++  memset(sq, 0, sizeof(sq));
++  memset(cq, 0, sizeof(cq));
++}
++
++bx_nvme_c::~bx_nvme_c()
++{
++  if (image != NULL) {
++    fclose(image);
++    image = NULL;
++  }
++  if (state_registered) {
++    SIM->get_bochs_root()->remove("nvme");
++  }
++  BX_DEBUG(("Exit"));
++}
++
++void bx_nvme_c::init(void)
++{
++  const char *env = getenv("BX_NVME");
++  const char *path;
++  Bit64u size;
++  Bit8u devfunc;
++
++  if ((env == NULL) || (strcmp(env, "1") != 0)) {
++    BX_INFO(("NVMe: disabled (set BX_NVME=1 to add the controller)"));
++    return;
++  }
++
++  path = getenv("BX_NVME_IMG");
++  if ((path == NULL) || (*path == '\0')) {
++    BX_ERROR(("NVMe: BX_NVME=1 but BX_NVME_IMG is not set - device not registered"));
++    return;
++  }
++
++  image = fopen(path, "r+b");
++  if (image == NULL) {
++    image = fopen(path, "rb");
++    if (image != NULL) {
++      image_readonly = true;
++    }
++  }
++  if (image == NULL) {
++    BX_ERROR(("NVMe: cannot open image '%s' - device not registered", path));
++    return;
++  }
++
++  size = nvme_file_size(image);
++  if ((size < BX_NVME_LBA_SIZE) || ((size % BX_NVME_LBA_SIZE) != 0)) {
++    BX_ERROR(("NVMe: image '%s' size %lu is not a positive multiple of 512 - device not registered",
++              path, (unsigned long)size));
++    fclose(image);
++    image = NULL;
++    return;
++  }
++
++  image_bytes = size;
++  nsze = size / BX_NVME_LBA_SIZE;
++  enabled = true;
++
++  // One function at bus 0, device 4, function 0.  The i440FX slot map in
++  // devices.cc puts physical slot 4 at device 4 by default; nothing else in
++  // the harness uses that slot.
++  devfunc = BX_PCI_DEVICE(4, 0);
++  DEV_register_pci_handlers(this, &devfunc, BX_PLUGIN_NVME,
++                            "Sse42Hv NVMe controller");
++
++  init_pci_conf(0x1b36, 0x0010, 0x01, 0x010802, 0x00, 0x00);
++  // BAR0 is 64-bit memory; the low nibble must read as 0x4 before the bus
++  // sizes it (see the xHCI model's reset_vals for the same pattern).
++  pci_conf[0x10] = 0x04;
++  pci_conf[0x14] = 0x00;
++  init_bar_mem(0, BX_NVME_BAR_SIZE, read_handler, write_handler, true);
++
++  memset(sq, 0, sizeof(sq));
++  memset(cq, 0, sizeof(cq));
++  reg_cc = 0;
++  reg_csts = 0;
++  reg_aqa = 0;
++  reg_asq = 0;
++  reg_acq = 0;
++  reg_intms = 0;
++  reg_intmc = 0;
++  build_regs();
++
++  BX_INFO(("NVMe: controller at 0:04.0, image '%s' %lu bytes, NSZE=%lu 512-byte blocks%s",
++           path, (unsigned long)image_bytes, (unsigned long)nsze,
++           image_readonly ? " (read-only)" : ""));
++}
++
++void bx_nvme_c::reset(unsigned type)
++{
++  if (!enabled) {
++    return;
++  }
++  reg_cc = 0;
++  reg_csts = 0;
++  reg_aqa = 0;
++  reg_asq = 0;
++  reg_acq = 0;
++  reg_intms = 0;
++  reg_intmc = 0;
++  memset(sq, 0, sizeof(sq));
++  memset(cq, 0, sizeof(cq));
++  build_regs();
++  // The PCI command register is reset by the core; keep BAR0's 64-bit type
++  // bits and leave the address for the firmware to assign again.
++  pci_conf[0x04] = 0x00;
++  pci_conf[0x10] = (pci_conf[0x10] & 0xf0) | 0x04;
++  pci_conf[0x14] = 0x00;
++}
++
++void bx_nvme_c::register_state(void)
++{
++  bx_list_c *list = new bx_list_c(SIM->get_bochs_root(), "nvme", "NVMe Controller State");
++  register_pci_state(list);
++  state_registered = true;
++}
++
++void bx_nvme_c::pci_bar_change_notify(void)
++{
++  if (enabled && (pci_bar[0].addr != 0)) {
++    BX_INFO(("NVMe: BAR0 mapped at 0x%08x (16 KiB)", (unsigned)pci_bar[0].addr));
++  }
++}
++
++void bx_nvme_c::pci_write_handler(Bit8u address, Bit32u value, unsigned io_len)
++{
++  if (address == 0x04) {
++    // PCI command register: memory space / bus master are the only bits a
++    // boot driver changes.  The base class detects the memory-enable edge
++    // from pci_conf[0x04] after this call, so the value must be stored here.
++    pci_conf[0x04] = (Bit8u)(value & 0xff);
++    pci_conf[0x05] = (Bit8u)((value >> 8) & 0xff);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Register file
++// ---------------------------------------------------------------------------
++
++bool bx_nvme_c::read_handler(bx_phy_address addr, unsigned len, void *data, void *param)
++{
++  bx_nvme_c *class_ptr = (bx_nvme_c *)param;
++  return class_ptr->mem_read(addr, len, data);
++}
++
++bool bx_nvme_c::write_handler(bx_phy_address addr, unsigned len, void *data, void *param)
++{
++  bx_nvme_c *class_ptr = (bx_nvme_c *)param;
++  return class_ptr->mem_write(addr, len, data);
++}
++
++void bx_nvme_c::build_regs(void)
++{
++  memset(regs, 0, sizeof(regs));
++  nvme_wr64(&regs[NVME_REG_CAP], nvme_cap);
++  nvme_wr32(&regs[NVME_REG_VS], NVME_VS);
++  nvme_wr32(&regs[NVME_REG_INTMS], reg_intms);
++  nvme_wr32(&regs[NVME_REG_INTMC], reg_intmc);
++  nvme_wr32(&regs[NVME_REG_CC], reg_cc);
++  nvme_wr32(&regs[NVME_REG_CSTS], reg_csts);
++  nvme_wr32(&regs[NVME_REG_NSSR], 0);
++  nvme_wr32(&regs[NVME_REG_AQA], reg_aqa);
++  nvme_wr64(&regs[NVME_REG_ASQ], reg_asq);
++  nvme_wr64(&regs[NVME_REG_ACQ], reg_acq);
++}
++
++bool bx_nvme_c::mem_read(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset;
++  Bit8u *dst = (Bit8u *)data;
++
++  if (!enabled) {
++    memset(dst, 0xff, len);
++    return true;
++  }
++  offset = (Bit32u)(addr - pci_bar[0].addr);
++  if (offset >= BX_NVME_REG_SPACE) {
++    // Doorbells are write-only; reserved/unimplemented space reads zero.
++    memset(dst, 0, len);
++    return true;
++  }
++  if ((offset + len) > BX_NVME_REG_SPACE) {
++    len = BX_NVME_REG_SPACE - offset;
++  }
++  memcpy(dst, &regs[offset], len);
++  return true;
++}
++
++bool bx_nvme_c::mem_write(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset;
++  const Bit8u *src = (const Bit8u *)data;
++  Bit8u merged[8];
++  unsigned i;
++
++  if (!enabled) {
++    return true;
++  }
++  offset = (Bit32u)(addr - pci_bar[0].addr);
++
++  if (offset >= BX_NVME_DOORBELL) {
++    Bit32u value = 0;
++    for (i = 0; (i < len) && (i < 4); i++) {
++      value |= (Bit32u)src[i] << (8 * i);
++    }
++    write_doorbell(offset, value);
++    return true;
++  }
++
++  if ((len == 0) || (len > 8) || ((offset + len) > BX_NVME_REG_SPACE)) {
++    BX_ERROR(("NVMe: bad register write offset 0x%x len %u", offset, len));
++    return true;
++  }
++
++  switch (offset & ~0x03) {
++    case NVME_REG_CC:
++      memcpy(merged, &regs[NVME_REG_CC], 4);
++      for (i = 0; i < len; i++) merged[(offset - NVME_REG_CC) + i] = src[i];
++      write_cc(nvme_rd32(merged));
++      break;
++    case NVME_REG_AQA:
++      memcpy(merged, &regs[NVME_REG_AQA], 4);
++      for (i = 0; i < len; i++) merged[(offset - NVME_REG_AQA) + i] = src[i];
++      write_aqa(nvme_rd32(merged));
++      break;
++    case NVME_REG_ASQ:
++      memcpy(merged, &regs[NVME_REG_ASQ], 8);
++      for (i = 0; i < len; i++) merged[(offset - NVME_REG_ASQ) + i] = src[i];
++      write_asq(nvme_rd64(merged));
++      break;
++    case NVME_REG_ACQ:
++      memcpy(merged, &regs[NVME_REG_ACQ], 8);
++      for (i = 0; i < len; i++) merged[(offset - NVME_REG_ACQ) + i] = src[i];
++      write_acq(nvme_rd64(merged));
++      break;
++    case NVME_REG_INTMS:
++    case NVME_REG_INTMC:
++      // No interrupt sources exist in this model; the masks are stored and
++      // have no effect.
++      {
++        Bit32u value = 0;
++        for (i = 0; i < len; i++) value |= (Bit32u)src[i] << (8 * i);
++        if ((offset & ~0x03) == NVME_REG_INTMS) reg_intms = value;
++        else reg_intmc = value;
++        build_regs();
++      }
++      break;
++    case NVME_REG_CAP:
++      BX_DEBUG(("NVMe: write to read-only CAP ignored"));
++      break;
++    case NVME_REG_VS:
++      BX_DEBUG(("NVMe: write to read-only VS ignored"));
++      break;
++    case NVME_REG_CSTS:
++      BX_DEBUG(("NVMe: write to read-only CSTS ignored"));
++      break;
++    case NVME_REG_NSSR:
++      // A real NSSR write (0x4E564D65) is a subsystem reset.  This model has
++      // no subsystem reset; the register is stored as zero and writes are
++      // ignored rather than pretending a reset happened.
++      BX_DEBUG(("NVMe: NSSR write ignored (no subsystem reset in this model)"));
++      break;
++    default:
++      // Reserved register space.
++      break;
++  }
++  return true;
++}
++
++void bx_nvme_c::write_cc(Bit32u value)
++{
++  Bit32u en = value & NVME_CC_EN;
++  Bit32u css = (value >> NVME_CC_CSS_SHIFT) & 0x7;
++  Bit32u mps = (value >> NVME_CC_MPS_SHIFT) & 0xf;
++  Bit32u ams = (value >> NVME_CC_AMS_SHIFT) & 0x7;
++  Bit32u shn = (value >> NVME_CC_SHN_SHIFT) & 0x3;
++  Bit32u iosqes = (value >> NVME_CC_IOSQES_SHIFT) & 0xf;
++  Bit32u iocqes = (value >> NVME_CC_IOCQES_SHIFT) & 0xf;
++
++  reg_cc = value;
++
++  if (!en) {
++    reg_csts = 0;
++    memset(sq, 0, sizeof(sq));
++    memset(cq, 0, sizeof(cq));
++    build_regs();
++    BX_INFO(("NVMe: controller disabled (CC.EN=0)"));
++    return;
++  }
++
++  // Only the NVM command set, 4 KiB pages, 64-byte SQ and 16-byte CQ
++  // entries.  edk2-stable201808's driver programs exactly these values; a
++  // guest programming anything else gets CFS rather than silent nonsense.
++  if ((css != 0) || (mps != 0) || (ams != 0) ||
++      (iosqes != 6) || (iocqes != 4)) {
++    reg_csts |= NVME_CSTS_CFS;
++    build_regs();
++    BX_ERROR(("NVMe: unsupported CC (css=%u mps=%u ams=%u iosqes=%u iocqes=%u) - CFS",
++              css, mps, ams, iosqes, iocqes));
++    return;
++  }
++
++  {
++    Bit32u asqs = (reg_aqa & 0x0fff) + 1;
++    Bit32u acqs = ((reg_aqa >> 16) & 0x0fff) + 1;
++    if ((reg_asq == 0) || (reg_acq == 0) ||
++        ((reg_asq & 0xfff) != 0) || ((reg_acq & 0xfff) != 0) ||
++        (asqs < 2) || (acqs < 2) || (asqs > 0x1000) || (acqs > 0x1000)) {
++      reg_csts |= NVME_CSTS_CFS;
++      build_regs();
++      BX_ERROR(("NVMe: invalid admin queues (AQA=0x%08x ASQ=0x%08x ACQ=0x%08x) - CFS",
++                reg_aqa, (unsigned)reg_asq, (unsigned)reg_acq));
++      return;
++    }
++    memset(&sq[0], 0, sizeof(sq[0]));
++    memset(&cq[0], 0, sizeof(cq[0]));
++    sq[0].base = reg_asq;
++    sq[0].size = (Bit16u)asqs;
++    sq[0].head = 0;
++    sq[0].tail = 0;
++    sq[0].used = true;
++    cq[0].base = reg_acq;
++    cq[0].size = (Bit16u)acqs;
++    cq[0].head = 0;
++    cq[0].phase = 1;
++    cq[0].used = true;
++  }
++
++  reg_csts = NVME_CSTS_RDY;
++  if ((shn == 1) || (shn == 2)) {
++    // Normal shutdown processing is instantaneous in this model.
++    reg_csts |= (2U << NVME_CSTS_SHST_SHIFT);
++  }
++  build_regs();
++  BX_INFO(("NVMe: controller enabled (RDY=1, admin SQ %u entries at 0x%08x, CQ %u entries at 0x%08x)",
++           (unsigned)sq[0].size, (unsigned)sq[0].base,
++           (unsigned)cq[0].size, (unsigned)cq[0].base));
++}
++
++void bx_nvme_c::write_aqa(Bit32u value)
++{
++  reg_aqa = value;
++  build_regs();
++}
++
++void bx_nvme_c::write_asq(Bit64u value)
++{
++  reg_asq = value;
++  build_regs();
++}
++
++void bx_nvme_c::write_acq(Bit64u value)
++{
++  reg_acq = value;
++  build_regs();
++}
++
++void bx_nvme_c::write_doorbell(Bit32u offset, Bit32u value)
++{
++  Bit32u rel = offset - BX_NVME_DOORBELL;
++  Bit32u qid = rel / 8;
++  Bit32u which = rel % 8;
++
++  if (qid >= BX_NVME_MAX_QUEUES) {
++    BX_DEBUG(("NVMe: doorbell for unsupported queue id %u ignored", qid));
++    return;
++  }
++  if (which == 0) {
++    // Submission queue tail doorbell: process everything the guest added.
++    if (!sq[qid].used || (sq[qid].size == 0)) {
++      return;
++    }
++    sq[qid].tail = (Bit16u)(value & 0xffff);
++    if (sq[qid].tail >= sq[qid].size) {
++      BX_ERROR(("NVMe: SQ%u tail %u out of range (%u entries) ignored",
++                qid, (unsigned)sq[qid].tail, (unsigned)sq[qid].size));
++      return;
++    }
++    process_sq(qid);
++  } else if (which == 4) {
++    // Completion queue head doorbell.  The model writes completions
++    // synchronously and never needs to wait for the guest's head pointer;
++    // accept and ignore it.
++    BX_DEBUG(("NVMe: CQ%u head %u acknowledged", qid, (unsigned)(value & 0xffff)));
++  } else {
++    BX_DEBUG(("NVMe: write to reserved doorbell offset 0x%x ignored", offset));
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Queue processing
++// ---------------------------------------------------------------------------
++
++void bx_nvme_c::process_sq(unsigned qid)
++{
++  bx_nvme_queue_t *q = &sq[qid];
++
++  while (q->head != q->tail) {
++    Bit8u cmd[64];
++    Bit16u cid;
++    Bit16u sc = NVME_SC_SUCCESS;
++    Bit8u sct = 0;
++    Bit32u dw0 = 0;
++    Bit16u next;
++
++    memset(cmd, 0, sizeof(cmd));
++    DEV_MEM_READ_PHYSICAL((bx_phy_address)(q->base + (Bit64u)q->head * 64),
++                          sizeof(cmd), cmd);
++
++    cid = nvme_rd16(&cmd[2]);
++    execute_command(qid, cmd, &sc, &sct, &dw0);
++
++    next = (Bit16u)((q->head + 1) % q->size);
++    q->head = next;
++    post_cq(qid, (qid == 0) ? 0 : q->cqid, next, cid, sc, sct, dw0);
++  }
++}
++
++void bx_nvme_c::post_cq(unsigned sqid, unsigned cqid, Bit16u sqhd, Bit16u cid,
++                        Bit16u sc, Bit8u sct, Bit32u dw0)
++{
++  bx_nvme_queue_t *c;
++  Bit8u entry[16];
++  Bit32u dw3;
++
++  if (cqid >= BX_NVME_MAX_QUEUES) {
++    return;
++  }
++  c = &cq[cqid];
++  if (!c->used || (c->size == 0)) {
++    BX_ERROR(("NVMe: completion for queue %u but CQ%u does not exist", sqid, cqid));
++    return;
++  }
++
++  memset(entry, 0, sizeof(entry));
++  nvme_wr32(&entry[0], dw0);
++  nvme_wr16(&entry[8], sqhd);
++  nvme_wr16(&entry[10], (Bit16u)sqid);
++  dw3 = (Bit32u)cid | ((Bit32u)c->phase << 16) |
++        ((Bit32u)sc << 17) | ((Bit32u)sct << 25);
++  nvme_wr32(&entry[12], dw3);
++
++  DEV_MEM_WRITE_PHYSICAL((bx_phy_address)(c->base + (Bit64u)c->head * 16),
++                         sizeof(entry), entry);
++
++  c->head = (Bit16u)((c->head + 1) % c->size);
++  if (c->head == 0) {
++    c->phase ^= 1;
++  }
++
++  if (sc != NVME_SC_SUCCESS) {
++    BX_ERROR(("NVMe: SQ%u command failed sc=0x%02x sct=%u", sqid, sc, sct));
++  }
++}
++
++void bx_nvme_c::execute_command(unsigned qid, const Bit8u *cmd,
++                                Bit16u *sc, Bit8u *sct, Bit32u *dw0)
++{
++  Bit8u opc = cmd[0];
++
++  if (qid == 0) {
++    switch (opc) {
++      case NVME_ADMIN_IDENTIFY:    admin_identify(cmd, sc, sct); break;
++      case NVME_ADMIN_CREATE_CQ:   admin_create_cq(cmd, sc, sct); break;
++      case NVME_ADMIN_CREATE_SQ:   admin_create_sq(cmd, sc, sct); break;
++      case NVME_ADMIN_DELETE_CQ:   admin_delete_cq(cmd, sc, sct); break;
++      case NVME_ADMIN_DELETE_SQ:   admin_delete_sq(cmd, sc, sct); break;
++      case NVME_ADMIN_SET_FEAT:    admin_set_features(cmd, sc, sct, dw0); break;
++      case NVME_ADMIN_GET_FEAT:    admin_get_features(cmd, sc, sct, dw0); break;
++      default:
++        BX_INFO(("NVMe: admin opcode 0x%02x not implemented -> Invalid Command Opcode", opc));
++        *sc = NVME_SC_INVALID_OPC;
++        break;
++    }
++    return;
++  }
++
++  switch (opc) {
++    case NVME_IO_READ:  io_read(cmd, sc, sct); break;
++    case NVME_IO_WRITE: io_write(cmd, sc, sct); break;
++    case NVME_IO_FLUSH: io_flush(cmd, sc, sct); break;
++    default:
++      BX_INFO(("NVMe: I/O opcode 0x%02x not implemented -> Invalid Command Opcode", opc));
++      *sc = NVME_SC_INVALID_OPC;
++      break;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Admin commands
++// ---------------------------------------------------------------------------
++
++void bx_nvme_c::admin_identify(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u cdw10 = nvme_rd32(&cmd[40]);
++  Bit32u nsid = nvme_rd32(&cmd[4]);
++  Bit32u cns = cdw10 & 0xff;
++  Bit64u prp1 = nvme_rd64(&cmd[24]);
++  Bit64u prp2 = nvme_rd64(&cmd[32]);
++  Bit8u buf[4096];
++
++  (void)sct;
++
++  if (cns == 1) {
++    fill_identify_controller(buf);
++    if (!write_guest(prp1, prp2, buf, sizeof(buf))) {
++      *sc = NVME_SC_INTERNAL;
++      return;
++    }
++    BX_INFO(("NVMe: Identify Controller (4096 B)"));
++    return;
++  }
++  if (cns == 0) {
++    if (nsid != 1) {
++      BX_INFO(("NVMe: Identify Namespace for NSID %u -> Invalid Namespace", nsid));
++      *sc = NVME_SC_INVALID_NS;
++      return;
++    }
++    fill_identify_namespace(buf);
++    if (!write_guest(prp1, prp2, buf, sizeof(buf))) {
++      *sc = NVME_SC_INTERNAL;
++      return;
++    }
++    BX_INFO(("NVMe: Identify Namespace 1 (4096 B, NSZE=%lu)", (unsigned long)nsze));
++    return;
++  }
++
++  BX_INFO(("NVMe: Identify CNS %u not implemented -> Invalid Field", cns));
++  *sc = NVME_SC_INVALID_FIELD;
++}
++
++void bx_nvme_c::admin_create_cq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u cdw10 = nvme_rd32(&cmd[40]);
++  Bit32u cdw11 = nvme_rd32(&cmd[44]);
++  Bit32u qid = cdw10 & 0xffff;
++  Bit32u qsize = (cdw10 >> 16) & 0xffff;
++  Bit64u prp1 = nvme_rd64(&cmd[24]);
++
++  (void)sct;
++
++  if ((qid < 1) || (qid > NVME_IO_QUEUES) ||
++      (qsize < 1) || (qsize > 0x3ff) ||
++      ((cdw11 & 0x1) == 0) ||                    // PC: physically contiguous
++      (prp1 == 0) || ((prp1 & 0xfff) != 0)) {
++    BX_INFO(("NVMe: Create I/O CQ qid=%u qsize=%u cdw10=0x%08x cdw11=0x%08x prp1=0x%08x -> Invalid Field",
++             qid, qsize, cdw10, cdw11, (unsigned)prp1));
++    *sc = NVME_SC_INVALID_FIELD;
++    return;
++  }
++
++  memset(&cq[qid], 0, sizeof(cq[qid]));
++  cq[qid].base = prp1;
++  cq[qid].size = (Bit16u)(qsize + 1);
++  cq[qid].head = 0;
++  cq[qid].phase = 1;
++  cq[qid].used = true;
++  BX_INFO(("NVMe: Create I/O CQ qid=%u entries=%u base=0x%08x",
++           qid, (unsigned)cq[qid].size, (unsigned)cq[qid].base));
++}
++
++void bx_nvme_c::admin_create_sq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u cdw10 = nvme_rd32(&cmd[40]);
++  Bit32u cdw11 = nvme_rd32(&cmd[44]);
++  Bit32u qid = cdw10 & 0xffff;
++  Bit32u qsize = (cdw10 >> 16) & 0xffff;
++  Bit32u cqid = (cdw11 >> 16) & 0xffff;
++  Bit64u prp1 = nvme_rd64(&cmd[24]);
++
++  (void)sct;
++
++  if ((qid < 1) || (qid > NVME_IO_QUEUES) ||
++      (qsize < 1) || (qsize > 0x3ff) ||
++      ((cdw11 & 0x1) == 0) ||                    // PC: physically contiguous
++      (cqid > NVME_IO_QUEUES) || !cq[cqid].used ||
++      (prp1 == 0) || ((prp1 & 0xfff) != 0)) {
++    BX_INFO(("NVMe: Create I/O SQ qid=%u qsize=%u cqid=%u prp1=0x%08x -> Invalid Field",
++             qid, qsize, cqid, (unsigned)prp1));
++    *sc = NVME_SC_INVALID_FIELD;
++    return;
++  }
++
++  memset(&sq[qid], 0, sizeof(sq[qid]));
++  sq[qid].base = prp1;
++  sq[qid].size = (Bit16u)(qsize + 1);
++  sq[qid].head = 0;
++  sq[qid].tail = 0;
++  sq[qid].cqid = (Bit8u)cqid;
++  sq[qid].used = true;
++  BX_INFO(("NVMe: Create I/O SQ qid=%u entries=%u base=0x%08x cqid=%u",
++           qid, (unsigned)sq[qid].size, (unsigned)sq[qid].base, cqid));
++}
++
++void bx_nvme_c::admin_delete_cq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u qid = nvme_rd32(&cmd[40]) & 0xffff;
++
++  (void)sct;
++
++  if ((qid < 1) || (qid > NVME_IO_QUEUES)) {
++    *sc = NVME_SC_INVALID_FIELD;
++    return;
++  }
++  memset(&cq[qid], 0, sizeof(cq[qid]));
++  BX_INFO(("NVMe: Delete I/O CQ qid=%u", qid));
++}
++
++void bx_nvme_c::admin_delete_sq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u qid = nvme_rd32(&cmd[40]) & 0xffff;
++
++  (void)sct;
++
++  if ((qid < 1) || (qid > NVME_IO_QUEUES)) {
++    *sc = NVME_SC_INVALID_FIELD;
++    return;
++  }
++  memset(&sq[qid], 0, sizeof(sq[qid]));
++  BX_INFO(("NVMe: Delete I/O SQ qid=%u", qid));
++}
++
++void bx_nvme_c::admin_set_features(const Bit8u *cmd, Bit16u *sc, Bit8u *sct,
++                                   Bit32u *dw0)
++{
++  Bit32u cdw10 = nvme_rd32(&cmd[40]);
++  Bit32u fid = cdw10 & 0xff;
++
++  (void)sct;
++
++  switch (fid) {
++    case NVME_FEAT_NUM_QUEUES:
++      // The requested NSQR/NCQR pair lives in CDW11; this model always has
++      // exactly two I/O queue pairs.  Report what was allocated (0-based).
++      *dw0 = ((Bit32u)(NVME_IO_QUEUES - 1) << 16) | (Bit32u)(NVME_IO_QUEUES - 1);
++      BX_INFO(("NVMe: Set Features Number of Queues -> %u SQ / %u CQ",
++               NVME_IO_QUEUES, NVME_IO_QUEUES));
++      break;
++    case NVME_FEAT_WRITE_CACHE:
++      // VWC=0: there is no volatile write cache.  The feature is accepted
++      // and reads back as disabled; it does not change anything.
++      *dw0 = 0;
++      BX_DEBUG(("NVMe: Set Features Volatile Write Cache accepted (no cache)"));
++      break;
++    case NVME_FEAT_ARBITRATION:
++      // Round-robin only; the requested burst/priority values are accepted
++      // but have no effect because commands are processed synchronously.
++      BX_DEBUG(("NVMe: Set Features Arbitration accepted (no effect)"));
++      break;
++    case NVME_FEAT_POWER_MGMT:
++      // One power state; the requested PS is accepted but has no effect.
++      BX_DEBUG(("NVMe: Set Features Power Management accepted (no effect)"));
++      break;
++    default:
++      BX_INFO(("NVMe: Set Features FID 0x%02x not implemented -> Invalid Field", fid));
++      *sc = NVME_SC_INVALID_FIELD;
++      break;
++  }
++}
++
++void bx_nvme_c::admin_get_features(const Bit8u *cmd, Bit16u *sc, Bit8u *sct,
++                                   Bit32u *dw0)
++{
++  Bit32u cdw10 = nvme_rd32(&cmd[40]);
++  Bit32u fid = cdw10 & 0xff;
++
++  (void)sct;
++
++  switch (fid) {
++    case NVME_FEAT_NUM_QUEUES:
++      *dw0 = ((Bit32u)(NVME_IO_QUEUES - 1) << 16) | (Bit32u)(NVME_IO_QUEUES - 1);
++      break;
++    case NVME_FEAT_WRITE_CACHE:
++      *dw0 = 0;   // WCE=0, VWC=0
++      break;
++    case NVME_FEAT_ARBITRATION:
++      *dw0 = 0;   // round-robin, no high/low priority weights
++      break;
++    case NVME_FEAT_POWER_MGMT:
++      *dw0 = 0;   // power state 0
++      break;
++    default:
++      BX_INFO(("NVMe: Get Features FID 0x%02x not implemented -> Invalid Field", fid));
++      *sc = NVME_SC_INVALID_FIELD;
++      break;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// NVM commands
++// ---------------------------------------------------------------------------
++
++void bx_nvme_c::io_read(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u nsid = nvme_rd32(&cmd[4]);
++  Bit64u slba = nvme_rd64(&cmd[40]);
++  Bit32u cdw12 = nvme_rd32(&cmd[48]);
++  Bit32u nlb = cdw12 & 0xffff;
++  Bit64u blocks = (Bit64u)nlb + 1;
++  Bit64u prp1 = nvme_rd64(&cmd[24]);
++  Bit64u prp2 = nvme_rd64(&cmd[32]);
++  Bit32u bytes = (Bit32u)(blocks * BX_NVME_LBA_SIZE);
++
++  (void)sct;
++
++  if (nsid != 1) {
++    *sc = NVME_SC_INVALID_NS;
++    return;
++  }
++  if ((slba >= nsze) || (blocks > (nsze - slba))) {
++    BX_INFO(("NVMe: Read lba=%lu blocks=%lu past NSZE=%lu -> LBA Out of Range",
++             (unsigned long)slba, (unsigned long)blocks, (unsigned long)nsze));
++    *sc = NVME_SC_LBA_RANGE;
++    return;
++  }
++  if (!transfer(prp1, prp2, slba * BX_NVME_LBA_SIZE, bytes, true)) {
++    BX_ERROR(("NVMe: Read lba=%lu blocks=%lu DMA failed -> Internal Error",
++              (unsigned long)slba, (unsigned long)blocks));
++    *sc = NVME_SC_INTERNAL;
++    return;
++  }
++  if ((io_read_count < 8) || ((io_read_count & 0xff) == 0)) {
++    BX_INFO(("NVMe: Read lba=%lu blocks=%lu bytes=%lu (command %lu)",
++             (unsigned long)slba, (unsigned long)blocks,
++             (unsigned long)bytes, (unsigned long)(io_read_count + 1)));
++  }
++  io_read_count++;
++}
++
++void bx_nvme_c::io_write(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  Bit32u nsid = nvme_rd32(&cmd[4]);
++  Bit64u slba = nvme_rd64(&cmd[40]);
++  Bit32u cdw12 = nvme_rd32(&cmd[48]);
++  Bit32u nlb = cdw12 & 0xffff;
++  Bit64u blocks = (Bit64u)nlb + 1;
++  Bit64u prp1 = nvme_rd64(&cmd[24]);
++  Bit64u prp2 = nvme_rd64(&cmd[32]);
++  Bit32u bytes = (Bit32u)(blocks * BX_NVME_LBA_SIZE);
++
++  (void)sct;
++
++  if (image_readonly) {
++    BX_INFO(("NVMe: Write to a read-only backing image refused"));
++    *sc = NVME_SC_WRITE_PROTECT;
++    return;
++  }
++  if (nsid != 1) {
++    *sc = NVME_SC_INVALID_NS;
++    return;
++  }
++  if ((slba >= nsze) || (blocks > (nsze - slba))) {
++    BX_INFO(("NVMe: Write lba=%lu blocks=%lu past NSZE=%lu -> LBA Out of Range",
++             (unsigned long)slba, (unsigned long)blocks, (unsigned long)nsze));
++    *sc = NVME_SC_LBA_RANGE;
++    return;
++  }
++  if (!transfer(prp1, prp2, slba * BX_NVME_LBA_SIZE, bytes, false)) {
++    BX_ERROR(("NVMe: Write lba=%lu blocks=%lu DMA failed -> Internal Error",
++              (unsigned long)slba, (unsigned long)blocks));
++    *sc = NVME_SC_INTERNAL;
++    return;
++  }
++  if (fflush(image) != 0) {
++    BX_ERROR(("NVMe: Write lba=%lu blocks=%lu: fflush failed",
++              (unsigned long)slba, (unsigned long)blocks));
++    *sc = NVME_SC_INTERNAL;
++    return;
++  }
++  BX_INFO(("NVMe: Write lba=%lu blocks=%lu bytes=%lu reached the image (command %lu)",
++           (unsigned long)slba, (unsigned long)blocks,
++           (unsigned long)bytes, (unsigned long)(io_write_count + 1)));
++  io_write_count++;
++}
++
++void bx_nvme_c::io_flush(const Bit8u *cmd, Bit16u *sc, Bit8u *sct)
++{
++  (void)cmd;
++  (void)sct;
++  if ((image == NULL) || (fflush(image) != 0)) {
++    *sc = NVME_SC_INTERNAL;
++    return;
++  }
++  BX_DEBUG(("NVMe: Flush completed"));
++}
++
++// ---------------------------------------------------------------------------
++// PRP walking and backing-file I/O
++// ---------------------------------------------------------------------------
++
++bool bx_nvme_c::file_seek(Bit64u offset)
++{
++  if (image == NULL) {
++    return false;
++  }
++  return nvme_file_seek(image, offset);
++}
++
++// Copy len bytes between the host file (at file_offset) and the guest PRP
++// chain.  to_guest=true is a Read (host -> guest), false is a Write
++// (guest -> host).  The transfer is streamed in page-sized chunks so a 32 MiB
++// command never needs a 32 MiB host buffer.
++bool bx_nvme_c::transfer(Bit64u prp1, Bit64u prp2, Bit64u file_offset,
++                         Bit32u len, bool to_guest)
++{
++  Bit8u buf[4096];
++  Bit32u done = 0;
++  Bit32u chunk;
++  Bit64u addr;
++  bool in_list = false;
++  bool first = true;
++  Bit64u list_page = 0;
++  Bit32u list_idx = 0;
++
++  if (len == 0) {
++    return true;
++  }
++  if ((prp1 == 0) || ((image == NULL))) {
++    return false;
++  }
++  if (!file_seek(file_offset)) {
++    return false;
++  }
++
++  chunk = 4096 - (Bit32u)(prp1 & 0xfff);
++  if (chunk > len) {
++    chunk = len;
++  }
++  addr = prp1;
++
++  while (done < len) {
++    Bit32u remaining = len - done;
++
++    if (chunk > remaining) {
++      chunk = remaining;
++    }
++    if (to_guest) {
++      if (fread(buf, 1, chunk, image) != chunk) {
++        return false;
++      }
++      DEV_MEM_WRITE_PHYSICAL((bx_phy_address)addr, chunk, buf);
++    } else {
++      DEV_MEM_READ_PHYSICAL((bx_phy_address)addr, chunk, buf);
++      if (fwrite(buf, 1, chunk, image) != chunk) {
++        return false;
++      }
++    }
++    done += chunk;
++    if (done >= len) {
++      break;
++    }
++
++    if (first) {
++      first = false;
++      remaining = len - done;
++      if (remaining <= 4096) {
++        // Second page is the direct PRP2 entry (page aligned).
++        if ((prp2 == 0) || ((prp2 & 0xfff) != 0)) {
++          return false;
++        }
++        addr = prp2;
++        chunk = remaining;
++      } else {
++        // PRP2 points at a PRP list page.
++        if ((prp2 == 0) || ((prp2 & 0xfff) != 0)) {
++          return false;
++        }
++        in_list = true;
++        list_page = prp2;
++        list_idx = 0;
++        chunk = (remaining > 4096) ? 4096 : remaining;
++      }
++    }
++
++    if (in_list) {
++      Bit8u entry[8];
++      remaining = len - done;
++
++      // The last entry of a full PRP list page is the pointer to the next
++      // list page when more than one page of data still follows.
++      if ((list_idx == 511) && (remaining > 4096)) {
++        DEV_MEM_READ_PHYSICAL((bx_phy_address)(list_page + 511 * 8), 8, entry);
++        list_page = nvme_rd64(entry);
++        list_idx = 0;
++        if ((list_page == 0) || ((list_page & 0xfff) != 0)) {
++          return false;
++        }
++      }
++      if (list_idx >= 512) {
++        return false;
++      }
++      DEV_MEM_READ_PHYSICAL((bx_phy_address)(list_page + (Bit64u)list_idx * 8),
++                            8, entry);
++      addr = nvme_rd64(entry);
++      list_idx++;
++      if ((addr == 0) || ((addr & 0xfff) != 0)) {
++        return false;
++      }
++      chunk = (remaining > 4096) ? 4096 : remaining;
++    }
++  }
++  return true;
++}
++
++// Copy a local buffer to the guest PRP chain.  Identify transfers are 4096
++// bytes, so they span at most two pages: PRP1 (possibly offset into its page)
++// and, when needed, a direct page-aligned PRP2.  No PRP list is possible.
++bool bx_nvme_c::write_guest(Bit64u prp1, Bit64u prp2, const Bit8u *buf, Bit32u len)
++{
++  Bit32u first;
++
++  if ((prp1 == 0) || (len == 0)) {
++    return false;
++  }
++  first = 4096 - (Bit32u)(prp1 & 0xfff);
++  if (first > len) {
++    first = len;
++  }
++  DEV_MEM_WRITE_PHYSICAL((bx_phy_address)prp1, first, const_cast<Bit8u *>(buf));
++  if (first < len) {
++    if ((prp2 == 0) || ((prp2 & 0xfff) != 0)) {
++      return false;
++    }
++    DEV_MEM_WRITE_PHYSICAL((bx_phy_address)prp2, len - first,
++                           const_cast<Bit8u *>(buf + first));
++  }
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Identify data
++// ---------------------------------------------------------------------------
++
++void bx_nvme_c::fill_identify_controller(Bit8u *buf)
++{
++  memset(buf, 0, 4096);
++
++  // NVMe 1.3 figure 249: controller capabilities
++  nvme_wr16(&buf[0], 0x1b36);          // VID  (the QEMU NVMe ID pair)
++  nvme_wr16(&buf[2], 0x1b36);          // SSVID
++  nvme_copy_ascii(&buf[4], 20, "SSE42HV-NVME-0001");
++  nvme_copy_ascii(&buf[24], 40, "Sse42Hv Bochs NVMe Controller");
++  nvme_copy_ascii(&buf[64], 8, "0017");
++  buf[72] = 0;                         // RAB
++  buf[73] = 0x00; buf[74] = 0x00; buf[75] = 0x00;  // IEEE OUI (unassigned)
++  buf[76] = 0;                         // CMIC
++  buf[77] = 0;                         // MDTS: no limit
++  nvme_wr16(&buf[78], 1);              // CNTLID
++  nvme_wr32(&buf[80], NVME_VS);        // VER (NVMe 1.3)
++
++  // Admin command set attributes: no optional admin commands, no async
++  // events, no firmware slots, no power states.
++  nvme_wr16(&buf[256], 0);             // OACS
++  buf[258] = 0;                        // ACL
++  buf[259] = 0;                        // AERL
++  buf[260] = 0;                        // FRMW
++  buf[261] = 0;                        // LPA
++  buf[262] = 0;                        // ELPE
++  buf[263] = 0;                        // NPSS
++  buf[264] = 0;                        // AVSCC
++  buf[265] = 0;                        // APSTA
++
++  // NVM command set attributes
++  buf[512] = 0x66;                     // SQES: max 64 B, min 64 B
++  buf[513] = 0x44;                     // CQES: max 16 B, min 16 B
++  nvme_wr32(&buf[516], 1);             // NN: one namespace
++  nvme_wr16(&buf[520], 0);             // ONCS: none
++  nvme_wr16(&buf[522], 0);             // FUSES
++  buf[524] = 0;                        // FNA
++  buf[525] = 0;                        // VWC: no volatile write cache
++  nvme_wr16(&buf[526], 0);             // AWUN
++  nvme_wr16(&buf[528], 0);             // AWUPF
++  buf[530] = 0;                        // NVSCC
++  nvme_wr16(&buf[532], 0);             // ACWU
++  nvme_wr32(&buf[536], 0);             // SGLS: PRP only
++}
++
++void bx_nvme_c::fill_identify_namespace(Bit8u *buf)
++{
++  memset(buf, 0, 4096);
++
++  // NVMe 1.3 figure 253: one formatted namespace, 512-byte logical blocks,
++  // no metadata and no end-to-end protection.
++  nvme_wr64(&buf[0], nsze);            // NSZE
++  nvme_wr64(&buf[8], nsze);            // NCAP
++  nvme_wr64(&buf[16], nsze);           // NUSE
++  buf[24] = 0;                         // NSFEAT
++  buf[25] = 0;                         // NLBAF: one format
++  buf[26] = 0;                         // FLBAS: format 0
++  buf[27] = 0;                         // MC
++  buf[28] = 0;                         // DPC
++  buf[29] = 0;                         // DPS
++  buf[30] = 0;                         // NMIC
++  buf[31] = 0;                         // RESCAP
++  // EUI64 (stable, clearly synthetic)
++  buf[120] = 0x53; buf[121] = 0x53; buf[122] = 0x45; buf[123] = 0x34;
++  buf[124] = 0x32; buf[125] = 0x48; buf[126] = 0x56; buf[127] = 0x01;
++  // LBAF0: MS=0 (bytes 128-129), LBADS=9 (byte 130), RP=0 (byte 131)
++  buf[128] = 0; buf[129] = 0;
++  buf[130] = 9;
++  buf[131] = 0;
++}
++
++#endif // BX_SUPPORT_PCI
+diff --git a/bochs/iodev/nvme.h b/bochs/iodev/nvme.h
+new file mode 100644
+index 0000000..e03177f
+--- /dev/null
++++ b/bochs/iodev/nvme.h
+@@ -0,0 +1,128 @@
++/////////////////////////////////////////////////////////////////////////
++// $Id$
++/////////////////////////////////////////////////////////////////////////
++//
++//  Sse42Hv harness NVMe controller model (patch 0017)
++//
++//  A deliberately small NVMe 1.3 controller: one PCI function, a 16 KiB
++//  BAR0, admin queue + two I/O queue pairs, one namespace backed by a raw
++//  disk image.  See iodev/nvme.cc for the command/feature matrix and for
++//  what is intentionally not modelled (MSI/MSI-X, multiple namespaces,
++//  resets, async events, metadata, SGLs, volatile write cache, ...).
++//
++//  Presence is an environment opt-in, the same style as patch 0009's
++//  BX_ICH7_SPI:  BX_NVME=1  BX_NVME_IMG=<raw image path>
++//
++//  This library is free software; you can redistribute it and/or
++//  modify it under the terms of the GNU Lesser General Public
++//  License as published by the Free Software Foundation; either
++//  version 2 of the License, or (at your option) any later version.
++//
++//  This library is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++//  Lesser General Public License for more details.
++//
++//  You should have received a copy of the GNU Lesser General Public
++//  License along with this library; if not, write to the Free Software
++//  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301 USA
++/////////////////////////////////////////////////////////////////////////
++
++#ifndef BX_IODEV_NVME_H
++#define BX_IODEV_NVME_H
++
++#include <stdio.h>
++
++#include "iodev.h"
++#include "pci.h"
++
++#define BX_NVME_MAX_QUEUES   3   // queue id 0 = admin, 1..2 = I/O
++#define BX_NVME_REG_SPACE    0x40
++#define BX_NVME_BAR_SIZE     0x4000
++#define BX_NVME_DOORBELL     0x1000
++#define BX_NVME_LBA_SIZE     512
++
++typedef struct {
++  Bit64u base;
++  Bit16u size;          // number of entries (QSIZE + 1)
++  Bit16u head;
++  Bit16u tail;
++  Bit8u  phase;
++  Bit8u  cqid;
++  bool   used;
++} bx_nvme_queue_t;
++
++class bx_nvme_c : public bx_pci_device_c {
++public:
++  bx_nvme_c();
++  virtual ~bx_nvme_c();
++
++  virtual void init(void);
++  virtual void reset(unsigned type);
++  virtual void register_state(void);
++  virtual void pci_bar_change_notify(void);
++  virtual void pci_write_handler(Bit8u address, Bit32u value, unsigned io_len);
++
++  // PCI memory BAR handlers
++  static bool read_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool write_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++
++private:
++  bool mem_read(bx_phy_address addr, unsigned len, void *data);
++  bool mem_write(bx_phy_address addr, unsigned len, void *data);
++
++  void build_regs(void);
++  void write_cc(Bit32u value);
++  void write_aqa(Bit32u value);
++  void write_asq(Bit64u value);
++  void write_acq(Bit64u value);
++  void write_doorbell(Bit32u offset, Bit32u value);
++
++  void process_sq(unsigned qid);
++  void execute_command(unsigned qid, const Bit8u *cmd, Bit16u *sc, Bit8u *sct, Bit32u *dw0);
++  void post_cq(unsigned sqid, unsigned cqid, Bit16u sqhd, Bit16u cid,
++               Bit16u sc, Bit8u sct, Bit32u dw0);
++
++  void admin_identify(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void admin_create_cq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void admin_create_sq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void admin_delete_cq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void admin_delete_sq(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void admin_set_features(const Bit8u *cmd, Bit16u *sc, Bit8u *sct, Bit32u *dw0);
++  void admin_get_features(const Bit8u *cmd, Bit16u *sc, Bit8u *sct, Bit32u *dw0);
++  void io_read(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void io_write(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++  void io_flush(const Bit8u *cmd, Bit16u *sc, Bit8u *sct);
++
++  bool transfer(Bit64u prp1, Bit64u prp2, Bit64u file_offset, Bit32u len, bool to_guest);
++  bool write_guest(Bit64u prp1, Bit64u prp2, const Bit8u *buf, Bit32u len);
++  bool file_seek(Bit64u offset);
++  void fill_identify_controller(Bit8u *buf);
++  void fill_identify_namespace(Bit8u *buf);
++
++  bool enabled;
++  bool state_registered;
++  bool image_readonly;
++  FILE *image;
++  Bit64u image_bytes;
++  Bit64u nsze;
++
++  // Controller registers (the architectural state; the byte image the BAR
++  // answers with is rebuilt by build_regs()).
++  Bit8u  regs[BX_NVME_REG_SPACE];
++  Bit32u reg_cc;
++  Bit32u reg_csts;
++  Bit32u reg_aqa;
++  Bit32u reg_intms;
++  Bit32u reg_intmc;
++  Bit64u reg_asq;
++  Bit64u reg_acq;
++
++  bx_nvme_queue_t sq[BX_NVME_MAX_QUEUES];
++  bx_nvme_queue_t cq[BX_NVME_MAX_QUEUES];
++
++  Bit32u io_read_count;
++  Bit32u io_write_count;
++};
++
++#endif // BX_IODEV_NVME_H
+diff --git a/bochs/plugin.h b/bochs/plugin.h
+index 5ce2f0b..2d4df82 100644
+--- a/bochs/plugin.h
++++ b/bochs/plugin.h
+@@ -59,6 +59,7 @@ extern "C" {
+ #define BX_PLUGIN_PCI       "pci"
+ #define BX_PLUGIN_PCI2ISA   "pci2isa"
+ #define BX_PLUGIN_PCI_IDE   "pci_ide"
++#define BX_PLUGIN_NVME      "nvme"
+ #define BX_PLUGIN_SB16      "sb16"
+ #define BX_PLUGIN_ES1370    "es1370"
+ #define BX_PLUGIN_NE2K      "ne2k"
+@@ -434,6 +435,7 @@ PLUGIN_ENTRY_FOR_MODULE(parallel);
+ PLUGIN_ENTRY_FOR_MODULE(pci);
+ PLUGIN_ENTRY_FOR_MODULE(pci2isa);
+ PLUGIN_ENTRY_FOR_MODULE(pci_ide);
++PLUGIN_ENTRY_FOR_MODULE(nvme);
+ PLUGIN_ENTRY_FOR_MODULE(pcidev);
+ PLUGIN_ENTRY_FOR_MODULE(usb_uhci);
+ PLUGIN_ENTRY_FOR_MODULE(usb_ohci);
