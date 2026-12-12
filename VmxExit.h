@@ -75,6 +75,30 @@ VmxDisarmApHltWatch (
   );
 
 //
+// S3 PI (docs/S3_PI_16BIT_TRANSFER.md section 7.5): keep (and widen) the
+// HLT-park trap for an AP the FIRMWARE started for its own S3 resume.
+//
+// Called on the AP itself, with its VMCS loaded, from SipiEmulateAndLaunch
+// when the launch is the firmware's own S3-resume MP wake - i.e. while the
+// BSP's S3WakeTransferArmed window is open (S3VmxReArm armed it, the wake
+// vector transfer consumes it).  Unlike an OS launch, this AP must NOT have
+// its trap retired: its relocated loop ends in `cli; hlt` or `cli; mwait`
+// under a transient firmware page table, and that instruction has to become
+// the WAIT_FOR_SIPI park (VmxParkS3FirmwareAp) instead of a native halt.
+//
+// MWAIT exiting is armed too because EDK II's relocated loop selects the
+// MWAIT path from CPUID.01H:ECX.MONITOR (MpLib.c RelocateApLoop ->
+// IsMwaitSupport), not from the HLT/MWAIT loop mode, so on this CPU class the
+// loop never reaches its HLT.  Both bits are in IA32_VMX_PROCBASED_CTLS
+// allowed-1 on the Penryn class; a part that refuses them is reported loudly
+// because the AP would then halt natively under the firmware's page table.
+//
+VOID
+VmxArmS3FirmwareApHalt (
+  IN UINTN  CpuIndex
+  );
+
+//
 // V34: pure predicate behind the HLT-park guard - TRUE when the CPU is owned by
 // the OS (launched: ApState == 3, or the watch was retired) and therefore must
 // never be turned into the firmware WAIT_FOR_SIPI park.  Exported so the boot

@@ -7188,6 +7188,69 @@ VmxArmApHltExiting (
 }
 
 /**
+  S3 PI: keep the HLT/MWAIT trap armed for an AP the FIRMWARE started for its
+  own S3 resume (see S3FirmwareAp in Internal.h and section 7.5 of
+  docs/S3_PI_16BIT_TRANSFER.md).
+
+  Called on the AP itself from SipiEmulateAndLaunch when the launch is the
+  firmware's S3-resume MP wake.  It re-establishes the FIRMWARE ownership the
+  pre-sleep OS launch retired (the S3 reset handed the CPU back to the
+  firmware) and arms MWAIT exiting as well as HLT exiting, because EDK II's
+  relocated loop picks the MWAIT path from CPUID.01H:ECX.MONITOR rather than
+  from its HLT/MWAIT loop mode.
+
+  A part that refuses either bit is reported: without the trap the AP would
+  halt natively under the firmware's transient page table, which is the
+  defect this path exists to avoid.
+
+  @param[in] CpuIndex  Logical AP whose loaded VMCS to arm (1..MAX_VCPU-1).
+**/
+VOID
+VmxArmS3FirmwareApHalt (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINTN             Want;
+  UINTN             Ctrls = 0;
+
+  if (CpuIndex == 0 || CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+  Want = (UINTN)VmxHaltMwaitExitBits ();
+
+  Ctx->S3FirmwareAp      = TRUE;
+  Ctx->ApHltWatchRetired = FALSE;   // the S3 reset made this the firmware's CPU
+  Ctx->ApHltWatch        = TRUE;
+
+  if (Want == 0 || EFI_ERROR (VmxRead (VMCS_CTRL_PROCESSOR, &Ctrls))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu: S3 firmware AP: HLT/MWAIT exiting not reportable "
+            "(want=0x%lx ctrls=0x%lx) - its loop halt cannot become the "
+            "WAIT_FOR_SIPI park\n", (UINT64)CpuIndex, (UINT64)Want,
+            (UINT64)Ctrls));
+    return;
+  }
+  if ((Ctrls & Want) != Want) {
+    (VOID)VmxWrite (VMCS_CTRL_PROCESSOR, Ctrls | Want);
+  }
+  if (EFI_ERROR (VmxRead (VMCS_CTRL_PROCESSOR, &Ctrls)) ||
+      ((Ctrls & Want) != Want)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu: S3 firmware AP: HLT/MWAIT exiting refused by the "
+            "processor (want=0x%lx ctrls=0x%lx) - the firmware AP would halt "
+            "natively under its own page table\n",
+            (UINT64)CpuIndex, (UINT64)Want, (UINT64)Ctrls));
+    return;
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] CPU%lu: S3 firmware AP: HLT/MWAIT exiting armed for the "
+          "firmware's relocated loop (its halt becomes the WAIT_FOR_SIPI "
+          "park)\n", (UINT64)CpuIndex));
+}
+
+/**
   V34 (audit 2.1): retract the firmware HLT-park watch from this CPU.
 
   The watch exists so a firmware-started AP's `cli; hlt` idle loop becomes the
@@ -9242,6 +9305,110 @@ VmxApHltParkToWaitForSipi (
   return TRUE;
 }
 
+/**
+  S3 PI: convert a firmware S3-resume AP's halt into the WAIT_FOR_SIPI park.
+
+  The firmware's relocated AP loop side of the PI resume is:
+
+      lock dec [mNumberToFinish]   ; satisfies NotifyOnEndOfS3Resume
+      mov cr3, <firmware page table>
+      mov rsp, <AP stack>
+      cli / monitor / mwait        ; (or cli; hlt when MWAIT is unavailable)
+
+  The `mov cr3` is honoured - guest physical equals host physical on this
+  EPT-less part, so the firmware's own page table is what the CPU runs on, and
+  the earlier exits show the loop really executes.  But that page table and the
+  AP stack beside it are transient S3-resume PEI memory: the resumed OS does
+  not own them, and an AP left natively halted under them faults on its first
+  post-resume fetch (measured: triple fault at the MWAIT wake RIP, CR3[0]=0).
+
+  Parking here instead keeps every architectural guarantee the firmware needs:
+
+    * the firmware's wait is already satisfied - the `lock dec` precedes the
+      `mov cr3` - so nothing here delays the BSP's transfer;
+    * the CPU is parked in WAIT_FOR_SIPI, i.e. it executes nothing, so the
+      firmware page table is never dereferenced again and no guest-visible
+      state (CR3, CR0, RIP past the halt) is rewritten or falsified;
+    * the state machine is put in the cold-boot park shape (ApState 0,
+      SipiPark, WaitForSipi), so the OS's own INIT keeps the park and its
+      INIT-SIPI-SIPI starts the CPU through the proven Sipi.c path.
+
+  If the hardware cannot enter WAIT_FOR_SIPI the HLT park is used, which is
+  the same fallback every other park path takes.
+
+  @param[in] CpuIndex  Logical CPU taking the HLT/MWAIT exit.
+
+  @retval TRUE   the exit was consumed by the S3 firmware-AP park.
+  @retval FALSE  not an S3 firmware AP (ordinary HLT/MWAIT handling applies).
+**/
+STATIC
+BOOLEAN
+VmxParkS3FirmwareAp (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINTN             InsnLen = 0;
+
+  if (CpuIndex == 0 || CpuIndex >= SSE42HV_MAX_VCPU) {
+    return FALSE;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+  if (!Ctx->S3FirmwareAp) {
+    return FALSE;
+  }
+  Ctx->S3FirmwareAp = FALSE;
+
+  //
+  // The halt is retired architecturally: RIP continues after it, exactly as
+  // the CPU would leave it on a wake.
+  //
+  if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
+      InsnLen != 0 && InsnLen <= 15) {
+    gGuestCurrent->OrigRip += InsnLen;
+    (VOID)VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+  }
+  //
+  // A non-active activity state cannot carry STI/MOV-SS blocking.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
+  if (gVmxHostBlock.VmxMiscWaitForSipiHw) {
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE,
+                             GUEST_ACTIVITY_WAIT_FOR_SIPI))) {
+      VmxParkApInHlt (CpuIndex);
+    }
+  } else {
+    VmxParkApInHlt (CpuIndex);
+  }
+  VmxClearEntryInterruptInfo (CpuIndex);
+
+  //
+  // Cold-boot park shape: the OS's INIT is a no-op that keeps the park, and
+  // its SIPI is the launch signal.
+  //
+  Ctx->ApState           = 0;
+  Ctx->WaitForSipi       = TRUE;
+  Ctx->SipiPark          = TRUE;
+  Ctx->SipiVector        = 0;
+  Ctx->ApFreshLaunch     = FALSE;
+  Ctx->ApHltWatch        = FALSE;
+  Ctx->ApHltWatchRetired = FALSE;   // the OS retires it when IT launches the CPU
+  //
+  // Drop the per-VMCS trap now that the park is entered: ApHltWatch is clear,
+  // so this clears HLT and MWAIT exiting both (see VmxSetHaltMwaitExiting).
+  //
+  VmxSetHaltMwaitExiting (FALSE);
+
+  Ctx->ApHltParkCount++;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] CPU%lu: S3 firmware AP: firmware loop halted at rip=0x%lx "
+          "-> WAIT_FOR_SIPI park (firmware wait satisfied; the OS's "
+          "INIT-SIPI-SIPI owns this CPU from here, and the firmware page "
+          "table is not executed again)\n",
+          (UINT64)CpuIndex, (UINT64)gGuestCurrent->OrigRip));
+  return TRUE;
+}
+
 STATIC
 EXIT_ACTION
 HandleHlt (
@@ -9326,6 +9493,16 @@ HandleHlt (
     // Fall through to the common park path below: the HLT completed
     // architecturally, so retire its RIP and enter the HLT activity state.
     //
+  }
+
+  //
+  // S3 PI: a firmware S3-resume AP that reached its relocated loop's halt.
+  // This is the AP the firmware's NotifyOnEndOfS3Resume is waiting for; the
+  // `lock dec` has already run, so park it for the OS's INIT-SIPI-SIPI instead
+  // of leaving it natively halted under the firmware's transient page table.
+  //
+  if (VmxParkS3FirmwareAp (CpuIndex)) {
+    return ExitActionResume;
   }
 
   //
@@ -13120,6 +13297,21 @@ HandleCrAccess (
         if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, NewCr3))) {
           return ExitActionHalt;
         }
+        //
+        // S3 PI: the firmware AP has just installed its own page table - this
+        // is the last VM exit before its `mov rsp` / `cli` / `monitor` /
+        // `mwait`.  The VM86 phase's interrupt arming and a drained
+        // interrupt-window queue both call VmxSetHaltMwaitExiting(FALSE), and
+        // that helper keeps only the HLT bit while ApHltWatch owns the CPU
+        // (the firmware loop takes the MWAIT path, not the HLT one), so the
+        // bit this launch armed can be gone by the time the loop halts.
+        // Re-arm both here: the very next halt must come back to
+        // VmxParkS3FirmwareAp instead of executing natively under a page
+        // table the resumed OS is about to overwrite.
+        //
+        if (gVmxContext[SpCpu].S3FirmwareAp) {
+          VmxSetHaltMwaitExiting (TRUE);
+        }
         if (!HaveOld || (UINTN)OldLive != NewCr3) {
           VmxTraceModeEvent ("CR3w", (UINT64)NewCr3,
                              HaveOld ? (UINT64)OldLive : 0xFFFFFFFFFFFFFFFFULL, 0);
@@ -16834,6 +17026,20 @@ VmxExitDispatch (
           //
           if (Basic == VmxExitReasonMwait &&
               VmxDeliverQueuedInterruptBeforeHalt ()) {
+            Action = ExitActionResume;
+            break;
+          }
+
+          //
+          // S3 PI: the firmware's relocated AP loop ends in
+          // `cli; monitor; mwait`, so on this CPU class (CPUID.01H:ECX.MONITOR
+          // = 1, MpLib RelocateApLoop picks MWAIT regardless of the configured
+          // HLT loop mode) this is the halt the OS's INIT-SIPI-SIPI must
+          // claim.  Park it here rather than resuming the loop under the
+          // firmware's transient page table (VmxParkS3FirmwareAp).
+          //
+          if (Basic == VmxExitReasonMwait &&
+              VmxParkS3FirmwareAp (VmxGetCurrentCpuIndex ())) {
             Action = ExitActionResume;
             break;
           }

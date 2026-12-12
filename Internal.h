@@ -997,6 +997,31 @@ typedef struct {
   // architecturally (HLT activity state, woken by any delivered interrupt).
   //
   BOOLEAN               ApHltWatchRetired; ///< OS owns this CPU; never HLT-park it again
+  //
+  // S3 PI (docs/S3_PI_16BIT_TRANSFER.md section 7.5): this AP was started by
+  // the FIRMWARE's own S3-resume MP wake - the INIT-SIPI-SIPI PeiMpLib's
+  // NotifyOnEndOfS3Resume sends after S3VmxReArm relaunched the BSP and before
+  // the wake-vector transfer.  The AP runs the firmware's relocated loop
+  // (AsmRelocateApLoopGenericStart), which decrements the firmware's
+  // mNumberToFinish, installs the FIRMWARE's AP page table with `mov cr3` and
+  // then idles in `cli; monitor; mwait` (MwaitSupport=1 on this CPU).
+  //
+  // That page table (and the AP stack beside it) is transient firmware memory
+  // allocated by the S3-resume PEI; the resumed OS does not own it and its
+  // contents are not guaranteed to survive.  Leaving the AP halted natively
+  // under that table makes its first post-resume instruction fetch a fault
+  // the firmware IDT cannot take (measured: triple fault at the MWAIT wake
+  // RIP with CR3[0]=0 - the page table was gone).  So a firmware AP's first
+  // HLT/MWAIT is converted into the WAIT_FOR_SIPI park instead: the CPU stays
+  // a live, virtualized, non-executing CPU, its guest-visible state is exactly
+  // what the firmware's loop produced (CR3 included), and the OS's own
+  // INIT-SIPI-SIPI claims it through the ordinary path.  The firmware's wait
+  // is already satisfied - the `lock dec` precedes the `mov cr3`.
+  //
+  // Set at the firmware SIPI launch (SipiEmulateAndLaunch, while the BSP's
+  // S3WakeTransferArmed window is open) and consumed by VmxParkS3FirmwareAp.
+  //
+  BOOLEAN               S3FirmwareAp;     ///< firmware S3-resume AP; park its first HLT/MWAIT
   volatile UINT32       HltExitCount;     ///< HLT VM exits taken on this CPU
   volatile UINT32       ApHltParkCount;   ///< HLT exits converted to WAIT_FOR_SIPI
   //

@@ -38,8 +38,11 @@
 #       - linux-s3      a 2-vCPU ACPI S3 suspend/resume through the Bochs
 #                       wake-vector patch: the BSP suspends, OVMF's S3 resume
 #                       runs, the driver re-arms VMX from the boot-script
-#                       dispatch, the AP is parked and re-launched, and the
-#                       guest resumes with cpu1 back online (EXPERIMENTAL).
+#                       dispatch, the firmware's own relocated AP loop runs
+#                       under VMX, the AP is parked for the OS and re-launched
+#                       by its INIT-SIPI-SIPI, and the guest resumes with cpu1
+#                       back online (REQUIRED since the S3 PI AP-half fix,
+#                       docs/S3_PI_16BIT_TRANSFER.md section 7).
 #   * The VT-x S3 cycle (boot-ovmf-s3, REQUIRED): two dedicated firmwares, one
 #     per resume mechanism, run the launcher's test-only S3 block (a 2-vCPU
 #     guest publishes its own FACS waking vector and writes SLP_TYP=S3|SLP_EN).
@@ -1779,18 +1782,24 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # Boot: S3 arm.  2 vCPU because a single-vCPU resume does not exercise the AP
-  # park/re-arm path.  The guest requests ACPI S3; the driver traps the
-  # PM1a_CNT write, parks the AP, announces the wake chain, and Bochs patch
-  # 0002 resumes the CPU at that vector; OVMF's S3 resume runs and the driver
-  # re-arms VMX from the boot-script dispatch.
+  # Boot: S3 arm - REQUIRED since the S3 PI AP-half fix.
+  #
+  # 2 vCPU because a single-vCPU resume does not exercise the AP park/re-arm
+  # path.  The guest requests ACPI S3; the driver traps the PM1a_CNT write,
+  # parks the AP, announces the wake chain, and Bochs patch 0002 resumes the
+  # CPU at that vector; OVMF's S3 resume runs, the driver re-arms VMX from the
+  # boot-script dispatch, the firmware replays its boot script and starts its
+  # APs for its own resume (the relocated loop this arm used to die in), and
+  # the OS's own INIT-SIPI-SIPI brings cpu1 back.  The whole AP half is
+  # docs/S3_PI_16BIT_TRANSFER.md section 7; the previous round's counterfactual
+  # (CPU1 failed to report alive state + the fail-closed containment) must
+  # never appear again, and the assertion below fails on both markers.
   # ---------------------------------------------------------------------------
   boot-linux-s3:
-    name: boot Linux 2-vCPU S3 guest - EXPERIMENTAL until the AP half of the PI resume is closed (docs/S3_PI_16BIT_TRANSFER.md section 7)
+    name: boot Linux 2-vCPU S3 guest through the PI resume, AP back online (required)
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
