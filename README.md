@@ -374,14 +374,36 @@ Read as a contract, it has **three tiers**, and each tier has a check:
 |---|---|---|
 | **1. Add** | What the OS requires and the hardware lacks: SSE4.2, POPCNT and XSAVE/OSXSAVE everywhere, SSE4.1 on 65 nm parts. | The boot KAT replays oracle-pinned vectors for every emulated instruction (the SSE4.1 and PCMPxSTRx tables come from a separate model and are audited against hardware), the guest self-test runs in VMX non-root, and an OS accepts the CPUID bits and boots.  A bit is advertised only when the mechanism behind it exists - the "withdrawn" list in `Cpuid.c` is the other half of this rule. |
 | **2. Preserve** | Everything the machine already had: **S3, every CPU, USB, the BIOS's INT13 path, the ACPI tables** (MADT/DSDT/SSDT/FACS), **SMBIOS**, the **ACPI MCFG/IOMMU surface** (none on this platform) and **device enumeration**. | The feature still works **with the hypervisor active** - the same marker, log line or screen the bare machine produces, with the backend named.  The `[D]` page, `docs/CAPABILITIES.md` §2 and its two-track table name the observable for each one. |
-| **3. Hide** | Only what collides with booting or reliability, and only with the collision written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy - which is why PCID and TSC_DEADLINE were masked on 2026-12-11 instead of left advertised-but-unhonoured. |
+| **3. Hide** | The machine's own features that collide with booting or reliability, plus the emulated extras deliberately not published for performance (the four-state taxonomy below separates the two); each with its reason written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy - which is why PCID and TSC_DEADLINE were masked on 2026-12-11 instead of left advertised-but-unhonoured. |
 
-The hides in force, their collisions and what would expose each one are
-tabulated in [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md#the-hides-and-why).
-The two clearest cases are genuine removals of something this silicon offers:
-`VMX` (no nesting) and `PDCM` (MSR `0x345` is not emulated).  Which of the rest
-the board itself offers is stated per entry in that table, including the two
-entries marked as a gap to review.
+The three tiers are what the project owes the machine.  The state of one
+**CPUID bit** is a separate question with four answers, and the answer fixes the
+reversal condition - a hide is not automatically a collision:
+
+| State | Why the bit is where it is | Which bits | What would change it |
+|---|---|---|---|
+| **1. Publish** | The OS **requires** it and cannot substitute for it. | SSE4.1/4.2, POPCNT, XSAVE/OSXSAVE. | Nothing - there is no choice. |
+| **2. Hide for performance, and still emulate** | The OS does not require it and applications have their own implementations, assumed faster than the emulated path, so publishing the bit would steer them onto this driver's emulated path.  The emulation stays as a **safety net** for software that runs the instruction without checking CPUID, which would otherwise `#UD`. | AES-NI, PCLMULQDQ, MOVBE, RDRAND. | A **performance** decision, so it is reversible: expose it when *"the emulation is measured fast enough that advertising it does not cost performance"*.  That is a **silicon** measurement; Bochs is not a performance model and cannot decide it. |
+| **3. Hide for conflict** | Publishing it would break the OS, the machine, or the promise the bit itself makes: a **named** collision. | VMX (no nesting), PDCM (no MSR `0x345`), x2APIC (no IOMMU; measured `0x5C`), PCID and TSC_DEADLINE (promised, then contradicted or `#GP`), RDSEED (an entropy promise the DRBG cannot keep). | Remove the named collision. |
+| **4. Absent** | The silicon does not have it and no mechanism exists behind it. | V_NMI, AVIC, AVX/AVX-512 beyond XCR0 `0x3`. | A CPU/board that has it **and** a backend that can hold its state. |
+
+A tier-2 hide and a tier-3 hide are different claims.  Tier 3 is **correctness**:
+publishing the bit without removing its collision is a bug.  Tier 2 is
+**performance**: publishing it is not wrong, only (assumed) slower, so the
+reversal needs a measurement rather than a fix.  The tier-2 premise has **not**
+been measured on silicon - the exit-cost figure the tree records is ~204 µs per
+emulated `PCMPISTRI` exit under Bochs ([§8](#8-project-status)), which the tree
+itself calls an emulator instruction-count measurement, not silicon performance.
+"Assumed slower" is therefore an assumption, stated as one, and no silicon
+measurement of this exit path exists.
+
+The hides in force, their collision or performance reason and what would expose
+each one are tabulated, with its tier, in
+[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md#the-hides-and-why).  The two cases
+that remove something this silicon actually offers are `VMX` (no nesting) and
+`PDCM` (MSR `0x345` is not emulated); the AES-NI/PCLMULQDQ/MOVBE/RDRAND group is
+tier 2 - features the silicon never had, emulated, and deliberately left
+unpublished.
 
 ### No impossibility has been accepted
 
@@ -413,7 +435,10 @@ the synthesized topology leaf `0x0B` and XSAVE state leaf `0x0D` can be read.
 *Why:* the OS makes its instruction-set decisions from these bits, and a bit
 that is advertised but not implemented becomes a `#UD` in code that CPUID told
 the OS was legal; leaving VT-x visible would make Windows try to nest Hyper-V/VBS
-on a CPU that cannot.
+on a CPU that cannot.  The clears are not one policy: the four-state taxonomy in
+[§2](#the-design-contract-add-preserve-hide) separates the collision hides
+(VT-x, PCID, TSC_DEADLINE), the absent AVX state, and the tier-2 performance
+hides whose emulation is kept (AES-NI, PCLMULQDQ, MOVBE, RDRAND).
 
 ### MSR virtualization
 
@@ -1291,8 +1316,19 @@ obligation:
 * **x2APIC** (`CPUID.01H:ECX[21]`) — only in the opt-in
   `PcdSse42HvForceX2ApicPlatform` profile; the default is the firmware's xAPIC.
 
-AES-NI, PCLMULQDQ, MOVBE, RDRAND and RDSEED are emulated but deliberately not
-advertised (`NOTICE` §2).  The guest is not lied to about being virtualized:
+AES-NI, PCLMULQDQ, MOVBE and RDRAND are emulated but deliberately not
+advertised (`NOTICE` §2).  This is a **performance** decision, not a missing
+mechanism: the OS does not require them, applications carry their own
+implementations, and publishing the bits would make those applications take the
+driver's emulated path - a VM exit per instruction.  The emulation stays in the
+tree as a **safety net** for software that runs the instruction without checking
+CPUID, which would otherwise `#UD`.  It is reversible by measurement, not by a
+fix (see the four-state taxonomy in
+[§2](#the-design-contract-add-preserve-hide)), and that measurement has not been
+made on silicon.  RDSEED is the different case: emulated from the same DRBG but
+architecturally an entropy source, and the fallback is not one, so its bit stays
+clear for a reason of correctness, not performance.  The guest is not lied to
+about being virtualized:
 `CPUID.01H:ECX[31]` is set and `CPUID.40000000H` reports the vendor signature
 `Sse42HvDxe`; VT-x is hidden because the firmware's hypervisor is using it.
 
