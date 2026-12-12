@@ -1,0 +1,372 @@
+# Feature coverage: what is proved, where, and what is not
+
+Evidence snapshot: `origin/master` = `3cb679b` (2026-12-12), read after
+`git fetch`.  This document is analysis only: no product code was changed.
+
+It answers one question per row: **is this feature tested, by what, on which
+guest, on which CPU, and how strong is that evidence?**  A feature existing in
+the source is not evidence that it was tested; a row with no rig, no CI arm and
+no log is marked *not tested* even when the code is large.
+
+## How to read the matrix
+
+**The three rig kinds**, with the synthetic one split into its two forms so the
+`OS/guest` column cannot blur them:
+
+1. **the synthetic CI launcher** - `hw/ci/launcher/CiLauncher.c`, a test-only
+   guest that runs under the hypervisor and prints markers.  It proves the
+   hypervisor mechanism, not an OS.
+2. **the CI payload / release probe** - `harness/SelfTest.efi` or
+   `Sse42HvProbePayload.efi`, a bare EFI loader that calls `ExitBootServices`.
+   It proves the chain and the deferred launch, not an OS.
+3. **the real-OS guests** - Linux 6.10.14 (`hw/ci/guest/`) and Windows 11 25H2
+   WinPE (built at run time by `winpe.yml`).  These prove an OS accepts what
+   the driver presents.
+4. **the board** - ASUS P5G41T-M LX, E7500 (Wolfdale/Penryn, 45 nm), G41 +
+   ICH7, AMI legacy BIOS, **no serial port**.  Only the Intel VT-x backend is
+   selected there.
+
+**The two board evidence classes**, kept exactly as the project marks them:
+
+* **recorded board result** - a quoted screen, photograph or measurement in a
+  committed doc (`docs/V60_KAT_XSAVE_LEGACY_FDP.md`,
+  `docs/INT13_BOARD_PROBE.md` section 1-2, `docs/PCI_USB_ENUMERATION.md`).
+  "Proved on hardware" is used only for these.
+* **† board-observed** - seen in a board session, **no committed capture or
+  log**.  It is never upgraded here; rows that rest on it are *partially
+  proved*.
+
+**The status vocabulary used below:**
+
+| status | meaning in this document |
+|---|---|
+| **proved on hardware** | a recorded board result of the feature itself (not †). |
+| **proved in Bochs** | an emulated run with committed evidence (a CI job, a committed log, or a committed screenshot) in which the feature itself executed.  The guest may be an OS, the synthetic launcher or a test-only build; the `OS/guest` column says which. |
+| **proved in CI only** | only a CI assertion exercises it; there is no committed log/screenshot and no real-OS guest.  It is still Bochs, but the evidence is the workflow, not an artifact in the tree. |
+| **partially proved** | the row names the part that is proved and the part that is not. |
+| **not tested** | no rig, no CI arm, no log, no board result. |
+| **unprovable in the emulator** | the model lacks the device/register needed; the row says what is missing. |
+
+**One number to keep straight.**  The boot KAT has **265 `KAT_PASS` sites**;
+the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
+**269**.  The rig asserts `0 failed` and `N >= 265`; it does **not** hard-code
+269 (`docs/CI.md`, "The KAT total").  Older committed logs carry older totals.
+
+## The matrix
+
+| feature | what it is | tested how (evidence) | OS/guest | CPU model / board | status |
+|---|---|---|---|---|---|
+| **B1** boot menu: graphical page and 80x25 fallback | the `\EFI\BOOT\BOOTX64.EFI` menu: logo, hypervisor status, CPU/S3 lines, volume table, key line, countdown, footer; graphics mode when a GOP/VBE mode exists, text mode otherwise | required CI `rig.yml` `bootmenu-pcivga` and `bootmenu-gpt` boot it; `bootmenu-linux` (experimental) boots it as the release-candidate medium.  Committed captures: `docs/screenshots/bootmenu-1024x768x32.png`, `bootmenu-800x600x32.png`, `bootmenu-text-fallback-80x25.png` (menu page at `23318bd`, graphics read through a `-DSSE42HV_BOOTMENU_SCREENSHOT=1` capture build, text read from `0xB8000`).  Text path also exercised by every SeaBIOS/DUET arm.  Board: menu ran, screen reported (`docs/INT13_BOARD_PROBE.md`) - **†** | none (menu application) | core2_penryn_t9600 + SeaBIOS/DUET; board: P5G41T-M LX / E7500, AMI legacy BIOS (†) | proved in Bochs |
+| **B2** driver-first fail-closed: `DRIVER FAILED` / `DRIVER MISSING` never boots | the menu loads and starts `\Sse42HvDxe.efi` first, checks the status and the presence of the hypervisor protocol, and refuses to boot any entry when that fails | required CI `rig.yml` `bootmenu-gate`: images built with `PcdSse42HvCpuGateFault=1`; Arm 1 requires `GATE: the timer will not boot a guest natively` and forbids `timeout - booting entry` and the payload's `started` marker; Arm 2 requires Enter refused; Arm 4 requires `REFUSED by the driver: CPU gate` on `[D]`.  `bootmenu-pcivga` requires `driver ACTIVE - KAT passed` | none | core2_penryn_t9600 + SeaBIOS; board: v60 showed `hypervisor: NOT ACTIVE` (†) | proved in CI only |
+| **B3** `[Enter]` Boot a loader | `BootSelected()` -> `LoadImage` + `StartImage` of the selected `\EFI\BOOT\BOOTX64.EFI` (or `\EFI\Microsoft\Boot\bootmgfw.efi`); the deferred `VMLAUNCH` fires in that loader's `ExitBootServices` | release gate `.github/workflows/release.yml` `probe` arms `usb-release`, `usb-payload`, `ata-release` (required; `usb-payload` requires a real `LoadImage`/`StartImage` and `exit-summary why=ebs`); `rig.yml` `bootmenu-gate` Arm 3 `[O]` then `[Y]` starts the probe payload; nightly `winpe.yml` `bootmenu-winpe` stages the Windows Boot Manager from a second disk and records its own `ExitBootServices` (`docs/logs/bootmenu-winpe-run-47867737029-com2.txt`).  `bootmenu-linux` starts the CI loader but its kernel cell is experimental | synthetic probe payload; CI launcher; Windows Boot Manager (WinPE).  No full OS boot | core2_penryn_t9600 + SeaBIOS/OVMF; board: image reached the Windows boot logo then hung (**†**) | proved in Bochs |
+| **B4** volume/entry table and multi-medium enumeration | one row per EFI volume that carries a loader; label, size, path, `what`; the menu skips its own copy; a second disk is found and listed | required `bootmenu-gpt` install scan selects the GPT target through the native ATA path (`docs/CI.md`, "Current status (2026-12-11)"); nightly `winpe.yml` lists the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`, entries = 2); `bootmenu-linux` (experimental) enumerates `volume 2 label=LINPAY`; committed captures show the table (`install-disks-80x25.png`, `bootmenu-1024x768x32.png`).  Two ATA disks -> two volumes, not four: `hw/duet/README.md` "The Bochs proof of the unified volume" | none; Windows Boot Manager (WinPE) | core2_penryn_t9600 + SeaBIOS; board: table empty with the shipped image (no second loader) - **†** | proved in Bochs |
+| **B5** the 10 s countdown (expiry) | `MENU_TIMEOUT_SECS 10`; `AutoBootEntry()` selects the configured default (or the first non-bypassed entry) after the countdown; `Timeout=0` waits for a key | `bootmenu-linux` (experimental) requires `SSE42HV-BOOTMENU: timeout - booting entry 1`; `bootmenu-gate` Arm 1 (required) requires the expiry path to refuse when the hypervisor is not active.  The **exact 10 s** is not asserted anywhere | none | core2_penryn_t9600 + SeaBIOS | partially proved - expiry is exercised; the 10 s duration is not asserted |
+| **B6** countdown reset by any key | `MenuArmCountdown()` re-arms the timer on any key, cursor movement included; logs `timer reset to N s at Nms by key scan=.. char=..` and repaints the status row | source only (`Sse42HvBootMenu.c` ~12224-12240).  No CI arm, no test-only build (`SSE42HV_BOOTMENU_TIMER_PROOF` exists but no workflow sets it), no log | none | none | not tested |
+| **B7** medium-identity dedupe (one `BlockIo` per medium) | `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and each legacy ATA channel; a full match suppresses the INT13 drive so the native stack owns the medium; an unmatched drive stays exposed | required `bootmenu-gpt` Arm 14 (NVF) requires `INT13: DEDUP disk 0x80 == ATA 1F0:master .* native BlockIo wins`; `tools/fv_block_producers.py` asserts the producers/depex; committed local proof: two ATA disks -> `suppressed=2 exposed=0`, two volumes, `hw/duet/README.md` "Two ATA disks -> two volumes, not four" | none | core2_penryn_t9600 + SeaBIOS | proved in Bochs |
+| **B8** `[R]` / `[Esc]` re-walk (live re-enumeration) | `DeepRescan()`: `ConnectAllDrivers()` then `DisconnectController`/`ConnectController` and re-mount of every volume; picks up a same-device contents change; not a device hot-plug | required `bootmenu-gpt` `usbswap` arms: a swapped OHCI backing file must change the label **and** the FAT entry list forward, and must drop the stale entry in reverse (`RESULT_swap-forward.json` / `RESULT_swap-reverse.json`; `docs/CI.md`, "Rescan vs backing-file swap").  Measured `deep-rescan` at `914ea23`, run `47987774896`; green step 8 at `071d015` | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **B9** `[A]` Install - the write path | `ShowInstall()` -> `InstallScan()` then `InstallApply()` / `InstallUninstall()`: backup (`\SSE42HV\backup\sector0-33.bin` 17,408 B, `esp-vbr.bin` 512 B, existing files), 446 B at LBA 0 bytes 0..445, the ESP boot sector (512 B, `bs32` + this ESP's BPB, `BPB_HiddSec` = start LBA), then `\EFILDR20`, `\EFIVAR.BIN` (create once), `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI`; read-back, re-scan, `healthy`; idempotent on an installed disk; uninstall restores code area/VBR/files.  The 512-byte sector-0 write is a read-modify-write: bytes 446..511 (partition table and `0x55AA`) are preserved byte-for-byte and compared after the write. | **required** CI `rig.yml` `bootmenu-gpt`: Arm 3+4 install + `mkgptdisk.py --verify --require installed`; Arm 5 installed disk boots with `stage1=0 vbr=0 files=0`; Arm 10 same-size rewrite -> `HYPERVISOR BYPASSED` -> repair -> `healthy`; Arm 6+7 uninstall -> `restored_mbr=1 restored_vbr=1` -> `--require absent`; Arm 8+9 FAT16 refusal.  All use **test-only** `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1/2/4` builds that call the same `InstallScan/Apply/Uninstall` entry points with no keyboard (`docs/CI.md`, "The GPT/ESP install arm"; `hw/install/README.md` measured matrix) | none (DUET/SeaBIOS; no OS) | core2_penryn_t9600 + SeaBIOS; **no board, no real Windows ESP** | proved in CI only |
+| **B10** `[A]` Install - the operator path (`[A]` screen, select, `[I]`/`[U]`, typed confirmation) | `ShowInstall()` key loop: Up/Down selects a disk, `V` = verify-only, `I` = confirm screen then type `INSTALL`, `U` = confirm then type `UNINSTALL`, `R` rescan, Esc back; every row is mirrored on COM1 as an `SSE42HV-INSTALL:` line | `[A]` table and columns are captured from the **shipped** menu with key injection: `tools/capture_screens.py` tags `install-disks-80x25`, `install-target-80x25`, `install-bypassed-80x25` use `["a"]`; `verify-healthy-80x25` injects `a` then `v`; committed PNGs `docs/screenshots/install-disks-80x25.png`, `install-bypassed-80x25.png`, `verify-healthy-80x25.png` (text buffer read at `23318bd`).  **No test injects `i`, `u` or the confirmation words**; the CI write arms bypass this loop | none | core2_penryn_t9600 + SeaBIOS; board: never | partially proved - `[A]`/`[V]` screens are captured; `[I]`/`[U]` and the typed `INSTALL`/`UNINSTALL` confirmation are untested |
+| **B11** installer safety refusals | refuses FAT16 (`FATSz16 != 0`), 4Kn/read-only, BitLocker (`-FVE-FS-`), hybrid MBR, dynamic/foreign table, another boot manager in the MBR, no/too-small ESP, root window too small | FAT16 is measured: required `bootmenu-gpt` Arm 8+9 requires `verdict=not installable` and the `FATSz16=100` reason; the negative control boots the FAT16 ESP and requires `BError!`.  The 4K/BitLocker/hybrid/foreign-MBR/foreign-boot-manager refusals exist in code but **no arm constructs those disks** (`hw/install/README.md`, "What is measured" lists a 4K-native disk and BitLocker as not measured) | none | core2_penryn_t9600 + SeaBIOS | partially proved - only the FAT16 refusal is exercised |
+| **B12** `[C]` Config - settings screen and persistent `\SSE42HV\BOOTMENU.CFG` | `ShowSettings()` edits `Timeout` and `DefaultEntry`; `ConfigSave()` writes two generations and verifies them; `ConfigLoad()` fails open on a broken file | required `bootmenu-gpt` Arm 13: a `-DSSE42HV_BOOTMENU_CONFIG_AUTOTEST=1` build plants a broken file (requires the fallbacks and `defaults kept`), writes `timeout=4 default=2`, reads it back; a second boot requires `config: loaded timeout=4 default=2` and `DefaultEntry=2 -> entry 2`.  The settings **screen** is captured only from a test-only `SETTINGS_PROOF` + `TEXT_ONLY` build (`docs/screenshots/settings-80x25.png`); the shipped key loop is not driven | none | core2_penryn_t9600 + SeaBIOS | partially proved - persistence is proved in CI; the shipped `[C]` key loop is not |
+| **B13** `[S]` Support page | `ShowSupport()`: the full "Support the Project" text (intro, e-waste sentence, Ko-fi URL, "Where do donations go?", two bullets) paginated in the body face; any key next page, Esc back; text-mode fallback | `tools/capture_banner.py` can press `s` and wait for `support begin mode=` / `support begin text-mode` (a rig script, not run in CI).  The only committed support capture is `docs/screenshots/banner-support-1024x768x32.png`, from the **pre-fix** renderer and marked history.  No CI arm, no current-build capture, no board result | none | core2_penryn_t9600 (rig script only) | not tested |
+| **B14** `[D]` diagnostics - page 1 (verdict, refusal, CPUID, MSR, policy) | driver verdict first; the driver's own refusal `StageName`/`Detail` and values; CPU family/model/brand; host `CPUID.1:ECX`; the guest word published by the driver (or "not published", never re-derived); the policy names; `MSR 3Ah`; the VT NVRAM headline; driver status/reason | required `bootmenu-pcivga` Arm 2 and `bootmenu-gate` Arm 4 assert `VERDICT: hypervisor`, `REFUSED by the driver: CPU gate`, `CPUID.1:ECX=0x`, `MSR 3Ah=0x`, `driver: ... stage=`; committed `[D]` captures `docs/screenshots/diag-page-gfx-800x600.png`, `diag-page-gfx-fixed.png` (test-only `DIAG_AUTOTEST`, `pages=3 lines=60`, later 62); board host word `0x0408E3BD` recorded (`commit 87c664b`, `README.md` section 8) | none | core2_penryn_t9600 + SeaBIOS; board host word recorded | proved in Bochs |
+| **B15** `[D]` media page - `VOLDIAG`, per-driver counts, `PciIo`, the `1d` mask, media rows and `same=` | counts (`BlockIo/DiskIo/SimpleFs/Partition`), opened/rejected/duplicates, `blockio int13=N usb=N ata=N other=N total=N`, `PciIo=N`, `1d fn0-7=PPPP---P`, one row per block device and volume (size, RO/removable/media-present/`sfs`/`lp`/DiskIo, MBR/GPT, `same=blkN` when an INT13 and a native view agree), and the fallback verdict | `bootmenu-pcivga` Arm 2 asserts `EFI_BLOCK_IO`, `VOLDIAG: BlockIo=`, `VOLDIAG: blockio int13=`, `VOLDIAG: 1d fn0-7=`; committed captures above; local USB claim-only logs show the full rows incl. `same=none` (`hw/duet/README.md`, media/no-media arms).  Board: `1d fn0-7=PPPP---P`, `with-pciio=5` recorded from the board's own photograph (`docs/PCI_USB_ENUMERATION.md`, "Board result") | none | core2_penryn_t9600 + SeaBIOS; board mask recorded | proved in Bochs |
+| **B16** `[D]` INT13 probe | `DiagAddInt13Probe()` reads LBA 0 of each BIOS drive through INT 13h (read-only) and prints the per-drive result, before/after | required `bootmenu-pcivga` Arm 2 requires `int13 .*d80`, `int13 readable before=` and `readable before=.*after=` with `SSE42HV_BOOTMENU_INT13_PROBE=1`; forbids `probe did not run`.  The board's INT13 enumeration itself is a recorded result (`docs/INT13_BOARD_PROBE.md` section 2), but not this screen | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **B17** `[D]` USB controllers page | PCI config reads only: controller list (UHCI/OHCI/EHCI/XHCI, VID:PID, BDF, BAR), EHCI `USBLEGSUP`/`USBLEGCTLSTS` (BIOS-owned/OS-owned, SMI enables), UHCI `USB_LEGKEY` at `0xC0`; "no USB host controller" branch | source only (`DiagAddUsbProbe()`, ~10159).  No CI arm requires `USB CONTROLLERS`; the `bootmenu-pcivga` rig has no USB controller and never opens this page; the USB diagnostic image (`UsbDiagDxe`) is a **different** application and is not this page.  Board: the PCI `1d` mask and the five `PciIo` handles are recorded, but not this page's `[D]` rendering | none | none | not tested |
+| **B18** `[U]` native USB - claim, enumeration, volume | confirmation, then `gSse42HvUsbNativePolicyProtocolGuid`, `gDS->Dispatch()` of the five depex-gated USB drivers, Clover-grade EHCI/UHCI ownership handoff, connect-until-stable, rescan/remount; one-way door: BIOS USB emulation and INT13 USB stop for the boot | local Bochs, **test-only** build (`SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` and `..._CLAIM_ONLY_AUTOTEST`) on an FV with INT13 removed: `claim status=Success controllers=2`, `connect-until-stable ok passes=1 usbio=1 blockio=4`, `rescan remount 1 label=USBTARGET`, `volume 1 label=USBTARGET`, `USB native OK` (`hw/duet/README.md`, "The `[U]` path, end to end"); no-media arm: `blk04` 512 B, `mp=0`, `read: No Media`, `dio=1` (the `BlockSize=0` fix, commit `2a56b09`); board: `[U]` produced block devices `blk 11 -> 13`, no partition/SimpleFileSystem (**recorded board result, no capture**) | none | core2_penryn_t9600 + SeaBIOS (test-only FV); board: P5G41T-M LX / E7500 (block devices only) | proved in Bochs |
+| **B19** recovery after `[U]` (reboot restores BIOS emulation) | the design says a warm reset/POST restores the BIOS's SMM USB ownership, so the next boot is the ordinary INT13 boot; the confirmation and failure lines say "REBOOT" | prose only (`docs/USB_NATIVE_RELEASE_NOTES.md`; the confirmation screen text).  No rig performs `[U]` and then reboots and asserts the INT13 volume is back; no board result | none | none | not tested |
+| **B20** `[V]` enable-virtualization flow (branch B: NVRAM) | `VtxEnableDecide()` over CPU facts, the ROM analyser result and a 256-byte CMOS image; offer text; `[Y]` -> dump CMOS, verify checksums, re-read target, write one bit + covered checksum, read back, re-verify, cold reset, `VTX_ATTEMPT.TXT`; next boot reports `reverted` / `took effect` / `ALREADY_ATTEMPTED` | required CI `rig.yml` `bootmenu-vtx` (8 arms: offer, write, read-back, cold reset, `reverted`, second-process `took effect`, checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU, failed read-back + restore; zero writes on refusal arms) with `BX_FEATURE_CONTROL=locked`, `BX_ICH7_SPI`, `BX_CMOS_SEED/SAVE`; committed log `docs/logs/vtx-enable-bochs-local.txt`; host test `tools/bios/test_vtx_enable.py` in `verify.yml` `vtx-enable-flow`; design `docs/VTX_ENABLE_FLOW.md`.  **No board has run it** | none | core2_penryn_t9600 + SeaBIOS | proved in Bochs |
+| **B21** branch A self-enable - Intel (`IA32_FEATURE_CONTROL`) | the driver's CPU gate preserves the word, sets `VMXON-outside-SMX` plus `LOCK`, requires the read-back; logs `VT-x SELF-ENABLED: ... read back and verified` | code `DxeMain.c:1938`; Bochs patch `0012` can model `BX_FEATURE_CONTROL=unlocked` (FC=0x0).  **No rig sets `unlocked`**: every committed log shows `VT-x already enabled by firmware: IA32_FEATURE_CONTROL=0x5` (`docs/logs/two-model-penryn-com2.txt`, `docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`).  `docs/VTX_ENABLE_FLOW.md` section 7 points at "docs/logs/ (Bochs `BX_FEATURE_CONTROL=unlocked`)" but no such log is committed | none | core2_penryn_t9600 (model available, not used) | not tested |
+| **B22** branch A self-enable - AMD (`VM_CR.SVMDIS` / `EFER.SVME`) | `SvmSelfEnableVmcr()`: already-on, locked (refuse), clear-if-unlocked, read-back; `SvmEnable` later | code `DxeMain.c:593-681`; the one-image Turion run reads `VM_CR=0x0 (SVMDIS=0 LOCK=0)` and `EFER=0x500`, i.e. **already enabled**, so the write branch is not reached (`docs/logs/two-model-tyler-com2.txt`).  `docs/VTX_ENABLE_FLOW.md` says the pinned Bochs is `BX_SUPPORT_SVM=0` for this flow and does not model `VM_CR`; the S3 doc adds that Bochs clears `VM_CR` on reset, so the locked/SVMDIS cases cannot be produced | none | turion64_tyler (already-on path only) | unprovable in the emulator - the pinned VT-enable model has no `VM_CR`, and the SVM model only ever reports it zero |
+| **B23** `[O]` then `[Y]` hypervisor-bypass override | arms only when the hypervisor is not active; `[Y]` states the cost and boots the entry natively (no SSE4.2/POPCNT/XSAVE); any other key cancels | required `bootmenu-gate` Arm 3: `--keys 'oy'` requires `GATE OVERRIDE ARMED`, `GATE OVERRIDE: booting entry 1 NATIVELY`, `WITHOUT SSE4.2/POPCNT/XSAVE emulation`, and the payload's `started` marker; Arm 1/2 forbid the override path | synthetic probe payload | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **B24** no-media state keeps the key loop | an empty list prints `no bootable media - plug one in and press R` and keeps running; the countdown does not start | required `bootmenu-pcivga` requires `no bootable media - the timeout expired` and forbids `Halted`; `bootmenu-gpt` phase0 arms require `begin` + `driver ACTIVE` with no payload | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **B25** `HYPERVISOR BYPASSED` banner and refusal to auto-boot | the menu compares each volume's `\EFI\BOOT\BOOTX64.EFI` with its own image (size+digest); a replaced loader gets `!`, a red banner, `the timeout will not boot one`, and is not the timeout choice | required `bootmenu-gpt` Arm 12 on the **shipped** menu requires `HYPERVISOR BYPASSED: entry 1 ... was replaced`, `bypass banner drawn`, `the timeout will not boot one`, `timeout - every entry is bypassed`, and forbids `timeout - booting entry`; committed capture `docs/screenshots/bypass-banner-1024x768x32.png` | none | core2_penryn_t9600 + SeaBIOS | proved in Bochs |
+| **B26** panic screen (text and graphics) | every fatal route paints an 80x25 screen into `0xB8000` and, when a mode can be described, blits it into the linear framebuffer; freezes unless `PcdSse42HvPanicReset` | forced panic (`PcdSse42HvPanicTest`) in a local Bochs: committed `docs/screenshots/panic-graphics-800x600x32.png` and serial record `hw/docs/out/Sse42Hv_gfx_panic_serial.txt`; `README.md` section 8 "Forced panic" row.  No CI arm; no board result | none (loader context) | core2_penryn_t9600 + OVMF | proved in Bochs |
+| **B27** `\EFIVAR.BIN` runtime NV store | DUET's 16 KiB preallocated store, contiguous 4 KiB clusters, walked by the runtime flush (`NV_MAX_CHAIN` 8); variables written after `ExitBootServices` survive a cold reset | required `bootmenu-gpt` Arm 14 (`-DSSE42HV_BOOTMENU_NVF_AUTOTEST=2`, three boots in one Bochs run): requires `NVTEST: PROVEN`, `NVF: flush called rt=1`, `NVF: flush dirty=1 raw=[1-9]`, `INT13: DEDUP disk 0x80 == ATA ... native BlockIo wins`, and forbids `Raw=0`/`store signature mismatch`; structural check in `verify_bootusb.py` (16 KiB, contiguous, 8-cluster chain) | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **B28** driver-entry identity banner and milestone block | five banner lines on VGA rows 2-6 (project, version/build, copyright, "emulated features" disclosure, Ko-fi) plus seven hardware milestone lines, written to `ConOut` and `0xB8000` before the OS loader | `build.yml` greps all five `.efi` files for the banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); `hw/release/README.md` "Identity banner, splash and support page"; the **rendering** and the milestone block have no assertion and no committed capture from the board | none | core2_penryn_t9600 (string gate); board: not captured | partially proved - the strings are gated at build time; the on-screen banner and milestones are not |
+| **D1** SSE4.1 emulation | the 49-mnemonic SSE4.1 set on parts that lack it; every operand form has a KAT vector | boot KAT (`EmulatorKATSse41.h`, 1,048 oracle rows replayed before `VMXON`) on core2_penryn_t9600 and core2_duo_merom_t7700; required `rig.yml` `boot` (269/0, floor 265) and `boot-merom` (the 65 nm model has no SSE4.1, so the `#UD` trap->emulate->resume path runs); guest self-test in VMX non-root; `tools/kat_form_coverage.py` in `verify.yml`.  Board: the KAT ran and caught `XSAVE_LEGACY_FDP` (`V60`); the guest path is not captured | synthetic CI launcher; Linux 6.10.14 (Penryn guest: SSE4.1 is native there); board: KAT only | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
+| **D2** SSE4.2 / CRC32 emulation | PCMPESTRI/M, PCMPISTRI/M, PCMPGTQ, PCMPEQQ, CRC32 r8/r16/r32/r64 forms | boot KAT (`EmulatorKAT.c` labels `CRC32_*`, `PCMP*`, `PCMPXSTR*`; 1,049-row PCMPxSTRx table); guest self-test; SVM guest reads `SSE4.2=0` and gets `popcnt=13`/`crc32c=0x92A950E4` from the emulator (`docs/logs/svm-k8-osap-proof-com1.txt`); Merom arm | synthetic CI launcher; Linux 6.10.14; board: not captured | core2_penryn_t9600; core2_duo_merom_t7700; turion64_tyler | proved in Bochs |
+| **D3** POPCNT emulation | POPCNT r16/r32/r64, register and memory, FS/GS, `67`, repeated REX/F3, every accepted and every `#UD` form | dedicated 17-row per-encoding KAT table (`EmulatorKATPopcnt.h`, `docs/EMULATED_POPCNT.md`); KAT `POPCNT_ENCODINGS` + 12 POPCNT tests; SVM M2/guest proof `popcnt(0x12345678)=13`; Merom arm | synthetic CI launcher; Linux 6.10.14; turion64_tyler | core2_penryn_t9600; core2_duo_merom_t7700; turion64_tyler | proved in Bochs |
+| **D4** XSAVE/OSXSAVE emulation | XSAVE/XRSTOR/XSAVEOPT/XGETBV/XSETBV, XCR0 `0x3`, 576-byte area, `#GP` for components 2..63; OSXSAVE follows guest CR4 | the XSAVE/XRSTOR/XGETBV/XSETBV/XSAVEOPT KAT labels (`XSAVE_*`, `XRSTOR_*`, `XGETBV_*`, `XSETBV_*`, `XSAVEOPT*`), including the `XSAVE_LEGACY_FDP` row fixed after the board found an invalid vector (`V60`); guest self-test; Merom arm | synthetic CI launcher; board: KAT | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
+| **D5** boot KAT gate | the battery runs before any `VMXON`/AP bring-up; one mismatch refuses the launch (no warn-and-continue); 265 `KAT_PASS` sites -> 269 runtime labels | required `rig.yml` `boot` and `boot-merom` assert `0 failed` and `N >= 265`; `verify.yml` `kat_registration`, `kat_row_counts`, `kat_form_coverage`; `kat-profiles` compares prod vs diag labels.  Board: the published image's KAT refused 1 of 174 (`XSAVE_LEGACY_FDP`), recorded in `V60`; the fixed 269 battery has **not** re-run on the board | synthetic CI launcher; board: gate refusal recorded | core2_penryn_t9600; core2_duo_merom_t7700; board: P5G41T-M LX / E7500 | partially proved - the gate's refusal ran on the board; the current battery has not |
+| **D6** CPUID overlay - advertised set | SSE4.1/4.2/POPCNT/XSAVE set; OSXSAVE derived; max basic leaf raised to `0x0D`; leaf `0x0B` topology and `0x0D` synthesized | guest word measured through a real VM exit in `boot`/`boot-merom`/`boot-linux-2cpu` (`SSE42HV-BOOTMENU: diag cpuid1 ecx=`; `guest CPUID.1H:ECX=0x...`); CPUID KATs (`CPUID_LEAF_0B`, `CPUID_LEAF_0D`, `CPUID_XSAVE_OSXSAVE`, `CPUID_MAXPHYADDR`, `CPUID_TOPOLOGY_SHIFT`); Linux guest sees 2 CPUs and boots.  Board: host word `0x0408E3BD` recorded, guest word **†** | synthetic CI launcher; Linux 6.10.14; board: host word recorded, guest word † | core2_penryn_t9600; core2_duo_merom_t7700; board P5G41T-M LX | partially proved - guest word in Bochs; on the board only the host word is recorded |
+| **D7** CPUID overlay - hidden set and four-state policy | VMX, PDCM/leaf `0A`, PCID, TSC_DEADLINE, x2APIC (shipped), AVX/AVX-512, AES-NI, PCLMULQDQ, MOVBE, RDRAND, RDSEED, leaf `0C`/out-of-range, hypervisor leaf = 0; each with a tier and a reversal condition | `Cpuid.c`; `[D]` prints host vs guest vs policy; `docs/CAPABILITIES.md` "The hides, and why"; tier-2 instructions have KATs (`AES*`, `PCLMULQDQ*`, `MOVBE*`, `RDRAND*`); guest CPUID observed in CI.  The **policy itself** has no runtime assertion beyond the guest word; the board word is consistent | synthetic CI launcher; Linux 6.10.14 | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
+| **D8** VT-x launch (`VMXON`, `VMLAUNCH`, deferred at `ExitBootServices`) | driver entry runs KAT/CPU gate/VMXON/MADT/S3 policy; the BSP stays native until the selected loader's `ExitBootServices`, where a wrapper `VMLAUNCH`es the guest | required `rig.yml` `boot` (KAT, `initialising VMX`, `launching BSP guest (VMLAUNCH, deferred)`, guest CPUID vendor, no crash), `boot-merom`, `bootmenu-pcivga`, `bootmenu-gpt`, `bootmenu-gate`; release `probe` arms; Linux 2-CPU and WinPE arms.  Board: the driver ran and the launch is **†** (reached the Windows logo, then hung) | synthetic CI launcher; Linux 6.10.14; WinPE; board † | core2_penryn_t9600; core2_duo_merom_t7700; board P5G41T-M LX | partially proved - full mechanism in Bochs; the board launch is board-observed only |
+| **D9** SVM launch (`VMRUN`) | AMD-V install, identity map, relocated deferred launch, `VMRUN` at `ExitBootServices`, M1/M2/M3 markers | required `rig.yml` `boot-amd` on turion64_tyler (3 vCPU): `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached - launch exits=...`, `[AP-PARKED]`; local logs `svm-k8-*`; `svm-profiles.yml` proves exactly 8 SVM instructions are compiled in.  No OS, no board | synthetic CI launcher; no OS | turion64_tyler (K8 rev G) | proved in Bochs |
+| **D10** SVM `VV` cascade (scan -> cache -> capture -> pin) | four tiers resolve the AP's STARTUP vector: scan the guest's page table, cache the result, capture the sender's ICR write on one exit, pin (leave the AP parked) as fail-closed | local Bochs proofs with test-only `CI_LAUNCHER_VV_CASCADE` modes 1..4 and committed logs `docs/logs/svm-ap-cascade-scan.txt`, `-cache`, `-pin`, `-linux`; the CI `boot-amd` arm exercises scan+cache on 3 vCPUs (`[AP-VV] source=Scan`, `source=Cache`, `[AP-VV-DB] drop`).  Capture and pin are local-only; no board | synthetic CI launcher; no OS | turion64_tyler | proved in Bochs |
+| **D11** runtime vendor selection (one image, both backends) | one firmware; `ShouldRunHere()` selects GenuineIntel -> VT-x, AuthenticAMD -> SVM, otherwise a named refusal; each backend refuses if entered unselected | required `rig.yml` `boot-amd` boots **one** `OVMF-ci-amd.fd` on `core2_penryn_t9600` (SELECTED=VMX, `SVM-entry-calls=0`, no SVM line), `turion64_tyler` (SELECTED=SVM, `VMX-entry-calls=0`, no `initialising VMX`/`VMLAUNCH`) and `p4_prescott_celeron_336` (`CPUID.1H:ECX.VMX=0` refusal, no launch); committed logs `docs/logs/two-model-*.txt`; `svm-profiles.yml` on the compile side | synthetic CI launcher | core2_penryn_t9600; turion64_tyler; p4_prescott_celeron_336 | proved in Bochs |
+| **D12** APs under VT-x (park + OS bring-up) | APs are virtualized at driver entry; the OS's own INIT-SIPI-SIPI bring-up runs through the SIPI emulation; the BSP guest is launched at EBS | required `boot-linux-2cpu` (real Linux: `smp: Brought up 1 node, 2 CPUs`, guest `online=[0-1]`) and `boot`/`boot-merom`; WinPE KD sample: `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, CPU1 clock-interrupt count 28121 (`docs/V40_CPU1_ONLINE.md` section 5.3); local `vtx-2cpu-apwake-fixed-*.txt`; `svm-k8-osap-vtx-2cpu-*.txt` control | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
+| **D13** APs under SVM (park, re-park, invariant) | INIT intercept parks each AP in a stub below 1 MiB; launch pins the guest-visible MADT to the virtualized set; S3 re-parks every AP | required `boot-amd` requires `[AP-PARKED]`; local logs `svm-k8-phase-a-park-*`, `svm-ap-park-placement-*`, `svm-k8-osap-cpupin-*`, `svm-k8-m3-2cpu-*`; invariant `guest_visible_cpus <= virtualized_cpus`, launch refused if unprovable.  No OS, no board | synthetic CI launcher | turion64_tyler | proved in Bochs |
+| **D14** one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) | the SVM launch truncates the MADT to the virtualized CPUs, disables the unvirtualized AP entries, repairs the checksum, and refuses if it cannot prove one visible CPU (the BSP) | local logs `svm-k8-osap-cpupin-1cpu-com2.txt` (809 exits), `...-2cpu-com2.txt` (1171, `MADT pin: disabled processor entry APIC ID 1`), `svm-k8-osap-proof-com1.txt` (`enabled=1 of 2`, `SSE4.2=0`, `popcnt=13`, `AP proof PASS`); no CI assertion of the pin line, no OS, no board | synthetic CI launcher | turion64_tyler | proved in Bochs |
+| **D15** S3 on VT-x (suspend + resume, APs, both resume chains) | FACS waking-vector hook, both FACS fields, AP park, VMX rebuild, PI boot-script dispatch and legacy FACS wake chain; unconditional arm | **required** `rig.yml` `boot-ovmf-s3` (two dedicated firmwares, 2 vCPU): asserts the SLP_EN exit is trapped and not resumed, every AP parked/re-parked, the platform reset, VMX rebuilt, guest entered at its own stashed vector under VMX; evidence `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-legacy-measured.txt`, `s3-vtx-pi-measured.txt`; required since 2026-12-11.  No board, no real OS | synthetic 2-vCPU S3 launcher | core2_penryn_t9600 + OVMF | proved in Bochs |
+| **D16** S3 on SVM (suspend + resume, APs) | package-reset model: FACS hook, `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA` rebuild, BSP VMCB at the stashed vector, AP re-park, `VV` cache invalidated, invariant re-checked | local Bochs: `docs/logs/s3-svm-ap-resume-bochs.txt`, `-com1.txt`, `-com2.txt`, `docs/logs/S3_SVM_AP_MEASURED.md`, `docs/S3_SVM_AP_RESUME.md` section 4.  `boot-linux-s3` remains EXPERIMENTAL; no CI S3-on-SVM arm; no board | synthetic S3 launcher | turion64_tyler | proved in Bochs |
+| **D17** HLT: resume after interrupt (SVM) and the VT-x/VM86 HLT policy | a guest `HLT` is an idle, not a stop: the intercept is dropped, the guest halts natively until an interrupt and resumes at the next instruction; the VM86 thunk's `HLT` with `IF=0`/`VIF=0` is retired | SVM: local Bochs `docs/logs/svm-hlt-resume-com1/2.txt`, `docs/SVM_HLT_RESUME.md` (6 HLTs, `ticks>=1` read immediately after each HLT, guest still running); VT-x/VM86: KAT `KAT: VM86 HLT policy: PASS (12/12)` in the driver log (`docs/logs/two-model-penryn-com2.txt`).  No CI arm for the SVM run, no board | synthetic CI launcher | turion64_tyler; core2_penryn_t9600 | proved in Bochs |
+| **D18** MSR virtualization / policy | pass-through of the Wolfdale MSRs; trap and emulate absent/newer ones; shadow EFER/PAT/APIC_BASE/MCG; absent MSR -> `#GP(0)`; MTRR/PERF pass-through documented as a host exposure | KAT `MSR_CORE2_PASSTHROUGH`, `MSR_DEVIATION_ALLOWLIST`, `MSR_WRITE_BITMAP`; real Linux 6.10.14 and WinPE boot under the hypervisor (they program EFER/STAR/LSTAR/APIC_BASE); x2APIC MSR path is opt-in | synthetic CI launcher; Linux 6.10.14; WinPE | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
+| **D19** xAPIC and INIT/SIPI emulation | the guest drives the real `0xFEE00000` LAPIC; INIT/SIPI exits are caught on the receiving CPU, the AP trampoline runs in software, then the AP is launched under VMX | required `boot-linux-2cpu` (2 CPUs online), WinPE 2-CPU; KAT `APIC_SELF_IPI_DECODE`, `APIC_SELF_IPI_ROUTES`, `SIPI_VECTOR_RANGE`, `SIPI_VM86_GP_INTERCEPT`; local logs `vtx-2cpu-apwake-fixed-*.txt` | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600 | proved in Bochs |
+| **D20** x2APIC opt-in profile | `PcdSse42HvForceX2ApicPlatform=TRUE` (the `x2` build profile): MSRs `0x800`-`0x8FF` trapped/forwarded, ICR writes intercepted, MADT type-9 rewrite | `boot-linux-x2apic` is **EXPERIMENTAL** (`continue-on-error: true`), guest boot unverified; local rigs report green (`v40r_x2`, `v57d_x2b` reach `/init` with the x2 profile); `MadtX2Apic.c`; no required gate | Linux 6.10.14 (x2 profile) | core2_penryn_t9600 + OVMF | partially proved - local/experimental Bochs only; not a required gate |
+| **D21** MADT rewriting / pin | truncates the processor list to the virtualized CPUs; x2APIC profile converts/drops type-0/4/5 and emits type-9; SVM pins to the BSP and repairs the checksum | Linux 2-CPU arm sees `madt type9=0 type0=0` (xAPIC); SVM pin logs (D14); x2 profile local; `MadtX2Apic.c` and S3 docs | Linux 6.10.14; synthetic CI launcher | core2_penryn_t9600; turion64_tyler | proved in Bochs |
+| **D22** shadow paging / `PG=0` illusion | keeps real `PG=1`, switches to an identity PML4, reports `PG=0`/`PAE=0`/`LME=0` through the shadows, commits the deferred CR3 on the guest's `PG=1` | KATs `CR3_VALUE_POLICY`, `VMX_PDPT_PREDICATE`, `CR0/CR4` masks, `EFER fallback`; the Windows 25H2 boot manager's unpaged thunk and the DUET/CSM paths clear paging and complete; required boot/Linux/WinPE arms | WinPE; synthetic CI launcher; none | core2_penryn_t9600 | proved in Bochs |
+| **D23** VM86 / CSM firmware thunks (PCI VGA) | once launched, code that clears `CR0.PE` runs as a VM86 guest; with `PcdSse42HvThunkNestedPm` a thunk may enter 32-bit protected mode with paging off and return; a thunk that enables paging is refused with POST `0xE4` | required `bootmenu-pcivga` boots the release image with `slot1=pcivga`, the topology that makes DUET's `BiosVideoThunkDxe` call the VGA BIOS `INT 10h` through `AsmThunk16`; patch 0007 fixes the uninitialised `EFLAGS` that triple-faulted; local `hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`, `Sse42Hv_THUNK_NESTED_PM.md` | none | core2_penryn_t9600 + SeaBIOS/DUET | proved in CI only |
+| **D24** ACPI sleep classifier (S3/S5) and S5 forward | `Sse42HvAcpiClassifySleepWrite`: learned `\_S3`/`\_S5` SLP_TYP, armed/trusted rules, S3 trap-and-park, unknown-on-armed refusal, S5 forwarded (power loss -> cold boot) | KAT `SLEEP_IO_FORMS` (all widths/ports, high-byte, PM1b, untrusted, S5); S3 arms exercise the S3 branch.  **No guest is run to S5**; the WinPE arm's guest wrote `SLP_TYP=0` and the run ended there, not a tested shutdown; no board | synthetic S3 launcher; Linux S3 (experimental) | core2_penryn_t9600; turion64_tyler | partially proved - the classifier and the S3 branch are proved; a guest-driven S5 has no arm |
+| **D25** shutdown / triple-fault intercept | `SVM_INTERCEPT_SHUTDOWN` and the VMX SHUTDOWN exit keep a guest triple fault from resetting the host; the refusal path reports it | constants and comments in `hw/svm/Svm.h`/`Svm.c`, `docs/SVM_DESIGN.md` (the intercept is set in every launch VMCB); **no test injects a guest triple fault or asserts the SHUTDOWN exit**; no log | none | turion64_tyler (compiled only) | not tested |
+| **D26** CPU-gate refusals and fail-stop | named refusals by CPU/firmware, no half-launch; a failed deferred launch tears down launched APs and POST-halts `0xE3`; `PcdSse42HvTestForceRefuse` injects the deferred gate | `bootmenu-gate` uses `PcdSse42HvCpuGateFault=1` and asserts the refusal + refusal record (one of the four fault values); `README.md` section 8 "CPU-gate fault injection (1..4)" and "Deferred-gate failtest" are **local** Bochs rows; `p4_prescott_celeron_336` arm proves the no-backend refusal | synthetic CI launcher; none | core2_penryn_t9600; p4_prescott_celeron_336 | partially proved - fault=1 in CI, 1..4 and the fail-stop locally |
+| **D27** TSC calibration | boot-time ticks/ms from the ACPI PM timer (FADT `PM_TMR_BLK`), fallback CPUID.15H/16H then 3.2 GHz; rejects out-of-band values; publishes into the relocated runtime image | KAT `TSC_CALIBRATION`; the rig keeps the conservative constant (the virtual TSC is rejected by the 0.5-5 GHz band); logs the path in the driver log (`README.md` section 8); required boot arms | synthetic CI launcher; Linux; WinPE | core2_penryn_t9600 | proved in Bochs |
+| **D28** platform tables preserved (SMBIOS, ACPI DSDT/SSDT, MCFG/IOMMU surface, PCI enumeration) | the driver must not remove what the machine had: SMBIOS, ACPI tables, the PCI device set; it only edits MADT/`\_S3` where required | indirectly: Linux and WinPE boot, `bootmenu-pcivga` PCI topology, `docs/PCI_USB_ENUMERATION.md` ICH7 evidence; **no dedicated assertion** compares SMBIOS/DSDT/SSDT before and after the driver; no board | Linux 6.10.14; WinPE; none | core2_penryn_t9600 | partially proved - implied by OS boots and PCI enumeration, not directly asserted |
+| **D29** BIOS ROM analyser (four families) | `hw/bios/vtx_rom_analyse.c`: AMI AMIBIOS8, Award 6.00PG item record, Award record-offset route, Phoenix/TrustedCore; derives one CMOS byte/bit/mask + checksum records or refuses by name; read-only | `verify.yml` `bios-vtx-analyser` (synthetic fixtures, refusals, LH5 differential, read-ladder mock) and `vtx-enable-flow` host test; corpus acceptance 1,287 Intel images (1,228 answer) and 33/34 AMD ROMs, `docs/VTX_ROM_CORPUS_VALIDATION.md`; TrustedCore refuses `REFUSED_TC_GATE_NOT_VM_CR`.  Never run against a live setup menu, CMOS dump or `rdmsr` on a board | host tool; none | host x86-64; none | proved in CI only |
+| **D30** SPI flash reader (rungs 0-3) | `VtxReadRom()`: memory alias, ICH7, AMD SB, nVidia MCP; read-only, marker-validated, refuses by name | required `rig.yml` `boot-spi` (two arms): the emulated ICH7 controller returns the exact ROM bytes and refuses PAGE PROGRAM; the unmodified reader reaches rung 1 against a synthetic 1 MiB AMI flash and its dump is byte-identical; rungs 2/3 are local/`verify.yml` mocks (`docs/SPI_ROM_BACKENDS.md` section 5).  No real flash read | none | core2_penryn_t9600 + Bochs ICH7 model | proved in Bochs |
+| **S1** storage: the BIOS INT13 path | `DuetPkg/Int13BlockIoDxe`: the BIOS's INT 13h drives become `BlockIo`, read **and write** (`AH=43h`, CHS fallback, reset after write); unmatched USB/legacy drives stay exposed | required `bootmenu-gpt` phases boot the image as an ATA disk and as an OHCI USB disk and require the menu + driver; Arm 14 requires `INT13: DEDUP ... native BlockIo wins`; release `probe` `usb-release`/`ata-release`.  Board: the INT13 driver published a drive and the FAT32 volume was read - **recorded board result** (`docs/INT13_BOARD_PROBE.md` section 2) | none; board | core2_penryn_t9600 + SeaBIOS; board P5G41T-M LX | proved on hardware |
+| **S2** storage: native ATA / SCSI | the unified DUET volume carries `AtaAtapiPassThru -> AtaBus -> ScsiBus -> ScsiDisk`; the installer writes through it; the dedup rule makes it own a matched medium | required `bootmenu-gpt` install arm selects `PciRoot(0x0)/Pci(0x1,0x1)/Ata(Secondary,Master,0x0)` (native `ScsiDisk`, not `VenHw`), writes/reads back/re-scans `healthy`; installed disk boots; `docs/CI.md` 2026-12-11 status; `hw/duet/README.md` "The installer picks the native path" | none | core2_penryn_t9600 + SeaBIOS | proved in Bochs |
+| **S3** storage: NVMe | `NvmExpressDxe` is in the FV; the BAR0 diagnostic extension is a follow-up; "NVMe works" is not claimed | `tools/fv_block_producers.py` asserts the file is present; **Bochs 3.1 has no NVMe model**, so no boot/read test exists; no board | none | none | unprovable in the emulator - Bochs 3.1 has no NVMe controller model |
+| **S4** storage: USB mass storage (native stack) | `UsbMassStorageDxe` over UHCI/EHCI/OHCI; depex-gated on the native-USB policy; publishes `BlockIo`, `DiskIo`, then partition/FAT; no-media LUN must publish a sane `BlockSize` | local Bochs test-only builds: claim-only arm over a READ CAPACITY(16) no-media fixture -> `blk04 512B last=0 ... mp=0 dio=1`, `read: No Media`; media arm -> `blk04/05`, `FAT32 "USBTARGET" 100MiB`, 104,857,600 B (`hw/duet/README.md`; `docs/out/USBMASS_BLOCKSIZE_AB.md`).  Board: block devices appeared, no file system (recorded) | none | core2_penryn_t9600 + SeaBIOS (test-only FV); board partial | proved in Bochs |
+| **S5** GPT/ESP legacy boot chain (stage 1 + ESP VBR) | 446-byte stage 1 in the protective MBR walks the GPT to the ESP and far-jumps to its VBR; the VBR is DUET `bs32` + this ESP's BPB with `BPB_HiddSec`; then `\EFILDR20` -> DUET -> menu | required `bootmenu-gpt` phase0 arms: GPT/FAT32 ESP boots the whole chain with no stick, over ATA **and** OHCI USB, requiring `begin` + `driver ACTIVE - KAT passed`; structural `mkgptdisk.py --verify`; `hw/install/README.md` measured matrix (`gpt-ata`, `gpt-usb`).  No board | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **S6** the release image (layout, compressed assets, publishing) | 257.5 MiB raw image: MBR + active FAT32 partition, `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI`; `.img`, `.sha256`, `.zip`, `.xz` with their own hashes; nine assets | `.github/workflows/release.yml` (triggered by `workflow_run` of verify/build/rig; refuses unless all three green for the same commit): builds from source, `verify_bootusb.py`, probes USB and ATA, decompresses both archives and compares hashes, publishes and reads the release back; `rig.yml` `bootmenu-*` boot the release candidate; `docs/CI.md`, `hw/release/README.md`.  Board: the published image ran (reached the Windows logo) - **†** | none; board † | core2_penryn_t9600 + SeaBIOS/OHCI USB; board P5G41T-M LX (†) | proved in CI only |
+| **S7** the `\EFIVAR.BIN` loader / NV store in the image | the VBR loads `\EFILDR20` only after it has seen the NV-store entry; the image preallocates 16 KiB contiguous as 4 x 4 KiB clusters so the runtime flush's 8-entry chain works | `verify_bootusb.py` requires 16 KiB, contiguous, within the 8-cluster chain; `bootmenu-gpt` Arm 14 proves persistence across cold resets (`NVTEST: PROVEN`, `raw!=0`); `hw/duet/patches/0001`; `hw/release/README.md` | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **S8** DUET FV/loader pins and reproducibility | `hw/blobs/SHA256SUMS` pins `Efildr20`/`DUETEFIMAINFV.Fv`; the FV is rebuilt from the 13-patch series and must equal the committed blob; the loader is not byte-reproducible across paths (PE debug paths) | `build.yml` `duet-fv` (gating since run `47943729662`) rebuilds with Python 2.7 + MSVC 14.29 + NASM 3.02 and compares; `verify.yml` applies all 13 patches and runs `tools/fv_block_producers.py`; `bootmenu-pcivga` proves the booted image's `EFILDR20` equals the pin; `docs/INT13_BOARD_PROBE.md` section 1 records the LZMA decompression of the released loader to the committed FV | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
+| **H1** USB hot-plug while the menu is up | attaching a device after boot and re-walking it | `[R]` is a connect-all + remount of **already enumerated** media, not a USB disconnect/connect; `docs/INSTALL_FLOW.md` section 2 and `docs/CI.md` say hot-plug is unmeasured on the board; `usbswap` swaps a backing file, not a device | none | none | not tested |
+| **H2** a full Windows 11 installation | setup from Windows media onto a GPT disk and OOBE under the chain | furthest result is WinPE 25H2 user mode (`winpe.yml`; `docs/CI.md` "The Windows guest"); no setup, driver store, servicing stack or desktop; no board | WinPE 25H2 (not a full install) | core2_penryn_t9600 + OVMF; no board | not tested |
+| **H3** a real Windows-created ESP (Windows setup / `MBR2GPT`) | install/repair on an ESP produced by Windows rather than by `mkgptdisk.py` | `hw/install/README.md` "What is measured, and what is not" lists it as **not measured**; the rig ESP is built by `mkgptdisk.py` from the same layout rules; no board | none | none | not tested |
+
+**A note on the `[D]` pager ("five pages").**  `MENU_DIAG_PAGE_ROWS` is 21 and
+`Pages` is computed from the line count, so the operator sees 3-5 pages
+depending on how many media rows exist.  The source has **four content
+sections** in this order: (1) hypervisor verdict/refusal + CPUID/policy +
+MSR 3Ah + VT NVRAM, (2) media/VOLDIAG/per-driver/PciIo/`1d`/`same=`, (3) the
+INT13 live probe, (4) the USB controllers.  The 2026-12-08 test-only capture
+logged `pages=3 lines=60` before the USB-controller block; "five pages" is a
+page count, not a fifth data source.
+
+## The Install answer, explicitly
+
+**What `[A]` Install actually does.**
+
+`A` is handled in `RunMenu()` (`Sse42HvBootMenu.c:12288`) and calls
+`ShowInstall()` (line 9535).  That opens a **read-only scan** first:
+`InstallScan()` walks every whole-disk `EFI_BLOCK_IO_PROTOCOL` device, reads
+its MBR/GPT and its ESP, and classifies each disk (`healthy`,
+`HYPERVISOR BYPASSED`, `ESP files differ`, `stage 1 missing`,
+`ESP files missing`, `both missing`, `not installable`) with a reason.  The
+screen is the install/verify/repair screen, not a one-key installer: `Up/Down`
+selects, `V` verifies only (no writes), `I` opens the confirmation screen and
+requires the typed word `INSTALL`, `U` requires `UNINSTALL`, `R` re-walks,
+`Esc` returns to the menu.
+
+On `I` + `INSTALL`, `InstallRunOperation()` (line 9499) calls `InstallApply()`
+(`Sse42HvInstall.c`), which does, in order, **with every write read back and
+compared**:
+
+1. back up once into `\SSE42HV\backup\`: `sector0-33.bin` (17,408 B = the first
+   34 sectors), `esp-vbr.bin` (512 B), and `files\<name>` for each file it will
+   replace;
+2. write **446 bytes** to LBA 0, bytes 0..445 (the stage-1 GPT walker), as a
+   read-modify-write of the 512-byte sector; bytes 446..509 (partition table)
+   and 510..511 (`0x55AA`) are preserved byte-for-byte and compared after the
+   write;
+3. write the ESP's boot sector (512 B): DUET's pinned `bs32` plus **this ESP's**
+   BPB, with `BPB_HiddSec` forced to the ESP's `StartingLBA`;
+4. write the four files on the ESP: `\EFILDR20`, `\EFIVAR.BIN` (created once,
+   never rewritten), `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI` (identical ones
+   are skipped, differing ones are replaced and re-read);
+5. re-read the raw ESP root to require `EFILDR20` and `EFIVAR  BIN` inside the
+   one-cluster window `bs32` scans;
+6. re-scan the disk and require `healthy`.
+
+It refuses rather than writing when the ESP is FAT16, the block size is not
+512, the media is read-only, BitLocker is present, the table is hybrid/dynamic/
+foreign, another boot manager occupies the MBR code area, there is no ESP, or
+the root window is too small.  `U` (`InstallUninstall()`) restores the code
+area, the ESP boot sector and the backed-up files.  `V` (`InstallVerifyOnly()`)
+compares size **and digest** against the running stick.
+
+**Is it tested?  Yes, at the library level in CI; the shipped keyboard path is
+only partly tested.**
+
+| layer | evidence | status |
+|---|---|---|
+| install / verify / repair / uninstall **write path** | **required** CI `rig.yml` `bootmenu-gpt`: `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`, `=2` and `=4` test-only builds call `InstallScan()`/`InstallApply()`/`InstallVerifyOnly()`/`InstallUninstall()` with no keyboard; `autotest install verified=1`; `mkgptdisk.py --verify --require installed` proves the 446-byte stage 1 and the VBR; installed disk boots; repair is a no-op; uninstall `--require absent`; FAT16 refused.  `docs/CI.md` "The GPT/ESP install arm"; `hw/install/README.md` measured matrix | **proved in CI only** (no OS, no board) |
+| `[A]` screen, disk table, verdict column | committed 80x25 text-buffer captures of the **shipped** menu with `a` key injection: `docs/screenshots/install-disks-80x25.png`, `install-bypassed-80x25.png`, `verify-healthy-80x25.png` (`tools/capture_screens.py`, tags `install-disks`, `install-target`, `install-bypassed`, `verify-healthy`, at `23318bd`) | **partially proved** (Bochs, local rig; not CI) |
+| `[I]` and `[U]` key handling and the typed `INSTALL` / `UNINSTALL` confirmation | no test injects `i`, `u` or the words; the CI autotest bypasses `ShowInstall()`'s loop and `InstallAskWord()` entirely; no log exercises the confirmation screen | **not tested** |
+| a real Windows ESP (`MBR2GPT` / Windows setup) | explicitly listed as not measured (`hw/install/README.md`, `README.md` section 8) | **not tested** |
+| the target board | no board has ever run `[A]`; `README.md` section 8 "Not verified" | **not tested** |
+
+So the honest answer is: **the Install feature is tested - the
+install/verify/repair/uninstall engine is a required CI arm, in Bochs/SeaBIOS
+with test-only builds - but the operator confirmation path (`[I]`/`[U]` and the
+typed words) is not, and no real Windows ESP or board has ever been installed
+to.**  It is not "untested" and it is not "tested on hardware"; the code compiled into
+the shipped `[A]` screen is the same code the autotest calls.
+
+## The gaps, ordered by risk
+
+**High - the product's core claim or a user's data/disk**
+
+1. **B9/B10/H3 - Install's operator confirmation and real ESP.**  The write
+   engine is gated, but nothing presses `I`, types `INSTALL`, presses `U`,
+   types `UNINSTALL`, or runs on an ESP made by Windows.  A defect in
+   `InstallAskWord()`/`ShowInstall()` would reach users with the engine green.
+2. **D8 - VT-x launch and OS boot on the board.**  Full mechanism in Bochs;
+   the board is † only (Windows logo, then hang).  The product's purpose is
+   unproved on the machine it ships for.
+3. **D15/D16 - S3 on silicon.**  The VT-x cycle is a required Bochs gate and
+   the SVM cycle is Bochs-proved, but no board has suspended and resumed; a
+   machine that cannot wake is a regression the project treats as serious.
+4. **D6/D1-D4 - the emulator servicing a real guest on the board.**  The KAT
+   gate ran on the board; the guest path is †.  The oracle answers are
+   Bochs-pinned, not board-pinned.
+5. **B22/B21 - the self-enable write paths.**  Intel's `IA32_FEATURE_CONTROL`
+   write has a Bochs model (`BX_FEATURE_CONTROL=unlocked`) but **no rig uses
+   it**; AMD's `VM_CR` write has no model that can produce the
+   writable-but-disabled state (the SVM model only ever reports it zero).
+   `docs/VTX_ENABLE_FLOW.md` cites a log that does not contain the line.
+6. **B20 (on the board) / D29 - the NVRAM bit.**  The whole `[V]` flow is
+   Bochs-green, but no board CMOS write and no live-ROM comparison exists; the
+   analyser has never been checked against a real setup menu or `rdmsr`.
+7. **B18/B19/S4 - native USB.**  Claim and enumeration are proved in Bochs
+   with a test-only FV; the board produced block devices but no file system,
+   and the recovery-after-reboot path has no test at all.  `[U]` is a one-way
+   door with no runtime undo.
+8. **D25 - shutdown/triple-fault intercept.**  Compiled into every launch VMCB,
+   never exercised; a guest triple fault is the case it exists for.
+9. **S3 (NVMe).**  Present in the FV, unprovable in Bochs, untested on
+   hardware; "NVMe works" is not claimed but nothing tests the absence of a
+   regression either.
+10. **D24 - a real S5 shutdown.**  The classifier KAT and the S3 branch are
+    proved; no guest is driven to S5.
+
+**Medium - a feature that is visible and could regress**
+
+11. **B5/B6 - countdown.**  Expiry is exercised; the exact 10 s and the
+    reset-by-any-key contract are untested.
+12. **B12 - the shipped `[C]` key loop.**  Persistence is gated; the screen is
+    captured from a proof build only.
+13. **B11 - installer refusals other than FAT16.**  4Kn, BitLocker, hybrid,
+    dynamic/foreign tables and foreign boot managers are code-only.
+14. **B14/B15/B16/B17 - the `[D]` pages.**  Pages 1-3 are asserted; the
+    USB-controller page has no test, and the board's `[D]` rendering is not
+    captured.
+15. **D20 - x2APIC.**  Experimental, no required gate; a regression would not
+    fail CI.
+16. **D26 - the CPU-gate fault matrix.**  One value in CI; the others local.
+17. **D28 - preserved platform tables.**  Inferred from OS boots; no direct
+    assertion on SMBIOS/DSDT/SSDT.
+18. **B13 - the `[S]` support page.**  A rig script exists; nothing runs it and
+    the only capture is pre-fix.
+19. **B28 - the driver-entry banner and milestones.**  Build-time string greps
+    only; the rendered banner and the board's own copy are not captured.
+
+**Low - cosmetic or already documented as out of scope**
+
+20. **B7/B8/B2/B23/B24/B25/B27** are proved in CI only: strong, but no
+    committed artifact in the tree; a CI change could weaken them silently.
+21. **H1 - USB hot-plug** and **H2 - a full Windows install** are out of scope
+    and documented as such; they remain untested rather than "proved".
+22. **B1/B25 screenshots** predate the v60 `[D]`/`[U]` key line (see
+    "Contradictions").
+
+## Hardware-only: what can only be closed on silicon
+
+The board has **no serial port**, so every item below needs either a
+photograph, a PCI/header serial card for COM1, or a PC with a serial port.  The
+emulator cannot close any of them: its devices, firmware and reset behaviour
+are models.
+
+| row | why the emulator cannot close it | what the first board session needs |
+|---|---|---|
+| **D8** VT-x launch + a guest OS on the P5G41T-M LX | the board's firmware, chipset and real CPU are the target; Bochs + OVMF/SeaBIOS is not them | a boot of the published image to a real loader, a **COM2 capture** if a header/card is fitted, or a photo of the screen; the current high-water mark (Windows logo, then hang) is † |
+| **D6/D1-D4** the guest CPUID word and emulated instructions in a real guest | Bochs pins the oracle, not silicon; the board's guest path was never captured | a guest that executes POPCNT/SSE4.2 (Linux or Windows) plus a **COM2 capture** of the driver's exit trace, or the `[D]` page photographed |
+| **B21/B22/B20** the self-enable and NVRAM writes | no board CMOS/MSR write has been made; Bochs models FC/CMOS/NVRAM | a board boot with `[V]`, a CMOS dump before/after, `rdmsr(0x3A)` / `rdmsr(0xC0010114)`, and the next-boot report |
+| **D15/D16** S3 suspend + resume, both backends | no real chipset FACS read, ACPI-NVS restore or firmware resume POST | a 2-CPU board S3 cycle with **COM2**, the FACS wake chain and, on AMD, `VM_CR`/`EFER.SVME` read back |
+| **B18/B19/S4** native USB claim, filesystem, recovery | Bochs' USB BOT model stalls the deep rescan; the board's SMM ownership is real | `[U]` on the board with a stick, `[D]` before/after photos, a **reboot** to prove the BIOS path returns, and a real filesystem mount |
+| **S1** the board's INT13 path | the board's AMI BIOS is the producer | already recorded from a quoted screen; a capture/photograph would make it board-verified rather than recorded |
+| **B10/H3** Install on a real Windows ESP, and the disk booting without the stick | Windows' own ESP layout and the board's BIOS boot-device choice | a Windows setup/MBR2GPT ESP, `[A]`/`I`/`INSTALL` on the board, then remove the stick and boot the disk |
+| **H2** a full Windows 11 installation | no Microsoft media in CI; the board's real boot is the target | Windows 11 installation media, setup, OOBE and a driver/servicing pass |
+| **D9-D14** AMD-V on a K8/K10 machine | no AMD board has ever run the backend; Bochs' K8/K10 are models | an AMD K8/K10 machine (SVM enabled in its BIOS), **COM2**, the same image, and the M1-M3c markers |
+| **S3 (NVMe)** | Bochs 3.1 has no NVMe model | a real NVMe controller on a supported board (not the G41) and a boot/read test |
+| **D30** real flash read | Bochs models ICH7/SB/MCP, not the real chipset | a board read with the SPI reader, compared with a known ROM image, plus a write-protect check |
+| **D25/D24** shutdown/triple fault and S5 | a guest-driven reset/power-off on real firmware | a guest that triple-faults and one that writes S5, observed on the board |
+| **D23** the board's own IGD VGA BIOS return | the rig uses Bochs's VGA BIOS, not the G41 IGD option ROM | a photo/capture of the board booting the PCI-VGA thunk path |
+
+## Contradictions and stale statements found in the tree
+
+These are places where the tree disagrees with itself or with a status claim in
+`README.md`/`docs/CAPABILITIES.md`.  None of them changes the matrix above; they
+are recorded so a reader does not take the stronger sentence.
+
+1. **`docs/CI.md:80` says the `[U]` opener does not exist in the branch.**
+   > "The USB gate has no opener in this branch. ... this series carries the
+   > patch side only, not the boot-menu `[U]` claim action (that work is on
+   > `feat/usb-native-harvest`, PR #5)."
+   `Sse42HvBootMenu.c:12334` handles `[U]`, `UsbNativeClaimAndRescan()` is in
+   the shipped menu, and `hw/duet/README.md` records an end-to-end `[U]` proof.
+   The paragraph is stale.
+2. **`README.md:1116` says the CI rig does not test S3 or a real OS.**
+   > "The CI rig does not test S3, a real OS or any hardware..."
+   `rig.yml` `boot-ovmf-s3` is a required S3 gate (since 2026-12-11) and
+   `boot-linux-2cpu` is a required real-Linux gate (since 2026-12-08).  The
+   sentence is stale.
+3. **`docs/CI.md:2688-2690` says the required gate still runs the single-vCPU
+   launcher.**  `boot-linux-2cpu` (2 vCPU) is required, and `boot-amd` runs a
+   3-vCPU AMD model.  Stale.
+4. **The KAT total is quoted from runs whose committed logs show an older
+   total.**  `docs/CI.md:1441` says run `48081617616` COM2 carries "269
+   passed", but the committed log for that run
+   (`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`) reports **174/0**.
+   `docs/CI.md:990` says the 2026-12-12 two-model Penryn run measured 269, but
+   `docs/logs/two-model-penryn-com2.txt:305` says **215 passed, 0 failed**
+   (and `docs/logs/README.md:20` repeats 215).  The current source really has
+   265 sites -> 269, but the cited historical runs do not show it.
+5. **`hw/release/README.md:43-49` says a failed driver "halts".**  The v60 menu
+   keeps the page up and refuses to boot (`Sse42HvBootMenu.c:16-21`,
+   `bootmenu-gate`); `DRIVER FAILED` is a message, not a halt.  Stale.
+6. **"Proved on hardware" for the VT-x launch vs the project's own evidence
+   rule.**  `README.md:963` and `docs/CAPABILITIES.md:108` say the launch is
+   "proved on hardware", while the same cells say the launch has no capture and
+   is board-observed (†), and `AGENTS.md:33-35` says "Nothing is proven on
+   hardware: no ... OS boot on the board."  Under the evidence rule used here,
+   the launch is **partially proved**; the stronger phrase overstates it.
+7. **`docs/screenshots/README.md` calls the 23318bd captures "current".**  The
+   current menu adds `[D] Diag` and `[U] USB` to the key line (v60, commit
+   `588b6d8`), so `bootmenu-1024x768x32.png`/`bootmenu-text-fallback-80x25.png`
+   predate the shipped key line; the CI text probes exercise the current menu.
+8. **`docs/V60_KAT_XSAVE_LEGACY_FDP.md:3` calls the board "65 nm Core 2 Duo".**
+   The board's E7500 is a 45 nm Wolfdale/Penryn part (`README.md:322-323`,
+   `AGENTS.md:39`).  A factual slip in the board doc.
+9. **`docs/VTX_ENABLE_FLOW.md:288` cites "the driver's self-enable log lines"
+   in `docs/logs/ (Bochs BX_FEATURE_CONTROL=unlocked)`.**  No committed log
+   contains `VT-x SELF-ENABLED`; every committed run reads
+   `IA32_FEATURE_CONTROL=0x5` ("already enabled").  The evidence entry is
+   unsupported (see B21).
+10. **`docs/CAPABILITIES.md:236` describes the installer row as `A` on the boot
+    menu and lists the Bochs/SeaBIOS arms**, which is true of the engine, but
+    the `[I]`/`[U]`/typed-confirmation path is not exercised (B10).  The row
+    reads broader than the evidence.
+11. **`docs/CAPABILITIES.md:236` also lists "4K/BitLocker/hybrid refused" as a
+    Bochs/SeaBIOS arm.**  There is no such arm: `hw/install/README.md` "What is
+    measured, and what is not" lists a 4K-native disk and BitLocker as **not
+    measured**, and the only refusal arm in `bootmenu-gpt` is FAT16 (Arm 8+9).
+    B11 is partial for exactly those cases; the sentence overstates coverage.
+
+## Evidence index
+
+| what | where |
+|---|---|
+| CI jobs and assertions | `.github/workflows/verify.yml`, `build.yml`, `rig.yml`, `svm-profiles.yml`, `release.yml`, `winpe.yml` |
+| CI contract, per-arm history | `docs/CI.md` |
+| committed boot logs | `docs/logs/` and its `README.md` |
+| board results | `docs/V60_KAT_XSAVE_LEGACY_FDP.md`, `docs/INT13_BOARD_PROBE.md`, `docs/PCI_USB_ENUMERATION.md` |
+| installer | `hw/install/README.md`, `docs/INSTALL_FLOW.md`, `Sse42HvInstall.c` |
+| boot menu source | `hw/release/bootmenu/Sse42HvBootMenu.c` (14,019 lines) |
+| emulator and KAT | `EmulatorKAT.c`, `EmulatorKATForms.h`, `EmulatorKATSse41.h`, `EmulatorKATPcmpxstr.h`, `EmulatorKATPopcnt.h` |
+| SVM design and proofs | `docs/SVM_DESIGN.md`, `docs/SVM_AP_CASCADE.md`, `docs/SVM_HLT_RESUME.md`, `docs/S3_SVM_AP_RESUME.md` |
+| VT-x S3 | `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-*-measured.txt` |
+| enable-virtualization flow | `docs/VTX_ENABLE_FLOW.md`, `docs/logs/vtx-enable-bochs-local.txt`, `tools/bios/test_vtx_enable.py` |
+| screenshots and provenance | `docs/screenshots/README.md` |
+| release image | `hw/release/README.md`, `hw/release/verify_bootusb.py`, `hw/blobs/SHA256SUMS` |
+| warnings / known limits | `docs/wiki/Limitations.md`, `README.md` section 8, `AGENTS.md` sections 1, 4, 9 |
+
+---
+
+*Scope note.*  This document deliberately does not count "the code exists" as a
+test, does not upgrade a † observation, and does not count a Bochs result as a
+board result.  The only "proved on hardware" row is the board's INT13
+enumeration, which the project records from a quoted board screen; everything
+else that has run on the board is marked partially proved and says which part.
