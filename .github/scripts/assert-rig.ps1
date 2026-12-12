@@ -123,10 +123,11 @@ $evidencePath = Join-Path $resultDir "assertion-evidence.txt"
 
 # ---------------------------------------------------------------------------
 # The KAT total.  The run prints "[KAT] === Summary: N passed, M failed ===".
-# The static KAT_PASS site count is the floor: four tests are table-driven and
-# add a PASS per row, so N is >= the site count (171 vs 167 at the time of
-# writing).  This asserts both "the whole battery ran" and "nothing failed"
-# without pinning a total that a new KAT would invalidate.
+# The static KAT_PASS site count is the floor: the KAT_PCMPXSTR_GROUP macro is
+# one call site that expands to six runtime labels, so N is >= the site count
+# (215 vs 211 at the last measurement).  This asserts both "the whole battery
+# ran" and "nothing failed" without pinning a total that a new KAT would
+# invalidate.
 # ---------------------------------------------------------------------------
 $katMatch = [regex]::Match($com2, '\[KAT\] === Summary: (\d+) passed, (\d+) failed ===')
 $katTotal = 0
