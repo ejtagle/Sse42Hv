@@ -3218,6 +3218,35 @@ jobs:
   # Every probe records `keys_sent`; a run that typed fewer keys than its
   # scenario sends FAILS, so a firmware that silently ignores injection cannot
   # pass by asserting only what it painted itself.
+  #
+  # THE OPERATOR WRITE PATH (added 2026-12-12).  The install scenario above can
+  # only refuse: the screen opens on disk 0, which is the stick it booted from,
+  # and patch 0003 used to carry no cursor key.  It now injects Up/Down/
+  # PageUp/PageDown (and `+`/`-`), so `install-write` really types the
+  # operator's sequence - [A], cursor to the second (GPT, ESP, stage-1-absent)
+  # disk, [I], INSTALL, Enter - and asserts the OUTCOME by re-parsing the disk
+  # offline with hw/install/mkgptdisk.py and hw/release/verify_bootusb.py:
+  # the 446-byte stage 1 in LBA 0, the protective table intact, the repaired
+  # ESP boot sector, the four files, the \\SSE42HV\\backup byte ranges, and the
+  # product's own re-scan row saying `healthy`.  `uninstall` then drives
+  # [U] + UNINSTALL and asserts the pre-install bytes came back; `verify-only`
+  # drives [V] and asserts the target image is byte-identical afterwards; and
+  # `install-badword` types INSTALLX, requires the guard to say it did not
+  # match, and asserts nothing was written (whole-image sha256, `--require
+  # absent`).  Each of those can fail: the write scenario was red on a build
+  # whose cursor key did not move the selection, and the badword scenario was
+  # red with the guard removed.
+  #
+  # THE USB KEYBOARD (added 2026-12-12).  Every arm above reaches the menu
+  # through the emulated 8042.  `usb-kbd` attaches `usb_kbd` to the emulated
+  # UHCI controller, opens [U] with the 8042 (the native USB stack, UsbKbDxe
+  # included, is depex-gated on the policy that [U] installs), then switches
+  # the injector to the device dispatcher: from that key on the emulated USB
+  # keyboard consumes every key and the 8042 never sees one.  The menu's own
+  # key trace names the scan code (0x01/0x02 for Up/Down), and patch 0003's
+  # `keyinject-route: ... usb_handled=N` stderr record proves which path each
+  # key took - the scenario fails on a single usb_handled=0, and the same run
+  # without `usb_kbd` fails because the record is absent.
   # ---------------------------------------------------------------------------
   bootmenu-features:
     name: boot-menu features - every action driven by keyboard
@@ -3241,7 +3270,7 @@ jobs:
           name: bootusb-image
           path: rig/bootusb
 
-      - name: Build the fixtures (menu stick, payload entry, zeroed GPT target)
+      - name: Build the fixtures (menu stick, payload entry, GPT targets)
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs
@@ -3255,11 +3284,35 @@ jobs:
           python3 hw/release/mk_bootusb.py --driver "$DRIVER" --bootmenu "$MENU" \
             --extra "\shellx64.efi=$PAYLOAD" --out rig/menu/stick-menu.img \
             --json rig/menu/stick-menu.json --no-blob-check
-          # The install screen's input image: a GPT disk whose ESP is ready but
-          # whose MBR code area is zeroes (stage 1 absent).
-          python3 hw/install/mkgptdisk.py --out rig/menu/target.img \
+          # The install screen's read-only input: a GPT disk whose ESP is ready
+          # but whose MBR code area is zeroes (stage 1 absent).
+          python3 hw/install/mkgptdisk.py --out rig/menu/target-ro.img \
             --driver "$DRIVER" --bootmenu "$MENU" --zero-stage1 \
+            --json rig/menu/target-ro.json
+          # The write target adds two deliberate faults so the operator path has
+          # something to WRITE besides stage 1: the driver and the menu in the
+          # ESP are this build's plus a trailing "STALE", and the ESP boot
+          # sector's BPB_HiddSec is 0.  The offline re-parse asserts the install
+          # repaired both, and the uninstall put them back.
+          mkdir -p rig/menu/stale
+          cp "$DRIVER" rig/menu/stale/Sse42HvDxe.efi
+          cp "$MENU"   rig/menu/stale/Sse42HvBootMenu.efi
+          printf 'STALE' >> rig/menu/stale/Sse42HvDxe.efi
+          printf 'STALE' >> rig/menu/stale/Sse42HvBootMenu.efi
+          python3 hw/install/mkgptdisk.py --out rig/menu/target.img \
+            --driver rig/menu/stale/Sse42HvDxe.efi \
+            --bootmenu rig/menu/stale/Sse42HvBootMenu.efi --zero-stage1 \
             --json rig/menu/target.json
+          python3 - <<'PY'
+          import json, struct
+          target = "rig/menu/target.img"
+          start = json.load(open("rig/menu/target.json"))["part_start_lba"]
+          data = bytearray(open(target, "rb").read())
+          struct.pack_into("<I", data, start * 512 + 28, 0)
+          open(target, "wb").write(data)
+          print("target: ESP VBR BPB_HiddSec forced to 0 (the installer must rewrite it)")
+          PY
+          cp rig/menu/target.img rig/menu/target-pristine.img
           python3 hw/release/verify_bootusb.py rig/menu/stick-menu.img \
             --layout rig/menu/stick-menu.json --expect-extra shellx64.efi > /dev/null
           sha256sum rig/menu/*.img
@@ -3294,13 +3347,94 @@ jobs:
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
-            --image rig/menu/stick-menu.img --target rig/menu/target.img \
+            --image rig/menu/stick-menu.img --target rig/menu/target-ro.img \
             --out-dir rig/menu --tag install \
             --ips 400000000 --seconds 600 --boot-deadline 240
           # The target must still be exactly the input image: [A] is read-only
           # until the operator confirms a write, and this scenario never does.
-          python3 hw/install/mkgptdisk.py --verify rig/menu/target.img \
+          python3 hw/install/mkgptdisk.py --verify rig/menu/target-ro.img \
             --require absent | tee rig/menu/verify-target-absent.json
+
+      - name: Scenario install-write - [A] cursor [I] INSTALL, asserted offline
+        run: |
+          set -euo pipefail
+          # The full operator path: [A], Down/Up/PageDown/PageUp until the
+          # writable GPT disk is selected, [I], type INSTALL, Enter.  The probe
+          # re-parses the target after the guest is killed: stage 1 in LBA 0,
+          # the repaired ESP boot sector, the bytes of the four files, the
+          # backup, and the product's own healthy re-scan row.
+          python3 hw/release/probe_menu_features.py --scenario install-write \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target.img \
+            --out-dir rig/menu --tag install-write \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          python3 hw/install/mkgptdisk.py --verify rig/menu/target.img \
+            --require installed | tee rig/menu/verify-target-installed.json
+
+      - name: Scenario uninstall - [U] UNINSTALL restores the pre-install bytes
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_menu_features.py --scenario uninstall \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target.img \
+            --pristine rig/menu/target-pristine.img \
+            --out-dir rig/menu --tag uninstall \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          # The probe's own re-parse is the `--require absent` check, and it
+          # also compares the restored bytes.  No separate mkgptdisk call here:
+          # the fixture's pre-install ESP VBR carries a deliberate HiddSec
+          # fault (it is what gives the install a boot sector to write), so the
+          # restored image legitimately has a structural problem that
+          # `mkgptdisk --require absent` would report.  `stage1 != ours` is
+          # asserted inside the scenario.
+
+      - name: Scenario verify-only - [V] writes nothing
+        run: |
+          set -euo pipefail
+          cp rig/menu/target-pristine.img rig/menu/target-verify.img
+          before=$(sha256sum rig/menu/target-verify.img | cut -d' ' -f1)
+          python3 hw/release/probe_menu_features.py --scenario verify-only \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target-verify.img \
+            --out-dir rig/menu --tag verify-only \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          after=$(sha256sum rig/menu/target-verify.img | cut -d' ' -f1)
+          test "$before" = "$after"
+          echo "verify-only: the target image is byte-identical ($before)"
+
+      - name: Scenario install-badword - a wrong confirmation word writes nothing
+        run: |
+          set -euo pipefail
+          cp rig/menu/target-pristine.img rig/menu/target-badword.img
+          before=$(sha256sum rig/menu/target-badword.img | cut -d' ' -f1)
+          python3 hw/release/probe_menu_features.py --scenario install-badword \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img --target rig/menu/target-badword.img \
+            --out-dir rig/menu --tag install-badword \
+            --ips 400000000 --seconds 900 --boot-deadline 240
+          after=$(sha256sum rig/menu/target-badword.img | cut -d' ' -f1)
+          test "$before" = "$after"
+          python3 hw/install/mkgptdisk.py --verify rig/menu/target-badword.img \
+            --require absent | tee rig/menu/verify-target-badword-absent.json
+
+      - name: Scenario usb-kbd - the menu driven through UsbKbDxe
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_menu_features.py --scenario usb-kbd \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/menu/stick-menu.img \
+            --out-dir rig/menu --tag usb-kbd \
+            --ips 400000000 --seconds 900 --boot-deadline 240
 
       - name: Scenario vtx - [V] refuses before any NVRAM write
         run: |
@@ -3317,7 +3451,8 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for tag in screens config-save config-load install vtx; do
+          for tag in screens config-save config-load install install-write \
+                     uninstall verify-only install-badword usb-kbd vtx; do
             if [ -f "rig/menu/RESULT_${tag}.json" ]; then
               echo "::notice title=MENU ${tag}::$(tr -d '\n' < "rig/menu/RESULT_${tag}.json" | cut -c1-1900)"
             fi

@@ -1,8 +1,32 @@
+diff --git a/bochs/iodev/devices.cc b/bochs/iodev/devices.cc
+index acf7248..1611436 100644
+--- a/bochs/iodev/devices.cc
++++ b/bochs/iodev/devices.cc
+@@ -1312,6 +1312,19 @@ void bx_devices_c::gen_scancode(Bit32u key)
+   }
+   if (bx_keyboard[1].dev != NULL) {
+     ret = bx_keyboard[1].gen_scancode(bx_keyboard[1].dev, key);
++    //
++    // Sse42Hv rig: a removable keyboard (the USB HID model) is attached, and
++    // BX_KEYINJECT is driving the run.  Record what the emulator's own router
++    // decided: ret != 0 means the USB keyboard consumed the key and the 8042
++    // never saw it, ret == 0 means it fell through to the 8042.  The
++    // key-injection probe asserts usb_handled=1, so a run whose keys actually
++    // travelled the PS/2 path cannot pass by looking like this one.
++    //
++    if (getenv("BX_KEYINJECT") != NULL) {
++      fprintf(stderr, "keyinject-route: key=0x%08x usb_handled=%d\n",
++              (unsigned)key, ret ? 1 : 0);
++      fflush(stderr);
++    }
+   }
+   if ((ret == 0) && (bx_keyboard[0].dev != NULL)) {
+     bx_keyboard[0].gen_scancode(bx_keyboard[0].dev, key);
 diff --git a/bochs/iodev/keyboard.cc b/bochs/iodev/keyboard.cc
-index ce3e821e1..d08a8f247 100644
+index ce3e821..25f9757 100644
 --- a/bochs/iodev/keyboard.cc
 +++ b/bochs/iodev/keyboard.cc
-@@ -53,6 +53,629 @@
+@@ -53,6 +53,682 @@
  #include "keyboard.h"
  #include "scancodes.h"
  
@@ -63,6 +87,9 @@ index ce3e821e1..d08a8f247 100644
 +static const char *remote_key_path = NULL;
 +static Bit8u       remote_last_text[4000];
 +static long        remote_key_offset = 0;
++// 0 = deliver to the 8042 directly (the pre-existing path), 1 = ask the
++// device dispatcher, which lets a USB keyboard model consume the key first.
++static int         remote_key_route = 0;
 +static const char *remote_rgb_path = NULL;
 +static Bit32u      remote_rgb_w = 0, remote_rgb_h = 0, remote_rgb_bpp = 0, remote_rgb_lfb = 0;
 +static Bit8u      *remote_rgb_buf = NULL;
@@ -587,6 +614,23 @@ index ce3e821e1..d08a8f247 100644
 +          Bit32u key = 0;
 +          int shift = 0, ok = 1;
 +          remote_key_offset++;
++          //
++          // Two control bytes select the delivery path for the keys that
++          // follow; they are not keys and emit no scancode.
++          //   0x01  device dispatcher: a USB keyboard model consumes the key
++          //         first and the 8042 never sees it
++          //   0x02  the 8042 directly (the pre-existing behaviour)
++          //
++          if (ch == 0x01) {
++            remote_key_route = 1;
++            fprintf(stderr, "keyinject: route=dispatcher (USB keyboard if attached)\n");
++            continue;
++          }
++          if (ch == 0x02) {
++            remote_key_route = 0;
++            fprintf(stderr, "keyinject: route=8042\n");
++            continue;
++          }
 +          if (ch >= 'a' && ch <= 'z') {
 +            key = BX_KEY_A + (ch - 'a');
 +          } else if (ch >= 'A' && ch <= 'Z') {
@@ -604,14 +648,47 @@ index ce3e821e1..d08a8f247 100644
 +            key = BX_KEY_BACKSPACE;
 +          } else if (ch == 27) {
 +            key = BX_KEY_ESC;
++          } else if (ch == '+') {
++            key = BX_KEY_KP_ADD;
++          } else if (ch == '-') {
++            key = BX_KEY_MINUS;
++          } else if (ch == 0x11) {
++            key = BX_KEY_UP;
++          } else if (ch == 0x12) {
++            key = BX_KEY_DOWN;
++          } else if (ch == 0x13) {
++            key = BX_KEY_LEFT;
++          } else if (ch == 0x14) {
++            key = BX_KEY_RIGHT;
++          } else if (ch == 0x15) {
++            key = BX_KEY_HOME;
++          } else if (ch == 0x16) {
++            key = BX_KEY_END;
++          } else if (ch == 0x17) {
++            key = BX_KEY_PAGE_UP;
++          } else if (ch == 0x18) {
++            key = BX_KEY_PAGE_DOWN;
 +          } else {
 +            ok = 0;
 +          }
 +          if (ok) {
-+            if (shift) gen_scancode(BX_KEY_SHIFT_L);
-+            gen_scancode(key);
-+            gen_scancode(key | BX_KEY_RELEASED);
-+            if (shift) gen_scancode(BX_KEY_SHIFT_L | BX_KEY_RELEASED);
++            //
++            // The dispatcher is bx_devices.gen_scancode(): it offers the key
++            // to a registered removable keyboard first (the USB HID model) and
++            // only falls back to this controller when nothing consumed it.
++            // The direct path is the 8042, exactly as before.
++            //
++            if (remote_key_route) {
++              if (shift) bx_devices.gen_scancode(BX_KEY_SHIFT_L);
++              bx_devices.gen_scancode(key);
++              bx_devices.gen_scancode(key | BX_KEY_RELEASED);
++              if (shift) bx_devices.gen_scancode(BX_KEY_SHIFT_L | BX_KEY_RELEASED);
++            } else {
++              if (shift) gen_scancode(BX_KEY_SHIFT_L);
++              gen_scancode(key);
++              gen_scancode(key | BX_KEY_RELEASED);
++              if (shift) gen_scancode(BX_KEY_SHIFT_L | BX_KEY_RELEASED);
++            }
 +          }
 +        }
 +      }
@@ -632,7 +709,7 @@ index ce3e821e1..d08a8f247 100644
  #define LOG_THIS  theKeyboard->
  
  bx_keyb_c *theKeyboard = NULL;
-@@ -125,6 +748,57 @@ void bx_keyb_c::init(void)
+@@ -125,6 +801,57 @@ void bx_keyb_c::init(void)
                                   "8042 Keyboard controller");
    BX_KEY_THIS timer_active = 0;
  
@@ -691,7 +768,7 @@ index ce3e821e1..d08a8f247 100644
  
    BX_KEY_THIS s.kbd_internal_buffer.led_status = 0;
 diff --git a/bochs/iodev/keyboard.h b/bochs/iodev/keyboard.h
-index 76cad41a2..85de7eb7e 100644
+index 76cad41..85de7eb 100644
 --- a/bochs/iodev/keyboard.h
 +++ b/bochs/iodev/keyboard.h
 @@ -39,6 +39,7 @@ enum {

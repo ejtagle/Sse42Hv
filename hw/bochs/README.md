@@ -94,7 +94,8 @@ and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP
 
 | file | +/- | what it carries |
 |---|---|---|
-| `iodev/keyboard.cc` | +787 | remote control block: VGA text/RGB dump, key injection, memory dump, `BX_LOADFILE`, guest log ring, guest I/O ports, 20 ms tick, the device-side framebuffer read with its flat-frame self-check |
+| `iodev/keyboard.cc` | +840 | remote control block: VGA text/RGB dump, key injection (text, cursor, `+`/`-` and the delivery-path switch), memory dump, `BX_LOADFILE`, guest log ring, guest I/O ports, 20 ms tick, the device-side framebuffer read with its flat-frame self-check |
+| `iodev/devices.cc` | +13 | one `keyinject-route:` line per injected key while `BX_KEYINJECT` is set, naming the emulator's own routing decision (`usb_handled=1` = the USB keyboard consumed it, `0` = it fell through to the 8042) |
 | `iodev/iodev.h` | +10 | the VGA stub's `get_lfb_base()`/`get_lfb_size()`: where the adapter *currently* serves its linear framebuffer |
 | `iodev/display/vga.h` | +2 | the same two accessors on `bx_vga_c` |
 | `iodev/display/vga.cc` | +19 | their implementation: `vbe.base_address` (kept in step with the PCI BAR) and the adapter's memory size |
@@ -173,7 +174,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 |---|---|---|---|
 | 1 | `0001-remote-debugger-channel.patch` | `bx_debug/debug.h`, `bx_debug/dbg_main.cc`, `gui/siminterface.cc` | the remote debugger console: Win32 named pipe, POSIX Unix-domain socket |
 | 2 | `0002-acpi-s3-wake-vector.patch` | `gui/siminterface.h`, `iodev/acpi.cc`, `cpu/init.cc` | ACPI S3 firmware waking vector |
-| 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h` | VGA/console inspection, key injection, memory dump, loadfile, log ring |
+| 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h`, `iodev/devices.cc` | VGA/console inspection, key injection (text, cursor, `+`/`-`, USB-vs-8042 route), memory dump, loadfile, log ring |
 | 4 | `0004-fw_cfg-ovmf-s3-system-states.patch` | `iodev/fw_cfg.cc` | declares S3 support to OVMF |
 | 5 | `0005-vmx-vmcs-instrumentation.patch` | `cpu/vmx.cc` | VMCS-access read instrumentation |
 | 6 | `0006-core2-duo-merom-t7700-model.patch` | `cpu/cpudb/intel/core2_duo_merom_t7700.{cc,h,txt}` (new), `cpudb.h`, `cpu/cpudb/Makefile.in`, both `vs2019*` CPUDB projects | a 65 nm Core 2 model with no SSE4.1/SSE4.2/POPCNT/XSAVE, for the Merom arm |
@@ -283,6 +284,29 @@ change is needed:
 | `BX_MEMDUMP=<hexaddr>,<len>[,<path>[,<delay>]]` | dumps guest physical memory |
 | `BX_LOADFILE=<hexaddr>,<path>` | preloads a binary into guest RAM at a fixed address |
 | `BX_LOG_RING=<path>` (or `0x<base>,0x<size>[,<path>]`) | drains the guest's in-memory debug-log ring and appends payload bytes |
+
+`BX_KEYINJECT` is a byte stream, one key per byte:
+
+| bytes | keys |
+|---|---|
+| `a`-`z`, `A`-`Z`, `0`-`9`, space, `\n`/`\r`, `\t`, `0x08`, `0x1B` | the original text keys (an upper-case letter implies shift) |
+| `+`, `-` | keypad plus, main minus |
+| `0x11` .. `0x18` | Up, Down, Left, Right, Home, End, PageUp, PageDown |
+| `0x01` | route every following key through the device dispatcher: a registered removable keyboard (the USB HID model) consumes it, and only a key nothing handled reaches the 8042 |
+| `0x02` | route every following key straight to the 8042 (the default) |
+
+The two control bytes are not keys. They exist for two measured reasons: the
+install screen's disk table moves only on a cursor key (Up/Down/PageUp/PageDown
+in `hw/release/bootmenu/Sse42HvBootMenu.c`), so a keyboard-driven write path
+needs one; and a USB keyboard is a different guest driver path (`UsbKbDxe` ->
+`ConSplitter`) that a plain 8042 injection can never exercise. When
+`BX_KEYINJECT` is set and a removable keyboard is attached,
+`bx_devices_c::gen_scancode()` writes one `keyinject-route: key=... usb_handled=N`
+line per key to stderr, so a probe can assert which path took each key instead of
+assuming. `hw/release/probe_menu_features.py` uses all of this: its
+`install-write`/`uninstall`/`verify-only`/`install-badword` scenarios drive the
+operator write path with cursor keys and re-parse the disk offline, and its
+`usb-kbd` scenario drives the same menu through the emulated USB keyboard.
 
 It also adds a guest-triggerable binary load, used to push test payloads into a
 running guest without touching its disk image:
