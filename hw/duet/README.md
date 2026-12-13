@@ -18,7 +18,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 | commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
-| local state captured | 34 modified files (three are boot-stub binaries) + 39 new files, as the thirteen patches below |
+| local state captured | 37 modified files (three are boot-stub binaries) + 39 new files, as the thirteen patches below |
 
 Apply the patches to a clean checkout, in `series` order:
 
@@ -49,8 +49,8 @@ are CRLF as well. Two things follow:
   must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
 The patch series was checked against a clean `cb5f4f45` worktree: all thirteen
-apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (73 paths:
-34 modified, 39 added; three of the modifications are the one-immediate
+apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (76 paths:
+37 modified, 39 added; three of the modifications are the one-immediate
 boot-stub binary patches in 0011), and the resulting paths were compared with
 the patched build tree.  The only differences are pre-existing line endings in four added
 files that never enter the firmware volume (0003's `Edd.h`/`LegacyThunk.c` are
