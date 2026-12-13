@@ -5959,13 +5959,26 @@ SipiEmulateAndLaunch (
     //
     //
     // V34 (audit 2.1): the launch is complete - this CPU now executes guest
-    // code, so the OS owns it.  Retire the firmware AP HLT-park watch before
-    // the first guest instruction: otherwise HLT exiting stays armed for the
-    // process lifetime and the OS's first `cli; hlt` on this AP is converted
-    // into a WAIT_FOR_SIPI park, i.e. the CPU silently disappears.  Runs on
-    // this CPU, whose VMCS is loaded.
+    // code, so for an OS launch the OS owns it.  Retire the firmware AP
+    // HLT-park watch before the first guest instruction: otherwise HLT
+    // exiting stays armed for the process lifetime and the OS's first
+    // `cli; hlt` on this AP is converted into a WAIT_FOR_SIPI park, i.e. the
+    // CPU silently disappears.  Runs on this CPU, whose VMCS is loaded.
     //
-    VmxDisarmApHltWatch (CpuIndex, TRUE);
+    // S3 PI (docs/S3_PI_16BIT_TRANSFER.md section 7.5): the exception is a
+    // launch the FIRMWARE performs for its own S3 resume, recognised by the
+    // BSP's S3WakeTransferArmed window (S3VmxReArm arms it, the wake-vector
+    // transfer consumes it).  That AP is not OS-owned yet: it has to run the
+    // firmware's relocated loop and have its `cli; hlt` / `cli; mwait`
+    // become the WAIT_FOR_SIPI park, so the trap is kept and widened instead
+    // of retired (VmxArmS3FirmwareApHalt / VmxParkS3FirmwareAp).
+    //
+    if (gVmxContext[0].S3WakeTransferArmed) {
+      VmxArmS3FirmwareApHalt (CpuIndex);
+    } else {
+      gVmxContext[CpuIndex].S3FirmwareAp = FALSE;
+      VmxDisarmApHltWatch (CpuIndex, TRUE);
+    }
     gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
     return ExitActionResume;
   }

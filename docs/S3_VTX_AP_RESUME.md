@@ -200,17 +200,15 @@ defect.
    one VM86 wake-guest entry both chains share.  Measured with the real
    kernel: `S3INIT: WAKE-OK`; the same round found and fixed the AP park page
    being reused by OVMF's S3 wakeup buffer (`S3RepublishParkSlots`, plus a
-   dummy reservation of the top page below 1 MiB).  What is NOT fixed: OVMF's
-   own `EndOfS3Resume` starts the APs and waits for every one of them with no
-   timeout (`PeiMpLib.c`), our hypervisor launches that firmware SIPI as an OS
-   trampoline, the AP dies at the firmware's page-table switch, and CPU1 never
-   comes back (`CPU1 failed to report alive state`).  The approved "drop the
-   firmware's SIPI and leave the AP parked" fix was implemented and measured to
-   stall the whole resume in that wait, and was reverted; the `boot-linux-s3` arm
-   therefore stays `continue-on-error`, and the required S3 gate stays
-   `boot-ovmf-s3` (both chains re-checked green on the reverted tree).  Full
-   record, including the window design that was measured and reverted, and the
-   audit of this defect class:
+   dummy reservation of the top page below 1 MiB).  The AP half is fixed too:
+   OVMF's own `EndOfS3Resume` starts the APs and waits, with no timeout
+   (`PeiMpLib.c`), for every relocated loop's `lock dec`; the loop runs under
+   VMX, its `mov cr3` is honoured, and its halt is turned into the
+   `WAIT_FOR_SIPI` park before the OS resumes, so the firmware's wait completes
+   and the OS's own INIT-SIPI-SIPI brings CPU1 back (`S3-OK cpu1_online=1`).
+   `boot-linux-s3` is now a **required** arm.  Full record, including the
+   window design that was measured and reverted, this fix's mechanism and
+   measurement, and the audit of this defect class:
    [`docs/S3_PI_16BIT_TRANSFER.md`](S3_PI_16BIT_TRANSFER.md).
 
 

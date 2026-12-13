@@ -5,18 +5,16 @@ guest).  No silicon, no board S3.  This document is the design record for the
 `boot-linux-s3` arm.
 
 **The transfer defect in this document is fixed and measured**: the kernel now
-resumes on the PI path (`S3INIT: WAKE-OK`).  The AP half is **not** fixed.  This
-round implemented and measured the approved fix - "a SIPI aimed at a parked AP
-while the wake-transfer window is open belongs to the firmware: drop it, leave
-the AP parked, let the OS start it later" - and the measurement **falsifies its
-premise**: OVMF's `EndOfS3Resume` callback waits, unconditionally, for every AP
-to run `AsmRelocateApLoopGenericStart` and decrement its counter, so a dropped
-SIPI stalls the whole resume before the transfer (`boot-ovmf-s3`'s PI arm goes
-red).  The change was reverted; `boot-linux-s3` keeps `continue-on-error`, and
-the required S3 gate remains `boot-ovmf-s3` (re-checked green on both chains,
-and the AMD-V cycle re-checked, this round).  Section 7 has the measurement, the
-falsified premise, the exact firmware requirement, what the next attempt must
-do, and the two limitations the audit recorded rather than fixed.
+resumes on the PI path (`S3INIT: WAKE-OK`).  The AP half is fixed too, and
+measured end to end: the firmware's own relocated AP loop runs under VMX, its
+`mov cr3` is honoured, its halt is turned into the `WAIT_FOR_SIPI` park before
+the OS resumes, and the OS's own `INIT-SIPI-SIPI` brings CPU1 back
+(`GUEST: S3-OK cpu1_online=1`, `online now = [0-1]`).  `boot-linux-s3` is now a
+**required** `rig` job, and the fail-closed AP containment it used to hit is
+still reachable but no longer in this path.  Section 7 records, in order: the
+park-page fix (7.1), the last round's falsified SIPI-drop attempt and the exact
+firmware requirement it violated (7.2-7.4), the prescription (7.5), and this
+round's fix with its measured result (7.8).
 
 ---
 
@@ -324,8 +322,9 @@ every AP has executed that `lock dec`.  Dropping the firmware's SIPI guarantees
 the AP never does, so the BSP spins forever and the transfer is never reached.
 The design's premise - "the firmware does not need its AP; the OS will start it
 later" - is false for this firmware.  **This is why the change is not in the
-tree**: it would make the required PI arm red.  `boot-linux-s3` therefore stays
-`continue-on-error` and the AP half stays open.
+tree**: it would make the required PI arm red.  `boot-linux-s3` therefore
+stayed `continue-on-error` for that round, and the AP half stayed open until
+section 7.5's prescription was implemented in section 7.8.
 
 Two related facts were measured on the way and are worth keeping:
 
@@ -358,7 +357,12 @@ decrement happens, the survival does not.
 
 ### 7.5 What the next attempt must do
 
-Not a document fix, and not this round's:
+The prescription below was written after the SIPI-drop round.  **It has since
+been implemented and measured - see section 7.8**; it is kept verbatim because
+the fix follows it and the failure it predicts ("the AP is dead after the
+decrement") is exactly what the reproduction shows.
+
+Not a document fix, and not that round's:
 
 1. **Make the firmware's relocated AP loop run under VMX** - the `mov cr3` to
    the firmware's AP page table must be honoured (the tables are valid firmware
@@ -373,7 +377,7 @@ Not a document fix, and not this round's:
 3. The containment stays as it is either way: a CPU that triple-faults must
    still be parked, not recovered by fabricating state.
 
-### 7.6 Measured result of this round
+### 7.6 Measured result of the SIPI-drop round (previous round)
 
 `boot-linux-s3`, `boot-ovmf-s3` (both chains) and the AMD-V cycle were re-run on
 this round's tree:
@@ -430,23 +434,134 @@ section 4), so there is no regression.  An AMD-V PI S3 target would need that
 classifier taught the same real-mode transition - a follow-up if such a target
 ever matters.
 
+### 7.8 The fix: the firmware's AP page table is transient - park the AP at its halt
+
+Implemented and measured on the real Linux guest (`boot-linux-s3`, required from
+this commit).
+
+**What the AP actually does (reproduced first).**  On the unmodified tree the
+firmware's SIPI at vector 0x9F starts the AP, the VM86 stub leaves into
+protected mode, and the relocated loop runs:
+
+```
+CPU1: SIPI vec=0x9F -> launch
+CPU1 left VM86 at rip=0x35 -> protected mode
+AP1: CR3 access=0 reg=1 value=0x800000   rip=0x3FFE5043   ; funnel
+AP1: CR3 access=0 reg=0 value=0x3FFE1000 rip=0x3FFE200B   ; the loop's mov cr3
+```
+
+`0x3FFE200B` is `AsmRelocateApLoopGenericStart + 0x0B`:
+`lock dec [mNumberToFinish]` at +0x03 (the firmware's
+`NotifyOnEndOfS3Resume` wait is satisfied there), `mov cr3, [rsp+40]` at +0x0B,
+`mov rsp, r8` at +0x0E.  The triple-fault register dump proves the rest ran:
+`RSP=0x3FFE3F80` is exactly `mReservedTopOfApStack - 1*AP_SAFE_STACK_SIZE`
+(0x3FFE4000 - 0x80, `AP_SAFE_STACK_SIZE=128`), so the stack was switched, and
+`RIP=0x3FFE2030` is the loop's `jmp` after `cli; monitor; mwait`.  The loop took
+the **MWAIT** path: EDK II's `RelocateApLoop` passes
+`MwaitSupport = IsMwaitSupport()` (CPUID.01H:ECX.MONITOR), *not*
+`CpuMpData->ApLoopMode` (which reads "AP Loop Mode is 1", the HLT mode), so on
+this CPU the loop never reaches its HLT.  The AP is then natively halted in the
+MWAIT state under the firmware's page table.
+
+**Why it then dies.**  ~0.8 s later - after `S3INIT: WAKE-OK` and *before* the
+kernel's INIT to CPU1 (Bochs log timestamps: the fault precedes
+`Deliver INIT IPI`) - the AP's next fetch at RIP=0x3FFE2030 faults, and the
+firmware IDT cannot take the fault: the page table's `PML4[0]` is **0** by then
+(the driver's entry-failure dump printed `CR3[0..3] = 0`), and the IDT at
+`0x3FFF80F0` is not mapped by that CR3 either, so the #PF double-faults and
+triple-faults.  The fail-closed AP containment parks the CPU, and the OS's later
+INIT-SIPI-SIPI has no AP: `CPU1 failed to report alive state`,
+`Error taking CPU1 up: -5`, `GUEST: S3-FAIL`, `S3-OK` never printed.
+
+The page table is *gone* because it is **transient firmware memory that the OS
+overwrites**: the S3-resume PEI allocates it from ACPI NVS (e820:
+`0x3FF70000-0x3FFFFFFF` is ACPI NVS; the loop/stack is at 0x3FFE2000, the page
+table at 0x3FFE1000), and Linux snapshots ACPI NVS before suspend and writes the
+snapshot back on resume - `ACPI: PM: Saving platform NVS memory` /
+`ACPI: PM: Restoring platform NVS memory` (COM1, 6.673 s).  The allocation did
+not exist when the snapshot was taken, so the restore zeros it.  The AP is left
+executing under a page table that is not its own and does not survive the OS.
+
+**The fix.**  The `mov cr3` is honoured exactly as the prescription requires -
+no refusal, no skip; the AP runs the firmware's own page table and its own
+stack.  What changes is where it stops: while the BSP's `S3WakeTransferArmed`
+window is open (i.e. the SIPI *is* the firmware's own S3-resume MP wake),
+`SipiEmulateAndLaunch` arms **HLT and MWAIT exiting** instead of retiring the
+firmware HLT watch (`VmxArmS3FirmwareApHalt`), and the first HLT/MWAIT becomes
+the `WAIT_FOR_SIPI` park (`VmxParkS3FirmwareAp`):
+
+* the `lock dec` already satisfied the firmware's wait - nothing here delays the
+  transfer;
+* the parked CPU executes nothing, so the firmware page table is never
+  dereferenced again; the park keeps the guest-visible state the loop produced
+  (`CR3`, `CR0`, `CR4`, RIP retired past the halt), which is why nothing is
+  falsified guest-side - the difference is only that a halted CPU is
+  virtualized instead of natively halted, and a halted CPU has no observable
+  difference;
+* the state machine is put in the cold-boot park shape (`ApState=0`,
+  `SipiPark`, `WaitForSipi`), so the OS's INIT keeps the park and its
+  `INIT-SIPI-SIPI` starts the CPU through the proven `Sipi.c` path - the SIPI
+  classification of section 7.3 is **not needed**;
+* the fail-closed containment is untouched: a CPU that triple-faults is still
+  parked and the platform is not reset.
+
+If the processor refuses the HLT/MWAIT exiting bits the launch says so by name
+and the AP would halt natively - the defect returns loudly, not silently.
+
+**Measured chain on this tree** (`boot-linux-s3`, 2 vCPU, real Linux 6.10.14,
+OVMF built from this commit; the official `assert-rig.ps1 -Mode linux-s3` passes
+on these captures):
+
+```
+CPU1: SIPI vec=0x9F -> launch                       (firmware's own AP wake)
+CPU1: S3 firmware AP: HLT/MWAIT exiting armed for the firmware's relocated loop
+AP1: CR3 access=0 reg=0 value=0x3FFE1000 rip=0x3FFE200B   (the loop's mov cr3)
+CPU1: S3 firmware AP: firmware loop halted at rip=0x3FFE2030 -> WAIT_FOR_SIPI park
+S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view   (wait completed)
+CPU1: SIPI vec=0x98 -> launch                       (the OS's own trampoline)
+smpboot: Booting Node 0 Processor 1 APIC 0x1
+CPU1 is up
+S3INIT: WAKE-OK (suspend returned 0x0)
+GUEST: S3-OK cpu1_online=1 online=[0-1]
+GUEST: DONE
+```
+
+No `triple fault contained`, no `FATAL-HALT`, no `CPU1 failed to report alive
+state`, no `GUEST: S3-FAIL`.  `assert-rig.ps1` reports
+`RIG ASSERTION: PASS - KAT 269/0, Linux 6.10 guest, 2-vCPU ACPI S3
+suspend/resume through the Bochs wake-vector patch, AP parked and cpu1 back
+online, no crash markers`.
+
+**First hosted run of the required arm**: `rig` run `49025087348`, job
+`150799479104` - green on every step, with the arm's own annotation:
+`KAT 269/0 | smp: Brought up 1 node, 2 CPUs | GUEST: entry build=s3 |
+S3INIT: WAKE-OK (suspend returned 0x0) | GUEST: S3-OK cpu1_online=1
+online=[0-1] | ... | RIG ASSERTION: PASS`.  `boot-ovmf-s3` (both chains) is
+green in the same run, and the AMD-V S3 cycle was re-run green locally.
+
 ## 8. Proved, inferred, and what remains
 
-**Proved in Bochs** (the milestone table): a real Linux 6.10.14 guest completes
-the OS half of ACPI S3 on the PI resume path, with OVMF taking the **16-bit**
-`AsmTransferControl` transfer, the transfer running at ring 0, and the OS's own
-wake vector executing under the hypervisor (`S3INIT: WAKE-OK`).  The **AP half is
-not proved**: the AP still dies in the firmware's own S3-resume AP start, and the
-approved fix for that was measured to stall the resume instead (section 7).  The
-legacy FACS chain and the launcher (32-bit vector) S3 arms were re-run unchanged
-and are green; the **AMD-V S3 cycle** was re-run green on `turion64_tyler` with
-a locally built `BX_SUPPORT_SVM=1` Bochs (`VMRUN -> guest at CS:IP 9C00:0000`,
-guest marker reached) - no regression on either S3 backend this round.
+**Proved in Bochs**: a real Linux 6.10.14 guest completes ACPI S3 on the PI
+resume path - OVMF takes the **16-bit** `AsmTransferControl` transfer, the
+transfer runs at ring 0, the OS's own wake vector executes under the hypervisor
+(`S3INIT: WAKE-OK`), the firmware's own relocated AP loop runs under VMX, its
+halt is parked for the OS, the OS's `INIT-SIPI-SIPI` brings CPU1 back
+(`CPU1 is up`, `GUEST: S3-OK cpu1_online=1`, `online now = [0-1]`), and the
+fail-closed containment marker is absent.  The legacy FACS chain and the
+launcher (32-bit vector) S3 arms were re-run green, and the **AMD-V S3 cycle**
+was re-run green on `turion64_tyler` with a locally built `BX_SUPPORT_SVM=1`
+Bochs (`VMRUN -> guest at CS:IP 9C00:0000`, guest marker reached) - no
+regression on either S3 backend.
 
 **Inferred / emulator-only**
 
 * Silicon: nothing here is board evidence.  No S3 cycle has ever run on the
   target board, on either backend.
+* **The ACPI-NVS overwrite is measured on the OS side, not traced to the byte**:
+  the page table is inside the kernel's ACPI-NVS range (e820 and the two PM
+  messages), the allocation postdates the snapshot, and the page is zero by the
+  time of the fault.  Which write zeroed it is not instrumented; the fix does
+  not depend on it (the AP no longer executes under that table at all).
 * `EFER.LME` during the transfer window: hardware has `LME=1, LMA=0, PE=0,
   PG=0` for the few instructions between the `mov cr0` and the `wrmsr`.  The
   view presents `LME=0` (the same choice the VM86 thunk and wake entries make),
@@ -491,21 +606,28 @@ is no WinPE-specific path in it.  Windows normally publishes the 32/64-bit
   `VmxWakeRealModeGp` (its `#GP`: real-mode far-transfer decode, handoff or
   halt), `VmxEnterWakeVm86Vector` (the shared VM86 wake-guest entry; the legacy
   `VmxEnterWakeVm86` is now its wrapper), the `S3WakeTransferArmed` routing in
-  `HandleCrAccess`, and the runaway-skip tripwire.  **The section-7.3
-  AP-SIPI-drop change (`VmxS3ParkedSipiIsFirmware`, the expiry check in
-  `VmxExitDispatch`) was implemented in this worktree and reverted**; it is not
-  in this tree.
+  `HandleCrAccess`, and the runaway-skip tripwire.  **Section 7.8:**
+  `VmxArmS3FirmwareApHalt` (keep/arm HLT+MWAIT exiting for the firmware's S3
+  AP), `VmxParkS3FirmwareAp` (its first HLT/MWAIT becomes the WAIT_FOR_SIPI
+  park), and the two dispatcher hooks (`HandleHlt`, the MWAIT case).  **The
+  section-7.3 AP-SIPI-drop change (`VmxS3ParkedSipiIsFirmware`, the expiry check
+  in `VmxExitDispatch`) was implemented in a previous worktree and reverted**;
+  it is not in this tree, and section 7.8 does not need it.
+* `Sipi.c` - `SipiEmulateAndLaunch`: an OS launch still retires the firmware HLT
+  watch; a launch inside the BSP's `S3WakeTransferArmed` window arms it instead.
 * `S3Resume.c` - `S3VmxReArm` arms `S3WakeTransferArmed`; `S3FillParkSlot` /
   `S3RepublishParkSlots` (the AP park page after the reset).
-* `Internal.h` - `WakeRealMode` and `S3WakeTransferArmed` context fields and
-  their contract.
-* `.github/workflows/rig.yml` - `boot-linux-s3` keeps `continue-on-error`: the
-  AP half is open, and making the arm required before it is green would be the
-  same mistake as arming early (the attempted fix confirmed it: the PI arm of
-  the *required* `boot-ovmf-s3` went red with it).
+* `Internal.h` - `WakeRealMode`, `S3WakeTransferArmed` and `S3FirmwareAp`
+  context fields and their contract.
+* `.github/workflows/rig.yml` - **`boot-linux-s3` is required from section 7.8**
+  (`continue-on-error` removed): the AP half is green and measured, so the arm
+  gates; `boot-ovmf-s3` remains required for both resume chains.
 * `.github/scripts/assert-rig.ps1` - the `linux-s3` mode asserts the ring-0
   view, the far-jump handoff, the park-slot republish, `WAKE-OK` and
-  `S3-OK cpu1_online=1`, and forbids `REFUSED` / `RUNAWAY SKIP LOOP`.
-* Evidence for this round lives under `tmp/` (not committed): the failing run
-  (`tmp/s3-linux-real-os/evidence/`), this round's counterfactual and the
-  attempted-fix runs (`tmp/fix-s3-ap-sipi-window/evidence/` and `out/`).
+  `S3-OK cpu1_online=1`, and forbids `REFUSED` / `RUNAWAY SKIP LOOP` /
+  `GUEST: S3-FAIL`.
+* Evidence for this round lives under `tmp/` (not committed): the reproduction
+  and section-7.8 runs in `tmp/fix-s3-firmware-ap-loop/out/`; the previous
+  round's counterfactual and attempted-fix runs in
+  `tmp/fix-s3-ap-sipi-window/`; the first OS-half proof in
+  `tmp/s3-linux-real-os/evidence/`.
