@@ -31,7 +31,14 @@ param(
     [string]$Mode = "linux",
     [switch]$RequireConsole,
     [string]$ExpectedKernel = "6.10.14",
-    [string]$Png = ""
+    [string]$Png = "",
+    # The console evidence the *boot* step already proved from the framebuffer
+    # + the guest's disk marker (the consolidation: one boot, one assertion).
+    # The boot-menu chain's guest writes its marker to the boot disk, not to a
+    # serial port - this WinPE media has no COM2 device - so a serial regex can
+    # never see the console.  When the caller passes the marker it found, the
+    # console stage is judged on that plus the PNG, not on a serial token.
+    [string]$ConsoleEvidence = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -183,13 +190,15 @@ if ($Mode -eq "linux") {
     $evidence.Add("init: " + $(if ($com1 -match 'GUEST: kver=([^\r\n]+)') { $Matches[1] } else { "none" }))
 } else {
     # WinPE.  The loaded image must not return, and the Windows loader's own
-    # ExitBootServices is already required above.  The console stage is
-    # budget-bound and is only *required* when the caller asks for it.
+    # ExitBootServices is already required above.  The console stage is judged
+    # on the evidence the boot step proved from the framebuffer + the guest's
+    # disk marker (the consolidation); a serial WINPE-CONSOLE-REACHED token is
+    # never expected on this media (no COM2 device), so it is not the test.
     Forbid "the Windows boot manager returned to the menu" $com1 'SSE42HV-BOOTMENU: boot returned'
-    $console = $com1 -match 'WINPE-CONSOLE-REACHED' -or $com2 -match 'WINPE-CONSOLE-REACHED'
+    $console = ($ConsoleEvidence -ne "")
     $evidence.Add("winpe_console_reached: $console")
     if ($RequireConsole -and -not $console) {
-        $errors.Add("CONSOLE: -RequireConsole is set but WINPE-CONSOLE-REACHED never appeared")
+        $errors.Add("CONSOLE: -RequireConsole is set but the boot step proved no console (no framebuffer signature and no disk marker)")
     }
     if ($RequireConsole) {
         if ($Png -eq "" -or -not [System.IO.File]::Exists($Png)) {
@@ -198,6 +207,9 @@ if ($Mode -eq "linux") {
             $errors.Add("CONSOLE: the PNG is only $((Get-Item $Png).Length) bytes - it cannot show a console")
         } else {
             $evidence.Add("png: $Png ($((Get-Item $Png).Length) bytes)")
+        }
+        if ($ConsoleEvidence -ne "") {
+            $evidence.Add("console disk marker: $ConsoleEvidence")
         }
     }
 }
