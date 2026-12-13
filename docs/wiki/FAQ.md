@@ -8,7 +8,7 @@ repository disagree, the repository is right.
 Two back-ends, selected at runtime from the CPUID vendor string; one image
 carries both, so "which CPUs" has two answers.
 
-**Intel (`GenuineIntel`).**  The gate (`CpuGate.h`, `ShouldRunHere()`) accepts
+**Intel (`GenuineIntel`).**  The gate (`hw/platform/CpuGate.h`, `ShouldRunHere()`) accepts
 **family 6 with model < 0x25** and **family 0xF (NetBurst) with model <= 6** as
 candidates, rejects a CPU that already advertises SSE4.2, and then requires VT-x
 and the VMX controls it needs **at runtime**.  Family/model is only a candidate

@@ -160,7 +160,7 @@ $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgV
 #
 # This used to be forced TRUE because the verbose guest self-test asserted
 # CPUID.1:ECX[21] unconditionally.  That assertion now follows the platform
-# (DxeMain.c: (bit21 != 0) == ApicX2ApicPlatformLocked()), so the xAPIC
+# (hw/platform/DxeMain.c: (bit21 != 0) == ApicX2ApicPlatformLocked()), so the xAPIC
 # profile passes its own self-test.  XSAVE is advertised independently of the
 # APIC profile (Cpuid.c sets CPUID.1:ECX[26] before the x2APIC gate), and the
 # XSAVE/OSXSAVE self-test block is not conditional on it, so there is no XSAVE

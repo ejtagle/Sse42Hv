@@ -44,7 +44,7 @@ a legacy-BIOS rig, and no UEFI firmware has been pointed at an installed disk
 | ESP VBR | DUET's pinned FAT32 boot sector (`bs32-vbr-fix.com`) with **this ESP's own BPB**, `BPB_HiddSec` forced to the ESP's start LBA | [`hw/install/mk_gptvbr.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/mk_gptvbr.py), written by `WriteEspVbr()` |
 | `\EFILDR20` | the DUET firmware volume, `edk2-stable201808` plus thirteen patches | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/patches), [`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md) |
 | boot manager | `\EFI\BOOT\BOOTX64.EFI`; not a driver, does not touch VMX, MSRs, ACPI or the memory map | [`hw/release/bootmenu/Sse42HvBootMenu.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/bootmenu/Sse42HvBootMenu.c) |
-| driver | `\Sse42HvDxe.efi`; CPU gate, KAT, VMX bring-up, S3 policy, the `gBS->ExitBootServices` wrapper | [`Sse42HvDxe.inf`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvDxe.inf), [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c) |
+| driver | `\Sse42HvDxe.efi`; CPU gate, KAT, VMX bring-up, S3 policy, the `gBS->ExitBootServices` wrapper | [`Sse42HvDxe.inf`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvDxe.inf), [`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c) |
 | the loader | whatever the operator selects (Windows Boot Manager, a Linux shim/grub, a UEFI shell) | the OS |
 
 On the **release stick** the first link is different: LBA 0 is DuetPkg's
@@ -258,8 +258,8 @@ for a debugger.
 | ESP VBR | a stop or a reboot, no message; a missing `EFIVAR.BIN` entry halts | `hw/install/README.md` |
 | `\EFILDR20` / DUET | DUET's console (up to `WELCOME TO EFI WORLD!`), `SSE42HV-BDS:` debug prints, or a black screen / reset loop | `hw/duet/README.md`, patch 0006 |
 | boot manager | `DRIVER FAILED - LoadImage returned %r`, `... entry point returned %r`, `... no hypervisor protocol after entry`, `DRIVER MISSING - \Sse42HvDxe.efi is not on any volume`, then the fail-closed halt `DRIVER FAILED - not starting anything`; `Boot failed: ...` for a selected entry; `Halted: no bootable EFI media...` | `Sse42HvBootMenu.c` |
-| driver entry | `Sse42Hv: KAT PASS` / `Sse42Hv: KAT FAILED (<status>) - guest NOT launched` on the hardware console; a CPU-gate refusal returns from the entry point and the firmware continues natively | `DxeMain.c`, `CpuGate.h` |
-| any fatal driver path | the panic screen with `FATAL: <path>`, a POST code (`0xE3` fail-closed, `0xE4` a thunk that turned paging on inside the thunk, `0xEE` a guest triple fault, `0xEF` the forced panic test) and the guest/root state | `Sse42HvPanic.c`, `hw/vmx/VmxExit.c` |
+| driver entry | `Sse42Hv: KAT PASS` / `Sse42Hv: KAT FAILED (<status>) - guest NOT launched` on the hardware console; a CPU-gate refusal returns from the entry point and the firmware continues natively | `hw/platform/DxeMain.c`, `hw/platform/CpuGate.h` |
+| any fatal driver path | the panic screen with `FATAL: <path>`, a POST code (`0xE3` fail-closed, `0xE4` a thunk that turned paging on inside the thunk, `0xEE` a guest triple fault, `0xEF` the forced panic test) and the guest/root state | `hw/platform/Sse42HvPanic.c`, `hw/vmx/VmxExit.c` |
 | the loader / OS | whatever that loader prints | the OS |
 
 A frozen banner and a reappearing POST screen are **different failures** on the

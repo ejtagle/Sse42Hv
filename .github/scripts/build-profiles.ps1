@@ -92,7 +92,7 @@ Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
 # to the root sources; the INF lists them by bare name and fails loudly if this
 # copy is missing.
 #
-$moduleDirs = @("vmx", "emu", "cpuid", "s3", "svm")
+$moduleDirs = @("vmx", "emu", "cpuid", "s3", "guest", "platform", "gfx", "svm")
 foreach ($moduleDir in $moduleDirs) {
     $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
     if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }
@@ -118,7 +118,7 @@ Write-Output "staged $synced source files into $pkg"
 # 1b) Build identity.  The banner's version string is
 #     SSE42HV_VERSION_BASE " build " SSE42HV_BUILD_COMMIT, and the commit is
 #     the one thing that can be checked against the repository.  Generate it
-#     into the staged package (Sse42HvVersion.h includes it when present);
+#     into the staged package (hw/platform/Sse42HvVersion.h includes it when present);
 #     a checkout without .git falls back to "unversioned" instead of inventing
 #     a version.
 # ---------------------------------------------------------------------------
@@ -149,7 +149,7 @@ $dscPristine = [System.IO.File]::ReadAllText($dscPath)
 # (SSE42HV_SVM_LAUNCH 1; SSE42HV_SVM_BACKEND was deleted 2026-12-12): every
 # profile - including the
 # five shipped ones - contains the VT-x path and the AMD-V/SVM path, and the CPU
-# gate picks one at runtime from the CPUID vendor string (Sse42HvBackend.h).
+# gate picks one at runtime from the CPUID vendor string (hw/platform/Sse42HvBackend.h).
 # There is nothing to rewrite for a normal build.  The evidence build only turns
 # on the M1..M3c cascade that proves the backend on a Bochs K8 before it
 # installs; that is a diagnostic, not a profile.

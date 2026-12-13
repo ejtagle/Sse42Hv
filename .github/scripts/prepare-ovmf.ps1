@@ -250,7 +250,7 @@ foreach ($ext in $exts) {
 # module tree next to the root sources.  The INF lists them by bare name, so a
 # build without this copy fails loudly.
 #
-$moduleDirs = @("vmx", "emu", "cpuid", "s3", "svm")
+$moduleDirs = @("vmx", "emu", "cpuid", "s3", "guest", "platform", "gfx", "svm")
 foreach ($moduleDir in $moduleDirs) {
     $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
     if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }
@@ -427,7 +427,7 @@ if ($null -ne $Verbose) {
     $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|" + $(if ($Verbose) { "TRUE" } else { "FALSE" })) $nl
 }
 
-# Bounded post-ExitBootServices handoff trace (Internal.h /
+# Bounded post-ExitBootServices handoff trace (hw/platform/Internal.h /
 # VmxExitArmPostBootTrace).  Off in a shipped image, on in the Linux rig
 # variants: the arms exist to find out where an OS loader stops, and "the guest
 # printed nothing" is not an answer.  The launcher arm keeps it off so its log

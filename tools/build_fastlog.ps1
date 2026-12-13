@@ -48,7 +48,7 @@ $b    = Join-Path $root "bochstest"
 $pkgSrc = Join-Path $edk "Sse42Hv"
 $pkg    = Join-Path $edk $PkgName
 
-if (-not (Test-Path (Join-Path $Repo "DxeMain.c"))) { throw "missing worktree: $Repo" }
+if (-not (Test-Path (Join-Path $Repo "hw/platform/DxeMain.c"))) { throw "missing worktree: $Repo" }
 if (-not (Test-Path $pkgSrc)) { throw "missing shared package: $pkgSrc" }
 if (-not (Test-Path (Join-Path $Repo "Sse42HvSerialLib\Sse42HvDebugTransport.h"))) {
     throw "worktree does not contain the debug-ring sources: $Repo"

@@ -9,7 +9,7 @@
 #
 # The compile-time gating is GONE (2026-12-12): the driver is ONE image that
 # carries both back-ends and selects one at runtime from the CPUID vendor
-# string (Sse42HvBackend.h, DxeMain.c ShouldRunHere()).  The invariant this arm
+# string (hw/platform/Sse42HvBackend.h, hw/platform/DxeMain.c ShouldRunHere()).  The invariant this arm
 # asserts is therefore:
 #
 #   * the committed policy is both back-ends compiled in
@@ -38,9 +38,9 @@ on:
       - 'hw/svm/**'
       - 'Sse42HvDxe.inf'
       - 'Sse42HvDxe.dsc'
-      - 'DxeMain.c'
+      - 'hw/platform/DxeMain.c'
       - 'hw/vmx/Vmx.c'
-      - 'Sse42HvBackend.h'
+      - 'hw/platform/Sse42HvBackend.h'
       - 'hw/vmx/VmxHost.c'
       - '.github/scripts/build-profiles.ps1'
       - '.github/workflows/svm-profiles.yml'
@@ -49,9 +49,9 @@ on:
       - 'hw/svm/**'
       - 'Sse42HvDxe.inf'
       - 'Sse42HvDxe.dsc'
-      - 'DxeMain.c'
+      - 'hw/platform/DxeMain.c'
       - 'hw/vmx/Vmx.c'
-      - 'Sse42HvBackend.h'
+      - 'hw/platform/Sse42HvBackend.h'
       - 'hw/vmx/VmxHost.c'
       - '.github/scripts/build-profiles.ps1'
       - '.github/workflows/svm-profiles.yml'

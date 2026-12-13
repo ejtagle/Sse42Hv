@@ -674,13 +674,13 @@ Phase 5's M3c code sat outside `#if SSE42HV_SVM_LAUNCH` and called launch-only
 encoders, so the shipped profile stopped compiling while the launch profile
 still did.  `build.yml` runs on master and pull requests only, so a branch push
 could carry that defect as far as a rebase.  This workflow is path-filtered to
-`hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `hw/vmx/Vmx.c`, `Sse42HvBackend.h`,
+`hw/svm/**` (plus `Sse42HvDxe.inf`, `hw/platform/DxeMain.c`, `hw/vmx/Vmx.c`, `hw/platform/Sse42HvBackend.h`,
 `hw/vmx/VmxHost.c` and `build-profiles.ps1`) and runs on any push or pull request that
 touches them.
 
 **The compile-time gating it guarded is gone (2026-12-12).**  One image now
 carries both back-ends; the CPU gate selects one at runtime from the CPUID
-vendor string (`Sse42HvBackend.h`, `ShouldRunHere()`).  What the workflow
+vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()`).  What the workflow
 asserts, with the same `build-profiles.ps1` warning gate:
 
 * the committed policy is the one image: `SSE42HV_SVM_LAUNCH 1`,
@@ -1000,7 +1000,7 @@ claim a tier it never ran.
 returned SUCCESS`.** On the AMD path the guest *is* the launcher:
 `hw/ci/launcher/CiLauncher.c` prints `guest workload done - halting` and then
 `CpuDeadLoop()`s, and the arm kills Bochs at that marker, so `VMRUN` never
-returns to `DxeMain.c` and its post-launch success line is unreachable by
+returns to `hw/platform/DxeMain.c` and its post-launch success line is unreachable by
 design. The M3 line comes from the `CPUID.40000000H` `#VMEXIT` handler while the
 guest is running (`hw/svm/Svm.c`), so it is positive evidence that the launch
 reached the payload. The assertion in `rig.yml` carries the same note; do not
@@ -1275,7 +1275,7 @@ attribution is wrong on the architecture and was disproved by measurement:
 FMASK and SYSENTER_CS/ESP/EIP, shadows them into the VMCB and relied on VMRUN
 to load them - which the architecture does not do.  The handler now also
 writes the guest's value through to the live MSR, which is exactly the VT-x
-backend's own choice for the same MSRs (`Msr.c`: "the guest's
+backend's own choice for the same MSRs (`hw/guest/Msr.c`: "the guest's
 SYSCALL/SYSRET/SWAPGS execute against the hardware MSR ... Write it through",
 and nothing in the VMM uses them).  This is not a workaround for a model gap:
 it is the architecture's own VMSAVE/VMLOAD state, applied without the

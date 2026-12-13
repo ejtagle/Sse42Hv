@@ -22,7 +22,7 @@ exit), the dispatcher decodes the instruction, reads the saved GPR/XMM state,
 emulates it, and resumes the guest **at the next instruction**.  A memory
 operand is translated by walking the guest's own page tables in software, because
 VMX root runs on the driver's identity CR3
-([`GuestMemory.c`](https://github.com/ejtagle/Sse42Hv/blob/master/GuestMemory.c)).
+([`hw/guest/GuestMemory.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/guest/GuestMemory.c)).
 A fault the emulator must not swallow is re-injected: the emulator returns
 `EFI_UNSUPPORTED` and the dispatcher re-injects `#UD` with RIP still at the start
 of the instruction.

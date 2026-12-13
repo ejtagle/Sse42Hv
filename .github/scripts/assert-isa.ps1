@@ -7,7 +7,7 @@
 # Every image is disassembled and checked for instructions the target CPU
 # cannot execute (BMI1/BMI2, SSE4.2, POPCNT, MOVBE, AES/PCLMUL, XSAVE, AVX/VEX,
 # FMA/F16C, SHA, RDRAND/RDSEED, RDTSCP, INVPCID, ...).  `-GuestProbes` allows
-# the reviewed guest-mode probe encodings (DxeMain.c GuestModeSelfTest and
+# the reviewed guest-mode probe encodings (hw/platform/DxeMain.c GuestModeSelfTest and
 # VmxExitAsm.S VmxAsmPcmpistriStorm*); it must be passed only for the driver,
 # whose probes run in VMX non-root after VMLAUNCH.
 #

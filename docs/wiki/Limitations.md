@@ -84,7 +84,7 @@ flow reaches them:
 | x2APIC | opt-in profile only; the default is the firmware's xAPIC |
 | AES-NI, PCLMULQDQ, MOVBE, RDRAND, RDSEED | emulated but **not advertised** - a safety net for software that skips CPUID |
 | VT-x | hidden from the guest (the firmware's hypervisor is using it) |
-| MTRR, `IA32_PERF_STATUS`/`IA32_PERF_CTL` | **passed through**: a guest `WRMSR` reaches the real MSRs and changes the host's memory types or performance requests.  Documented as a host-integrity exposure in `Msr.c` and accepted on this CPU class |
+| MTRR, `IA32_PERF_STATUS`/`IA32_PERF_CTL` | **passed through**: a guest `WRMSR` reaches the real MSRs and changes the host's memory types or performance requests.  Documented as a host-integrity exposure in `hw/guest/Msr.c` and accepted on this CPU class |
 | Real family/model and brand string | **passed through unchanged** - which is why Windows 11 Setup still refuses the CPU ([Installing](Installing)) |
 
 ## 4. The NV-store caveat on a shared ESP

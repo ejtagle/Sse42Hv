@@ -26,7 +26,7 @@ boundary.  So the decision tree is ordered:
 
 | # | condition | outcome | who acts |
 |---|---|---|---|
-| A | CPU has the feature **and** the firmware did **not** lock it | **self-enable** in the driver, no user interaction, no reboot | `DxeMain.c` CPU gate (Intel: write `IA32_FEATURE_CONTROL=VMXON-outside-SMX\|LOCK`, read back; AMD: clear `VM_CR.SVMDIS`, read back, set `EFER.SVME`, read back) |
+| A | CPU has the feature **and** the firmware did **not** lock it | **self-enable** in the driver, no user interaction, no reboot | `hw/platform/DxeMain.c` CPU gate (Intel: write `IA32_FEATURE_CONTROL=VMXON-outside-SMX\|LOCK`, read back; AMD: clear `VM_CR.SVMDIS`, read back, set `EFER.SVME`, read back) |
 | B | CPU has the feature **and** the firmware **locked** it | read the ROM, derive the NVRAM bit, explain, confirm, write one bit + checksum, cold reset, report | the boot manager `[V]` flow |
 | C | CPU lacks the feature | say so; no firmware change can help | the boot manager, read-only |
 
@@ -44,7 +44,7 @@ The three outcomes of the ROM read are kept distinct too:
 
 ## 1. What the driver reports (branch A)
 
-`DxeMain.c` now logs one of three distinct outcomes before VMXON/VMRUN:
+`hw/platform/DxeMain.c` now logs one of three distinct outcomes before VMXON/VMRUN:
 
 ```
 CPU gate: VT-x already enabled by firmware: IA32_FEATURE_CONTROL=0x5 ...
@@ -285,5 +285,5 @@ and two Award images are a local acceptance run, like the analyser's.
 | the seventeen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
 | the previous round's build and controller/reader arms | `docs/logs/vtx-enable-bochs-12patch.txt` |
 | the earlier menu log (pre-0009 tree) | `docs/logs/vtx-enable-bochs.txt` |
-| the driver's self-enable branch | **not exercised by any committed log.**  The branch-A write is in `DxeMain.c` (preserve `IA32_FEATURE_CONTROL`, set `VMXON-outside-SMX` + `LOCK`, require the read-back), and the model exists (`hw/bochs/patches/0012`, `BX_FEATURE_CONTROL=unlocked`), but **no rig sets it**: every committed run reads `IA32_FEATURE_CONTROL=0x5` ("already enabled by firmware") and no committed log contains `VT-x SELF-ENABLED` (`docs/logs/two-model-penryn-com2.txt`, `docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`, `docs/logs/svm-k8-osap-vtx-2cpu-com2.txt`) |
+| the driver's self-enable branch | **not exercised by any committed log.**  The branch-A write is in `hw/platform/DxeMain.c` (preserve `IA32_FEATURE_CONTROL`, set `VMXON-outside-SMX` + `LOCK`, require the read-back), and the model exists (`hw/bochs/patches/0012`, `BX_FEATURE_CONTROL=unlocked`), but **no rig sets it**: every committed run reads `IA32_FEATURE_CONTROL=0x5` ("already enabled by firmware") and no committed log contains `VT-x SELF-ENABLED` (`docs/logs/two-model-penryn-com2.txt`, `docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`, `docs/logs/svm-k8-osap-vtx-2cpu-com2.txt`) |
 | the design it implements | `docs/CMOS_TOGGLE_DESIGN.md`, `docs/ROM_SELF_ANALYSIS.md`, `docs/VTX_ROM_ANALYSER.md` |

@@ -20,7 +20,7 @@ BMI2, and the stack was exhausted.  One instruction is enough.
 
 ## 1. The parts this project admits
 
-`README.md` §6 defines the CPU gate (`CpuGate.h`, `ShouldRunHere()`):
+`README.md` §6 defines the CPU gate (`hw/platform/CpuGate.h`, `ShouldRunHere()`):
 
 * **Wolfdale/Penryn, 45 nm Core 2** (family 6, model `0x17`; the repository
   also names model `0x16`) - the target board.  The board-target arms execute
@@ -261,7 +261,7 @@ function) with the reasons below.
 
 | Encoding | Instruction | Where | Why it is safe |
 |---|---|---|---|
-| `F2 0F 38 F0 C1` | `crc32 eax, cl` | `DxeMain.c`, `GuestModeSelfTest()` | runs after `AsmVmxLaunchTrampoline()` (VMX non-root); `#UD` -> exit -> `EmuCrc32` -> `VMRESUME` |
+| `F2 0F 38 F0 C1` | `crc32 eax, cl` | `hw/platform/DxeMain.c`, `GuestModeSelfTest()` | runs after `AsmVmxLaunchTrampoline()` (VMX non-root); `#UD` -> exit -> `EmuCrc32` -> `VMRESUME` |
 | `F3 0F B8 C3` | `popcnt eax, ebx` | same | same path, `EmuPopcnt` |
 | `0F 38 F0 00` | `movbe eax, [rax]` | same | same path, `EmuMovbe` load |
 | `0F 38 F1 03` | `movbe [rbx], eax` | same | same path, `EmuMovbe` store |
@@ -274,7 +274,7 @@ function) with the reasons below.
 `GuestModeSelfTest()` is a single-call `STATIC` function and clang inlines it
 into `Sse42HvDeferredLaunch()` at `-Oz`, so function attribution is not by
 name; the guard matches these exact encodings instead.  The source comments in
-`DxeMain.c` state the same invariant ("this code is executing in VMX ROOT, not
+`hw/platform/DxeMain.c` state the same invariant ("this code is executing in VMX ROOT, not
 in the guest" is an explicit fail-skip condition).
 
 ## 5. The audit result

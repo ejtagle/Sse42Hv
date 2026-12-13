@@ -275,7 +275,7 @@ recorded above.
 ### 3.5 Workspace-root scratch that was not imported
 
 `build_nf.log` (20 MB), `com2_st.*.out` (serial logs), `lb_u.bin` (34.7 MB
-lifeboat container), `DxeMain.c`/`Msr.c`/`hw/s3/S3Resume.c`/`hw/vmx/VmxExit.c` copies,
+lifeboat container), `hw/platform/DxeMain.c`/`hw/guest/Msr.c`/`hw/s3/S3Resume.c`/`hw/vmx/VmxExit.c` copies,
 `fixes_c6_c8.patch` (103 KB) and the empty `build_v36.ps1`/`run_m2.ps1` stubs
 are scratch copies of files that already exist in the hypervisor repo history.
 They were left in place (nothing was moved or deleted) and are **not** in git.
@@ -337,7 +337,7 @@ is running, stop it before re-verifying (the images are writable by Bochs).
    Not committed because they are large and superseded. Say if you want the
    small ones archived.
 3. **`bochstest/winfix_backup/`** (16 source files, 1.0 MB): pre-winfix copies
-   of `hw/vmx/VmxExit.c`, `Sipi.c`, etc. They duplicate versions in git history.
+   of `hw/vmx/VmxExit.c`, `hw/guest/Sipi.c`, etc. They duplicate versions in git history.
 4. **`out/Clover_r4961_BDU.zip`** (4.24 MB): a BDU installer archive whose
    exact upstream provenance is less clear than the extracted r4961 binaries.
    Hash is recorded; commit it if you want the archive itself.

@@ -648,7 +648,7 @@ No code path turns an inference into a derivation.
 
 The sentence the user sees is composed by `VtxProvenanceWording()` and printed
 verbatim — on the boot menu's `[D]` page, which already prints the driver's
-refusal `Detail` as-is (`Sse42HvRefusal.h`), and by the analyser's harness:
+refusal `Detail` as-is (`hw/platform/Sse42HvRefusal.h`), and by the analyser's harness:
 
 ```
 DERIVED FROM THIS IMAGE: CMOS 0xAA bit 7 (mask 0x0080)

@@ -32,7 +32,7 @@ than a lost round.
   changes (`docs/SVM_DESIGN.md` §3).
 - The BSP stays native through the firmware boot. The guest is launched at the
   loader's `ExitBootServices` through a wrapper on `gBS->ExitBootServices`
-  (`DxeMain.c`); the APs are virtualized at driver entry.
+  (`hw/platform/DxeMain.c`); the APs are virtualized at driver entry.
 - **Three different things, and they are named separately:** what *ships* (in the
   image), what is *proved in Bochs* (the model is named), and what has *actually
   run on the board*.  The board has run the driver entry, the KAT gate and the
@@ -51,8 +51,8 @@ than a lost round.
   `SSE42HV_SVM_LAUNCH 1` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12: pinned
   to 1 by the same `#error` and read only by a dead OR term and a `DEBUG()`
   field) and `#error`s on a build that drops the back-end; the CPU gate
-  (`Sse42HvBackend.h`, `ShouldRunHere()` in
-  `DxeMain.c`) picks the backend at runtime from the CPUID vendor string:
+  (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
+  `hw/platform/DxeMain.c`) picks the backend at runtime from the CPUID vendor string:
   GenuineIntel -> VT-x, AuthenticAMD -> SVM, anything else -> a named refusal.
   The shipped profile is therefore **no longer "0 SVM instructions"**: it
   contains **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`)
@@ -84,7 +84,7 @@ than a lost round.
   on for a Windows target.
 - **First-generation VT-x: no EPT, no VPID, no Unrestricted Guest.** Guest
   physical == host physical; guest memory is translated by walking the guest's
-  own page tables in software (`GuestMemory.c`, `FetchCache.c`).
+  own page tables in software (`hw/guest/GuestMemory.c`, `hw/guest/FetchCache.c`).
 - **K8: no NPT (K10 only), no AVIC, no x2APIC, no `V_NMI`.** (`hw/svm/Svm.h`,
   `docs/SVM_ICR_NMI.md`.)
 - **SVM has no SIPI/STARTUP intercept, no SIPI exit code, and no
@@ -156,12 +156,26 @@ though they appear in current AMD documents:
 
 ## 6. Where things are
 
+**The repository root holds no source files any more (2026-12-12).**  Every
+driver source lives in a module tree under `hw/` (`vmx/`, `emu/`, `cpuid/`,
+`s3/`, `guest/`, `platform/`, `gfx/`, plus the AMD-V `svm/`), and the root keeps
+only `Sse42HvDxe.inf`/`.dsc`/`.dec`, the licences, the manifest and the
+documentation.  EDK II modules are flat, so **the build stages all of these trees
+next to each other** and the INF lists bare file names - do not add a
+subdirectory to an INF, and do not expect a `#include "Foo.h"` to resolve in the
+repository itself, only in the staged package.  Documents written before the
+reorganisation (`docs/V*.md`, `hw/docs/**`) still quote the old flat paths; they
+are history, and a moved file's name alone identifies it.
+
 | path | what |
 |---|---|
 | `hw/svm/` | AMD backend: `Svm.c` (dispatcher), `SvmHost.c` (launch/publish), `SvmAp.c` (AP park), `SvmDecode.c`, `SvmExitAsm.S`, `Svm.h` (VMCB layout + `STATIC_ASSERT`s) |
 | `hw/vmx/` | Intel VT-x backend: `Vmx.c` (VMCS/launch), `VmxHost.c`, `VmxExit.c` (the exit dispatcher), `VmxExitAsm.S`, `VmxAsm_ms.S`/`VmxAsm_sysv.S`, `VmxAsmAbi.h`, `VmxBench.c` |
 | `hw/cpuid/` | shared CPUID/MSR/APIC policy: `Cpuid.c` (the overlay), `Apic.c` (xAPIC, INIT/SIPI, ICR), `MadtX2Apic.c` (MADT rewrite/pin) and `Sse42HvCpuidEvidence.h` (the published guest word) |
 | `hw/s3/` | ACPI and suspend/resume: `AcpiSleep.c` (the `\_S3`/`\_S5` classifier), `S3Resume.c` (the FACS/PI resume), `S3Wake.h` |
+| `hw/guest/` | guest execution: `GuestMemory.c`/`FetchCache.c` (the software page-table walk and its cache), `Sipi.c` (INIT/SIPI emulation) and `Msr.c` (MSR intercept policy) |
+| `hw/platform/` | the driver: `DxeMain.c` (entry, CPU gate, deferred launch), `Internal.h` (shared internal header), `Sse42HvRefusal.c` (refusal record), `CpuGate.h`, `Sse42HvBackend.h`, `Sse42HvVersion.h`, `Sse42HvPanic.c` |
+| `hw/gfx/` | shared graphics, also built into the boot manager: `Sse42HvGfxDraw.c` (blitter/font), `Sse42HvGfxVideo.c` (GOP/VBE discovery), `Sse42HvGfxPanic.c`, `Sse42HvGfxProtocol.h` |
 | `hw/emu/` | the instruction emulator (`Emulator.c`), the crypto/KAT battery (`EmulatorCrypto.c`, `EmulatorKAT.c`) and the generated oracle tables (`EmulatorKATSse41.h`, `EmulatorKATPcmpxstr.h`, `EmulatorKATPopcnt.h`, `EmulatorKATForms.h`), the SSE4.1/PCMPxSTRx models and `Xsave.c` |
 | `hw/duet/patches/` (13) + `hw/duet/README.md` | DUET FV/loader patches, the single-`BlockIo` rule, reproducibility |
 | `hw/bochs/patches/` (17) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |

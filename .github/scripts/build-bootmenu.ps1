@@ -114,11 +114,11 @@ if ($Defines -ne "") {
 # their primary module) and are staged into this module's directory; there is
 # one copy in git, and the boot-menu INF lists the staged files.
 #
-foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDraw.h",
-                      "Sse42HvGfxVideo.c", "Sse42HvGfxVideo.h",
-                      "Sse42HvGfxFont.h", "Sse42HvVersion.h",
+foreach ($shared in @("hw/gfx/Sse42HvGfxProtocol.h", "hw/gfx/Sse42HvGfxDraw.c", "hw/gfx/Sse42HvGfxDraw.h",
+                      "hw/gfx/Sse42HvGfxVideo.c", "hw/gfx/Sse42HvGfxVideo.h",
+                      "hw/gfx/Sse42HvGfxFont.h", "hw/platform/Sse42HvVersion.h",
                       "hw/cpuid/Sse42HvCpuidEvidence.h",
-                      "Sse42HvRefusal.h")) {
+                      "hw/platform/Sse42HvRefusal.h")) {
     $src = Join-Path $RepoRoot $shared
     if (-not (Test-Path $src)) { throw "missing shared source: $src" }
     Copy-Item $src $menuDst -Force

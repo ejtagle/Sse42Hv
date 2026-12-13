@@ -49,8 +49,8 @@ Two consequences follow, and both are load-bearing:
 
 * the emulator can read a guest memory operand only by walking the **guest's own
   page tables in software**, with a small translation cache
-  ([`GuestMemory.c`](https://github.com/ejtagle/Sse42Hv/blob/master/GuestMemory.c),
-  [`FetchCache.c`](https://github.com/ejtagle/Sse42Hv/blob/master/FetchCache.c));
+  ([`hw/guest/GuestMemory.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/guest/GuestMemory.c),
+  [`hw/guest/FetchCache.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/guest/FetchCache.c));
   the walker enforces the 36-bit physical width and faults like the guest's own
   page tables would;
 * there is **no boundary between guest memory and hypervisor memory**.  The
@@ -114,7 +114,7 @@ original and copy before the guest is launched - and at `ReadyToBoot` when an
 entry-time launch has already happened - **in every build**.  Drift shows up as
 a refused launch or a startup line, not as a later fault
 ([`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
-`VmxHostCheckCopySync`; [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c)).
+`VmxHostCheckCopySync`; [`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c)).
 
 The exit path itself:
 
@@ -131,7 +131,7 @@ VMX non-root (guest)                            VMX root (the driver)
 
 `VmxExitDispatch()` is the single dispatcher; the `#UD` handler decodes the
 faulting instruction, reads the saved GPR/XMM state, emulates it and resumes.  A
-memory operand is translated through `GuestMemory.c` (§2).  Everything in root
+memory operand is translated through `hw/guest/GuestMemory.c` (§2).  Everything in root
 runs from the copy, so `ExitBootServices` cannot free it.
 
 ## 5. The deferred `VMLAUNCH` at `ExitBootServices`
@@ -145,7 +145,7 @@ thunk shapes it was written for.  In particular DUET's `AsmThunk16` runs its
 16-bit transition code through a flat base-0 descriptor with a 32-bit EIP inside
 the below-1 MiB real-mode buffer, which VM86 cannot represent; the first
 `INT 13h` after a launch dies on the transition
-([`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c),
+([`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c),
 "WHY THE LAUNCH IS DEFERRED").
 
 So the BSP stays in VMX root through the entire firmware boot and is launched
@@ -206,7 +206,7 @@ In the default profile the guest drives the **real xAPIC MMIO page**.  When the
 guest sends INIT or SIPI, the exit is taken on the **receiving** CPU (reasons 3
 and 4); the driver runs that AP's real-mode startup trampoline in software until
 it switches to protected mode, then launches it under VMX
-([`Sipi.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Sipi.c),
+([`hw/guest/Sipi.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/guest/Sipi.c),
 [`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c)).  An AP
 that the OS later parks with `cli; hlt` is not taken over: a per-CPU HLT-park
 ownership predicate, pinned by its own six-case KAT, refuses to park an
@@ -250,7 +250,7 @@ unchanged - which is exactly why Windows 11 Setup still refuses the CPU; see
 
 The MSR bitmap passes through the MSRs Wolfdale really has and traps the ones it
 does not, which are emulated conservatively so the guest sees an honest 2008 CPU
-([`Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Msr.c)).  EFER, PAT,
+([`hw/guest/Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/guest/Msr.c)).  EFER, PAT,
 APIC_BASE and the machine-check globals are shadowed rather than passed through,
 and an MSR that is neither present nor explicitly emulated raises `#GP(0)` like
 absent silicon.  MTRR and `IA32_PERF_*` writes reach the real MSRs; that
@@ -298,7 +298,7 @@ emulator.
 Immediately before `VMLAUNCH` there is a second, narrower gate: the MADT
 truncation, the copy-sync comparison (§4) and the S3-trust checks set a refusal
 flag, and a refused launch is logged and painted
-([`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c),
+([`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c),
 `Sse42HvDeferredLaunch`).  The property that matters is that there is **no path
 that launches the guest on an emulator whose KAT failed**.
 
@@ -368,7 +368,7 @@ freezes; the paint is gated by `PcdSse42HvPanicScreen` (TRUE) and the platform
 reset by `PcdSse42HvPanicReset` (FALSE), so a fault leaves the evidence on
 screen.  After `ExitBootServices` the guest has usually selected a graphics
 mode, so the same screen is blitted into the linear framebuffer with the
-embedded 8x16 font ([`Sse42HvGfxPanic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvGfxPanic.c)).
+embedded 8x16 font ([`hw/gfx/Sse42HvGfxPanic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/gfx/Sse42HvGfxPanic.c)).
 The mode is discovered from VBE at panic time, the GOP mode cached at entry and
 `ReadyToBoot`, then the VBE mode observed at entry, and finally a
 PCD-gated probe that is off by default; if none works, the text screen and the
@@ -384,9 +384,9 @@ a captured screen is in
 [`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
 [`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c),
 [`hw/vmx/VmxExitAsm.S`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExitAsm.S),
-[`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c),
+[`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c),
 [`hw/cpuid/Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/cpuid/Cpuid.c),
-[`Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Msr.c),
+[`hw/guest/Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/guest/Msr.c),
 [`hw/s3/S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/S3Resume.c),
 [`hw/emu/EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKAT.c),
 [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).

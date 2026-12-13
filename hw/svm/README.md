@@ -29,7 +29,7 @@ A build that bypasses those scripts will not find `Svm.c`; that is deliberate.
 
 One image, both back-ends (the shipped profile): every image carries the VT-x
 path and this AMD-V path, and the CPU gate selects one at runtime from the
-CPUID vendor string (`Sse42HvBackend.h`).
+CPUID vendor string (`hw/platform/Sse42HvBackend.h`).
 
 ```powershell
 .\.github\scripts\build-profiles.ps1 `
@@ -123,7 +123,7 @@ of the mechanism), and the measured list of what an OS boot still needs.  See
 (the ordered parity plan).
 
 Phase 5 added the OS-facing maps and the launch: the MSRPM (two bits per MSR,
-from a policy table whose rows are Msr.c's decisions), the 12 KiB IOPM (the UART
+from a policy table whose rows are hw/guest/Msr.c's decisions), the 12 KiB IOPM (the UART
 blocks intercepted and emulated, every other port native), the MSR and I/O
 handlers with their guest test M3c, and the deferred launch - an
 EfiReservedMemoryType copy of the image below 4 GiB with the PE/COFF

@@ -1132,7 +1132,7 @@ jobs:
   # TWO-MODEL ARM: ONE IMAGE, BOTH BACK-ENDS (added 2026-12-12).
   #
   # The driver is ONE image that carries both back-ends and selects one at
-  # runtime from the CPUID vendor string (Sse42HvBackend.h, ShouldRunHere()).
+  # runtime from the CPUID vendor string (hw/platform/Sse42HvBackend.h, ShouldRunHere()).
   # svm-profiles.yml can only prove what is compiled in; this arm is the
   # runtime half, and it is the test that answers "nothing broke in the
   # merging phase" for both paths:
@@ -1232,8 +1232,8 @@ jobs:
           # WHY NOT "SVM: deferred launch returned SUCCESS": on the AMD path the
           # guest IS the launcher.  hw/ci/launcher/CiLauncher.c prints "guest
           # workload done - halting" and then CpuDeadLoop()s, and this arm kills
-          # Bochs at that marker, so VMRUN never returns to DxeMain.c and its
-          # post-LaunchFn success line (DxeMain.c:6667) is unreachable BY DESIGN -
+          # Bochs at that marker, so VMRUN never returns to hw/platform/DxeMain.c and its
+          # post-LaunchFn success line (hw/platform/DxeMain.c:6667) is unreachable BY DESIGN -
           # do not re-add it.  The M3 line is printed from the CPUID(40000000H)
           # #VMEXIT handler while the guest runs (hw/svm/Svm.c), so it is the
           # positive proof that VMRUN took the guest to the payload; $a1's

@@ -69,9 +69,9 @@ foreach ($name in @("vtx_types.h", "vtx_rom_read.c", "vtx_rom_read.h",
     Copy-Item (Join-Path $biosSrc $name) $menuDst -Force
 }
 
-foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDraw.h",
-                      "Sse42HvGfxVideo.c", "Sse42HvGfxVideo.h",
-                      "Sse42HvGfxFont.h", "Sse42HvRefusal.h", "Sse42HvVersion.h",
+foreach ($shared in @("hw/gfx/Sse42HvGfxProtocol.h", "hw/gfx/Sse42HvGfxDraw.c", "hw/gfx/Sse42HvGfxDraw.h",
+                      "hw/gfx/Sse42HvGfxVideo.c", "hw/gfx/Sse42HvGfxVideo.h",
+                      "hw/gfx/Sse42HvGfxFont.h", "hw/platform/Sse42HvRefusal.h", "hw/platform/Sse42HvVersion.h",
                       "hw/cpuid/Sse42HvCpuidEvidence.h")) {
     Copy-Item (Join-Path $RepoRoot $shared) $menuDst -Force
 }

@@ -4,7 +4,7 @@
 > backend is no longer compiled out of the product: **one image carries both
 > back-ends** (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`,
 > `SSE42HV_SVM_BACKEND 1`) and the CPU gate selects one at runtime from the
-> CPUID vendor string (`Sse42HvBackend.h`, `ShouldRunHere()` in `DxeMain.c`).
+> CPUID vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in `hw/platform/DxeMain.c`).
 > The SVM backend installs on an AuthenticAMD CPU with usable AMD-V; the
 > shipped profile therefore contains **8** SVM instructions (three `vmrun`,
 > `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`), not zero.  What the gate does
@@ -134,7 +134,7 @@ this codebase.
 | Preemption timer (diagnostic RIP sampling) | none | The reason-52 sampler has no SVM twin; a diagnostic loss, not a functional one. |
 | `VMLOAD`/`VMSAVE`/`STGI`/`CLGI` | SVM-only | Not in the VT-x vocabulary. `VMLOAD`/`VMSAVE` move the FS/GS/KernelGS-base subset; `STGI`/`CLGI` own the GIF. These are new wrappers and new call sites. |
 | VMX S3 script (`VMXON`/`VMPTRLD`/`VMLAUNCH` byte sequences in the ACPI S3 script) | SVM S3 re-arm (restore `EFER.SVME`, rebuild HSAVE/VMCB) | The *shape* (a private page below 1 MiB, a stub that runs after wake) survives; every instruction in it is SVM. This is a separate debugging cycle. |
-| SIPI exit (reason 4), `WAIT_FOR_SIPI` activity state | **no SIPI intercept**; INIT intercept only; real-mode guests run natively (section 16.1.6) | The VT-x `Sipi.c` interpreter exists because a UG-less VMX guest cannot run real mode. SVM can. The interpreter can eventually be deleted for the SVM backend, but the AP parking protocol must be redesigned around INIT + host-side launch instead of a "wait for SIPI" guest state. Do not port `Sipi.c` line by line. |
+| SIPI exit (reason 4), `WAIT_FOR_SIPI` activity state | **no SIPI intercept**; INIT intercept only; real-mode guests run natively (section 16.1.6) | The VT-x `hw/guest/Sipi.c` interpreter exists because a UG-less VMX guest cannot run real mode. SVM can. The interpreter can eventually be deleted for the SVM backend, but the AP parking protocol must be redesigned around INIT + host-side launch instead of a "wait for SIPI" guest state. Do not port `hw/guest/Sipi.c` line by line. |
 | VM86 thunk | native VM86/compatibility-mode guest | Same argument as SIPI: the thunk was a VT-x limitation. Available simplification, not required for the first launch. |
 | VMCS MSR store/load lists | VMCB fields / `VMLOAD`/`VMSAVE` | The `MSRExitStore/Load/EntryLoad` arrays disappear; EFER is automatic, FS/GS/KernelGS are `VMLOAD`/`VMSAVE` or VMCB fields. |
 
@@ -179,8 +179,8 @@ the number of lines.
 |---|---|---|
 | Instruction emulator (SSE4.1, SSE4.2, POPCNT, CRC32, XSAVE, crypto) | `hw/emu/Emulator.c` 3,094 + `hw/emu/EmulatorSse41.h` 880 + `hw/emu/EmulatorSse41Fp.h` 1,151 + `hw/emu/EmulatorPcmpxstr.h` 291 | Operates on `GUEST_CPU_STATE` (spilled GPR/XMM) and a `GUEST_PAGING_STATE`; it never reads a VMCS field directly except through the state adapter below. |
 | KAT battery and its tables | `hw/emu/EmulatorKAT.c` 8,203 + `hw/emu/EmulatorKATSse41.h` 7,369 + `hw/emu/EmulatorKATPcmpxstr.h` 4,227 + `hw/emu/EmulatorKATPopcnt.h` 251 + `hw/emu/EmulatorKAT.h` 256 | Same values, same instruction streams, same pass/fail labels. A KAT is a property of the emulator, not of the container. |
-| Guest memory walker | `GuestMemory.c` 750, `GuestMemory.h` 147 | Takes CR0/CR3/CR4/EFER/CPL as a value structure. No VMX dependency (verified: zero `VmxRead` calls). |
-| CPUID / MSR overlays | `hw/cpuid/Cpuid.c` 983 (1 VMCS access), `Msr.c` 2,517 (33 accesses, mostly policy) | The overlay logic (what the guest sees) is CPU-agnostic; the small state-fetch prologue is the adapter. |
+| Guest memory walker | `hw/guest/GuestMemory.c` 750, `hw/guest/GuestMemory.h` 147 | Takes CR0/CR3/CR4/EFER/CPL as a value structure. No VMX dependency (verified: zero `VmxRead` calls). |
+| CPUID / MSR overlays | `hw/cpuid/Cpuid.c` 983 (1 VMCS access), `hw/guest/Msr.c` 2,517 (33 accesses, mostly policy) | The overlay logic (what the guest sees) is CPU-agnostic; the small state-fetch prologue is the adapter. |
 | APIC, MADT, x2APIC, ACPI sleep | `hw/cpuid/Apic.c` 1,476, `hw/cpuid/MadtX2Apic.c` 1,608, `hw/s3/AcpiSleep.c` 2,031 | The guest sees an emulated interrupt controller regardless of the host VM extension; AVIC is absent on K8/K10, so the same emulation is the only option. |
 | Graphics, panic, fonts, refusal record | `Sse42HvGfx*`, `Sse42HvPanic*`, `Sse42HvRefusal*` | Nothing here knows what a VMCS is. |
 | Boot chain and product shell | DUET/Clover blobs, `hw/release/bootmenu`, install tooling, CI harness, SPI reader | 100% reusable; it boots whatever firmware/EFI image the driver produces. |
@@ -192,7 +192,7 @@ functions**. They are all state fetches (guest CR0/CR3/CR4/EFER/CPL, CS
 base/attributes, XMM-guard CR0/CR4), not VMX semantics. Replacing them with
 VMCB loads (or with the `gVmxContext[Cpu]` shadows the code already falls
 back to) is a one-day mechanical change; every instruction implementation
-and every KAT row stays untouched. `Msr.c`'s 33 sites are the same shape.
+and every KAT row stays untouched. `hw/guest/Msr.c`'s 33 sites are the same shape.
 The product survives; the state adapter does not.
 
 ### 3.2 What is VMX-shaped and must be twinned
@@ -202,10 +202,10 @@ The product survives; the state adapter does not.
 | `hw/vmx/Vmx.c`, `hw/vmx/Vmx.h`, `hw/vmx/VmxExitAsm.S`, `hw/vmx/VmxAsm_sysv.S`, `hw/vmx/VmxBench.c/h` | 5,849 | **100%** | VMXON, VMCS setup, VMX intrinsics, the exit trampoline, VMX benchmarking. |
 | `hw/vmx/VmxExit.c` | 15,834 | ~40% (6,334) | The exit-reason dispatch and the VMCS accessors are VMX; the guest-facing policy (CPUID/MSR/IO/exception/`#UD` handling, shadow-paging state machine, instruction-length bookkeeping) is reusable C. The 709 `VmxRead`/`VmxWrite` sites are the mechanical part. |
 | `hw/vmx/VmxHost.c` | 1,863 | ~15% (279) | PE relocation, identity page tables, GDT/TSS/IDT, the arena, VA->PA, guest physical access. The VMX-specific part is the VMCS host block; the rest is exactly what the HSAVE page needs. |
-| `Sipi.c` | 5,944 | ~50% (2,972) | The real-mode interpreter is motivated by VT-x; the launch glue is VMX. The SVM target can run real mode natively, so the interpreter is a candidate for deletion, not porting. |
+| `hw/guest/Sipi.c` | 5,944 | ~50% (2,972) | The real-mode interpreter is motivated by VT-x; the launch glue is VMX. The SVM target can run real mode natively, so the interpreter is a candidate for deletion, not porting. |
 | `hw/s3/S3Resume.c` | 3,867 | ~70% (2,707) | The S3 script executes VMXON/VMPTRLD/VMLAUNCH byte sequences; the SVM stub is a different instruction stream. The surrounding S3 plumbing is reusable. |
-| `DxeMain.c` | 4,977 | ~10% (498) | Deferred launch, AP sweep, protocol install are reusable; the CPU gate and the launch call are vendor-specific. |
-| `Msr.c` | 2,517 | ~10% (252) | Mostly MSR policy; the VMCS-shadow bits are VMX. |
+| `hw/platform/DxeMain.c` | 4,977 | ~10% (498) | Deferred launch, AP sweep, protocol install are reusable; the CPU gate and the launch call are vendor-specific. |
+| `hw/guest/Msr.c` | 2,517 | ~10% (252) | Mostly MSR policy; the VMCS-shadow bits are VMX. |
 | `hw/emu/Emulator.c` | 3,094 | ~5% (155) | The 23 state-fetch sites and the XMM guards. |
 
 Measured root C/H/S total: **85,099 lines**. Estimated VMX-specific:
@@ -908,7 +908,7 @@ line, so the per-CPU machinery is not required to make M2 pass - it is
 independently proven.
 
 **What was reused unmodified.**  `hw/emu/Emulator.c`, `hw/emu/Emulator.h`, `EmulatorKAT.*`,
-`X86.*`, `GuestMemory.c` and the KAT tables are untouched by this phase.  The
+`X86.*`, `hw/guest/GuestMemory.c` and the KAT tables are untouched by this phase.  The
 SVM backend calls exactly two public functions of the product -
 `EmulatorSetDecodeMode()` and `EmulatorEmulateStream()` - plus
 `VmxGetCurrentGuestState()` to check which CPU's register file it is looking
@@ -1243,7 +1243,7 @@ update.
 | `RejectLongModePe` | `PE 1->0` while `EFER.LME=1` | refused **by name**, run stops | needs the CS/segment rebuild VT-x gets from its VM86 thunk; SVM can run real mode natively but not *this* transition |
 | `ClearPe` | `PE 1->0`, `PG=0` | applied literally; if PG was on, the illusion arms | **the row with no VT-x counterpart at all**: SVM needs no VM86 thunk, no `VmxThunkVm86ReentryOk` representability check, no `ThunkCallerCr0` |
 | `EnterPaging` | `PG 0->1`, `PAE=1`, CR3 usable | **the commit**: `ShadowPaging=FALSE`, the guest's recorded CR3 installed, `TLB_CONTROL=1` | VT-x's `VmxThunkCr0EndPaging` / the `SPof` branch; the cf7a3da commit point |
-| `EnterPagingNoPae` | `PG 0->1`, `CR4.PAE=0` | refused **by name**, run stops | VT-x *masks* PAE on and hands over the identity map; the walker here has no 32-bit non-PAE format (`GuestMemory.c` returns `EFI_UNSUPPORTED`), and a silent mask would make the emulator translate with a different format than the CPU uses |
+| `EnterPagingNoPae` | `PG 0->1`, `CR4.PAE=0` | refused **by name**, run stops | VT-x *masks* PAE on and hands over the identity map; the walker here has no 32-bit non-PAE format (`hw/guest/GuestMemory.c` returns `EFI_UNSUPPORTED`), and a silent mask would make the emulator translate with a different format than the CPU uses |
 | `EnterPagingNoCr3` | `PG 0->1`, CR3 base = physical 0 | refused **by name** | a #PF-on-first-fetch is the architecture's answer; the VMM cannot back it, so it says so |
 | `LeavePaging` | `PG 1->0`, `LME=0` | the illusion arms: save the live CR3, `PG=0` live, guest sees its own value | VT-x's `SPon`; on SVM the live CR3 stays the guest's (the CPU ignores it while PG=0), so there is no identity-CR3 install step - see §13.2 |
 | `LeavePagingLong` | `PG 1->0` while `EFER.LME=1` | same, and this is the row the **64->32-bit bootmgr thunk** needs | natively this `mov cr0` is a `#GP` (LMA=1 cannot lose PG); the intercept is the *only* thing that makes the illusion possible - the exact transition `cf7a3da` made coherent |
@@ -1543,10 +1543,10 @@ OS boot needs before a marker can be reached.
 | # | item | effort | depends on | notes |
 |---|---|---|---|---|
 | 1 | `VMLOAD`/`VMSAVE` + `STGI`/`CLGI` | 2-3 | - | wrappers already assembled; the work is the *sequencing*: host state saved once per root entry (the VMCB fields are guest state, so the host's FS/GS/KernelGS/PAT/STAR must survive in a trampoline-owned VMCB page), `VMSAVE` on entry / `VMLOAD` on exit, and `CLGI`/`STGI` around root windows that must not take an interrupt.  A register-canary KAT is part of it.  (M3 gate) |
-| 2 | MSRPM + IOPM policy and handlers | 4-6 | 1 | 2 bits/MSR over three ranges and 1 bit/port; the encoders are not the VT-x bitmaps.  The handlers are the `Msr.c`/`hw/vmx/VmxExit.c` ports: EFER, APIC, PAT/MTRR, SYSENTER, and the FADT `PM1a_CNT` S3 trap.  (M3 gate) |
+| 2 | MSRPM + IOPM policy and handlers | 4-6 | 1 | 2 bits/MSR over three ranges and 1 bit/port; the encoders are not the VT-x bitmaps.  The handlers are the `hw/guest/Msr.c`/`hw/vmx/VmxExit.c` ports: EFER, APIC, PAT/MTRR, SYSENTER, and the FADT `PM1a_CNT` S3 trap.  (M3 gate) |
 | 3 | CPUID overlay reuse | 2-3 | - | `hw/cpuid/Cpuid.c`'s 1 VMCS read becomes a VMCB read; the CPUID intercept becomes a dispatch entry using the phase-3 decoder for the length (M1's `+2` is already retired).  (M3 gate) |
 | 4 | Deferred launch at `ExitBootServices` | 6-9 | 1,2,3,5,6 | the largest item: relocation + copy-sync manifest + publication, the **host identity map** (§13.3), the EBS notification hook, and the launch/teardown state machine.  (M3 gate) |
-| 5 | AP park + SIPI | 5-8 | 1 | SVM has no `WAIT_FOR_SIPI` and no SIPI intercept: the APs must be parked in a VMCB and released by an INIT intercept plus a host-side `VMRUN`, then handed to the OS.  A redesign, not a port of `Sipi.c`.  (M3 gate) |
+| 5 | AP park + SIPI | 5-8 | 1 | SVM has no `WAIT_FOR_SIPI` and no SIPI intercept: the APs must be parked in a VMCB and released by an INIT intercept plus a host-side `VMRUN`, then handed to the OS.  A redesign, not a port of `hw/guest/Sipi.c`.  (M3 gate) |
 | 6 | MADT | 2-3 | 5 | the vCPU list/APIC IDs the OS uses to start the APs (`hw/cpuid/MadtX2Apic.c` reuse).  (M3 gate) |
 | 7 | S3 re-arm | 4-6 | 4 | an SVM wake stub (restore `EFER.SVME`, rebuild HSAVE/VMCB) replacing the VMXON/VMPTRLD/VMLAUNCH byte stream. |
 | 8 | Guest self-test | 2-3 | 2,3 | the product's KAT as a guest-visible self-test, so an OS boot has a canary that does not depend on the VMM's own serial log. |
@@ -1583,7 +1583,7 @@ The three outcomes (row decision, in-range with a clear bit = native, out of
 range = always intercepted) are distinct and the KAT pins all three.
 
 The policy is stated as a table of rows (`mSvmMsrPolicy[]`) whose decisions are
-Msr.c's, and both maps are derived from it:
+hw/guest/Msr.c's, and both maps are derived from it:
 
 | MSR | name | bits | action | VT-x twin |
 |---|---|---|---|---|
@@ -2061,7 +2061,7 @@ not assumed.
 
 That assertion now has a CI arm of its own:
 `.github/workflows/svm-profiles.yml`, triggered on any push or pull request
-touching `hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `hw/vmx/VmxHost.c` and the
+touching `hw/svm/**` (plus `Sse42HvDxe.inf`, `hw/platform/DxeMain.c`, `hw/vmx/VmxHost.c` and the
 build script).  It builds **both** profiles and fails if either does not
 compile, if the shipped image contains one `vmrun`/`vmload`/`vmsave`/
 `vmmcall`/`stgi`/`clgi`, or if the launch image contains no `VMRUN`.  That is
@@ -2173,7 +2173,7 @@ is what must confirm the COM1 string.  The launch itself is not regressed.
 (`docs/logs/vtx-launcher-direct-ebs-com2.txt`.)
 
 **The shipped profile.**  The new code is inside `#if SSE42HV_SVM_LAUNCH`
-(`DxeMain.c`) or in the CI-only launcher, so the shipped image is unchanged.
+(`hw/platform/DxeMain.c`) or in the CI-only launcher, so the shipped image is unchanged.
 `build-profiles.ps1 -Profiles prod` built it warning-free at **631,104 B**
 (80,349 disassembled instructions) with **0** `vmrun`/`vmload`/`vmsave`/
 `vmmcall`/`stgi`/`clgi`; the same build with `-SvmLaunch` is **694,496 B** and
@@ -2988,7 +2988,7 @@ that the platform is x2APIC - faking the CPUID bit and publishing MADT type-9
 entries - and then emulating every x2APIC MSR the OS touches: TPR/EOI, APIC ID,
 LDR/DFR, SVR, ISR/TMR/IRR, the LVT entries, the timer and the ICR/self-IPI.
 That is a virtual platform (the VT-x backend's `hw/cpuid/Cpuid.c` + `hw/cpuid/MadtX2Apic.c` +
-`Msr.c` x2APIC path, which is itself an optional `PcdSse42HvForceX2ApicPlatform`
+`hw/guest/Msr.c` x2APIC path, which is itself an optional `PcdSse42HvForceX2ApicPlatform`
 profile), not an intercept-bit change.
 
 **16.1.5 SVM has no `WAIT_FOR_SIPI` guest state.**  VMX's guest activity state
@@ -3063,7 +3063,7 @@ half of it is portable.
   the VMCS `WAIT_FOR_SIPI` activity state without touching its guest RIP/RSP/CR
   state, so the follow-up SIPI can start it in real mode.
 * A SIPI delivered to a non-root CPU in `WAIT_FOR_SIPI` is exit reason 4, and
-  `HandleSipi` runs `SipiEmulateAndLaunch` (`Sipi.c`).  Wolfdale has no
+  `HandleSipi` runs `SipiEmulateAndLaunch` (`hw/guest/Sipi.c`).  Wolfdale has no
   "unrestricted guest", so a real-mode VM entry with `CR0.PE=0` is rejected:
   the trampoline the OS wrote is interpreted in VM86 (LGDT/`mov cr0` take #GP,
   the handler applies the transition in the VMCS) until it reaches protected
@@ -3074,7 +3074,7 @@ half of it is portable.
   the guest's `WRMSR 0x830` is intercepted by the MSR bitmap, the driver decodes
   delivery mode/destination, records the SIPI vector, withholds the physical
   ICR write for APs it owns, and kicks the AP with a physical INIT (which always
-  exits) so `HandleInit` runs the same VM86 launch.  `Msr.c` documents the
+  exits) so `HandleInit` runs the same VM86 launch.  `hw/guest/Msr.c` documents the
   xAPIC blind spot in the same words the APM does: no APIC-access
   virtualization, no EPT, and an MMIO store is not an I/O-port access.
 
@@ -3705,11 +3705,11 @@ rows; every number is from a run of the image named beside it.
 | **M2, one CPU** | `SVM M2: CPU0 (PASS) vmcb=0x3F952000 hsave=0x3F953000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F959005 UD2=0x46@0x3F959018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(... -> 1/1/1)` |
 | **M2, two CPUs** | `docs/logs/svm-k8-m2-com2.txt`: CPU0 `vmcb=0x3F950000 hsave=0x3F951000`, CPU1 `vmcb=0x3F944000 hsave=0x3F945000`, each `exits=3 (ud=2 hlt=1 other=0) emulated=2`, both `popcnt=13 crc32=0x92A950E4 verdict=1`, each HSAVE `rip/rsp/rax` matching `1/1/1`; `SVM M2: PASS on 2 CPU(s)` |
 | Guest-visible results | `POPCNT(0x12345678) = 13`, `CRC32C(seed 0x9ABCDEF0, 0x11223344) = 0x92A950E4`, both read back by the **guest** from its own memory and both compared **in the guest** (`verdict=1`) |
-| Emulator reuse | `hw/emu/Emulator.c` / `hw/emu/Emulator.h` / `EmulatorKAT.*` / `X86.*` / `GuestMemory.c` **unmodified** in this phase; the SVM backend calls `EmulatorSetDecodeMode()` and `EmulatorEmulateStream()` only |
+| Emulator reuse | `hw/emu/Emulator.c` / `hw/emu/Emulator.h` / `EmulatorKAT.*` / `X86.*` / `hw/guest/GuestMemory.c` **unmodified** in this phase; the SVM backend calls `EmulatorSetDecodeMode()` and `EmulatorEmulateStream()` only |
 | Prod build (phase 2, shipping profile) | `out/svm-p2-prod/Sse42HvDxe_prod.efi`, 628,192 bytes, SHA256 `84233D13...7AF302`, 0 warnings, 58.5 s (no `-SvmLaunch`, built at the phase-2 tip `1935d17`): **the same size as phase 1's prod image**, i.e. the phase-2 code is compiled out of a shipped build |
 | ISA guard (prod, phase 2) | 79,733 instructions, 0 disallowed, 13 reviewed guest probes; "every instruction is inside the Wolfdale baseline" (unchanged from phase 1) |
 | SVM instructions in the phase-2 prod image | **0** in 80,103 disassembled lines (`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi`); the launch build contains exactly 7 (the six wrappers plus the trampoline's `vmrun`), so the check is a real positive/negative pair |
-| VT-x regression | **not re-run locally in phase 2 either.** The phase-2 diff touches `hw/svm/*`, `Sse42HvDxe.inf` (+1 `.S`), the AMD branch of `DxeMain.c`, `docs/` and `hw/bochs/patches/` - no Intel handler, no VMX assembly, no shared emulator file. The prod build and the ISA guard are green; the CI arms (`rig.yml`) remain the authoritative "VT-x still green" gate. |
+| VT-x regression | **not re-run locally in phase 2 either.** The phase-2 diff touches `hw/svm/*`, `Sse42HvDxe.inf` (+1 `.S`), the AMD branch of `hw/platform/DxeMain.c`, `docs/` and `hw/bochs/patches/` - no Intel handler, no VMX assembly, no shared emulator file. The prod build and the ISA guard are green; the CI arms (`rig.yml`) remain the authoritative "VT-x still green" gate. |
 | **Prod build (phase 3, shipping profile)** | `out/svm-p3-prod/Sse42HvDxe_prod.efi`, **628,320 bytes**, SHA256 `4EA7FCAECD2AFB4A7E443D8C00C5BE33B3CD7AADD700893637D7C707B16E66A2`, 0 warnings, built at `d24e6db` + the phase-3 working tree with no `-SvmLaunch`.  128 bytes larger than phase 2's 628,192: the whole delta is the additive emulator paging-state seam (§12.1).  The SVM test code and the decoder are compiled out; the image contains **0** SVM instructions |
 | **Launch build (phase 3)** | `out/svm-p3/Sse42HvDxe_prod.efi`, 655,072 bytes, SHA256 `F8D0BD28378B075E37D88D6AAD7C76DAD74616315D14E2E8AF25EF97E976477B`, 0 warnings, 85.2 s (`-SvmLaunch`).  The evidence run used this image.  One edit landed after it: the two phase-3 helper *declarations* at the top of `Svm.c` were wrapped in `#if SSE42HV_SVM_LAUNCH` so a shipping build does not carry unused static declarations.  In a launch build that macro is 1, so the preprocessed translation unit is unchanged; rebuilt from the committed tree it is **655,072 bytes again** (same size; the hash differs only by build timestamp).  The edit exists to make the prod build warning-free |
 | **OVMF arm (phase 3)** | `out/svm-p3-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `E896686BB68695D6F9CB8F4B28DD5646892EF3119A4EADB0F16D04A320BABC9F` |

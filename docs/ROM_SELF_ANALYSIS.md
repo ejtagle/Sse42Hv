@@ -586,7 +586,7 @@ why the estimate is days and not weeks.
 | cross-checks C1–C3 | 1 day |
 | database reconciliation + the four verdicts + bug-report block | 1 day |
 | CMOS dump / single-bit write / reset / post-boot verification, refusal paths, logging | 1–2 days |
-| integration into the driver UI (`DxeMain.c`, `Sse42HvGfx*`) + an off-board test harness | 2 days |
+| integration into the driver UI (`hw/platform/DxeMain.c`, `Sse42HvGfx*`) + an off-board test harness | 2 days |
 | **first hardware-tryable milestone** (read + parse + derive, *no writes*) | **≈ 5–6 days** |
 | **complete, read + write + verify** | **≈ 12–15 working days** |
 

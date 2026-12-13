@@ -38,7 +38,7 @@ the guest:
 * An EFIAPI callee of `hw/vmx/VmxExitAsm.S` losing its `EFIAPI` annotation: the
   callee becomes a default-convention (SysV on GCC/clang) function while the
   assembly still passes `RCX` and reserves the MS home area.  The first VM
-  exit calls it with the wrong registers.  `hw/vmx/VmxExit.h`/`Internal.h` keep
+  exit calls it with the wrong registers.  `hw/vmx/VmxExit.h`/`hw/platform/Internal.h` keep
   static assertions on those prototypes for exactly this reason.
 
 The assembler can catch none of these.  What it *can* catch is an unknown
