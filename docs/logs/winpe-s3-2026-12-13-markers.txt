@@ -1,0 +1,79 @@
+WinPE 10.0.26100.1 + Sse42HvDxe: the guest's own S3 ladder, 2026-12-13.
+
+The files below were read back out of the run's FAT32 disk image with 7-Zip
+(they are the guest's writes, not host copies).  startnet.cmd, as baked into
+the WIM:
+  set MARK=WINPE-S3-SLEEP-%RANDOM%-%RANDOM%
+  ... echo %MARK%-PRE / -AFTER-WPEINIT / -BEFORE-SLEEP1 ...
+  rundll32.exe powrprof.dll,SetSuspendState 0,1,0
+  set RC1=%ERRORLEVEL%
+  ... echo %MARK%-AFTER-SLEEP1 rc=%RC1% ...
+  if not "%RC1%"=="0" goto attempt2    (attempt 2 is 0,0,0)
+  ... echo %MARK%-DONE ...
+  cmd.exe
+
+--- S3-STAGE.TXT (every volume with a drive letter) -------------------
+(cmd's echo writes a trailing space before the redirection; the trailing
+whitespace was stripped from these lines so the repository whitespace gate
+passes - nothing else is changed.)
+
+WINPE-S3-SLEEP-31608-25836-PRE
+
+Microsoft Windows [Version 10.0.26100.1]
+WINPE-S3-SLEEP-31608-25836-AFTER-WPEINIT NPROC=2
+WINPE-S3-SLEEP-31608-25836-BEFORE-SLEEP1
+WINPE-S3-SLEEP-31608-25836-AFTER-SLEEP1 rc=0
+WINPE-S3-SLEEP-31608-25836-DONE
+
+--- S3-POWERCFG.TXT (powercfg /a, run before wpeinit) -----------------
+
+The following sleep states are not available on this system:
+    Standby (S1)
+	The system firmware does not support this standby state.
+	Windows Preinstallation Environment does not support this standby state.
+	An internal system component has disabled this standby state.
+		Graphics
+
+    Standby (S2)
+	The system firmware does not support this standby state.
+	Windows Preinstallation Environment does not support this standby state.
+	An internal system component has disabled this standby state.
+		Graphics
+
+    Standby (S3)
+	Windows Preinstallation Environment does not support this standby state.
+	An internal system component has disabled this standby state.
+		Graphics
+
+    Hibernate
+	Windows does not support Hibernate during the upgrade process.
+	Windows Preinstallation Environment does not support Hibernate.
+
+    Standby (S0 Low Power Idle)
+	The system firmware does not support this standby state.
+
+    Hybrid Sleep
+	Standby (S3) is not available.
+	Hibernation is not available.
+
+    Fast Startup
+	Hibernation is not available.
+
+
+--- what the ladder says ---------------------------------------------
+
+All five markers are present, so startnet.cmd executed to its end; the
+console window title is "X:\windows\system32\cmd.exe - startnet.cmd" in
+frame 023_1532s.png and the DONE echo is on the screen in the committed
+screenshot.
+
+AFTER-SLEEP1 rc=0: rundll32 returned success, and the machine did not sleep.
+The reason is the powercfg output: S3 is not available on this system -
+"Windows Preinstallation Environment does not support this standby state"
+and "an internal system component has disabled this standby state: Graphics".
+S1/S2 are unavailable for the same reason, S0 Low Power Idle is not offered
+by the firmware, and hibernate is unsupported in WinPE.  SetSuspendState on a
+state the platform does not offer returns success without asking the
+firmware to suspend, so no SLP_TYP=S3|SLP_EN write exists to trap.  The two
+PM1a writes the driver did see are SLP_TYP=0 with SLP_EN clear
+(class=0, forwarded): the OS's own boot-time accesses, not a sleep request.

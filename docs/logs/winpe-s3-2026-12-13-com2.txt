@@ -1,0 +1,46 @@
+WinPE 10.0.26100.1 + Sse42HvDxe: the S3 attempt, 2026-12-13 (task/closing-items).
+
+Fixture: Bochs 3.1.devel (local MSVC build, edkenv copy) + OVMF built from
+origin/master 3a757f0 with the driver staged from the hw/ module trees,
+  OVMF-winpe.fd sha256 73284787FB7D0FDC65AB014E616BDB08B972513CF9C3DDFF5D89D27A85257607
+WinPE 10.0.26100.1 boot.wim (work\duet\winpe) with Windows\System32\startnet.cmd
+replaced (offline wimlib update, boot index preserved; the CI uses DISM), FAT32
+MBR disk 513.8 MB, 2 vCPU / 3072 MB / core2_penryn_t9600 / ips=1000000000.
+
+COM1 = OVMF console; COM2 = the driver (the firmware console also writes there,
+so only whole [Sse42Hv] lines are quoted).  The guest's own startnet.cmd ladder
+is in winpe-s3-2026-12-13-markers.txt; the console capture is
+docs/screenshots/windows-11-25h2-winpe-s3-console.png.
+
+Timeline (wall, from the run's meta.txt): backend 65.7 s, KAT 86.1 s, BDS
+203.7 s, Windows loader ExitBootServices 1071.9 s, CPU1 SIPI 1097.9 s, the
+console window on the framebuffer 1511 s, startnet.cmd titled in the window
+1532 s, the guest's DONE echo by ~1755 s.  The 2400 s budget then expired;
+there is no S3 entry in the log because the guest never requested one.
+
+--- driver lines (verbatim, COM2) ---
+[Sse42Hv] ACPI _S3-removal self-test OK (renamed=4 [plain+root], s3typ=1, s5typ=0, checksum ok, idempotent; live scan: tables=0 found=0 renamed=0)
+[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0x604 (PCD 0x604), PM1b_CNT 0x0
+[Sse42Hv] S3: unconditional arm (no S3 build switch exists), 2 vCPU(s); serviceability decides
+[Sse42Hv] S3: multi-vCPU arm - every AP is parked before the sleep and re-parked on resume; real-hardware multi-vCPU resume remains UNVALIDATED
+[Sse42Hv] S3 park: reserved dummy page 0x9F000 (top page below 1 MiB) so the firmware's S3 wakeup buffer and the OS's SIPI trampoline cannot land on the AP park page or on each other
+[Sse42Hv] S3 park: 1 SIPI page(s) below 1 MiB
+[Sse42Hv] S3: PI dispatch hook registered at 0xBEB25F47 (entry time; park VMCS build follows in the launch window)
+[Sse42Hv] runtime-map compat: NOT armed - firmware vendor "" is not CLOVER, so no firmware runtime driver calls gBS after ExitBootServices; the post-EBS repair (and its write over OS-owned memory) cannot happen
+[Sse42Hv] exit-summary why=ready-to-boot total=27 r10=20 r12=1 r28=1 r31=5 cpu-exits 0=0 1=27 fetchcache=on hit=1 miss=1 flush=1
+[Sse42Hv] ACPI sleep-state scan: 2 DSDT/SSDT table(s), _S3 found=1 (policy applied at ReadyToBoot), PM1a_CNT port=0xB004 PM1b_CNT port=0x0 trusted=1, S3 SLP_TYP=1 S5 SLP_TYP=0
+[Sse42Hv] ACPI late scan re-armed PM1a_CNT trap 0x604 -> 0xB004, PM1b_CNT 0x0 -> 0x0
+[Sse42Hv] ReadyToBoot: S3 arm plan is pending - the ACPI S3 policy is applied from the final armed state at ExitBootServices (\_S3 is NOT renamed here)
+[Sse42Hv] ReadyToBoot: S3 is NOT armed at this point - an arm plan is pending and publishes after the deferred launch.  The ACPI S3 policy follows the FINAL armed state applied at ExitBootServices; if the arm fails there, \_S3 stays renamed out and a sleeBdsDxe: loading Boot0002 "UEFI Generic 1234 BXHD00011 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0xB004 (PCD 0x604), PM1b_CNT 0x0
+[Sse42Hv] S3 park: 1 AP page(s), first=0x9E000, stub 398 B (slot 512 B, code<100, params 0x100, flag 0x110, guest 0x120), park=WAIT_FOR_SIPI
+[Sse42Hv] S3 ARMED: dispatch hook at 0xBEB25F47, park page 0x9E000, 1 AP slot(s), 2 CPU(s)
+[Sse42Hv] ACPI S3 policy: ARMED - \_S3 KEPT (suspend to RAM works; the hypervisor re-arms during the S3 resume before control returns to the OS)
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x0 (size 2) SLP_TYP=0 S3=0 S5=0 armed=1 chain=0 slptyp=1/1 class=0 facs=0x0 page=0x0
+[Sse42Hv] guest PM1a_CNT I/O exit OK: wrote 0x0000 to port 0xB004 (SLP_EN clear) and resumed
+[Sse42Hv] guest S3 probe skipped: S3 ARMED - a real S3 entry is enabled (clean teardown + dispatch re-arm at resume)
+[Sse42Hv] ACPI _S3-removal self-test OK (renamed=4 [plain+root], s3typ=1, s5typ=0, checksum ok, idempotent; live scan: tables=2 found=1 renamed=0)
+[Sse42Hv] exit-summary why=ebs total=246 r0=7 r10=147 r12=1 r28=41 r30=1 r31=47 r32=2 cpu-exits 0=219 1=27 fetchcache=on hit=4 miss=5 flush=23
+[Sse42Hv] CPU1: SIPI vec=0x87 -> launch (activity=3 waitSipi=1 apState=0 sipiPark=1)
+[Sse42Hv] CPU1: SIPI vec=0x01 -> launch (activity=3 waitSipi=1 apState=1 sipiPark=0)
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x1 (size 2) SLP_TYP=0 S3=0 S5=0 armed=1 chain=0 slptyp=1/1 class=0 facs=0x0 page=0x0

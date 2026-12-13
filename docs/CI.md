@@ -85,6 +85,35 @@ absence) instead of the old always-green name grep.
   the same build with a 100 MiB FAT32 stick mounts it as
   `FAT32 "USBTARGET" 100MiB` / 104,857,600 B (`DiskIo=5`, `Partition=2`).
 
+**The dedup's status, stated precisely (2026-12-13).** Two cases are often
+argued from the rule's shape rather than measured. This is where each stands:
+
+* **Two genuinely distinct ATA media stay two.** Measured again on the current
+  volume by booting the release-candidate image with the WinPE disk as second
+  disk: `INT13: DEDUP disk 0x80 == ATA 1F0:master (527306 sectors) - native
+  BlockIo wins`, `INT13: DEDUP disk 0x81 == ATA 170:master (1052352 sectors)`,
+  `INT13: DEDUP summary suppressed=2 exposed=0`, and the menu opens exactly two
+  volumes (`SSE42HV hd0p1`, `CLOVER hd1p1`) with `VOLDIAG handles: BlockIo=4
+  DiskIo=4 SimpleFs=2 Partition=2`. Measured, not constructed.
+* **A device visible only through INT 13h keeps its INT 13h view.** The measured
+  instance is the OHCI USB stick with no ATA disk (`INT13: DEDUP disk 0x80 no
+  legacy ATA match - INT13 exposes it`, `exposed=1`, `volume 0`). That is the
+  state the rule exists for: the five native USB drivers are depex-gated until
+  the menu's `[U]` action, so no native handle exists when the dedup runs. It is
+  **one fixture**, taken before the `[U]` opener landed, and it has not been
+  repeated on the current volume because that configuration cannot be re-run in
+  Bochs without the SeaBIOS legacy-USB SMI wedge (`AGENTS.md` §9). Measured for
+  that fixture; **not** a guarantee for an arbitrary INT-13h-only medium.
+* **The rule is transitional, and nothing new should be built on it.** The
+  destination is EDK II's own ATA/SCSI/NVMe and USB drivers. Once they work on
+  the target hardware, INT 13h becomes obsolete and this rule — together with
+  the second case's evidence gap — goes with it. Do not restate these cases as
+  "guaranteed by construction".
+
+(There is **no 17-block FV** in this repository: `hw/blobs/duet/fv/DUETEFIMAINFV.Fv`
+is 1,048,576 B = 16 x 64 KiB blocks in `origin/master`, in `remotes/hw/master`
+and in the worktree this paragraph was measured from.)
+
 **The `[U]` opener is in this tree** (the claim action landed after this section was written: `hw/release/bootmenu/Sse42HvUsbProbe.c` installs `gSse42HvUsbNativePolicyProtocolGuid` from the menu's `[U]` action, which is what makes the five depex-gated USB drivers dispatchable, and `Sse42HvBootMenu.c` carries the `[U]` key and its one-way-door handling).  The USB stick in the proof below is still served by INT 13h, because the proof predates the opener; the board's `[U]` run is recorded in `docs/USB_NATIVE_HARVEST.md` and `docs/CAPABILITIES.md`.  **NVMe is present; the boot driver is now proved in Bochs (patch 0017), not on a board.**  The DUET `NvmExpressDxe` binds, the namespace enumerates, and the installer writes and reads back through it (`hw/bochs/nvme/README.md`, and the section below); that is a model-backed proof, not a board result.  The BAR0 diagnostic extension (walk every
 `PciIo` handle, print vendor:device/class and every BAR type/base/length,
 compare with the root bridge's `Configuration()` descriptors) is still the
@@ -2689,6 +2718,62 @@ directories - is ~1.9 GB and cannot be trimmed by feature selection.  It fits
 comfortably in the runner's free space (the job fails below 8 GB free before it
 starts), but it is not "way less" than the ADK.
 
+### Where the 44 minutes actually go (run 49055849560, 2026-12-13)
+
+The arm is **two Windows boots plus one firmware build**.  Step timings from the
+green run's own job record (`winpe` job 02:23:57 -> 03:07:44 = **43.8 min**):
+
+| step | wall | share |
+|---|---|---|
+| Boot the release-candidate image with the WinPE disk as second disk (boot-menu cell) | **1503 s** | 57% |
+| Boot WinPE in Bochs (OVMF cell; stops as soon as the console is on the framebuffer) | **854 s** | 32% |
+| Install the ADK (installer bootstrappers restored from cache, download skipped) | 193 s | 7% |
+| `copype` / DISM mount+inject+commit / FAT32 image | 20 / 20 / 8 s | 2% |
+| everything else (checkout, KAT audit, assertions, upload, cleanup) | ~20 s | <1% |
+
+The three "cheap" candidates, each with the saving it would really produce:
+
+* **Skip `MakeWinPEMedia` — already skipped, saving 0 s.**  There is no
+  invocation of it anywhere in the tree (the only mention is
+  `tools/mk_winpe_usb.py`'s docstring) and no ISO is built.  The media path is
+  `copype` + **one** DISM mount/copy/unmount + `build-winpe-media.py`, which is
+  exactly the "single DISM mount" alternative.  Nothing is redundant except the
+  DISM step itself, and its measured replacement is unattractive: an offline
+  `wimlib-imagex update` of the same `boot.wim` on a non-elevated host took
+  **1.4 s** against the arm's **14-20 s** DISM mount/commit.  That is 13-18 s
+  (0.5% of the job) in exchange for a third-party tool in a gated arm that uses
+  the Microsoft-supported one on purpose.  Not worth it.
+* **A trimmed image — saving ~0 s.**  The payload is a 325.7 MB `boot.wim` plus
+  the 3 MB SDI and the fonts, inside a 513.8 MB FAT32 volume (the geometry the
+  bochsrc declares).  The guest is emulation-bound, not I/O-bound: 854 s to the
+  console at 1 GIPS, while the disk image build is 9.3 s and reading the whole
+  payload from the host file cache is under a second.  Shrinking the volume or
+  pruning the WIM changes neither the guest's work nor the build by more than
+  seconds.
+* **Headless Bochs — already headless, saving 0 s.**  The green run's own
+  `bochsrc.txt` has `display_library: nogui`, Bochs' cheapest display.  There is
+  no window to suppress.
+
+So the arm cannot be made cheap by these levers.  The only substantial one is
+to run Windows **once** per push instead of twice, and the boot-menu cell's
+1503 s is **not slack**: it ends with `stop_reason=timeout`, i.e. the probe used
+its whole budget, and the cell only passes because the Windows handoff markers
+appear inside it.  `probe_bootmenu.py` now records `marker_times_s` and
+`required_markers_complete_s` (printed as "required markers complete at Ns, budget
+Ms"); before this the log said only `stop=timeout`, which is why the slack could
+not be quantified from a run.  The next run of the cell states it.
+
+**The arm was also red on the source-tree move, and that is the reason it could
+not be measured from `master` for a day.**  Run **49058613010** (commit
+`3a757f0`) failed the `firmware` job's "Build the WinPE-arm firmware" in **2 s**
+with `Sse42HvDxe.inf(32): error 000E: File/directory not found in workspace ...
+DxeMain.c`: the source-tree step 4/4 updated `build-profiles.ps1` and
+`prepare-ovmf.ps1` to stage the eight `hw/` module trees, but not
+`prepare-winpe-firmware.ps1`, which still copied only the (now empty) repository
+root plus `hw/svm/`.  It now stages `hw/{vmx,emu,cpuid,s3,guest,platform,gfx,svm}`
+like its siblings and refuses to build if any source named by the staged INF is
+missing, listing every missing name.
+
 ### The exact commands (a future runner image will need them)
 
 The ADK is version-pinned, not "latest": the two `go.microsoft.com/fwlink` ids
@@ -2786,6 +2871,30 @@ run and none of them is visible in a design review:
   exits with code 1 through its `exit()` stub.  The assertion allows that one
   panic and no other, and the boot step stops early when it sees it instead of
   burning the budget.
+
+**S3 with this guest: the guest refuses (measured 2026-12-13, `docs/WINPE_S3.md`).**
+`startnet.cmd` was baked into the WIM to write a stage marker, run `wpeinit`,
+call `rundll32.exe powrprof.dll,SetSuspendState 0,1,0`, report the return code
+and print a `DONE` marker.  With the console in view, all five markers are on
+the boot disk and on screen, and the guest's own `powercfg /a` is the answer:
+**S3 is not available - "Windows Preinstallation Environment does not support
+this standby state"** (the graphics component disables it too).  The call
+returns **rc 0 without sleeping**, so no `SLP_TYP=S3|SLP_EN` write ever reaches
+PM1a_CNT and the driver's trap has nothing to catch; the only PM1a writes the
+driver sees are `SLP_TYP=0` with `SLP_EN` clear (`class=0`, forwarded).  The
+driver side is armed and measured in the same run (`ACPI S3 policy: ARMED -
+\_S3 KEPT`, trap moved to the real port `0x604 -> 0xB004`, `S3 ARMED: dispatch
+hook at 0xBEB25F47`, AP park page `0x9E000`), and the FACS waking vector used
+by a *Windows* S3 therefore remains unmeasured - WinPE never writes one.  The
+required synthetic `boot-ovmf-s3` arms still prove the whole cycle; what this
+run adds is that the real guest will not ask for it.
+
+**The 2-vCPU stall above does not reproduce on the `3a757f0` firmware.**  The
+local arm with **2 vCPUs** reached the console (window at 1511 s, `startnet.cmd`
+running at 1532 s, the guest's `DONE` by ~1755 s) with Windows' own SIPI
+bringing CPU1 up at 1098 s (`CPU1: SIPI vec=0x01 -> launch`).  The arm keeps
+**one vCPU** for cost and because that is the configuration `rig.yml` proves -
+not because two are broken.
 
 ### Why it is manual and nightly
 
