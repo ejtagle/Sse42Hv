@@ -160,9 +160,24 @@ $evidencePath = Join-Path $resultDir "assertion-evidence.txt"
 # (269 vs 265 at the last measurement).  This asserts both "the whole battery
 # ran" and "nothing failed" without pinning a total that a new KAT would
 # invalidate.
+#
+# The AMD-V arms do not run it and must not be asserted to.  The battery is a
+# VT-x machine-model harness (it drives the VMCS-backed paging provider and
+# leaves state the SVM launch does not expect); the AMD entry path installs the
+# SVM backend and defers the launch, and calling EmulatorKAT() there was
+# measured to stall the arm (13 min where the same arm without it stopped at
+# 26 s) and was reverted.  Requiring the line here would be an assertion that
+# can never pass.  The AMD arms' instruction-level evidence is the guest
+# itself: the identity-map test, VMRUN, the kernel, /init and its syscalls,
+# and GUEST: DONE.  "KAT not run on this back-end" is the honest statement,
+# not a pass.
 # ---------------------------------------------------------------------------
-$katMatch = [regex]::Match($com2, '\[KAT\] === Summary: (\d+) passed, (\d+) failed ===')
 $katTotal = 0
+if ($svmMode) {
+    $katNotApplicable = $true
+    Write-Output "KAT: not required for mode $Mode (VT-x machine-model battery; the AMD entry path does not run it - see docs/CI.md)"
+} else {
+$katMatch = [regex]::Match($com2, '\[KAT\] === Summary: (\d+) passed, (\d+) failed ===')
 if (-not $katMatch.Success) {
     $errors.Add("MISSING: '[KAT] === Summary: <N> passed, 0 failed ===' in COM2 - the KAT battery did not complete (or reported failures)")
 } else {
@@ -189,13 +204,14 @@ if ($floor -le 0) {
 if ($katTotal -lt $floor) {
     $errors.Add("KAT SHORT: run reported $katTotal passes, but the source has $floor KAT_PASS call sites - part of the battery was skipped")
 }
+}
 
 # ---------------------------------------------------------------------------
 # The driver banner / entry path (all DEBUG_INFO on COM2).  The CPU count is
 # part of the claim: 1 vCPU for the original launcher arm, 2 for every Linux
 # arm (S3 must exercise the AP park/re-arm path, not a single-CPU resume).
 # ---------------------------------------------------------------------------
-Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ==='
+if (-not $svmMode) { Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ===' }
 Need "driver CPU detection line"    $com2 ("\[Sse42Hv\] detected " + $expectedCpus + " logical CPU\(s\)")
 if ($svmMode) {
     #
@@ -531,14 +547,15 @@ $key2 = @($com2 -split "`n" | Where-Object {
 $key1 = @($com1 -split "`n" | Where-Object {
     $_ -match 'CI-LAUNCHER: (DXE|ReadyToBoot|ExitBootServices|guest CPUID|guest workload)|SELFTEST\]|Linux version|smp: Brought|GUEST:|S3INIT:'
 } | Select-Object -Last 12) -join " | "
-$evidenceText = ("mode=" + $Mode + " KAT=" + $katTotal + " floor=" + $floor +
+$katLabel = if ($svmMode) { "n/a" } else { "$katTotal/0" }
+$evidenceText = ("mode=" + $Mode + " KAT=" + $katLabel + " floor=" + $floor +
     " driverlines=" + $driverLines + " status=[" + $statusText + "]`nCOM2=[" +
     $key2 + "]`nCOM1=[" + $key1 + "]")
 [System.IO.File]::WriteAllText($evidencePath, $evidenceText)
 [System.IO.File]::WriteAllText($errorsPath, ($errors -join "`n"))
 
 Write-Output "assert mode          : $Mode (expected $expectedCpus vCPU)"
-Write-Output "KAT total reported   : $katTotal (floor from source: $floor)"
+Write-Output "KAT total reported   : $katLabel (floor from source: $floor)"
 Write-Output "driver lines (COM2)  : $driverLines"
 Write-Output "driver log bytes     : $($com2.Length)"
 Write-Output "guest/launcher bytes : $($com1.Length)"
@@ -576,9 +593,9 @@ $claim = if ($Mode -eq "launcher") {
 } elseif ($Mode -eq "linux-x2apic") {
     "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
 } elseif ($Mode -eq "svm-linux") {
-    "KAT $katTotal/0, Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, kernel accepted boot_params, /init ran, 1 CPU (the SVM MADT pin), no crash markers"
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, kernel accepted boot_params, /init ran and executed its syscalls, 1 CPU (the SVM MADT pin), no crash markers"
 } elseif ($Mode -eq "svm-linux-s3") {
-    "KAT $katTotal/0, AMD-V 1-vCPU+1-parked-AP S3 through the FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, AP parked, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, AP re-parked, guest VMRUN at its own stashed vector and resumed"
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), AMD-V 1-vCPU+1-parked-AP S3 through the FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, AP parked, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, AP re-parked, guest VMRUN at its own stashed vector and resumed"
 } elseif ($Mode -eq "vtx-s3-legacy") {
     "KAT $katTotal/0, VT-x 2-vCPU S3 through the LEGACY FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, 1/1 AP parked, platform reset, stub rebuilt VMX, AP re-parked, guest entered at its own vector in VM86 and idle in HLT"
 } elseif ($Mode -eq "vtx-s3-pi") {
@@ -643,7 +660,7 @@ if ($Mode -eq "svm-linux-s3") {
         if ($m.Success) { $evidence += $m.Value }
     }
 }
-$notice = ("KAT " + $katTotal + "/0 " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
+$notice = ("KAT " + $katLabel + " " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
 Write-Output ("::notice title=RIG PASS (" + $Mode + ")::" + $notice)
 
 Write-Output ""

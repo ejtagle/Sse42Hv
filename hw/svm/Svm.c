@@ -3911,11 +3911,33 @@ SvmHandleMsrExit (
       Value = Vcpu->MsrApicBaseView;
     }
     break;
+  //
+  // SYSCALL / SYSENTER: the VMCB field is the guest's saved view, but the
+  // instruction executes against the LIVE MSR.  VMRUN/#VMEXIT do NOT load or
+  // save these MSRs - AMD64 APM Vol. 2 section 15.5.2 lists FS, GS, TR, LDTR,
+  // KernelGsBase, STAR, LSTAR, CSTAR, SFMASK and SYSENTER_CS/ESP/EIP as the
+  // state VMSAVE/VMLOAD transfer, "complement[ing] the state save/restore
+  // abilities of VMRUN and #VMEXIT"; the KVM/SVM entry path is the proof that
+  // this is how silicon behaves (arch/x86/kvm/svm/vmenter.S does `vmload` of
+  // the guest VMCB before `vmrun` and `vmsave` of it after `#vmexit`, and
+  // `svm_copy_vmrun_state()` copies only the fields VMRUN handles).
+  //
+  // This backend does not call VMSAVE/VMLOAD around the OS-facing guest yet,
+  // so a shadowed write must also reach the hardware MSR or the guest's very
+  // first `syscall` executes with LSTAR=0 / STAR=0.  Measured on the AMD Linux
+  // arm: the kernel reached `Run /init` at t=2.41 s, /init's `syscall` jumped
+  // to CS=0:RIP=0 and the instruction fetch at 0 took #PF(0x10) at CPL 0 on the
+  // user stack, which is the double fault the arm used to report.  The VT-x
+  // backend makes the same choice for the same reason (Msr.c: "the guest's
+  // SYSCALL/SYSRET/SWAPGS execute against the hardware MSR ... Write it
+  // through"), and nothing that runs in the VMM uses these MSRs.
+  //
   case 0xC0000081u:                                  // STAR
     if (IsWrite) {
       Vcpu->MsrStarView = (UINT64)X86GetGpr32 (REG_RAX) |
                           ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Star   = Vcpu->MsrStarView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrStarView);
     } else {
       Value = Vcpu->MsrStarView;
     }
@@ -3925,6 +3947,7 @@ SvmHandleMsrExit (
       Vcpu->MsrLstarView = (UINT64)X86GetGpr32 (REG_RAX) |
                            ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Lstar   = Vcpu->MsrLstarView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrLstarView);
     } else {
       Value = Vcpu->MsrLstarView;
     }
@@ -3934,6 +3957,7 @@ SvmHandleMsrExit (
       Vcpu->MsrCstarView = (UINT64)X86GetGpr32 (REG_RAX) |
                            ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Cstar   = Vcpu->MsrCstarView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrCstarView);
     } else {
       Value = Vcpu->MsrCstarView;
     }
@@ -3943,6 +3967,7 @@ SvmHandleMsrExit (
       Vcpu->MsrFmaskView = (UINT64)X86GetGpr32 (REG_RAX) |
                            ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Fmask   = Vcpu->MsrFmaskView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrFmaskView);
     } else {
       Value = Vcpu->MsrFmaskView;
     }
@@ -3951,6 +3976,7 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Vcpu->MsrSysenterCsView  = (UINT64)X86GetGpr32 (REG_RAX);
       Vmcb->Save.SysenterCs    = Vcpu->MsrSysenterCsView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrSysenterCsView);
     } else {
       Value = Vcpu->MsrSysenterCsView;
     }
@@ -3959,6 +3985,7 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Vcpu->MsrSysenterEspView = (UINT64)X86GetGpr32 (REG_RAX);
       Vmcb->Save.SysenterEsp   = Vcpu->MsrSysenterEspView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrSysenterEspView);
     } else {
       Value = Vcpu->MsrSysenterEspView;
     }
@@ -3967,6 +3994,7 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Vcpu->MsrSysenterEipView = (UINT64)X86GetGpr32 (REG_RAX);
       Vmcb->Save.SysenterEip   = Vcpu->MsrSysenterEipView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrSysenterEipView);
     } else {
       Value = Vcpu->MsrSysenterEipView;
     }

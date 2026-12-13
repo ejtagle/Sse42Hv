@@ -1215,84 +1215,105 @@ step needed one more fix:
   then `HLT idle 1 ... intercept dropped`, and the boot continued from
   t=2.09 s to `Run /init` at t=2.40 s.
 
-**The remaining blocker is in the model, not in the launch.**  The first
-ring-3 -> ring-0 transition after `Run /init` double-faults:
+**The remaining blocker was NOT the model's task-state handling.**  The guest
+reached `Run /init` and then double-faulted, which an earlier round attributed
+to Bochs' SVM not saving/loading TR/FS/GS in `VMRUN`/`#VMEXIT`.  That
+attribution is wrong on the architecture and was disproved by measurement:
+
+* **The architecture.**  `VMRUN`/`#VMEXIT` load/save the ES/CS/SS/DS segment
+  records plus GDTR/IDTR, EFER, CR0/2/3/4, DR6/7, RFLAGS, RIP/RSP/RAX and CPL
+  - they do **not** touch FS, GS, TR, LDTR, KernelGsBase, STAR, LSTAR, CSTAR,
+  SFMASK or SYSENTER_CS/ESP/EIP.  Those are the VMSAVE/VMLOAD set: AMD64 APM
+  Vol. 2 section 15.5.2 says those instructions "transfer additional guest
+  register context ... complement the state save/restore abilities of VMRUN
+  instruction and #VMEXIT" and lists exactly that state, and the VMCB layout
+  figure marks those fields as VMSAVE/VMLOAD state.  KVM's entry path is the
+  executable proof that silicon behaves this way: `arch/x86/kvm/svm/vmenter.S`
+  does `vmload` of the guest VMCB before `vmrun` and `vmsave` of it after
+  `#vmexit`, while `svm_copy_vmrun_state()` copies only the fields VMRUN
+  handles.  QEMU's TCG SVM draws the same line (`helper_vmrun`/`do_vmexit` vs
+  `helper_vmload`/`helper_vmsave`).  Bochs 3.1.devel is therefore faithful
+  here; teaching its `VMRUN`/`#VMEXIT` to load those fields would fabricate
+  behaviour silicon does not have, and would hide a real defect.
+* **The measurement.**  The double fault was traced in a diagnostic build that
+  logs the long-mode IRET frame, every CPL3->0 delivery and the TSS.RSP0 read.
+  The ring-3 -> ring-0 transition works: the user-mode #PFs are delivered
+  through the TSS (TR=0x40, valid, base `0xfffffe0000003000`, `RSP0` = the
+  entry-stack top), the kernel handles them and `iretq`s back to CPL3 with the
+  right frame.  The failure is the **first `syscall`**: the guest's `syscall`
+  lands at CS=0:RIP=0 because STAR/LSTAR are still zero, the instruction fetch
+  at 0 takes `#PF(0x10)` at CPL0 on the user stack, and the resulting recursion
+  is the double fault.  `liveTR=0x40 vmcbTR=0x0` was a symptom of the same
+  split, not the cause: on the model, TR is never clobbered, which is why the
+  guest's TSS kept working up to that point.
+
+**The fix (`hw/svm/Svm.c`).**  The SVM backend intercepts STAR/LSTAR/CSTAR/
+FMASK and SYSENTER_CS/ESP/EIP, shadows them into the VMCB and relied on VMRUN
+to load them - which the architecture does not do.  The handler now also
+writes the guest's value through to the live MSR, which is exactly the VT-x
+backend's own choice for the same MSRs (`Msr.c`: "the guest's
+SYSCALL/SYSRET/SWAPGS execute against the hardware MSR ... Write it through",
+and nothing in the VMM uses them).  This is not a workaround for a model gap:
+it is the architecture's own VMSAVE/VMLOAD state, applied without the
+instructions this backend does not call yet.
+
+**Measured after the fix (local, full 16-patch Bochs, `turion64_tyler`).**  The
+AMD guest boots to user mode and completes:
 
 ```
-[    2.428380] traps: PANIC: double fault, error_code: 0x0
-[    2.428403] RIP: 0010:exc_page_fault+0x1c/0x5f0
-[    2.428637] RSP: 0008:00007fff0e502008 ...
-[    2.428710] Kernel panic - not syncing: Fatal exception in interrupt
-# bochs.log:
-fetch_ss_descriptor: SS.AR byte not writable data
+[    2.408463] Run /init as init process
+GUEST: entry build=1cpu
+GUEST: cpuinfo processors=1
+GUEST: SMP-OK
+GUEST: DONE
 ```
 
-The `#PF` handler is entered with the **user stack** (RSP ~`0x7fff...`, CR2 =
-RSP-8) instead of the ring-0 stack, so the CPU never performed the TSS stack
-switch, and the model's TSS/SS descriptor fetch refuses the descriptor it reads.
-The same firmware and the same kernel, on the same Bochs with the VT-x backend
-(`boot-linux-amd`'s Penryn control, 2-CPU guest), runs `/init` and prints
-`GUEST: DONE` - so the guest, the media and the firmware shape are sound; only
-the AMD-V guest-state/TSS path differs.
-
-**What the model does not implement.**  Bochs 3.1.devel's SVM (`cpu/svm.cc`)
-saves and loads only ES/CS/SS/DS in `SvmEnterSaveHostState`,
-`SvmEnterLoadCheckGuestState`, `SvmExitSaveGuestState` and
-`SvmExitLoadHostState`.  FS and GS bases, LDTR **and TR** are handled only by
-`VMLOAD`/`VMSAVE`; `VMRUN` and `#VMEXIT` never touch them.  The VMCB's
-`Save.Tr` therefore stays at the value the launch filled (0, the firmware's
-null TR) while Linux executes `ltr 0x40`: the driver's own evidence reads
-`liveTR=0x40 vmcbTR=0x0`.  On silicon `#VMEXIT` would write the guest TR back to
-`Save.Tr` and the next `VMRUN` would load it; the model does neither, so the
-ring transition that needs the task state is not modelled.  This is the same
-class as the EFER mirror: state that only one of the two images (or only the
-model's internal copy) knows.
-
-**Honest resolution.**  Either extend the pinned Bochs SVM model to save/load
-TR, LDTR, FS/GS base and KERNEL_GS_BASE in `VMRUN`/`#VMEXIT` (one hunk in an
-existing harness patch, so the series stays at 16 - it is not a new patch),
-regenerate `SHA256SUMS`, and rerun these arms; or prove on silicon that this
-driver's reliance on the hardware's VMRUN/#VMEXIT save/restore is correct (the
-driver does not use VMSAVE/VMLOAD around the OS-facing guest).  Until one of
-those happens these arms cannot go green in this model, and the release stays
-blocked.
+`GUEST: DONE` is the guest's own completion marker after its first syscalls
+(mount, syslog, /proc and /sys reads).  `bochs.log` contains **zero**
+`fetch_ss_descriptor: SS.AR byte not writable data` lines and **zero** double
+faults, against hundreds of the former and a double fault on the pre-fix run
+of the same media.  `.github/scripts/assert-rig.ps1 -Mode svm-linux` passes on
+that run's captures.
 
 **S3 on AMD.**  `boot-linux-amd-s3` uses the same kernel and the same
-`linuxlegacy` firmware with `PcdSse42HvS3WakeChain=TRUE` (now set by
-`prepare-ovmf.ps1`).  It reaches the same point - `Run /init`, then the same
-double fault - so `/init` never runs and Linux never writes `mem` to
-`/sys/power/state`; therefore **no** `S3-SVM: PM1 write`, FACS stash, real OUT,
-re-arm or entry at the guest vector executes.  The arm stops before the cycle,
-not inside it; none of the S3 assertions fired.
+`linuxlegacy` firmware with `PcdSse42HvS3WakeChain=TRUE`.  After the fix it
+reaches the guest's suspend path: `/init` runs, prints its header, the kernel
+prints `PM: suspend entry (deep)` and the guest writes `mem` to
+`/sys/power/state`; the driver's I/O exit decodes the first SLP_TYP write
+(`S3-SVM: PM1 write port=0xB004 size=2 value=0x401 -> pm1=0x0401 SLP_TYP=1
+class=0 armed=1`, class 0 = no SLP_EN yet, forwarded), and the launch then
+unwinds (`STOP-UNWIND REFUSED - dispatcher=1 last exit=0x7B`) instead of
+continuing to the SLP_EN write.  The arm therefore now reaches the cycle (the
+`mem` write, the SLP_EN path's first half) rather than stopping before it, and
+the remaining stop is in the launch's unwind policy after the forwarded PM1
+write, not in the guest state.  The full cycle - `SLP_EN` trapped and not
+resumed, FACS stash/patch, AP park, real OUT, SVM re-arm, re-park and entry at
+the guest's vector - has not been observed on AMD yet.
 
-**Two evidence defects the CI run exposed (one fixed, one open).**  The AMD
-entry point returned before the VT-x machine model emitted
-`[Sse42Hv] detected N logical CPU(s)` and ran the KAT, so the required
-`svm-linux` assertion reported a missing CPU line and `KAT SHORT` before it
-reached the guest markers.  The CPU line is now emitted on the AMD path (an
-MP-services query).  Running `EmulatorKAT()` there was tried and **reverted**:
-the arm's Bochs step was still running at t=13 min where the same arm without
-the call stopped at t=26 s, so the harness is not safe before the SVM launch.
-The AMD KAT assertion therefore remains an open evidence gap, separate from the
-guest-state model gap; the arm cannot be green until either the harness is made
-SVM-safe or the arm stops requiring it.
+**The KAT evidence gap, resolved honestly.**  The AMD entry path returns before
+the VT-x machine-model KAT and must: calling `EmulatorKAT()` there was measured
+to stall the arm (13 min vs 26 s) because the battery is written against the
+VMX-backed paging provider.  Requiring its line on the AMD arms was an
+assertion that could never pass, so `assert-rig.ps1` no longer asks for it in
+`svm-linux`/`svm-linux-s3`; it asserts the AMD path's own evidence (gate
+SELECTED=SVM, identity map, deferred launch, VMRUN, and the guest's execution)
+and reports the KAT as `n/a` instead of a total.  The instruction-level KAT
+remains the VT-x arms' evidence; this is stated, not papered over.
 
 **A base-branch regression the same run exposed.**  `s3legacy` did not set
 `PcdSse42HvS3WakeChain` (the global default is FALSE and only `linuxlegacy` set
 it), so the required VT-x S3 legacy leg printed `S3: wake chain DISABLED ...
 S3 stays REFUSED` and every S3 assertion was missing.  `prepare-ovmf.ps1` now
-sets it for `s3legacy` too; `s3launcher` keeps it FALSE because the PI boot-script
-path does not use the wake chain.  This is independent of the AMD back-end.
-The run at `8c84d63` confirms the fix: both VT-x S3 legs pass (`armed=1`, 1/1 AP
-parked and re-parked, the real OUT, the guest entered at its vector).  The same
-run's AMD arm now has the CPU-detection line and still stops at the model ring
-transition; the KAT short is the arm's second red reason.
+sets it for `s3legacy` too; `s3launcher` keeps it FALSE because the PI
+boot-script path does not use the wake chain.  This is independent of the AMD
+back-end, and the run at `8c84d63` confirms it: both VT-x S3 legs pass
+(`armed=1`, 1/1 AP parked and re-parked, the real OUT, the guest entered at its
+vector).
+**Not proven.**  Two CPUs on AMD (D14), WinPE on AMD, any AMD silicon, and the
+end-to-end S3 cycle.  `boot-linux-amd` is green locally and is expected green
+in CI; `boot-linux-amd-s3` reaches the cycle's first half and is still red, so
+the release stays blocked.
 
-**Not proven.** A user-space program on AMD (the kernel reaches `Run /init`; the
-first ring transition double-faults in the model, and the guest's `GUEST: DONE`
-is not printed), the S3 cycle end to end, two CPUs on AMD (D14), WinPE on AMD
-(the arm is wired and runs in `winpe.yml`, but no run has been observed), and any
-AMD silicon.  Both required arms remain **red**, so the release stays blocked.
 
 
 **A local-build trap that cost a round.** The shared local MSVC Bochs tree did
