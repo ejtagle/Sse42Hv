@@ -161,6 +161,22 @@ if ! grep -q '^CONFIG_PHYSICAL_START=0x10000000$' .config; then
     echo "which OVMF owns - the decompressor would overwrite firmware memory." >&2
     exit 1
 fi
+# The real-mode AP trampoline needs a sub-1-MiB page; when the loader's
+# e820 gives the kernel none, reserve_real_mode() fails and init_real_mode()
+# panics with "Real mode trampoline was not allocated" (measured: run
+# 49076345858, arm bootmenu-linux).  X86_RESERVE_LOW_640K makes the kernel
+# reserve the low 640 KiB itself, so the trampoline always has room.
+if ! grep -q '^CONFIG_X86_RESERVE_LOW=y$' .config; then
+    echo "CONFIG_X86_RESERVE_LOW is not =y after the merge: the guest would" >&2
+    echo "panic with 'Real mode trampoline was not allocated' whenever the" >&2
+    echo "loader's e820 leaves no usable page below 1 MiB." >&2
+    exit 1
+fi
+if ! grep -q '^CONFIG_X86_RESERVE_LOW_640K=y$' .config; then
+    echo "CONFIG_X86_RESERVE_LOW_640K is not =y after the merge (the 640 KiB" >&2
+    echo "reservation that covers the whole low window was not taken)." >&2
+    exit 1
+fi
 echo "merged config: SMP, X2APIC, ACPI S3, initrd, no modules, no KASLR, kernel at 256 MiB"
 
 echo "=== building bzImage (-j$JOBS) ==="

@@ -18,7 +18,9 @@ carries the payload the boot manager is supposed to find, enumerate, select
     assembles in its own job (never uploaded): `\\EFI\\BOOT\\BOOTX64.EFI` is
     the Windows Boot Manager.  The boot manager is started by this project's
     menu, so the Windows OS loader's own `ExitBootServices` is the only thing
-    that can fire the deferred VMLAUNCH.
+    that can fire the deferred VMLAUNCH.  `--mode winpe` alone only changes
+    the container requirement; the OVMF/WinPE guest also needs `--pci`
+    (`slot1=pcivga`, the bootmgr's GOP) and `--fw-cfg` (OVMF's ACPI tables).
 
 Ordering fact this arm exists to prove: the driver is loaded by the *menu*, not
 by firmware BDS, so no firmware calls `ExitBootServices` for it.  The
@@ -55,6 +57,75 @@ import sys
 import time
 
 BOOTMENU_MARKER = "SSE42HV-BOOTMENU:"
+
+
+def _console_frame_score(path):
+    """Console signature of one framebuffer capture, or None when unreadable.
+
+    Same colour signature the OVMF WinPE cell uses (winpe.yml, Test-Console
+    Frame): the WinPE desktop colour with a large console window on it and
+    console text rows inside that window.  A black boot screen, the Boot
+    Manager or the firmware splash do not have it.  Returns
+    (console, desF, darkF, brightF, textRows).
+    """
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    total = 1280 * 800
+    if len(data) < total * 4:
+        return None
+    des = dark = bright = tot = 0
+    min_x = min_y = 1280
+    max_x = max_y = 0
+    for y in range(0, 800, 8):
+        base = y * 1280 * 4
+        for x in range(0, 1280, 8):
+            o = base + x * 4
+            b, g, r = data[o], data[o + 1], data[o + 2]
+            tot += 1
+            # Same ranges as the OVMF WinPE cell's Test-ConsoleFrame: the
+            # desktop colour (dark blue, r<=46), the console window (near-black)
+            # and the text rows (bright).  (The cell wrote "-10 <= r" in PowerShell,
+            # where unsigned bytes never go negative, i.e. r <= 46.)
+            if r <= 46 and 80 <= g <= 150 and 135 <= b <= 205:
+                des += 1
+            if r <= 26 and g <= 26 and b <= 26:
+                dark += 1
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+            if r >= 200 and g >= 200 and b >= 200:
+                bright += 1
+    # Fractions are over the SAMPLED pixels (the OVMF cell divides by its own
+    # sample count, $tot), not the full frame.
+    des_f = des / float(tot)
+    dark_f = dark / float(tot)
+    bright_f = bright / float(tot)
+    text_rows = 0
+    if max_x > min_x and max_y > min_y:
+        x0 = min_x + 10
+        x1 = min(min_x + 700, max_x - 40)
+        y0 = min_y + 5
+        y1 = min(min_y + 300, max_y - 5)
+        for y in range(y0, y1 + 1):
+            base = y * 1280 * 4
+            n = 0
+            for x in range(x0, x1 + 1, 2):
+                o = base + x * 4
+                if data[o + 2] >= 200 and data[o + 1] >= 200 and data[o] >= 200:
+                    n += 1
+            if n >= 3:
+                text_rows += 1
+    console = (0.15 <= des_f <= 0.65 and 0.20 <= dark_f <= 0.70 and
+               0.0015 <= bright_f <= 0.06 and text_rows >= 1)
+    return (console, des_f, dark_f, bright_f, text_rows)
 
 
 def sha256(path):
@@ -99,9 +170,21 @@ def build_bochsrc(args):
         "cpu: count=%d, model=core2_penryn_t9600, ips=%d" % (args.cpus, args.ips),
         "display_library: nogui",
         "vga: extension=vbe",
+    ]
+    if args.pci:
+        # The WinPE payload's bootmgr needs a real PCI video device to get a
+        # GOP; the release image's menu itself does not.  Default empty, so
+        # the Linux arm's bochsrc is unchanged.
+        lines.append(args.pci)
+    if args.fw_cfg:
+        # OVMF guests need fw_cfg (ACPI tables).  Default false: the
+        # release-candidate image is a legacy-BIOS chain with no fw_cfg.
+        lines.append("fw_cfg: enabled=1")
+    else:
         # DUET is a legacy-BIOS firmware: no fw_cfg, no ACPI tables of its own
         # (the driver's S3 policy pass reports it refused, which is correct).
-        "fw_cfg: enabled=0",
+        lines.append("fw_cfg: enabled=0")
+    lines += [
         "port_e9_hack: enabled=1",
         "ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14",
         "ata1: enabled=1, ioaddr1=0x170, ioaddr2=0x370, irq=15",
@@ -154,6 +237,13 @@ def main(argv=None):
                         help="fail fast if no SSE42HV-BOOTMENU marker by then")
     parser.add_argument("--stop-marker", default="",
                         help="regex that ends the boot early (COM1 or COM2)")
+    parser.add_argument("--console-settled", action="store_true",
+                        help="stop when the framebuffer shows a stable console: "
+                             "the WinPE desktop colour with a text window on it "
+                             "for two consecutive captures.  Only meaningful "
+                             "with --vga-geom; the caller passes it when the "
+                             "console stage is required and the token it also "
+                             "appends to --stop-marker is this one.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--tag", default="bootmenu")
     parser.add_argument("--require", action="append", default=[],
@@ -168,6 +258,12 @@ def main(argv=None):
                         help="raw framebuffer capture path (default out-dir/frame_<tag>.bin)")
     parser.add_argument("--png", default="", help="PNG to write from the RGB capture")
     parser.add_argument("--raw2png", default="", help="tools/raw2png.py path")
+    parser.add_argument("--pci", default="",
+                        help="verbatim 'pci:' bochsrc directive (WinPE payloads "
+                             "need slot1=pcivga for the bootmgr's GOP)")
+    parser.add_argument("--fw-cfg", action="store_true",
+                        help="enable fw_cfg in the bochsrc (OVMF guests need it "
+                             "for their ACPI tables)")
     args = parser.parse_args(argv)
 
     if args.mode == "linux" and not args.container:
@@ -264,6 +360,15 @@ def main(argv=None):
     # patterns are still checked against the final captures below).
     marker_times = {}
     required = [("com1", p) for p in args.require] + [("com2", p) for p in args.require_com2]
+    # Console-frame stability watch (--console-settled): the framebuffer hook
+    # rewrites the RGB file ~1 Hz during the run, so this samples it live and
+    # stops once two consecutive captures both show the WinPE desktop + console
+    # signature.  The stop is real evidence (the console really was on screen)
+    # and it ends the run as soon as the console settles instead of spending the
+    # whole budget.  A run that never reaches the console has no such frame and
+    # runs to the budget, where the caller's frame check fails it.
+    console_stable = 0
+    console_settled_at = None
     with open(stdout, "w", encoding="utf-8") as out_handle, open(stderr, "w", encoding="utf-8") as err_handle:
         process = subprocess.Popen([args.bochs, "-q", "-unlock", "-f", cfg],
                                    stdout=out_handle, stderr=err_handle, env=env)
@@ -287,6 +392,24 @@ def main(argv=None):
                     if score > best_score:
                         best_score = score
                         best_screen = snapshot
+                if args.console_settled and args.vga_geom:
+                    score = _console_frame_score(args.vga_rgb)
+                    if score is not None:
+                        console, des_f, dark_f, bright_f, text_rows = score
+                        console_stable = console_stable + 1 if console else 0
+                        if console:
+                            print("console frame: desktop={0:.1%} dark={1:.1%} "
+                                  "bright={2:.2%} textRows={3} stable={4}"
+                                  .format(des_f, dark_f, bright_f, text_rows,
+                                          console_stable))
+                        if console_stable >= 2:
+                            stop_reason = "stop-marker"
+                            console_settled_at = elapsed
+                            # The screen is repainted while the guest settles;
+                            # give the framebuffer hook (1 Hz) one more chance
+                            # to write the frame the arm is about to publish.
+                            time.sleep(2.0)
+                            break
                 if args.stop_marker and (re.search(args.stop_marker, com1_now)
                                          or re.search(args.stop_marker, com2_now)):
                     stop_reason = "stop-marker"
@@ -436,6 +559,7 @@ def main(argv=None):
         "stop_reason": stop_reason,
         "marker_times_s": marker_times,
         "required_markers_complete_s": (max(marker_times.values()) if marker_times else None),
+        "console_settled_s": console_settled_at,
         "com1_bytes": len(com1),
         "com2_bytes": len(com2),
         "markers": markers,

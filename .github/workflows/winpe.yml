@@ -92,7 +92,7 @@ on:
         type: boolean
         default: true
       require_console:
-        description: "Fail unless the WinPE console is on the framebuffer and its disk marker is present (stage 4)"
+        description: "Fail unless the WinPE console is on the framebuffer and its disk marker is present (stage 4).  Covers BOTH Windows boots in this job: the OVMF cell and the boot-menu cell (the consolidation asserts the console from the one boot-menu run too)."
         type: boolean
         default: true
       boot_budget_minutes:
@@ -103,10 +103,6 @@ on:
         description: "Budget for the boot-menu + WinPE arm (release image as the boot disk)"
         type: string
         default: "25"
-      require_bootmenu_console:
-        description: "Fail unless the boot-menu + WinPE arm reaches the WinPE console"
-        type: boolean
-        default: false
   push:
     # Required by the release gate: a release needs a green Windows-guest run
     # for the same commit.  docs/CI.md records the measured cost.
@@ -403,7 +399,6 @@ jobs:
       # only ever sees the default.
       REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'true' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'true' }}
-      REQUIRE_BOOTMENU_CONSOLE: ${{ github.event.inputs.require_bootmenu_console || 'false' }}
       # The guest marker's name: unique per run, and the %RANDOM% suffix in
       # startnet.cmd is only known to the guest.
       WINPE_MARKER_PREFIX: WINPE-CONSOLE-REACHED-${{ github.run_id }}
@@ -1090,6 +1085,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:WINPE_WORK 'run'
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           $image = Join-Path $env:WINPE_WORK 'winpe.img'
@@ -1102,9 +1098,29 @@ jobs:
             Write-Output "::error title=BOOTMENU WINPE::the release-candidate image artifact is missing"
             exit 1
           }
+          # One Windows boot per push (docs/CI.md, "the consolidation"): this
+          # cell is the *same* boot as the OVMF WinPE cell above - the same
+          # in-job WinPE disk, the same release-candidate image - so the menu
+          # chain and the Windows chain are asserted from ONE guest run instead
+          # of two.  The console assertion is required here exactly as the OVMF
+          # cell required it (the gate's REQUIRE_CONSOLE), and a missing console
+          # frame or disk marker fails this step: nothing is silently dropped.
+          #
+          # The console stop is a FRAMEWORK observation, not a serial token: the
+          # WinPE guest writes its marker to the disk, not to COM2 (this media
+          # has no COM2 device), so no serial regex can see the console.  The
+          # probe watches the framebuffer live (--console-settled) and stops as
+          # soon as two consecutive captures show the WinPE desktop + console
+          # signature; a run that never reaches the console has no such frame,
+          # runs to the budget, and the frame check below fails it (the red
+          # control is that run).
           $budget = [int]$env:BOOTMENU_BUDGET_MINUTES
-          Write-Output ("boot-menu + WinPE: rc={0} bytes, payload={1:N1} MB, budget={2} min" -f `
-            (Get-Item $rc).Length, ((Get-Item $image).Length/1MB), $budget)
+          $consoleRequired = ($env:REQUIRE_CONSOLE -eq 'true')
+          $stopMarkers = 'WINPE-CONSOLE-REACHED|WINPE-WPEINIT-START'
+          $consoleArgs = @()
+          if ($consoleRequired) { $consoleArgs += '--console-settled' }
+          Write-Output ("boot-menu + WinPE: rc={0} bytes, payload={1:N1} MB, budget={2} min, console-required={3}" -f `
+            (Get-Item $rc).Length, ((Get-Item $image).Length/1MB), $budget, $consoleRequired)
           $sw = [Diagnostics.Stopwatch]::StartNew()
           python hw/release/probe_bootmenu.py `
             --bochs (Join-Path $PWD 'rig\bochs-win64\bochs.exe') `
@@ -1113,9 +1129,13 @@ jobs:
             --rc-image $rc `
             --payload-image $image `
             --mode winpe `
+            --mem-mb 3072 `
+            --pci 'pci: enabled=1, chipset=i440fx, slot1=pcivga' `
+            --fw-cfg `
             --out-dir $root --tag bootmenu `
             --seconds ($budget * 60) --boot-deadline 240 `
-            --stop-marker 'WINPE-CONSOLE-REACHED|WINPE-WPEINIT-START' `
+            --stop-marker $stopMarkers `
+            @consoleArgs `
             --vga-geom '1280x800x32,0xC0000000' `
             --png (Join-Path $root 'bootmenu-console.png') `
             --raw2png (Join-Path $PWD 'tools\raw2png.py') `
@@ -1137,6 +1157,96 @@ jobs:
           # step keeps the same rule as every other arm: a missing marker is a
           # failure, never a skipped step.
           if ($rcProbe -ne 0) { exit $rcProbe }
+          # The console stop condition, observed from the same run: a stable
+          # 1280x800x32 frame whose colour signature matches the WinPE desktop
+          # with a console window.  Same detector the OVMF cell used, on the
+          # release image's own chain.  A run that never reaches the console
+          # has no such frame and this step fails (the red control is that run).
+          if ($consoleRequired) {
+            $rgb = Join-Path $root 'frame_bootmenu.bin'
+            if (-not (Test-Path $rgb)) {
+              Write-Output "::error title=BOOTMENU WINPE CONSOLE::no framebuffer capture - the guest never painted the WinPE console"
+              exit 1
+            }
+            $frameBytes = [System.IO.File]::ReadAllBytes($rgb)
+            if ($frameBytes.Length -ne 1280 * 800 * 4) {
+              Write-Output "::error title=BOOTMENU WINPE CONSOLE::frame is $($frameBytes.Length) bytes, expected 4096000"
+              exit 1
+            }
+            $des = 0; $dark = 0; $bright = 0; $tot = 0
+            $minX = 1280; $maxX = -1; $minY = 800; $maxY = -1
+            for ($y = 0; $y -lt 800; $y += 8) {
+              $base = $y * 1280 * 4
+              for ($x = 0; $x -lt 1280; $x += 8) {
+                $o = $base + $x * 4
+                $b = $frameBytes[$o]; $g = $frameBytes[$o + 1]; $r = $frameBytes[$o + 2]
+                $tot++
+                if ($r -ge -10 -and $r -le 46 -and $g -ge 80 -and $g -le 150 -and $b -ge 135 -and $b -le 205) { $des++ }
+                if ($r -le 26 -and $g -le 26 -and $b -le 26) {
+                  $dark++
+                  if ($x -lt $minX) { $minX = $x }
+                  if ($x -gt $maxX) { $maxX = $x }
+                  if ($y -lt $minY) { $minY = $y }
+                  if ($y -gt $maxY) { $maxY = $y }
+                }
+                if ($r -ge 200 -and $g -ge 200 -and $b -ge 200) { $bright++ }
+              }
+            }
+            $textRows = 0
+            if ($maxX -gt $minX -and $maxY -gt $minY) {
+              $x0 = $minX + 10; $x1 = [Math]::Min($minX + 700, $maxX - 40)
+              $y0 = $minY + 5;  $y1 = [Math]::Min($minY + 300, $maxY - 5)
+              for ($y = $y0; $y -le $y1; $y++) {
+                $base = $y * 1280 * 4; $n = 0
+                for ($x = $x0; $x -le $x1; $x += 2) {
+                  $o = $base + $x * 4
+                  if ($frameBytes[$o + 2] -ge 200 -and $frameBytes[$o + 1] -ge 200 -and $frameBytes[$o] -ge 200) { $n++ }
+                }
+                if ($n -ge 3) { $textRows++ }
+              }
+            }
+            $desF = $des / $tot; $darkF = $dark / $tot; $brightF = $bright / $tot
+            $console = ($desF -ge 0.15 -and $desF -le 0.65 -and $darkF -ge 0.20 -and $darkF -le 0.70 -and
+                        $brightF -ge 0.0015 -and $brightF -le 0.06 -and $textRows -ge 1)
+            Write-Output ("boot-menu frame signature: desktop={0:P1} dark={1:P1} bright={2:P2} textRows={3} console={4}" -f $desF, $darkF, $brightF, $textRows, $console)
+            if (-not $console) {
+              Write-Output "::error title=BOOTMENU WINPE CONSOLE::the framebuffer never showed the WinPE desktop + console window"
+              exit 1
+            }
+            # The second, independent observation: the guest's own marker, read
+            # back out of the disk image bytes.  The screen says the console was
+            # painted; this says the guest wrote its marker to a real device.
+            $pattern = [regex]::Escape($env:WINPE_MARKER_PREFIX) + '-\d{1,5}-\d{1,5}'
+            $chunk = 4MB; $overlap = 128; $found = ''
+            $fs = [System.IO.File]::Open($image, [System.IO.FileMode]::Open,
+                                         [System.IO.FileAccess]::Read,
+                                         [System.IO.FileShare]::ReadWrite)
+            try {
+              $buf = New-Object byte[] ($chunk + $overlap)
+              $carry = 0
+              while ($true) {
+                $n = $fs.Read($buf, $carry, $chunk)
+                if ($n -le 0) { break }
+                $len = $carry + $n
+                $m = [regex]::Match([System.Text.Encoding]::ASCII.GetString($buf, 0, $len), $pattern)
+                if ($m.Success) { $found = $m.Value; break }
+                if ($len -gt $overlap) {
+                  [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                  $carry = $overlap
+                } else { $carry = $len }
+              }
+            } finally { $fs.Close() }
+            if ($found -eq '') {
+              Write-Output "::error title=BOOTMENU WINPE CONSOLE::the guest marker is not on the boot disk - user mode was not reached"
+              exit 1
+            }
+            Write-Output ("boot-menu disk marker: {0}" -f $found)
+            # Hand the marker to the assert step through a file (separate steps
+            # do not share variables): it is the console evidence the assert
+            # script judges the console stage on.
+            Set-Content -Path (Join-Path $root 'bootmenu-console-marker.txt') -Value $found
+            "bootmenu_console_marker=$found" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: "Assert: boot-menu -> WinPE payload -> Windows ExitBootServices"
         if: always()
@@ -1153,7 +1263,17 @@ jobs:
             Mode     = 'winpe'
             Png      = (Join-Path $root 'bootmenu-console.png')
           }
-          if ($env:REQUIRE_BOOTMENU_CONSOLE -eq 'true') { $assertArgs['RequireConsole'] = $true }
+          # The consolidation makes the boot-menu cell's console required
+          # exactly as the OVMF cell's is (the gate's REQUIRE_CONSOLE); the
+          # legacy separate REQUIRE_BOOTMENU_CONSOLE input is gone.
+          if ($env:REQUIRE_CONSOLE -eq 'true') { $assertArgs['RequireConsole'] = $true }
+          # The console evidence the boot step proved from the framebuffer +
+          # the guest's disk marker (this media has no COM2 device, so no
+          # serial token is the test).  Empty when the console was not reached.
+          $markerFile = Join-Path $root 'bootmenu-console-marker.txt'
+          if (Test-Path $markerFile) {
+            $assertArgs['ConsoleEvidence'] = (Get-Content $markerFile -Raw).Trim()
+          }
           $report = & ./.github/scripts/assert-bootmenu.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
           $rc = $LASTEXITCODE
           $report | ForEach-Object { Write-Output $_ }
