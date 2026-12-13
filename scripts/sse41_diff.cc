@@ -21,13 +21,13 @@
 //   cpu/xmm.h            SaturateDwordSToWordU
 //
 // The code under test is the hypervisor's real model, included through
-// ../EmulatorSse41.h (and ../EmulatorSse41Fp.h behind it) - the same headers
+// ../hw/emu/EmulatorSse41.h (and ../hw/emu/EmulatorSse41Fp.h behind it) - the same headers
 // the driver compiles.  Nothing is re-implemented here, so a divergence is a
 // divergence in the shipped code.
 //
 // Usage:
 //   sse41_diff                    compare the models over the vector set
-//   sse41_diff --emit-kat F       write a KAT table header for EmulatorKAT.c
+//   sse41_diff --emit-kat F       write a KAT table header for hw/emu/EmulatorKAT.c
 //   sse41_diff --fp-fuzz N        extra random vectors per FP primitive
 //   sse41_diff --sweep-f32        exhaustively sweep all 2^32 f32 ROUND inputs
 //   sse41_diff --sweep-f64 S      sweep 2^S random f64 ROUND inputs (default 26)
@@ -42,7 +42,7 @@
 #include <cmath>
 
 // ---------------------------------------------------------------------------
-// The little environment ../EmulatorSse41.h expects (the driver gets these
+// The little environment ../hw/emu/EmulatorSse41.h expects (the driver gets these
 // from EDK2's Base.h).
 // ---------------------------------------------------------------------------
 typedef uint8_t   UINT8;
@@ -63,7 +63,7 @@ typedef int       BOOLEAN;
 #define CONST const
 #define VOID  void
 
-#include "../EmulatorSse41.h"
+#include "../hw/emu/EmulatorSse41.h"
 
 #include "softfloat.h"
 
@@ -1374,7 +1374,7 @@ static int emit_kat(const char *path)
         //
         // Register form always; memory form for the shapes that have one.
         // The memory form of PEXTRW 66 0F C5 does not exist (#UD); the
-        // negative KAT in EmulatorKAT.c covers that.
+        // negative KAT in hw/emu/EmulatorKAT.c covers that.
         //
         if (formsel == 1 && (m.map == 2 && m.opcode == 0xC5))
           continue;
@@ -1604,7 +1604,7 @@ static int emit_kat(const char *path)
       // Recompute the expectation from the stored inputs.  REX.W rows are the
       // pinsrq/pextrq forms, which the 32-bit oracle does not model; their
       // expectation is derived from the SDM rule directly (see above) and the
-      // in-guest KAT plus EmulatorKAT.c's round-trip vector check it.
+      // in-guest KAT plus hw/emu/EmulatorKAT.c's round-trip vector check it.
       //
       if (r->RexW) { checked++; continue; }
       Case c;
@@ -1748,7 +1748,7 @@ static int emit_kat(const char *path)
 // to the host CPU and reports, per row, whether the model, the table and the
 // hardware agree.
 //
-// Row format (generated from EmulatorKATSse41.h, see docs/V50_KAT_DE.md):
+// Row format (generated from hw/emu/EmulatorKATSse41.h, see docs/V50_KAT_DE.md):
 //   op imm mxcsr A_hex B_hex table_out_hex table_flags
 // with op one of dpps, dppd, roundps, roundpd, roundss, roundsd.  The '-' file
 // name reads stdin.  Requires a host with SSE4.1 (the development machines).
@@ -1791,7 +1791,7 @@ static void dump_hex(const UINT8 *p, int n)
   for (int i = 0; i < n; i++) printf("%02x", p[i]);
 }
 
-// The driver model (EmulatorSse41.h), exactly as the firmware calls it.
+// The driver model (hw/emu/EmulatorSse41.h), exactly as the firmware calls it.
 static void hwrow_model(const HwRow &r, UINT8 *out, UINT32 *flags)
 {
   UINT8  dst[16];

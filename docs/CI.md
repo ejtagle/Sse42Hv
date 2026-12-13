@@ -573,7 +573,7 @@ remains the COM1/COM2 text.
    KAT silently reports green.  It also rejects duplicate definitions, calls
    to undefined tests, and two tests owning the same result label.
 5. **Emulated-form coverage.** `tools/kat_form_coverage.py` cross-examines
-   `EmulatorKATForms.h` - one row per (instruction, operand form, KAT label) -
+   `hw/emu/EmulatorKATForms.h` - one row per (instruction, operand form, KAT label) -
    against the emulator's own dispatch: every handler called by `EmulateOne()`,
    every opcode each handler matches, the 43-row `mSse41Table[]`, and the
    17-row POPCNT table.  A new instruction or opcode fails the gate until it
@@ -885,7 +885,7 @@ Each required job is cached by the exact upstream input:
        `ebx=0x34657353 ecx=0x44764832 edx=0x00006578` (`Sse42HvDxe`), and
        `guest workload done`;
      * the KAT total is **not hard-coded**: the run reports `N`, and the job
-       asserts `N >=` the number of `KAT_PASS` call sites in `EmulatorKAT.c`
+       asserts `N >=` the number of `KAT_PASS` call sites in `hw/emu/EmulatorKAT.c`
        (the static floor) while requiring `0 failed`.  At the time of writing
        the measured total is **269** and the static floor is **265**: the
        `KAT_PCMPXSTR_GROUP` macro is one call site that expands to six runtime
@@ -2444,7 +2444,7 @@ from any keystore and no secret is stored.
 `README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
-POPCNT table, so `EmulatorKAT.c` contains 195 `Kat*()` definitions, 189 of
+POPCNT table, so `hw/emu/EmulatorKAT.c` contains 195 `Kat*()` definitions, 189 of
 which are called from `EmulatorKAT()` (six are helpers), and 265 `KAT_PASS`
 call sites; the `KAT_PCMPXSTR_GROUP` macro is one site that expands to six
 runtime labels, which is how the run-time total reaches **269**.  The POPCNT

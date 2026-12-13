@@ -52,7 +52,7 @@ rests on, so it is checked at three levels:
 3. **The total is measured, not hard-coded.**  The rig asserts the
    `[KAT] === Summary: <N> passed, 0 failed ===` shape, requires `0 failed`, and
    requires `N` to be at least the number of `KAT_PASS` call sites in
-   `EmulatorKAT.c` (the static floor).  A new KAT raises the floor automatically;
+   `hw/emu/EmulatorKAT.c` (the static floor).  A new KAT raises the floor automatically;
    removing a test or skipping a row lowers the measured total below the floor and
    fails.  The current total and floor are in
    [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md), "The

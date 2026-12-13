@@ -284,10 +284,10 @@ resume is still unvalidated - the 2-CPU cycle is proved in Bochs only
 ## 10. The KAT gates: fail closed, refuse to launch
 
 At driver entry, before any VMXON or AP bring-up, the driver runs the emulator
-KAT suite ([`EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorKAT.c)):
+KAT suite ([`hw/emu/EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKAT.c)):
 hand-written corner cases plus dense vector tables generated from Bochs oracles
-([`EmulatorKATSse41.h`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorKATSse41.h),
-[`EmulatorKATPcmpxstr.h`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorKATPcmpxstr.h)),
+([`hw/emu/EmulatorKATSse41.h`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKATSse41.h),
+[`hw/emu/EmulatorKATPcmpxstr.h`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKATPcmpxstr.h)),
 the per-encoding POPCNT table, the XSAVE/XRSTOR state model, decode and
 exception-guard corners, the guest page-table walker, the APIC ICR paths, the S3
 stubs, the CPU-gate decode, the MSR shadows, the thunk table (§6), the HLT-park
@@ -388,7 +388,7 @@ a captured screen is in
 [`Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Cpuid.c),
 [`Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Msr.c),
 [`S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/S3Resume.c),
-[`EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorKAT.c),
+[`hw/emu/EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKAT.c),
 [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

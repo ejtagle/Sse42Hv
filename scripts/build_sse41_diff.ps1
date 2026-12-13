@@ -4,7 +4,7 @@
 #
 # The oracle is Bochs's own SoftFloat (cpu/softfloat3e) linked in unchanged, so
 # this compiles those sources first and caches the objects.  The harness itself
-# (#include "../EmulatorSse41.h") is the driver's shipped model.
+# (#include "../hw/emu/EmulatorSse41.h") is the driver's shipped model.
 param(
     [string]$Bochs = "",
     [string]$Out = "",

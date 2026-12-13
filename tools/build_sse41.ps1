@@ -27,7 +27,7 @@ $b    = Join-Path $root "bochstest"
 $pkgSrc = Join-Path $edk "Sse42Hv"
 $pkg    = Join-Path $edk "Sse42HvSse41"
 
-if (-not (Test-Path (Join-Path $Repo "Xsave.c"))) { throw "missing worktree: $Repo" }
+if (-not (Test-Path (Join-Path $Repo "hw/emu/Xsave.c"))) { throw "missing worktree: $Repo" }
 if (-not (Test-Path $pkgSrc)) { throw "missing shared package: $pkgSrc" }
 
 # 0) refuse to build while a rig is running (another agent may own it); never

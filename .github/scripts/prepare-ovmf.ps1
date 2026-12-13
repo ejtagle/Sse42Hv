@@ -250,7 +250,7 @@ foreach ($ext in $exts) {
 # module tree next to the root sources.  The INF lists them by bare name, so a
 # build without this copy fails loudly.
 #
-$moduleDirs = @("vmx", "svm")
+$moduleDirs = @("vmx", "emu", "svm")
 foreach ($moduleDir in $moduleDirs) {
     $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
     if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }

@@ -161,7 +161,7 @@ though they appear in current AMD documents:
 | `hw/svm/` | AMD backend: `Svm.c` (dispatcher), `SvmHost.c` (launch/publish), `SvmAp.c` (AP park), `SvmDecode.c`, `SvmExitAsm.S`, `Svm.h` (VMCB layout + `STATIC_ASSERT`s) |
 | `hw/vmx/` | Intel VT-x backend: `Vmx.c` (VMCS/launch), `VmxHost.c`, `VmxExit.c` (the exit dispatcher), `VmxExitAsm.S`, `VmxAsm_ms.S`/`VmxAsm_sysv.S`, `VmxAsmAbi.h`, `VmxBench.c` |
 | `Cpuid.c`, `Msr.c`, `Apic.c`, `MadtX2Apic.c`, `Sipi.c`, `AcpiSleep.c`, `S3Resume.c`, `DxeMain.c` | shared CPUID/MSR/APIC policy, AP start, ACPI+S3, driver entry and the deferred launch |
-| `Emulator*.c/.h` | the instruction emulator, its KAT battery and the generated oracle tables |
+| `hw/emu/` | the instruction emulator (`Emulator.c`), the crypto/KAT battery (`EmulatorCrypto.c`, `EmulatorKAT.c`) and the generated oracle tables (`EmulatorKATSse41.h`, `EmulatorKATPcmpxstr.h`, `EmulatorKATPopcnt.h`, `EmulatorKATForms.h`), the SSE4.1/PCMPxSTRx models and `Xsave.c` |
 | `hw/duet/patches/` (13) + `hw/duet/README.md` | DUET FV/loader patches, the single-`BlockIo` rule, reproducibility |
 | `hw/bochs/patches/` (17) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |
 | `hw/release/bootmenu/` | boot manager, `[D]` diagnostics, `[V]`/`[U]` flows, installer entry points |

@@ -17,8 +17,8 @@ implements all 49:
 
 | Where | Mnemonics | Count |
 |---|---|---|
-| `Emulator.c` (pre-existing handlers) | `PCMPEQQ`, `PBLENDW`, `PTEST`, `PMULLD`, `PINSRD/Q`, `PEXTRD/Q` | 6 |
-| `Emulator.c` SSE4.1 table (this work) | see the table below | 43 |
+| `hw/emu/Emulator.c` (pre-existing handlers) | `PCMPEQQ`, `PBLENDW`, `PTEST`, `PMULLD`, `PINSRD/Q`, `PEXTRD/Q` | 6 |
+| `hw/emu/Emulator.c` SSE4.1 table (this work) | see the table below | 43 |
 | **Total** | | **49** |
 
 The 43 table entries correspond to **41 distinct opcodes** (the SSE4.1 set
@@ -32,7 +32,7 @@ A future audit can check the count in three ways:
 
 1. `EmulatorSse41OpcodeCount()` returns the table size (43); the boot-time KAT
    `SSE41_COVERAGE` fails if it is not 43.
-2. `EmulatorKATSse41.h` has one or more rows per opcode, and the KAT
+2. `hw/emu/EmulatorKATSse41.h` has one or more rows per opcode, and the KAT
    `SSE41_KAT` replays them all through the emulator.
 3. `scripts/sse41_diff.cc` prints a per-instruction case/divergence table.
 
@@ -105,7 +105,7 @@ guess from the first two of each group), and `PMOVSXWD/WQ/DQ` are
   unchanged, including Bochs's `mxcsr_to_softfloat_status_word{,_imm_override}`
   so the ROUND rounding-mode / suppress bits and DPPS/DPPD's MXCSR flag
   behaviour are exactly what Bochs implements.
-* **DUT**: `EmulatorSse41.h` + `EmulatorSse41Fp.h`, the same headers the
+* **DUT**: `hw/emu/EmulatorSse41.h` + `hw/emu/EmulatorSse41Fp.h`, the same headers the
   driver compiles (the emulator's FP cores are an independent integer
   implementation of IEEE-754, not SoftFloat).
 * Compared: the full 16-byte destination, the extracted GPR value, and the six
@@ -118,7 +118,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_sse41_diff.ps1
 ..\..\tmp\sse41_diff\sse41_diff.exe                 # per-instruction table
 ..\..\tmp\sse41_diff\sse41_diff.exe --fp-fuzz 20000000
 ..\..\tmp\sse41_diff\sse41_diff.exe --sweep <rc> <suppress> 26   # exhaustive f32 ROUND
-..\..\tmp\sse41_diff\sse41_diff.exe --emit-kat EmulatorKATSse41.h
+..\..\tmp\sse41_diff\sse41_diff.exe --emit-kat hw/emu/EmulatorKATSse41.h
 ```
 
 Results on this branch:
@@ -134,7 +134,7 @@ Results on this branch:
   each: 34,359,738,368 + 536,870,912 cases, **0 divergences**.
 
 The in-guest KAT replays the **1,048 rows** of the SSE4.1 oracle table
-(`EmulatorKATSse41.h`) - one instruction per row, so 1,048 instruction replays,
+(`hw/emu/EmulatorKATSse41.h`) - one instruction per row, so 1,048 instruction replays,
 not a count of opcodes - through the real emulator at boot.  The table covers
 every opcode in register form, memory form, and the `REX.W` forms; `SSE41_KAT`
 fails the boot if any row diverges, and the KAT logs

@@ -7,10 +7,10 @@ as a table by encoding.  The authoritative sources are
 (POPCNT, per encoding),
 [`SSE41.md`](https://github.com/ejtagle/Sse42Hv/blob/master/SSE41.md) (the SSE4.1
 opcode map) and the emulator itself
-([`Emulator.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Emulator.c),
-[`EmulatorSse41.h`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorSse41.h),
-[`EmulatorPcmpxstr.h`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorPcmpxstr.h),
-[`Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Xsave.c)).  The tables
+([`hw/emu/Emulator.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/Emulator.c),
+[`hw/emu/EmulatorSse41.h`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorSse41.h),
+[`hw/emu/EmulatorPcmpxstr.h`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorPcmpxstr.h),
+[`hw/emu/Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/Xsave.c)).  The tables
 below were copied from those files at commit `29b06ba`; if a table here and its
 source disagree, the source is right.
 
@@ -164,7 +164,7 @@ every accepted processor.
 The string compares implement both element sizes (`imm8[0]`), the signed and
 unsigned comparisons (`imm8[1]`), the four aggregation modes, `*I` versus `*M`
 output, and the `imm8[6]` mask form - the details and the oracle are in
-[`EmulatorPcmpxstr.h`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorPcmpxstr.h)
+[`hw/emu/EmulatorPcmpxstr.h`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorPcmpxstr.h)
 and `scripts/pcmpxstr_diff.cc`.
 
 ## 4. SSE4.1 - 49 mnemonics
@@ -253,7 +253,7 @@ the guard set (`SSE41_NO_66_UD`, `SSE41_PEXTRW_C5_MEM`, `SSE41_FP_XM`), and
 The oracle is a verbatim transcription of Bochs's SSE handlers with Bochs's
 SoftFloat, compared against the driver's independent integer implementation of
 IEEE-754 over the full 16-byte destination, the extracted GPR and the six MXCSR
-exception flags.  `EmulatorKATSse41.h` holds the rows generated from that
+exception flags.  `hw/emu/EmulatorKATSse41.h` holds the rows generated from that
 oracle; `SSE41_KAT` replays every one through the real emulator at boot.  The
 differential result (case counts) is in
 [`SSE41.md`](https://github.com/ejtagle/Sse42Hv/blob/master/SSE41.md), which is
@@ -278,7 +278,7 @@ XSAVE area, `XSAVEOPT`, and `#GP` for `XSETBV` of XCR0 bit 2 or 3.  AVX and abov
 are neither advertised nor accepted, and the driver will not promise YMM/ZMM
 state the silicon cannot hold.  The mask is honoured: `XSAVE` writes only the
 components selected by `XCR0 & EDX:EAX`, and partial saves are architectural
-because the OS uses them ([`Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Xsave.c)).
+because the OS uses them ([`hw/emu/Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/Xsave.c)).
 
 ## 6. Emulated but deliberately not advertised
 
@@ -324,9 +324,9 @@ rather than implied:
 
 *Sources:* [`docs/EMULATED_POPCNT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/EMULATED_POPCNT.md),
 [`SSE41.md`](https://github.com/ejtagle/Sse42Hv/blob/master/SSE41.md),
-[`Emulator.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Emulator.c),
-[`EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/EmulatorKAT.c),
-[`Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Xsave.c),
+[`hw/emu/Emulator.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/Emulator.c),
+[`hw/emu/EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKAT.c),
+[`hw/emu/Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/Xsave.c),
 [`NOTICE`](https://github.com/ejtagle/Sse42Hv/blob/master/NOTICE).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

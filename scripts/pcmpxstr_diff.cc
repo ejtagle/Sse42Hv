@@ -7,12 +7,12 @@
 // four instruction forms), transcribed verbatim below.
 //
 // The code under test is the hypervisor's real aggregation model, included
-// through ../EmulatorPcmpxstr.h - the same source the driver compiles.  Nothing
+// through ../hw/emu/EmulatorPcmpxstr.h - the same source the driver compiles.  Nothing
 // is re-implemented here, so a divergence is a divergence in the shipped code.
 //
 // Usage:
 //   pcmpxstr_diff                 compare the models over the vector set
-//   pcmpxstr_diff --emit-kat F    write a KAT table header for EmulatorKAT.c
+//   pcmpxstr_diff --emit-kat F    write a KAT table header for hw/emu/EmulatorKAT.c
 //   pcmpxstr_diff --emit-kat F --neg
 //                                 ... including the negative-length (R5) rows
 //
@@ -25,7 +25,7 @@
 #include <cstdlib>
 
 // ---------------------------------------------------------------------------
-// The little environment ../EmulatorPcmpxstr.h expects (the driver gets these
+// The little environment ../hw/emu/EmulatorPcmpxstr.h expects (the driver gets these
 // from EDK2's Base.h).
 // ---------------------------------------------------------------------------
 typedef uint8_t   UINT8;
@@ -45,7 +45,7 @@ typedef int       BOOLEAN;
 #define BIT0  0x01u
 #define BIT1  0x02u
 
-#include "../EmulatorPcmpxstr.h"
+#include "../hw/emu/EmulatorPcmpxstr.h"
 
 // ===========================================================================
 // ORACLE - Bochs cpu/sse_string.cc.
@@ -239,7 +239,7 @@ static Result run_oracle(bool isM, bool explicit_form, const Op &A, const Op &B,
 }
 
 // ===========================================================================
-// The code under test: the driver's own model (EmulatorPcmpxstr.h).
+// The code under test: the driver's own model (hw/emu/EmulatorPcmpxstr.h).
 // ===========================================================================
 static Result run_hv(bool isM, bool explicit_form, const Op &A, const Op &B, UINT8 imm, INT32 eax, INT32 edx)
 {

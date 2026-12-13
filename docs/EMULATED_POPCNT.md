@@ -1,9 +1,9 @@
 # Emulated POPCNT: the encodings, and the KAT that pins each one
 
-Status: implementation and boot-KAT record.  Applies to `Emulator.c`
+Status: implementation and boot-KAT record.  Applies to `hw/emu/Emulator.c`
 (`Decode`, `EmuPopcnt`) and to the per-encoding table in
-`EmulatorKATPopcnt.h`, replayed by `KatPopcntEncodings()` in
-`EmulatorKAT.c` on every boot.
+`hw/emu/EmulatorKATPopcnt.h`, replayed by `KatPopcntEncodings()` in
+`hw/emu/EmulatorKAT.c` on every boot.
 
 ## 1. Why this file exists
 

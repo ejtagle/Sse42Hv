@@ -96,10 +96,13 @@ def fail(message):
 
 
 def read(path):
-    try:
-        return (ROOT / path).read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        fail("cannot read %s: %s" % (path, exc))
+    # The driver's sources live in module trees under hw/ since 2026-12-12;
+    # the root fallback keeps this checker usable on an older checkout.
+    for base in (ROOT / "hw" / "emu", ROOT):
+        candidate = base / path
+        if candidate.exists():
+            return candidate.read_text(encoding="utf-8", errors="replace")
+    fail("cannot read %s" % path)
 
 
 def macro_value(text, macro, path):

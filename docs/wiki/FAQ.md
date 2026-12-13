@@ -202,7 +202,7 @@ and the exact layout are in
 No.  XSAVE is advertised with an x87+SSE state model only (XCR0 mask `0x3`,
 576-byte area), and `XSETBV` of XCR0 bit 2 or 3 raises `#GP`.  Software that
 requires AVX will not run
-([`Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Xsave.c),
+([`hw/emu/Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/Xsave.c),
 [`README.md` §9](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#9-emulated-features-and-disclosure)).
 
 ## Do I need a serial port to debug it?

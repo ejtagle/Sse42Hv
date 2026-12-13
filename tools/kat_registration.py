@@ -10,7 +10,7 @@ KAT_PASS/KAT_FAIL result (i.e. it is a test).  A helper that reports nothing is
 fine and is listed separately.
 
 This is the check CI runs on every push (see .github/workflows/verify.yml and
-docs/CI.md).  The file it audits defaults to the EmulatorKAT.c next to this
+docs/CI.md).  The file it audits defaults to hw/emu/EmulatorKAT.c under this
 script's parent directory, so a fresh checkout needs no arguments; pass a path
 to audit another tree.
 
@@ -26,7 +26,7 @@ import sys
 
 DEFAULT_PATH = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
-                 'EmulatorKAT.c'))
+                 'hw', 'emu', 'EmulatorKAT.c'))
 
 DEF = re.compile(r'^STATIC\s+VOID\s+(Kat\w+)\s*\(', re.M)
 CALL = re.compile(r'^\s+(Kat\w+)\s*\(\s*\)\s*;', re.M)

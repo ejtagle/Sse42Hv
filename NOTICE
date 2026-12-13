@@ -137,7 +137,8 @@ their own terms:
   EDK II source; the patches and the files they add are BSD-2-Clause-Patent.
 * **Bochs** -- GNU LGPL (`edkenv/Bochs/bochs/LICENSE`).  `scripts\sse41_diff.cc`
   and `scripts\pcmpxstr_diff.cc` transcribe Bochs handlers verbatim, and
-  `EmulatorKATSse41.h` / `EmulatorKATPcmpxstr.h` are generated from those
+  `hw/emu/EmulatorKATSse41.h` / `hw/emu/EmulatorKATPcmpxstr.h` are generated
+  from those
   oracles.  They are test-only material and are not linked into the driver,
   but they are derivative works of Bochs.  **Open item:** they should be
   marked `SPDX-License-Identifier: LGPL-2.1-or-later` with a Bochs attribution

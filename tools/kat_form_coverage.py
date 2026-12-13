@@ -53,11 +53,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def read(name):
-    try:
-        return (ROOT / name).read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        print("FAIL: cannot read %s: %s" % (name, exc))
-        sys.exit(1)
+    # The emulator sources live in hw/emu/ since the 2026-12-12 reorganisation;
+    # the root fallback keeps this checker usable on an older checkout.
+    for base in (ROOT / "hw" / "emu", ROOT):
+        path = base / name
+        if path.exists():
+            return path.read_text(encoding="utf-8", errors="replace")
+    print("FAIL: cannot read %s" % name)
+    sys.exit(1)
 
 
 KAT_C = read("EmulatorKAT.c")

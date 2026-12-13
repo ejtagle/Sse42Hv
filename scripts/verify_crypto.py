@@ -2,11 +2,11 @@
 """Independent oracle for the crypto known-answer constants in the tree.
 
 The audit of v50 asked whether the AES/PCLMULQDQ coverage existed in-tree at
-all: EmulatorCrypto.c pointed at this file, but it was never committed.  This
+all: hw/emu/EmulatorCrypto.c pointed at this file, but it was never committed.  This
 is that oracle.  It does not import or transcribe any tree code; it computes
 AES-128, PCLMULQDQ and the SP 800-90A HMAC-SHA-256 DRBG update from their
 published definitions and compares the result against the constants and KAT
-vectors in EmulatorKAT.c / EmulatorCrypto.c:
+vectors in hw/emu/EmulatorKAT.c / hw/emu/EmulatorCrypto.c:
 
   * every mShaKat* digest against hashlib.sha256;
   * mKatExpected_AESENC/AESENCLAST/AESDEC/AESDECLAST/AESIMC and
@@ -16,8 +16,8 @@ vectors in EmulatorKAT.c / EmulatorCrypto.c:
   * the four mDrbgKatUpdate* arrays (SP 800-90A 10.1.2.2).
 
 Usage:
-  python scripts/verify_crypto.py [--check] [--kat <EmulatorKAT.c>]
-                                  [--crypto <EmulatorCrypto.c>]
+  python scripts/verify_crypto.py [--check] [--kat <hw/emu/EmulatorKAT.c>]
+                                  [--crypto <hw/emu/EmulatorCrypto.c>]
 
 Exit code 0 iff every constant matches.  --check is the default; without it the
 script just prints the independently computed vectors.
@@ -251,8 +251,8 @@ def parse_arrays(path):
 def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
-    kat = os.path.join(root, "EmulatorKAT.c")
-    crypto = os.path.join(root, "EmulatorCrypto.c")
+    kat = os.path.join(root, "hw", "emu", "hw/emu/EmulatorKAT.c")
+    crypto = os.path.join(root, "hw", "emu", "hw/emu/EmulatorCrypto.c")
     check = True
     for i, a in enumerate(argv):
         if a == "--kat" and i + 1 < len(argv):
@@ -281,16 +281,16 @@ def main(argv):
         want = list(hashlib.sha256(msg).digest())
         got = kats.get(name, cryptos.get(name))
         if got is None:
-            print("MISS %-34s EmulatorKAT.c/EmulatorCrypto.c" % name)
+            print("MISS %-34s hw/emu/EmulatorKAT.c/hw/emu/EmulatorCrypto.c" % name)
             continue
-        cmp(name, got, want, "EmulatorKAT.c/EmulatorCrypto.c")
+        cmp(name, got, want, "hw/emu/EmulatorKAT.c/hw/emu/EmulatorCrypto.c")
 
     for key, want in SINGLE.items():
         got = kats.get("mKatExpected_" + key)
         if got is None:
-            print("MISS %-34s EmulatorKAT.c" % key)
+            print("MISS %-34s hw/emu/EmulatorKAT.c" % key)
             continue
-        cmp(key, got, want, "EmulatorKAT.c")
+        cmp(key, got, want, "hw/emu/EmulatorKAT.c")
 
     enc = fips_encrypt()
     dec = fips_decrypt()
@@ -302,22 +302,22 @@ def main(argv):
         want = pclmul_expected(a0, a1, b0, b1, imm)
         got = kats.get("mKatExpected_" + name)
         if got is None:
-            print("MISS %-34s EmulatorKAT.c" % name)
+            print("MISS %-34s hw/emu/EmulatorKAT.c" % name)
             continue
-        cmp("PCLMULQDQ " + name, got, want, "EmulatorKAT.c")
+        cmp("PCLMULQDQ " + name, got, want, "hw/emu/EmulatorKAT.c")
 
     K0 = bytes(range(0x00, 0x20))
     V0 = bytes(range(0x20, 0x40))
     K1, V1 = drbg_update(K0, V0)
     K2, V2 = drbg_update(K0, V0, bytes(range(0xA0, 0xB0)))
-    # The constants are indexed by the v50 names in EmulatorCrypto.c.
+    # The constants are indexed by the v50 names in hw/emu/EmulatorCrypto.c.
     for name, want in (("mDrbgKatUpdateKey", K1), ("mDrbgKatUpdateV", V1),
                        ("mDrbgKatUpdateDataKey", K2), ("mDrbgKatUpdateDataV", V2)):
         got = cryptos.get(name)
         if got is None:
-            print("MISS %-34s EmulatorCrypto.c" % name)
+            print("MISS %-34s hw/emu/EmulatorCrypto.c" % name)
             continue
-        cmp(name, got, list(want), "EmulatorCrypto.c")
+        cmp(name, got, list(want), "hw/emu/EmulatorCrypto.c")
 
     print()
     if fails:

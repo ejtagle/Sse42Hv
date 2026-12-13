@@ -171,7 +171,7 @@ code may contain.
   matches, so a coincidental `C4` in a displacement is not a hit.
 * **CPU identification**: Wolfdale is family 6 model `0x17` (23); the gate's
   `0x16`/`0x17` range and the Bochs `core2_penryn_t9600` model are documented
-  in `README.md` §6 and exercised by `CPU_GATE_CORE2` in `EmulatorKAT.c`.
+  in `README.md` §6 and exercised by `CPU_GATE_CORE2` in `hw/emu/EmulatorKAT.c`.
 
 ## 3. What the compiler is allowed to generate
 

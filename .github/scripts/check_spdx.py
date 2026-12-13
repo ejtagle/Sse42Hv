@@ -7,7 +7,8 @@ licence and cannot be redistributed knowingly.  This gate asserts:
 
   * LICENSE, LICENSE-Sse42HvDxe and NOTICE exist;
   * every C / assembly / header file that is part of the driver (the
-    repository root plus Sse42HvSerialLib) carries an
+    repository root, Sse42HvSerialLib, and the module trees under hw/ that the
+    driver is built from: vmx, emu, cpuid, s3, guest, platform, gfx) carries an
     ``SPDX-License-Identifier`` line;
   * the two generated KAT headers that are known NOT to carry one are still
     named in the NOTICE open item - so if someone removes the exception from
@@ -25,8 +26,8 @@ import sys
 # LGPL-2.1-or-later with a Bochs attribution before publication, a decision
 # the author has not taken, so they carry no SPDX header today.
 EXCLUDED = [
-    "EmulatorKATPcmpxstr.h",
-    "EmulatorKATSse41.h",
+    "hw/emu/EmulatorKATPcmpxstr.h",
+    "hw/emu/EmulatorKATSse41.h",
 ]
 
 REQUIRED_FILES = [
@@ -36,6 +37,21 @@ REQUIRED_FILES = [
 ]
 
 SOURCE_SUFFIXES = (".c", ".h", ".S")
+
+# The driver's sources are flat at the repository root plus the module trees
+# the 2026-12-12 reorganisation created.  hw/svm/ is deliberately absent: the
+# AMD-V back-end is another task's area and this gate has never covered it.
+SOURCE_DIRS = (
+    "",
+    "Sse42HvSerialLib",
+    "hw/vmx",
+    "hw/emu",
+    "hw/cpuid",
+    "hw/s3",
+    "hw/guest",
+    "hw/platform",
+    "hw/gfx",
+)
 
 
 def main():
@@ -47,7 +63,8 @@ def main():
             errors.append("missing required licence file: %s" % name)
 
     sources = []
-    for directory in (root, os.path.join(root, "Sse42HvSerialLib")):
+    for sub in SOURCE_DIRS:
+        directory = os.path.join(root, *sub.split("/")) if sub else root
         if not os.path.isdir(directory):
             continue
         for name in sorted(os.listdir(directory)):

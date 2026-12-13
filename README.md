@@ -328,7 +328,7 @@ that was actually used.
 
 Windows 11 25H2 treats **POPCNT** and **SSE4.2** as hard requirements, and its
 loader also requires **XSAVE/OSXSAVE** and does not reach the kernel without
-them (`Cpuid.c`, `Xsave.c`).  A Wolfdale has **SSE4.1** but none of POPCNT,
+them (`Cpuid.c`, `hw/emu/Xsave.c`).  A Wolfdale has **SSE4.1** but none of POPCNT,
 SSE4.2 or XSAVE; the silicon predates the whole XSAVE architecture and raises
 `#UD` for XSAVE/XRSTOR/XGETBV/XSETBV.  It does have Intel 64 and VT-x.
 
@@ -353,7 +353,7 @@ AMD-V and names the reason.
 
 The AVX-class register file is deliberately *not* part of the claim: XSAVE is
 advertised with an x87+SSE state model only (XCR0 mask `0x3`, 576-byte area,
-XSAVEOPT), and `XSETBV` of XCR0 bit 2 or 3 raises `#GP` (`Xsave.c`).  The driver
+XSAVEOPT), and `XSETBV` of XCR0 bit 2 or 3 raises `#GP` (`hw/emu/Xsave.c`).  The driver
 will not promise YMM/ZMM state the silicon cannot hold.
 
 ### The design contract: add, preserve, hide
@@ -477,7 +477,7 @@ emulates the instruction and resumes the guest.  Implemented: POPCNT r16/r32/r64
 in register and memory forms (FS/GS overrides, the `67` address-size prefix and
 redundant REX/F3 prefixes included), CRC32 r8/r16/r32, PCMPESTRI/M,
 PCMPISTRI/M, PCMPGTQ, the complete 49-mnemonic SSE4.1 set (43 table entries in
-`Emulator.c` plus the instructions handled elsewhere), and
+`hw/emu/Emulator.c` plus the instructions handled elsewhere), and
 XSAVE/XRSTOR/XGETBV/XSETBV.  AES-NI, PCLMULQDQ, MOVBE and RDRAND/RDSEED are
 emulated but **not advertised**, as a safety net for software that executes
 them without checking CPUID.  Memory operands are translated by walking the
@@ -485,12 +485,12 @@ guest's own page tables in software (`GuestMemory.c`, cached by
 `FetchCache.c`) because VMX root runs on the driver's identity CR3.
 
 The emulated instruction set is pinned **per encoding, not per mnemonic**.
-POPCNT has its own per-encoding KAT table (`EmulatorKATPopcnt.h`, documented in
+POPCNT has its own per-encoding KAT table (`hw/emu/EmulatorKATPopcnt.h`, documented in
 [`docs/EMULATED_POPCNT.md`](docs/EMULATED_POPCNT.md)): every accepted form is a
 row (r16/r32/r64, register and memory, FS/GS, `67`, repeated REX/F3, `REX.R`)
 and so is every form that must raise `#UD` (missing `F3`, `LOCK`).  The SSE4.1
 path is replayed from the 1,048 rows of its generated oracle table
-(`EmulatorKATSse41.h`; one instruction replay per row, every implemented opcode
+(`hw/emu/EmulatorKATSse41.h`; one instruction replay per row, every implemented opcode
 in register and memory form, with the interesting `imm8` and rounding
 variants).  The separate PCMPxSTRx table has 1,049 rows and is replayed by its
 own KATs.  Every row runs before VMXON, and one mismatch refuses the launch.
@@ -571,8 +571,8 @@ the default launch point is ExitBootServices.
 ### The known-answer-test gate
 
 At driver entry, before any VMXON or AP bring-up, the driver runs the emulator
-KAT suite (`EmulatorKAT.c`): hand-written corner cases plus dense vector tables
-generated from Bochs oracles (`EmulatorKATSse41.h`, `EmulatorKATPcmpxstr.h`),
+KAT suite (`hw/emu/EmulatorKAT.c`): hand-written corner cases plus dense vector tables
+generated from Bochs oracles (`hw/emu/EmulatorKATSse41.h`, `hw/emu/EmulatorKATPcmpxstr.h`),
 the XSAVE/XRSTOR state model, decode and exception-guard corners, the guest
 page-table walker, the APIC ICR paths, the S3 stubs, the CPU-gate decode, the
 MSR shadows and the arena budget.  Additional self-tests (crypto KATs,
@@ -940,7 +940,7 @@ The decode and classification of Merom (`0x000006F6`), Penryn (`0x00010676`),
 Nehalem (`0x000106A5`), Prescott (`0x00000F43`), Presler (`0x00000F62`) and
 Northwood (`0x00000F29`), the family-`0x10` rejection and the `0x24`/`0x25`
 boundary are exercised by the `CPU_GATE_CORE2`, `CPU_GATE_NETBURST` and
-`CPU_GATE_BOUNDARIES` KATs on every boot (`EmulatorKAT.c`,
+`CPU_GATE_BOUNDARIES` KATs on every boot (`hw/emu/EmulatorKAT.c`,
 `hw/docs/project/CPU_COMPATIBILITY.md`).
 
 **What is expected, not tested.**  Real 65 nm Core 2 silicon: the Merom model
@@ -1192,7 +1192,7 @@ The `171/0` rows are the last recorded full-battery figures from the
 **269 passed, 0 failed**, and the CI rig asserts the measured total against the
 source floor of **265** rather than a pinned figure; the count includes
 table-driven vectors, so it is never treated as a compile-time constant
-(`EmulatorKAT.c`, `docs/CI.md` "The KAT total").  The same battery runs on the
+(`hw/emu/EmulatorKAT.c`, `docs/CI.md` "The KAT total").  The same battery runs on the
 Merom model; the SVM build runs it before the AMD gate and adds its own
 CR-policy (35/35), decoder (100/100) and M2/M3b checks, but the full VT-x
 parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
