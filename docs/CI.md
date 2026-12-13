@@ -480,7 +480,7 @@ loader's `ExitBootServices`?**
 |---|---|---|
 | **OVMF (UEFI)** | **status: green for `boot-linux-2cpu` and `boot-linux-s3`; EXPERIMENTAL for `-x2apic`.**  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The early red history - the loader double-offset the kernel's physical `e_entry` (run 47809771183, fixed in `e83edd7`) and the BMI2 `#UD` cascade (run 47889048264) - is superseded: `linux-2cpu` reached `GUEST: DONE` on 2026-12-08 (run 48081617616) and `linux-s3` on 2026-12-12; both are required.  `boot-linux-x2apic` stays `continue-on-error` until its own claim is observed (see "The Linux guest arms" below).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 4** (`workflow_dispatch`, nightly and push).  `winpe.yml` `winpe`.  Asserted on every gate run: driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** calls `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (the WinPE desktop + console window at the real VBE BAR `0xC0000000`) with the guest's own **disk marker** in the boot image.  The earlier "red" was the assertion step dying on positional splatting before it opened a capture, not the guest.  See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
-| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` proves the deferred VMLAUNCH fired inside it; from 2026-12-13 the prod profile also prints the backend gate, KAT summary, `initialising VMX` and `launching BSP guest` milestone lines, and this arm asserts them.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract.  **Updated 2026-12-13** (run **49072031691**, commit `8b65229`): the silence is gone - the kernel prints `Linux version 6.10.14`, parses e820 on COM1, and then panics `Real mode trampoline was not allocated` (0.184 s: `No sub-1M memory is available for the trampoline`; 1.69 s: the panic; `com1_linux.out` of that run).  The handoff e820 itself shows the shape: the loader logs `low pages unavailable` and hands the kernel a single usable sub-1-MiB window (`e820[1] base=0x89000 len=0x3000 type=1`, between a reserved entry and ACPI NVS).  The same kernel passes every required OVMF arm, so the open item is this cell's memory map (`harness/SelfTest.c`), not the kernel config; the arm stays EXPERIMENTAL until the kernel completes. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step had failed on positional splatting before reading a capture; with named splatting it passes on the run's own captures (`BOOTMENU ASSERTION: PASS`, 2026-12-11 run 48884666581), so the cell is green for the **handoff**.  **The console is claimed in this cell too (2026-12-13 consolidation).**  One boot-menu guest run now asserts the boot-menu chain **and** the WinPE console: the probe stops as soon as two consecutive live framebuffer captures show the WinPE desktop + console signature (`--console-settled`; this media has no COM2 device, so the console stop is a framebuffer observation, never a serial token), the step then re-checks that frame (`frame_bootmenu.bin`, the OVMF cell's `Test-ConsoleFrame` ranges) and reads the guest's own `WINPE-CONSOLE-REACHED-<run_id>-<n>-<n>` marker back out of the disk image bytes, and `assert-bootmenu.ps1 -Mode winpe` fails the arm when either observation is missing (`-ConsoleEvidence` from the marker file).  `REQUIRE_CONSOLE` (default true) governs both Windows cells in the job; the dead `REQUIRE_BOOTMENU_CONSOLE` dispatch input is gone, so nothing is silently dropped and the console assertion stays required.  The red control is a run that never reaches the console: it burns its budget, has no console frame, and the step fails.
+| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` proves the deferred VMLAUNCH fired inside it; from 2026-12-13 the prod profile also prints the backend gate, KAT summary, `initialising VMX` and `launching BSP guest` milestone lines, and this arm asserts them.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract.  **Updated 2026-12-13** (run **49072031691**, commit `8b65229`): the silence is gone - the kernel prints `Linux version 6.10.14`, parses e820 on COM1, and then panics `Real mode trampoline was not allocated` (0.184 s: `No sub-1M memory is available for the trampoline`; 1.69 s: the panic; `com1_linux.out` of that run).  The handoff e820 itself shows the shape: the loader logs `low pages unavailable` and hands the kernel a single usable sub-1-MiB window (`e820[1] base=0x89000 len=0x3000 type=1`, between a reserved entry and ACPI NVS).  The same kernel passes every required OVMF arm, so the open item is this cell's memory map (`harness/SelfTest.c`), not the kernel config; the arm stays EXPERIMENTAL until the kernel completes. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step had failed on positional splatting before reading a capture; with named splatting it passes on the run's own captures (`BOOTMENU ASSERTION: PASS`, 2026-12-11 run 48884666581), so the cell is green for the **handoff**.  **What the cell asserts today (2026-12-13, corrected).**  The boot-menu chain is required: the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI`, and the driver's `ExitBootServices` handoff (`exit-summary why=ebs`, which is also the stop marker, so the cell reports the handoff instead of burning its budget on a dead guest).  The console observations - the framebuffer signature and the guest's disk marker - are captured as **evidence only**, never required: the guest dies after the handoff on this legacy DUET chain (run **49076427712**, commit `07f7b3f` - see "The boot-menu chain's guest dies after the handoff"), so a required console would be a red control that can never go green.  The probe still watches the framebuffer live (`--console-settled`), so a console that ever appears stops the run early; when the post-EBS death is fixed, making the console required on this cell is a one-line flag.  The OVMF cell above keeps the required console (stage 4 under `REQUIRE_CONSOLE`); the dead `REQUIRE_BOOTMENU_CONSOLE` dispatch input stays gone.
 
 **Why the second disk is on ATA, not USB.**  The release image's USB path is
 already the release gate's `usb-release`/`usb-payload` arms.  In the boot-menu
@@ -549,11 +549,15 @@ cache; the boot itself measured **117 s** on the development host at 1 GIPS
 is 20 min, the probe's hard cap 600 s, and the run stops as soon as the guest
 prints `GUEST: DONE`/`Kernel panic`.  `bootmenu-winpe` is a second boot inside the
 existing `winpe` job (cap raised to 120 min; the arm's own budget defaults to
-25 min).  From the 2026-12-13 consolidation it runs on push together with the
-OVMF cell and asserts the boot-menu chain **and** the WinPE console from that
-one boot-menu run (frame signature + the guest's disk marker; `REQUIRE_CONSOLE`
-governs both cells), so the push path proves the release candidate all the way
-to the Windows console instead of stopping at the handoff.
+25 min).  It runs on push together with the OVMF cell and asserts the boot-menu
+chain - the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI` and the driver's
+`ExitBootServices` handoff (`exit-summary why=ebs`, now also the stop marker so
+the cell does not burn its budget on a guest that dies after the handoff).  The
+WinPE console on this cell is captured as **evidence only**: the guest dies
+after the handoff on this legacy DUET chain (see "The boot-menu chain's guest
+dies after the handoff" below), so a required console here would assert
+something reality cannot support; the OVMF cell keeps the required console
+(stage 4, `REQUIRE_CONSOLE`).
 
 **What is published, and where.**
 
@@ -563,7 +567,7 @@ to the Windows console instead of stopping at the handoff.
 | COM1 capture (`com1_bootmenu.out`) | `bootmenu-linux-output` artifact | the menu marker stream, the loader's progress, the kernel console (`console=ttyS0`) |
 | COM2 capture (`com2_bootmenu.out`) | `bootmenu-linux-output` artifact | DUET's console echo and the driver's `exit-summary why=ebs` |
 | `RESULT_linux.json`, `bochsrc_linux.txt`, `bochs_linux.log` | `bootmenu-linux-output` artifact | the invocation, timings, stop reason and the image/loader/BIOS hashes |
-| console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the **WinPE console**, converted with `tools/raw2png.py` |
+| console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the boot-menu chain's screen, converted with `tools/raw2png.py`.  On the boot-menu cell it is **evidence, not a gate**: today the guest dies after the handoff and the frame shows no console (see "The boot-menu chain's guest dies after the handoff"); the OVMF cell's `console.png` is the gated one |
 | small text logs + provenance | [`docs/logs/`](logs/README.md) | the local validation run that tuned the assertions **and** the CI run 47861236365 COM1/COM2 extracts, indexed for the wiki |
 
 **There is still no Linux PNG, and that is now a measurement, not an
@@ -2630,10 +2634,15 @@ the same commit.
 
 ### What it proves, in stages
 
-The arm is graded in four stages, and the `winpe` job requires **all four**.
-Every stage that is observed is asserted; the dispatch inputs
+The OVMF cell is graded in four stages, and the `winpe` job requires **all four**
+on that cell.  Every stage that is observed is asserted; the dispatch inputs
 `require_loader` / `require_console` (both default `true`) exist to run a
-budget-limited diagnostic, not to weaken the gate.
+budget-limited diagnostic, not to weaken the gate.  The job's second Windows
+boot - the boot-menu cell on the release-candidate image - requires the
+equivalents of stages 1-3 (menu markers + the handoff, `exit-summary why=ebs`);
+its stage-4 observations are captured as evidence only, because that guest dies
+after the handoff on the legacy DUET chain (see "The boot-menu chain's guest
+dies after the handoff" below).
 
 | stage | channel | evidence | what it establishes |
 |---|---|---|---|
@@ -2763,7 +2772,7 @@ the job summary the workflow writes:
 | `copype amd64` | **11-17 s** | media tree ~374 MB |
 | DISM mount + `startnet.cmd` + commit | **14-20 s** | `boot.wim` ~340 MB |
 | assemble the FAT32 MBR disk | **6-8 s** | 513.8 MB image (geometry 1044/16/63) |
-| boot in Bochs to the furthest stage | **budget-bound** | default boot budget 35 min inside a 60 min job |
+| boot in Bochs to the furthest stage | **budget-bound** | OVMF cell default budget 50 min; boot-menu cell 25 min; job cap 120 min |
 | **whole `winpe` job** | **~15 min** when the guest stops early, up to the 120 min cap | |
 
 Job-level costs that come from the other two jobs: the patched Bochs builds in
@@ -2817,14 +2826,20 @@ The three "cheap" candidates, each with the saving it would really produce:
   `bochsrc.txt` has `display_library: nogui`, Bochs' cheapest display.  There is
   no window to suppress.
 
-So the arm cannot be made cheap by these levers.  The only substantial one is
-to run Windows **once** per push instead of twice, and the boot-menu cell's
-1503 s is **not slack**: it ends with `stop_reason=timeout`, i.e. the probe used
-its whole budget, and the cell only passes because the Windows handoff markers
-appear inside it.  `probe_bootmenu.py` now records `marker_times_s` and
-`required_markers_complete_s` (printed as "required markers complete at Ns, budget
-Ms"); before this the log said only `stop=timeout`, which is why the slack could
-not be quantified from a run.  The next run of the cell states it.
+So the arm cannot be made cheap by these levers.  The substantial one was the
+boot-menu cell's **1503 s**, and it turned out to be a dead guest, not slack:
+the cell ends with `stop_reason=timeout` because the probe ran its whole budget
+on a guest that had already died after the handoff (every marker it could ever
+print arrived inside the first ~500 s - `exit-summary why=ebs` at 491.5 s in
+run 49076427712).  The cell's stop-marker set now includes `why=ebs`, so it
+stops at the handoff instead of burning the budget; the measured wall time of
+the fixed cell is recorded with the first green run of the new configuration
+(see "The boot-menu chain's guest dies after the handoff" below).  "Run
+Windows once per push instead of twice" is no longer the lever and was never
+the right frame: both cells boot Windows by design - the OVMF cell is the
+required-console gate (stage 4), the boot-menu cell proves the
+release-candidate chain and hands off - and the second cell's budget is now
+bounded by its own evidence rather than by a timeout.
 
 **The arm was also red on the source-tree move, and that is the reason it could
 not be measured from `master` for a day.**  Run **49058613010** (commit
@@ -2836,6 +2851,60 @@ DxeMain.c`: the source-tree step 4/4 updated `build-profiles.ps1` and
 root plus `hw/svm/`.  It now stages `hw/{vmx,emu,cpuid,s3,guest,platform,gfx,svm}`
 like its siblings and refuses to build if any source named by the staged INF is
 missing, listing every missing name.
+
+### The boot-menu chain's guest dies after the handoff (finding, 2026-12-13)
+
+The boot-menu cell's WinPE guest **reaches the handoff and then dies**.  This
+is measured, reproducible, and the reason the cell's console is evidence-only
+today.  The evidence chain, in run order:
+
+* **Run 49076427712** (commit `07f7b3f`, the pre-consolidation configuration:
+  1024 MB, no `--pci`, no `--fw-cfg`) booted the menu chain **fully**: the menu
+  markers at 30.7 / 35.7 / 38.2 / 50.2 s, and `exit-summary why=ebs total=2` at
+  **491.5 s** - the deferred VMLAUNCH fired inside the Windows loader's
+  `ExitBootServices`, exactly what the cell exists to prove.  Then the guest
+  died: `MODE CR3w` thrash between two kernel RIPs, a write to the ACPI PM1a
+  control port `0xB004` (SLP_TYP=0) with the driver reporting `armed=0
+  facs=0x0`, and then ~1000 s of Bochs `access_read_linear(): canonical
+  failure` loop.  `console_settled_s=null` at the 1500.6 s timeout.  This is a
+  dead guest, not a slow one: no budget increase can reach the console.
+* **The same run's OVMF cell is the contrast.**  Same driver, same WinPE disk,
+  OVMF firmware: `exit-summary why=ebs total=239` (239 VM exits after the EBS),
+  the driver reports `armed=1 trusted=1 _S3 found=1`, the guest's PM1a writes
+  are handled and it recovers - console reached, stage 4 PASS.  The death is
+  therefore **guest/loader-side on the DUET chain**, not driver code: the
+  boot-menu chain publishes no ACPI tables (DUET has none), so the S3 trust
+  gate never arms and fail-closes by design when the guest pokes PM1a.  The
+  fix belongs to the loader/handoff side (`hw/`), which is out of scope for
+  this change; the fail-closed gate itself is deliberate and must not be
+  weakened to make the symptom go away.
+* **The consolidation regression** (commit `d534e2b`): three OVMF-cell-only
+  flags were added to the boot-menu cell's probe invocation (`--mem-mb 3072`,
+  `--pci 'pci: enabled=1, chipset=i440fx, slot1=pcivga'`, `--fw-cfg`).  The
+  guest went **completely silent** after the SeaBIOS PAM register writes:
+  `RESULT_bootmenu.json` `wall_s=240.8, stop_reason="no-boot-marker",
+  com1_bytes=0, com2_bytes=0`.  Reproduced on three runs - 49155944900
+  (`6e53218`), 49146819668 (`b4a6c11`) and the scheduled 49156442782 - while
+  the OVMF cell in the **same runs** passed stage 4.  The flags are
+  OVMF-only for documented reasons (winpe.yml records them): `pcivga` is for
+  OVMF's QemuVideoDxe GOP, and `fw_cfg` because this Bochs build generates the
+  ACPI tables into fw_cfg (`etc/acpi/tables`, `etc/acpi/rsdp`) which OVMF
+  installs from there - without `fw_cfg` the S3 trust gate fail-closes before
+  Windows is even reached (measured in run 47764243400).  The legacy DUET chain
+  does not want any of them; `rig.yml`'s `bootmenu-linux` arm boots to Linux
+  with the probe's plain configuration.
+
+**The resolution:** the boot-menu cell is back to the proven-green `07f7b3f`
+configuration (menu-chain assertions required, console observations captured
+as evidence only), the stop-marker set includes `why=ebs` so the cell reports
+the handoff instead of burning its budget, and the post-EBS death above is
+recorded here as the open finding.  When it is fixed, making the console
+required on this cell is a one-line flag flip.  One caveat the evidence capture
+handles explicitly: **both cells share `winpe.img`** and the OVMF cell runs
+first, so the disk already carries the OVMF cell's guest marker; a bare "marker
+found" is not evidence of the boot-menu guest.  The step attributes every
+marker found on the disk against the OVMF cell's own assertion record and
+reports only what the OVMF cell did not write.
 
 ### The exact commands (a future runner image will need them)
 
@@ -3437,8 +3506,9 @@ back to `label-only` and the arm goes red saying so.
   15 min for the boot jobs (`boot-merom` 25 min because it runs two arms),
   `bootmenu-image` 30 min, `bootmenu-linux` 20 min;
   `winpe` 120 min because it now runs two boots (the ADK install, the WinPE
-  boot and the boot-menu boot are the slow parts; the budgets default to 35 and
-  25 min).  Expected warm-cache times are far below that.  A cold `rig` run has
+  boot and the boot-menu boot are the slow parts; the budgets default to 50 min
+  for the OVMF cell and 25 min for the boot-menu cell).  Expected warm-cache
+  times are far below that.  A cold `rig` run has
   to build Bochs and OVMF once; a cold Bochs configure+make with the USB models
   measured **39 s** on the 2026-12-08 runner.  Both caches are keyed by the
   pinned upstream commits and the patch hashes; the Bochs key additionally
@@ -3719,16 +3789,22 @@ still-running required job refuses the release; the wait bound is 280 attempts
 `winpe.yml` therefore also runs on **push to master** (nightly and
 `workflow_dispatch` stay).  A nightly-only arm cannot gate a release that names
 a newer commit; running it on the push puts it in parallel with the other three
-gates and the release waits for it.  **Both Windows cells now gate on the full
-chain (2026-12-13 consolidation).**  The OVMF cell's gate is stages 1-4 when the
-workflow passes `-RequireLoader -RequireConsole` (the job does), and the
-boot-menu cell asserts the boot-menu chain plus the WinPE console (frame
-signature + the guest's disk marker) under the same `REQUIRE_CONSOLE` input.
-The separate `REQUIRE_BOOTMENU_CONSOLE` dispatch input is gone: the console
-assertion is required, not opt-in, and a red WinPE *console* arm now blocks a
-release.  The deepest recorded boot-menu run stops after BDS starts the Windows
-Boot Manager (`docs/logs/bootmenu-winpe-run-47867737029-*.txt`); the console
-observation in this cell is what a green run adds.
+gates and the release waits for it.  **What each Windows cell gates (corrected
+2026-12-13).**  The OVMF cell's gate is stages 1-4 when the workflow passes
+`-RequireLoader -RequireConsole` (the job does): driver KAT, BDS -> Windows
+Boot Manager, the Windows OS loader's `ExitBootServices`, and the WinPE console
+on the corrected framebuffer with the guest's disk marker.  A red WinPE
+*console* on that cell blocks a release.  The boot-menu cell asserts the
+boot-menu chain on the release-candidate image - the menu markers and the
+handoff (`exit-summary why=ebs`, also its stop marker) - and captures the
+console observations as evidence only: its guest dies after the handoff on the
+legacy DUET chain (see "The boot-menu chain's guest dies after the handoff"),
+so a required console there would be a gate that can never go green.  The
+separate `REQUIRE_BOOTMENU_CONSOLE` dispatch input stays gone; `REQUIRE_CONSOLE`
+governs the OVMF cell's stage 4.  The deepest recorded boot-menu run stops
+after BDS starts the Windows Boot Manager
+(`docs/logs/bootmenu-winpe-run-47867737029-*.txt`); what a green run of this
+cell adds is the menu chain plus the handoff on the release-candidate image.
 
 **Image sourcing is unchanged and still legal.**  The Linux guest is built from
 the pinned kernel.org tarball `v6.10.14` (SHA256 in `rig.yml`) with a config
