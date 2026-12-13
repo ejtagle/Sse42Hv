@@ -2349,8 +2349,10 @@ the job summary the workflow writes:
 | `copype amd64` | **11-17 s** | media tree ~374 MB |
 | DISM mount + `startnet.cmd` + commit | **14-20 s** | `boot.wim` ~340 MB |
 | assemble the FAT32 MBR disk | **6-8 s** | 513.8 MB image (geometry 1044/16/63) |
-| boot in Bochs to the furthest stage | **budget-bound** | default boot budget 35 min inside a 60 min job |
-| **whole `winpe` job** | **~15 min** when the guest stops early, up to the 120 min cap | |
+| boot in Bochs to the **WinPE console** | **17 min 28 s** (1 047.6 s) | hosted run **49039204651**, commit `05a5497`: KAT +50.1 s, BDS +110.2 s, Windows loader `ExitBootServices` +694.1 s, guest disk marker +1 027.5 s, console frame captured and stop at +1 047.6 s.  The step **stops** at the console, so the 50-min budget is slack, not cost |
+| boot-menu + WinPE second arm | **25 min 03 s** | the release-candidate image as the BIOS boot disk; it stops at its own budget, and it is a required step of the same job |
+| **whole `winpe` job** | **47 min 16 s** | 23:18:42 -> 00:05:58 UTC, same run: ADK install 3 min 16 s, media 52 s, first boot 17 min 31 s, second boot 25 min 03 s, asserts and cleanup < 10 s |
+| **whole `winpe` workflow** (three build jobs + the boot job) | **49 min 02 s** | created 23:16:57, completed 00:05:59 UTC |
 
 Job-level costs that come from the other two jobs: the patched Bochs builds in
 **100 s** cold (83 s of MSBuild) and restores from its cache in **15 s**; the
@@ -2480,6 +2482,25 @@ Same rule as everywhere else in this file: a green `winpe` run is an
 **emulated** result.  It does not say the target board boots Windows, that the
 driver is correct on silicon, or that S3 works.  `README.md` Â§8 remains the
 authoritative list of what is and is not verified.
+
+### The counterfactual, and one trap when running it
+
+The negative control for this arm is a dispatch with
+`boot_budget_minutes=6 require_console=true require_loader=true`: the guest is
+stopped at the Boot Manager, the frame is the TianoCore splash
+(`0.0 % desktop, 98.9 % dark, 0.80 % bright, 0 text rows`), and the assertion is
+red naming exactly the two missing observations - the screen and the guest's
+disk marker.  Measured on the hosted runner in run **49032118443**
+(commit `869ef8b`): boot wall 360.8 s, `WINPE ASSERTION: FAILED`, job `failure`.
+
+**Run it on a commit of its own.**  `release.yml`'s gate picks the newest
+`winpe` run for a SHA by `head_sha` alone, across every branch.  A red control
+run on a branch whose tip is the release commit is therefore *newer* than the
+master run and is what the gate reads: it refuses the release and reports a
+cancelled/short run.  That is what happened when the first control was
+dispatched from the release commit itself (the two control runs had to be
+deleted), and why the recorded one is `869ef8b` - an empty commit on the task
+branch, no code change - rather than the release SHA.
 
 ## The GPT/ESP install arm (added 2026-12-07)
 
