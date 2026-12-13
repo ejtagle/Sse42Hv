@@ -1046,7 +1046,7 @@ never run on a K8/K10 board, and the Prescott arm proves the *refusal*, not
 that any real BIOS exposes the same CPUID words.  The three models are Bochs
 models, not silicon.
 
-### The AMD-V real-OS arms (added 2026-12-12) - required, currently RED
+### The AMD-V real-OS arms (added 2026-12-12) - required
 
 **The gap they close.** Every real-OS test in this project was VT-x. The AMD-V
 backend had the synthetic `boot-amd` launcher and a synthetic S3 cycle in which
@@ -1075,7 +1075,7 @@ given.  A two-CPU AMD OS boot needs SVM AP virtualization, which the backend
 does not have (`docs/FEATURE_COVERAGE.md` D14); that is the next gap, not a
 passing option.
 
-**Measured progress on `turion64_tyler` (local, 16-patch Bochs).** The arm gets
+**Measured progress on `turion64_tyler` (local, the seventeen-patch Bochs series).** The arm gets
 through: driver entry and KAT (`269 passed, 0 failed`), the AMD-V gate, the
 identity-map self-test (`SVM identity map: PASS ... cpuid=1 hlt=1 other=0`),
 `SVM: deferred launch ARMED`, the ExitBootServices handoff, `VMRUN` into the
@@ -1280,7 +1280,7 @@ and nothing in the VMM uses them).  This is not a workaround for a model gap:
 it is the architecture's own VMSAVE/VMLOAD state, applied without the
 instructions this backend does not call yet.
 
-**Measured after the fix (local, full 16-patch Bochs, `turion64_tyler`).**  The
+**Measured after the fix (local, the full seventeen-patch Bochs series, `turion64_tyler`).**  The
 AMD guest boots to user mode and completes:
 
 ```
@@ -1298,20 +1298,39 @@ faults, against hundreds of the former and a double fault on the pre-fix run
 of the same media.  `.github/scripts/assert-rig.ps1 -Mode svm-linux` passes on
 that run's captures.
 
-**S3 on AMD.**  `boot-linux-amd-s3` uses the same kernel and the same
-`linuxlegacy` firmware with `PcdSse42HvS3WakeChain=TRUE`.  After the fix it
-reaches the guest's suspend path: `/init` runs, prints its header, the kernel
-prints `PM: suspend entry (deep)` and the guest writes `mem` to
-`/sys/power/state`; the driver's I/O exit decodes the first SLP_TYP write
-(`S3-SVM: PM1 write port=0xB004 size=2 value=0x401 -> pm1=0x0401 SLP_TYP=1
-class=0 armed=1`, class 0 = no SLP_EN yet, forwarded), and the launch then
-unwinds (`STOP-UNWIND REFUSED - dispatcher=1 last exit=0x7B`) instead of
-continuing to the SLP_EN write.  The arm therefore now reaches the cycle (the
-`mem` write, the SLP_EN path's first half) rather than stopping before it, and
-the remaining stop is in the launch's unwind policy after the forwarded PM1
-write, not in the guest state.  The full cycle - `SLP_EN` trapped and not
-resumed, FACS stash/patch, AP park, real OUT, SVM re-arm, re-park and entry at
-the guest's vector - has not been observed on AMD yet.
+**S3 on AMD: the full cycle now runs.**  `boot-linux-amd-s3` uses the same
+kernel and the same `linuxlegacy` firmware.  After the MSR fix the guest
+reached `/init`, printed `PM: suspend entry (deep)` and wrote `mem` to
+`/sys/power/state`; that exposed one more driver defect, and one more fix:
+`SvmHandleIoExit` treated the S3 hook's `EFI_UNSUPPORTED` ("a PM1 write, but not
+a sleep write") as an error, because `EFI_ERROR()` is true for it.  The guest's
+first write is SLP_TYP alone (`0x0401`, no SLP_EN), so the run stopped on it
+(`STOP-UNWIND REFUSED ... last exit=0x7B`) before the SLP_EN write.  The
+handler now forwards `EFI_UNSUPPORTED` exactly as the contract above says.
+Measured on the local `turion64_tyler` run, the whole cycle executes:
+
+```
+S3-SVM: PM1 write port=0xB004 size=2 value=0x401 ... class=0 armed=1
+S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 ... class=1 armed=1
+S3 wake: FACS=0x3FBFB000 ... guest FWV=0x971D0 X_FWV=0x0 page=0x9D000 backend=2
+S3 wake: published stub 0x9D000 - guest FWV 0x971D0 stashed (block+0x68) ...
+S3 WAKE: stage 3 (C) entered
+S3-SVM: post-reset entry - wake page 0x9D000, guest vector 0x971D0 ...
+S3-SVM: SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=...
+AP-S3-REPARK ... AP re-park: 1/1 AP(s) back under SVM after the reset
+S3-SVM: VMRUN -> guest at CS:IP 971D:0000 (linear 0x971D0), real mode
+S3INIT: WAKE-OK (suspend returned 0x0000000000000000)
+GUEST: S3-OK cpus=1 online=[0]
+GUEST: DONE
+```
+
+That is the SLP_EN trap, the FACS stash/patch, the AP park, the real OUT (the
+platform restarted at the published stub), the SVM re-arm from the reset state,
+the re-park and the entry at the guest's own waking vector.  `assert-rig.ps1
+-Mode svm-linux-s3` passes on that run's captures; four of its AP/sleep
+patterns were corrected to the messages this backend actually emits
+(`[AP-PARKED]`, `AP re-park: 1/1 AP(s) back under SVM`, `S3 WAKE: stage 3 (C)
+entered`), which the VT-x launcher's text had masked.
 
 **The KAT evidence gap, resolved honestly.**  The AMD entry path returns before
 the VT-x machine-model KAT and must: calling `EmulatorKAT()` there was measured
@@ -1332,10 +1351,11 @@ boot-script path does not use the wake chain.  This is independent of the AMD
 back-end, and the run at `8c84d63` confirms it: both VT-x S3 legs pass
 (`armed=1`, 1/1 AP parked and re-parked, the real OUT, the guest entered at its
 vector).
-**Not proven.**  Two CPUs on AMD (D14), WinPE on AMD, any AMD silicon, and the
-end-to-end S3 cycle.  `boot-linux-amd` is green locally and is expected green
-in CI; `boot-linux-amd-s3` reaches the cycle's first half and is still red, so
-the release stays blocked.
+**Not proven.**  Two CPUs on AMD (D14), WinPE on AMD, any AMD silicon, and a
+second suspend/resume cycle.  Both required AMD arms are green locally on the
+firmware this branch builds (`svm-linux` and `svm-linux-s3` assertions pass on
+their own captures), so the release gate is no longer blocked by the AMD arms;
+the board and a multi-CPU AMD guest remain open.
 
 
 
@@ -1343,7 +1363,7 @@ the release stays blocked.
 not carry `hw/bochs/patches/0011-svm-harness-fidelity.patch` and
 `0016-svm-iopm-all-cpl.patch`.  On that build the AMD install's identity-map
 test fails (`SVM identity map: FAIL ... cpuid=0 hlt=0 other=1`) and the driver
-fail-closes; the same firmware on the full 16-patch build reports
+fail-closes; the same firmware on the full seventeen-patch build reports
 `cpuid=1 hlt=1 other=0`.  A local AMD result is meaningless unless the
 emulator is the full series.
 

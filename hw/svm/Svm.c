@@ -4241,7 +4241,18 @@ SvmHandleIoExit (
     SleepHandled = FALSE;
     if (SvmS3IsSleepPort (Port)) {
       Status = SvmS3HandleSleepWrite (Vcpu, Guest, Port, Size, Value);
-      if (EFI_ERROR (Status)) {
+      //
+      // EFI_UNSUPPORTED is the hook's "this is a PM1 write but not a sleep
+      // write" answer - the contract documented above is that it must be
+      // forwarded exactly like any other OUT.  EFI_ERROR() is true for it (the
+      // error bit is set), so testing EFI_ERROR() alone stopped the run on the
+      // FIRST write of the ACPI sequence: Linux writes SLP_TYP alone (0x0401,
+      // no SLP_EN) before writing SLP_TYP|SLP_EN, and that write is class NONE.
+      // Measured on the AMD S3 arm: "PM1 write ... SLP_TYP=1 class=0 armed=1"
+      // followed immediately by "STOP-UNWIND REFUSED ... last exit=0x7B", so
+      // the guest never reached the SLP_EN write.
+      //
+      if (EFI_ERROR (Status) && (Status != EFI_UNSUPPORTED)) {
         return Status;
       }
       SleepHandled = (BOOLEAN)(Status == EFI_SUCCESS);
