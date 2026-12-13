@@ -61,7 +61,7 @@ $PathSeparator = [System.IO.Path]::PathSeparator
 
 $EdkRoot  = (Resolve-Path $EdkRoot).Path
 $RepoRoot = (Resolve-Path $RepoRoot).Path
-$OutDir   = Join-Path $RepoRoot $OutDir
+$OutDir   = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $RepoRoot $OutDir }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $log = Join-Path $OutDir "build_ovmf_winpe.log"
@@ -87,7 +87,9 @@ foreach ($ext in $exts) {
 # be flattened next to the root sources - the same copy build-profiles.ps1 and
 # prepare-ovmf.ps1 do.  Without it the build stops at
 # "File/directory not found in workspace ... DxeMain.c" (or Svm.c, Vmx.c, ...)
-# before the driver (and so any PCD) is compiled at all.
+# before the driver (and so any PCD) is compiled at all.  This is the failure
+# that made the winpe gate red from the source-tree step 4/4 move until
+# a852cc7 (runs 49058613010, 49063240716).
 #
 $moduleDirs = @("vmx", "emu", "cpuid", "s3", "guest", "platform", "gfx", "svm")
 foreach ($moduleDir in $moduleDirs) {
@@ -100,7 +102,28 @@ foreach ($moduleDir in $moduleDirs) {
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force
 }
-Write-Output "staged $pkg (driver + serial library, no launcher)"
+
+# Prove the staging is complete before the build: every [Sources] basename in
+# the staged INF must exist in the staged module directory.  EDK II reports the
+# first missing file two seconds into the build with an INF line number; this
+# check reports every missing file by name, and it runs on the staged tree so a
+# module tree added later without being listed above fails here, not in OVMF.
+$stagedInf  = Join-Path (Join-Path $pkg "Sse42HvDxe") "Sse42HvDxe.inf"
+$infText    = [System.IO.File]::ReadAllText($stagedInf)
+$inSources  = $false
+$missing    = @()
+foreach ($line in ($infText -split "`r?`n")) {
+    if ($line -match '^\s*\[Sources\]') { $inSources = $true; continue }
+    if ($line -match '^\s*\[') { $inSources = $false; continue }
+    if (-not $inSources) { continue }
+    $file = ($line -replace '#.*$', '').Trim()
+    if ($file -eq '') { continue }
+    if (-not (Test-Path (Join-Path (Join-Path $pkg "Sse42HvDxe") $file))) { $missing += $file }
+}
+if ($missing.Count -gt 0) {
+    throw ("the staged WinPE package is missing {0} source file(s) named by Sse42HvDxe.inf: {1}" -f $missing.Count, ($missing -join ', '))
+}
+Write-Output "staged $pkg (driver + serial library, no launcher; all INF sources present)"
 
 # ---------------------------------------------------------------------------
 # 2) Patch OvmfPkgX64.dsc: driver component, serial base on COM2, the Bochs

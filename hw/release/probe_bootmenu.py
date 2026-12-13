@@ -256,6 +256,14 @@ def main(argv=None):
     best_screen = ""
     best_score = -1
     stop_reason = "timeout"
+    # When each required marker first appeared.  The arm's cost is dominated by
+    # this probe's budget and it stops on a timeout, so the number a reviewer
+    # needs is "the last required marker arrived at t", which the log did not
+    # carry before: it only said stop=timeout.  Recorded for every --require and
+    # --require-com2 pattern (no assertion is added or weakened: the same
+    # patterns are still checked against the final captures below).
+    marker_times = {}
+    required = [("com1", p) for p in args.require] + [("com2", p) for p in args.require_com2]
     with open(stdout, "w", encoding="utf-8") as out_handle, open(stderr, "w", encoding="utf-8") as err_handle:
         process = subprocess.Popen([args.bochs, "-q", "-unlock", "-f", cfg],
                                    stdout=out_handle, stderr=err_handle, env=env)
@@ -266,6 +274,13 @@ def main(argv=None):
                     break
                 com1_now = read_text(args.com1)
                 com2_now = read_text(args.com2)
+                elapsed = round(time.time() - started, 1)
+                for channel, pattern in required:
+                    if pattern in marker_times:
+                        continue
+                    haystack = com1_now if channel == "com1" else com2_now
+                    if re.search(pattern, haystack):
+                        marker_times[pattern] = elapsed
                 snapshot = read_text(vga_text)
                 if snapshot and not args.vga_geom:
                     score = sum(1 for ch in snapshot if ch not in (" ", "\n", "\r", "\0"))
@@ -419,6 +434,8 @@ def main(argv=None):
         "bochsrc": cfg,
         "wall_s": wall,
         "stop_reason": stop_reason,
+        "marker_times_s": marker_times,
+        "required_markers_complete_s": (max(marker_times.values()) if marker_times else None),
         "com1_bytes": len(com1),
         "com2_bytes": len(com2),
         "markers": markers,
@@ -438,6 +455,14 @@ def main(argv=None):
         print("  " + line.replace("\0", ""))
     print("wall=%ss stop=%s com1=%d bytes com2=%d bytes"
           % (wall, stop_reason, len(com1), len(com2)))
+    if marker_times:
+        complete = max(marker_times.values())
+        print("required markers complete at %ss (budget %ss, %ss after the last one)"
+              % (complete, args.seconds, round(args.seconds - complete, 1)))
+        for pattern, when in sorted(marker_times.items(), key=lambda kv: kv[1]):
+            print("  +%7.1fs  %s" % (when, pattern))
+    else:
+        print("required markers: none matched")
 
     if failures:
         print("PROBE %s: FAIL" % args.tag)
