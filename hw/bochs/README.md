@@ -776,13 +776,13 @@ Future harness devices should default off for the same reason: a few
 microseconds of extra PCI enumeration can move a timing-sensitive boot arm.
 
 > **Correction to the C-side documents (patch 0009).**  Patch 0009 makes rung 1
-> testable in emulation; `docs/ROM_SELF_ANALYSIS.md` Â§6 and
+> testable in emulation; `docs/ROM_SELF_ANALYSIS.md` §6 and
 > `docs/VTX_ROM_ANALYSER.md` predate it and are corrected here until their
 > owner updates them.  The stale statements are:
 >
 > * `docs/ROM_SELF_ANALYSIS.md` line 46 (decision D8: "this path **cannot be
 >   validated in emulation**" / "Bochs has no ICH7 SPI controller and no
->   RCBA") and lines 515-529 (Â§6 "The honest gap: this cannot be validated in
+>   RCBA") and lines 515-529 (§6 "The honest gap: this cannot be validated in
 >   emulation", the "**Bochs has no ICH7 SPI controller.**" paragraph, and the
 >   bullets "rung 1 **cannot be executed at all** under Bochs" and "nothing
 >   about the real flash controller ... can be learned from the emulator").
