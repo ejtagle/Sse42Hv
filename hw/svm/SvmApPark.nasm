@@ -1,5 +1,5 @@
 ; ---------------------------------------------------------------------------
-; SvmApPark.nasm - the low-memory AP park/start stub (Phase A + ICR capture).
+; SvmApPark.nasm - the low-memory AP park/start stub.
 ;
 ; This file is NOT assembled by the EDK II build.  It is the source of truth
 ; for hw/svm/SvmApParkBlob.h, which carries the assembled bytes plus the byte
@@ -25,26 +25,32 @@
 ;     intercept stays armed.  From here a physical INIT - the OS's, not a
 ;     synthetic one - is #VMEXIT(INIT) and this stub runs again.
 ;
-; PHASE B (the ICR capture): after #VMEXIT(INIT) the stub publishes InitSeen,
-;   disposes of nothing yet (the INIT stays pending with GIF=0) and waits,
-;   bounded, for the sender CPU's VMM to publish the SIPI vector VV it read
-;   from the sender's ICR.  When VV arrives it:
-;     * sets VM_CR.R_INIT (bit 1) so the pending INIT becomes a guest #SX
-;       (vector 30) instead of a reset;
-;     * clears the INIT intercept (bit 3) and arms HLT (bit 24) so the started
-;       guest's halt comes back as #VMEXIT(HLT) evidence;
-;     * writes the real-mode IVT gate IVT[30] in the status page as
-;       VV:0000, so the #SX handler *is* the SIPI vector (CS=VV<<8, IP=0),
-;       exactly where a real SIPI would have started the AP;
-;     * points VMCB CS.Base/CS.Selector/RIP at VV<<12 / VV<<8 / 0, sets the
-;       VMCB IDTR at the status page (limit 0x3FF) and VMRUNs.
-;   The started guest executes whatever the OS wrote at VV<<12.  A timeout
-;   publishes StartTimeout and halts in host mode, leaving the pending INIT
-;   held: no VV, no start, and the AP stays parked (fail-closed).
+; THE 64-BIT HANDOFF (the OS-facing AP)
+; =====================================
+; After #VMEXIT(INIT) this stub publishes the exit facts and then hands the CPU
+; to the VMM's own 64-bit host loop in the driver image (SvmApGuestRun): it
+; installs the identity CR3, enables PAE + LME + paging, loads the 64-bit GDT
+; and far-jumps to the offset the parameter table names.  That is the one
+; structural difference from VT-x: a VMCS names HOST_RIP/HOST_RSP, so on VT-x
+; the VMM's exit trampoline is re-entered by the CPU itself; SVM restores
+; whatever context executed VMRUN, so the AP must *construct* the VMM host
+; context before the guest loop starts.
 ;
-; After the started guest's HLT the stub records exit code/RAX/RIP/CS.base and
-; halts.  It contains no STGI and never returns, so the pending INIT is never
-; taken accidentally: taking it would clear EFER and reset the core.
+; Once in the 64-bit loop the AP is a normal vCPU: the parameter table's
+; start state is built by C, the guest runs at the OS's SIPI vector in 16-bit
+; real mode, every intercept is dispatched by the same SvmExitDispatch() the
+; BSP uses, and a later INIT re-parks the AP (the C loop rebuilds the park
+; VMCB).  This page is then only a stack frame and a trampoline: the state
+; machine lives in C, where the BSP's does.
+;
+; LAYOUT (one 4 KiB page; every offset is pinned by the generated header)
+;   0x000  real-mode entry
+;   0x100  32-bit protected-mode entry
+;   0x300  64-bit entry (the mode switch's landing pad)
+;   0x400  GDT: null, 32-bit code, 32-bit data, 64-bit code, 64-bit data
+;   0x428  GDTR pseudo-descriptor (6 bytes)
+;   0x440  parameter table: 16 entries x 32 bytes (see SVM_AP_PARK_ENTRY)
+;   0x640..0x800  the stub's stack (grows down from 0x800)
 ; ---------------------------------------------------------------------------
 
 BITS 16
@@ -58,7 +64,7 @@ tramp_seg_imm: equ $ - 2
     mov es, ax
     mov ss, ax
     mov sp, 0x0800
-    lgdt [0x358]
+    lgdt [0x428]
     mov eax, cr0
     or eax, 1
     mov cr0, eax
@@ -87,17 +93,17 @@ pm_esp_imm: equ $ - 4
     mov edi, ebx
     shr edi, 24
 
-    mov esi, 0x00000360
+    mov esi, 0x00000440
 table_base_imm: equ $ - 4
     mov ecx, 16
 table_count_imm: equ $ - 4
 .scan:
     cmp edi, [esi]
     je .found
-    add esi, 16
+    add esi, 32
     loop .scan
     mov al, '?'
-    jmp .emit_halt
+    jmp park_emit_halt
 .found:
     mov ebx, [esi + 4]              ; VMCB physical address
     mov edx, [esi + 8]              ; HSAVE physical address
@@ -132,7 +138,7 @@ table_count_imm: equ $ - 4
     mov dword [ebp + 20], 1         ; VmrunCount
     mov ecx, [eax + 0x70]           ; VMCB Control.ExitCode
     cmp ecx, 0x081
-    jne .bad
+    jne park_bad
 
     ; Clear Intercept[33] (VMMCALL).  Bit 33 is bit 1 of the upper dword at
     ; VMCB offset 0x010.  The INIT bit (bit 3 of the lower dword at 0x00C) is
@@ -152,14 +158,15 @@ table_count_imm: equ $ - 4
 
     ; ------------------------------------------------------------------
     ; #VMEXIT(INIT 0x063).  GIF is now 0 and the INIT is still pending.
-    ; Publish the report the sender CPU's VMM arms the capture on, then
-    ; wait for VV.  There is no STGI after this point, on purpose.
-    ; EAX is the VMCB physical address (host RAX restored by #VMEXIT); the
-    ; status page is a fixed page of the same per-CPU block (VMCB + 0x8000),
-    ; so EBP is recovered rather than trusted across the guest.
+    ; Publish the report the sender CPU's VMM arms its VV resolution on, then
+    ; hand this CPU to the VMM's 64-bit host loop.  There is no STGI after
+    ; this point, on purpose: taking the pending INIT would reset the core.
+    ; EAX is the VMCB physical address (host RAX restored by #VMEXIT).
+    ; ESI still points at this AP's parameter entry: the parked guest only
+    ; executed `vmmcall` and `hlt`, and VMRUN/#VMEXIT save/restore GPRs only
+    ; through the host HSAVE page, so the stub's own registers survive.
     ; ------------------------------------------------------------------
-    mov ebp, eax
-    add ebp, 0x8000
+    mov ebp, [esi + 12]
     mov ecx, [eax + 0x70]
     mov [ebp + 8], ecx              ; ExitCode
     mov dword [ebp + 12], 1         ; InitSeen
@@ -172,145 +179,99 @@ table_count_imm: equ $ - 4
     out dx, al
 
     ; ------------------------------------------------------------------
-    ; THE NMI DOORBELL (Phase B follow-up).
-    ;
-    ; The sender's VMCB control area is latched at its VMRUN, so nothing this
-    ; AP writes into it can arm the ICR capture: the sender needs an exit.
-    ; The one signal this CPU can send that is neither maskable by the
-    ; sender's RFLAGS.IF nor part of the timer stream is an NMI.  The flag is
-    ; written (with a fence) BEFORE the ICR store, so the sender's host can
-    ; tell this doorbell from a real NMI; it clears the flag when it handles
-    ; the exit.  The ICR MMIO store is a plain write: it works from host mode
-    ; with GIF=0 and RFLAGS.IF=0, because GIF gates taking events, not sending
-    ; them.
+    ; THE 64-BIT HANDOFF.  From here this page is the VMM's host trampoline.
+    ;   [esi+16] identity PML4 physical address (0..4 GiB, 2 MiB pages)
+    ;   [esi+20] this CPU's host stack top (16-byte aligned, below 4 GiB)
+    ;   [esi+24] the 64-bit entry point in the driver's relocated copy
+    ;   [esi+28] this entry's own physical address (the C loop's argument)
     ; ------------------------------------------------------------------
-    mov eax, [ebp + 0x6C]           ; DoorbellEnable (sender's host gate up)
-    test eax, eax
-    jz .no_doorbell
-    ; The AP's own xAPIC must be able to send.  The firmware enabled it, but
-    ; this path must not depend on firmware state surviving the INIT/park.
-    mov dword [0xFEE000F0], 0x000001FF   ; SVR: enabled, spurious vector 0xFF
-    mov dword [0xFEE00080], 0            ; TPR 0
-    mov eax, [ebp + 0x54]           ; DoorbellSeq
-    inc eax
-    mov [ebp + 0x54], eax           ; the flag is set BEFORE the ring
-    mfence
-    mov edi, [ebp + 0x50]           ; BspApicId (8-bit xAPIC destination)
-    shl edi, 24
-    mov [0xFEE00310], edi           ; ICR hi
-    mov dword [0xFEE00300], 0x00000400   ; ICR lo: delivery mode 100b = NMI
-.no_doorbell:
-
+    mov eax, [esi + 16]
+    mov cr3, eax                    ; paging is still off: this only loads CR3
+    mov eax, cr4
     ;
-    ; Wait for the sender's VMM to publish VV.  The loop is host-mode code
-    ; (no VMCB active), bounded so a miss can never leave a half-started AP:
-    ; the timeout path halts with the INIT still pending and VV unpublished.
+    ; PAE to enter long mode, plus OSFXSR|OSXMMEXCPT: the 64-bit host code this
+    ; CPU is about to run (the driver's own AsmSvmRunLoop spill/restore) uses
+    ; SSE moves, and a CR4 without OSFXSR turns the first `movdqu` into a fault
+    ; in host mode - measured as [CPU1] "exception(): 3rd (13) exception with
+    ; no resolution" at the XMM restore, which resets the whole machine.
     ;
-    mov ecx, 0x20000000
-.wait_vv:
-    cmp dword [ebp + 0x30], 0       ; VvValid
-    jne .start
-    pause
-    dec ecx
-    jnz .wait_vv
-    mov dword [ebp + 0x48], 1       ; StartTimeout
-    mov al, 'T'
-    jmp .emit_halt
-
-.start:
-    ;
-    ; VV: bits 7:0 of the sender's ICR, masked to 19:0 / 31:24 and range
-    ; checked by the C side.  VV=0 is refused there; VV is 1..255 here.
-    ;
-    mov eax, [ebp + 0x2C]           ; VV
-
-    ; IVT[30] in the status page = VV:0000 (offset 16 bits, segment 16 bits).
-    mov edx, eax
-    shl edx, 8                      ; segment = VV << 8
-    shl edx, 16
-    mov [ebp + 0x78], edx
-
-    ; VM_CR.R_INIT = 1: pending INIT -> guest #SX (vector 30), not a reset.
-    push eax
-    mov ecx, 0xC0010114
+    or eax, 0x00000620              ; CR4.PAE | OSFXSR | OSXMMEXCPT
+    mov cr4, eax
+    mov ecx, 0xC0000080
     rdmsr
-    or eax, 2
+    or eax, 0x100                   ; EFER.LME
     wrmsr
-    pop eax
+    mov eax, cr0
+    or eax, 0x80000001              ; CR0.PG | CR0.PE
+    mov cr0, eax
+    db 0xEA                         ; jmp far 0x18:<32-bit offset>
+run_far_off:
+    dd 0
+    dw 0x18
 
-    ; INIT intercept off (bit 3), HLT intercept on (bit 24).
-    and dword [ebx + 0x00C], 0xFFFFFFF7
-    or  dword [ebx + 0x00C], 0x01000000
-
-    ; CS.Base = VV << 12, CS.Selector = VV << 8, RIP = 0.
-    mov edx, eax
-    shl edx, 12
-    mov [ebx + 0x418], edx          ; CS.Base low dword
-    mov dword [ebx + 0x41C], 0      ; CS.Base high dword
-    mov edx, eax
-    shl edx, 8
-    mov [ebx + 0x410], dx           ; CS.Selector
-    mov dword [ebx + 0x578], 0      ; Save.Rip
-    mov dword [ebx + 0x57C], 0
-
-    ; Real-mode IDT: the status page, limit 0x3FF.  #SX reads IVT[30].
-    mov [ebx + 0x488], ebp          ; IDTR.Base
-    mov dword [ebx + 0x48C], 0
-    mov word  [ebx + 0x484], 0x3FF ; IDTR.Limit
-
-    mov dword [ebp + 0x34], 1       ; Starting
-    mov al, 'S'
-    mov dx, 0x2F8
-    out dx, al
-    mov eax, ebx
-    vmrun
-
-    ; ------------------------------------------------------------------
-    ; Back from the started guest: record the #VMEXIT (the test guest's HLT;
-    ; a real trampoline's intercepts reach the same record).  EAX is the VMCB
-    ; physical address again; EBX/EBP may have been clobbered by the guest,
-    ; so the status pointer is re-derived from the per-CPU block layout.
-    ; ------------------------------------------------------------------
-    mov ebp, eax
-    add ebp, 0x8000
-    mov ecx, [eax + 0x70]
-    mov [ebp + 0x38], ecx           ; StartExitCode
-    mov ecx, [eax + 0x5F8]          ; Save.Rax of the guest at the exit
-    mov [ebp + 0x3C], ecx
-    mov ecx, [eax + 0x578]          ; Save.Rip
-    mov [ebp + 0x40], ecx
-    mov ecx, [eax + 0x418]          ; CS.Base (VV << 12)
-    mov [ebp + 0x44], ecx
-    mov dword [ebp + 0x34], 2       ; Started (with a recorded exit)
-    mov al, 'X'
-    jmp .emit_halt
-
-.bad:
+park_bad:
     mov [ebp + 8], ecx
     mov al, 'E'
 
-.emit_halt:
+park_emit_halt:
     mov dx, 0x2F8                   ; COM2: a fixed one-byte marker per AP
     out dx, al
 
-.halt:
+park_halt:
     cli
     hlt
-    jmp .halt
+    jmp park_halt
 
-times 0x340 - ($ - $$) db 0x90
+times 0x300 - ($ - $$) db 0x90
+
+BITS 64
+host64_entry:
+    ;
+    ; RSP still points at the stub's 32-bit stack.  Switch to the per-CPU host
+    ; stack the parameter table names before any C frame is built, so the C
+    ; loop's frames never live on a stack the guest could reuse.
+    ; ESI holds the parameter entry's physical address (zero-extended).
+    ;
+    mov ecx, esi
+    mov esp, [rcx + 20]             ; 32-bit load: zero-extends into RSP
+    mov eax, [rcx + 24]             ; the C entry (< 4 GiB, zero-extended)
+    mov ecx, [rcx + 28]             ; argument: this entry's physical address
+    call rax                        ; SvmApGuestRun(EntryPa) - never returns
+    cli
+host_halt:
+    hlt
+    jmp host_halt
+
+times 0x400 - ($ - $$) db 0x90
+
+; ---------------------------------------------------------------------------
+; GDT.  0x400..0x428: five descriptors; the 32-bit stage uses 0x08/0x10 and the
+; long-mode stage uses 0x18/0x20.  The GDTR pseudo-descriptor at 0x428 is read
+; by the real-mode `lgdt [0x428]` (DS = this page's segment), so the base is
+; patched to this page.
+; ---------------------------------------------------------------------------
 gdt:
     dq 0
     dq 0x00CF9A000000FFFF           ; 0x08: flat 32-bit code
     dq 0x00CF92000000FFFF           ; 0x10: flat 32-bit data
+    dq 0x00AF9A000000FFFF           ; 0x18: 64-bit code (L=1)
+    dq 0x00CF92000000FFFF           ; 0x20: flat 64-bit data
 gdtdesc:
-    dw 23
+    dw 39                           ; limit: 5 descriptors - 1
 gdtdesc_base:
     dd 0
 
-times 0x360 - ($ - $$) db 0
+times 0x440 - ($ - $$) db 0
+
+; ---------------------------------------------------------------------------
+; One entry per AP.  The stub has no C compiler to generate this layout, so
+; every offset is written out and the C side pins the same numbers with
+; STATIC_ASSERTs (SVM_AP_PARK_ENTRY).
+;   +0  ApicId        +4  VmcbPa        +8  HsavePa     +12 StatusPa
+;   +16 IdentityCr3   +20 HostStackTop  +24 RunEntry32  +28 EntryPa
+; ---------------------------------------------------------------------------
 table:
-    times 16 * 16 db 0
+    times 16 * 32 db 0
 
 ; ---------------------------------------------------------------------------
 ; The SIPI canary: a second below-1-MiB page.  A SIPI sent to this vector must

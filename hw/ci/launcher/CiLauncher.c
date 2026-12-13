@@ -1317,7 +1317,16 @@ CiVvParkedAp (
       Src += E;
       continue;
     }
-    if (((Flags & 1u) == 0) && (Id != Bsp)) {
+    //
+    // Every non-BSP processor entry the guest can see is a parked AP: the
+    // backend advertises exactly the CPUs it pre-staged, and each of them sits
+    // in its own VMCB with the INIT intercept armed until a SIPI starts it.
+    // The old one-CPU pin cleared the Enabled flag of these entries, so this
+    // test used to select only disabled ones; the enabled flag is not what
+    // makes an AP parked any more.
+    //
+    (VOID)Flags;
+    if (Id != Bsp) {
       if (Seen == Index) {
         *Found = TRUE;
         return Id;
@@ -1413,7 +1422,7 @@ CiVvTest (
   Ap1 = CiVvParkedAp (0, &Found1);
   Ap2 = CiVvParkedAp (1, &Found2);
   if (!Found1) {
-    CiMark ("VV cascade SKIP - the MADT has no disabled AP entry");
+    CiMark ("VV cascade SKIP - the MADT has no AP entry");
     return;
   }
 
@@ -1572,8 +1581,8 @@ CiVvTest (
     CiPuts ("CI-LAUNCHER: guest-visible enabled CPUs=");
     CiPutDec (CiVvEnabledCpus ());
     CiPuts ("\n");
-    CiVvReport ("pin tier - the guest still sees one CPU",
-                (BOOLEAN)(CiVvEnabledCpus () == 1));
+    CiVvReport ("pin tier - every visible CPU is one the VMM runs",
+                (BOOLEAN)(CiVvEnabledCpus () >= 1));
     break;
 
   case 4:

@@ -261,6 +261,17 @@ SvmHostCopyProbe (
 }
 
 /**
+  The identity PML4's physical address (see Svm.h).  Zero before SvmHostPrepare.
+**/
+UINT64
+SvmHostIdentityPml4Physical (
+  VOID
+  )
+{
+  return (UINT64)mSvmPml4Physical;
+}
+
+/**
   Map an address in the ORIGINAL image into the relocated copy.
 **/
 UINTN
@@ -1103,28 +1114,29 @@ SvmHostGuestCpuCount (
 /**
   Pin the guest-visible CPU set to the CPUs this backend actually virtualizes.
 
-  The deferred launch runs on CPU0 and only CPU0 is ever put under SVM: the APs
-  stay native and are parked by the firmware.  An OS that sees an AP in the MADT
-  sends it the standard INIT-SIPI-SIPI and runs its trampoline on bare metal,
-  where every instruction this driver emulates (#UD -> POPCNT/CRC32/SSE4.2) is
-  a real fault.  That is a split brain, not a performance question: the BSP
-  would advertise features the APs do not have.
+  The property that matters is *every CPU the guest can run is one this VMM
+  runs*.  There are two ways to satisfy it and this backend now has both:
 
-  The sound response for a BSP-only launch is to not advertise the APs.  This
-  clears the Enabled flag of every processor entry in the firmware's MADT except
-  the BSP's, repairs the checksum, and requires exactly one entry - the BSP's own
-  APIC ID, read from CPUID - to remain enabled.  Anything else (no MADT, a
-  checksum/length the code cannot trust, no BSP entry, a duplicate entry, an
-  entry count beyond the pin's undo record) refuses the launch: a guest whose
-  CPU list cannot be proven is not launched.
+    * The AP park/start path is armed (every machine CPU pre-staged into SVM and
+      the below-1-MiB stub installed): SvmApGuestCpuSet() names the BSP and
+      every AP, and the MADT is rewritten to enable exactly those entries and
+      disable any other processor entry.  The OS then sees N CPUs, sends each AP
+      the architectural INIT-SIPI-SIPI, the AP's INIT is intercepted, and its
+      STARTUP starts it as a VMRUN guest at the OS's own vector - so the CPU the
+      OS runs is this VMM's vCPU.
+    * Otherwise (no MP services, an AP that failed staging, a machine with one
+      CPU): the set is the BSP alone and the old one-CPU pin applies.  The guest
+      cannot start a CPU it cannot see.
 
-  This is the *fallback* of section 16, not full AP virtualization: the guest
-  gets one CPU instead of the machine's two, but every CPU it can run is the
-  virtualized one, so feature emulation is consistent by construction.
+  Either way the refusal rule is the same: a MADT the code cannot prove - no
+  MADT, a bad length or checksum, a keep ID that is missing or duplicated -
+  refuses the launch.  Advertising a CPU this VMM does not run is a split brain
+  (the native AP executes for real every instruction the BSP emulates), so it is
+  never a warning.
 
-  @param[out] Count  Receives 1 on success.
+  @param[out] Count  Receives the number of guest-visible CPUs.
 
-  @retval EFI_SUCCESS             The MADT now advertises exactly the BSP.
+  @retval EFI_SUCCESS             The MADT now advertises exactly the kept set.
   @retval EFI_SECURITY_VIOLATION  The CPU set could not be proven; refuse.
 **/
 STATIC
@@ -1139,6 +1151,8 @@ SvmPinGuestCpuSet (
   UINT32      Edx;
   UINT32      BspApicId;
   UINT32      KeptApicId;
+  UINT32      KeepIds[SVM_MAX_VCPU];
+  UINTN       KeepCount;
   UINTN       Enabled;
   UINTN       Disabled;
   BOOLEAN     Found;
@@ -1160,28 +1174,63 @@ SvmPinGuestCpuSet (
   AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
   BspApicId = (Ebx >> 24) & 0xFFu;
 
-  Enabled = Sse42HvMadtKeepOnlyProcessor (BspApicId, &Found, &KeptApicId,
-                                          &Disabled);
-  if (!Found) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: guest CPU pin FAILED - no usable MADT, so the "
-            "guest's CPU set cannot be proven; refusing the launch\n"));
-    return EFI_SECURITY_VIOLATION;
-  }
+  KeepCount = SvmApGuestCpuSet (KeepIds, SVM_MAX_VCPU);
+  if (KeepCount == 0) {
+    //
+    // Fallback: the AP path is not armed, so only the BSP may be visible.
+    //
+    KeepIds[0] = BspApicId;
+    KeepCount  = 1;
+    Enabled = Sse42HvMadtKeepOnlyProcessor (BspApicId, &Found, &KeptApicId,
+                                            &Disabled);
+    if (!Found) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: guest CPU pin FAILED - no usable MADT, so the "
+              "guest's CPU set cannot be proven; refusing the launch\n"));
+      return EFI_SECURITY_VIOLATION;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: guest CPU pin - AP park/start not armed; MADT "
+            "enabled=%lu (BSP APIC ID %u, kept entry %u), disabled %lu AP "
+            "entr(ies); the guest will see 1 CPU (the virtualized BSP)\n",
+            (UINT64)Enabled, BspApicId, KeptApicId, (UINT64)Disabled));
+    if ((Enabled != 1) || (KeptApicId != BspApicId)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: guest CPU pin FAILED - enabled=%lu kept=%u BSP=%u; "
+              "the guest would see a CPU this VMM does not run - refusing the "
+              "launch\n", (UINT64)Enabled, KeptApicId, BspApicId));
+      return EFI_SECURITY_VIOLATION;
+    }
+  } else {
+    //
+    // Every CPU the guest will see is pre-staged into SVM and has the park and
+    // start machinery: enable exactly those processor entries.
+    //
+    UINTN  Kept;
 
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] SVM: guest CPU pin - MADT enabled=%lu (BSP APIC ID %u, "
-          "kept entry %u), disabled %lu AP entr(ies); the guest will see %lu "
-          "CPU(s), all virtualized\n",
-          (UINT64)Enabled, BspApicId, KeptApicId, (UINT64)Disabled,
-          (UINT64)Enabled));
-
-  if ((Enabled != 1) || (KeptApicId != BspApicId)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: guest CPU pin FAILED - enabled=%lu kept=%u BSP=%u; "
-            "the guest would see a CPU this VMM does not run - refusing the "
-            "launch\n", (UINT64)Enabled, KeptApicId, BspApicId));
-    return EFI_SECURITY_VIOLATION;
+    Kept = Sse42HvMadtKeepProcessorSet (KeepIds, KeepCount, &Found, &Enabled,
+                                        &Disabled);
+    if (!Found) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: guest CPU pin FAILED - no usable MADT, so the "
+              "guest's CPU set cannot be proven; refusing the launch\n"));
+      return EFI_SECURITY_VIOLATION;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: guest CPU pin - MADT enabled=%lu of %lu "
+            "virtualized CPU(s) (BSP APIC ID %u + %lu pre-staged AP(s)), "
+            "disabled %lu entr(ies); every visible CPU is started and run under "
+            "SVM (the OS's own INIT-SIPI-SIPI starts each AP as a VMRUN guest)\n",
+            (UINT64)Enabled, (UINT64)KeepCount, BspApicId,
+            (UINT64)(KeepCount - 1), (UINT64)Disabled));
+    if ((Kept != KeepCount) || (Enabled != KeepCount)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: guest CPU pin FAILED - the MADT enables %lu "
+              "processor entr(ies) for a %lu-CPU virtualized set; the guest "
+              "would see a CPU this VMM does not run - refusing the launch\n",
+              (UINT64)Enabled, (UINT64)KeepCount));
+      return EFI_SECURITY_VIOLATION;
+    }
   }
 
   mSvmGuestApEntriesDisabled = Disabled;
@@ -1412,7 +1461,8 @@ SvmDeferredLaunch (
 **/
 VOID
 SvmLaunchNoteExit (
-  IN UINT32  ExitCode
+  IN UINT32  ExitCode,
+  IN UINTN   CpuIndex
   )
 {
   //
@@ -1429,6 +1479,15 @@ SvmLaunchNoteExit (
     mSvmExitPathCopyHits++;
   } else {
     mSvmExitPathOriginalHits++;
+  }
+
+  //
+  // The launch counters are CPU0's.  An OS-started AP's exits run through the
+  // same dispatcher, and letting them into these fields would rewrite the
+  // BSP's "last exit / stopped" evidence with an AP's.
+  //
+  if (CpuIndex != 0) {
+    return;
   }
 
   if (!mSvmLaunchEntered) {
@@ -1709,7 +1768,7 @@ SvmDeferredLaunch (IN BOOLEAN BootServicesIntact)
 }
 
 VOID
-SvmLaunchNoteExit (IN UINT32 ExitCode) { (VOID)ExitCode; }
+SvmLaunchNoteExit (IN UINT32 ExitCode, IN UINTN CpuIndex) { (VOID)ExitCode; (VOID)CpuIndex; }
 
 BOOLEAN
 SvmHostLaunchGuestActive (VOID) { return FALSE; }

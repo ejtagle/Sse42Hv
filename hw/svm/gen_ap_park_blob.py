@@ -99,24 +99,34 @@ def main():
         pm_entry = label_offset(labels, "pm_entry")
         gdt = label_offset(labels, "gdt")
         table = label_offset(labels, "table")
+        host64 = label_offset(labels, "host64_entry")
 
         # Patch fields in the main (first) page.
         tramp_seg = find_offset(entries, "mov ax, 0x0000") + 1
         pm_far = label_offset(labels, "pm_far_off")
         pm_esp = find_offset(entries, "mov esp, 0x00000800") + 1
-        table_base = find_offset(entries, "mov esi, 0x00000360") + 1
+        table_base = find_offset(entries, "mov esi, 0x00000440") + 1
         table_count = find_offset(entries, "mov ecx, 16") + 1
         gdtdesc_base = label_offset(labels, "gdtdesc_base")
+        run_far = label_offset(labels, "run_far_off")
         canary_seg = find_offset(entries, "mov ax, 0x0000",
                                  start=canary_start) + 1 - canary_start
 
         # Every patch field must be inside the page it patches.
         main_len = canary_start
         canary_len = 0x1000
+        if all(a < b for a, b in ((pm_entry, host64), (host64, gdt),
+                                  (gdt, table))):
+            pass
+        else:
+            raise SystemExit("stub layout out of order: pm_entry=0x%X "
+                             "host64=0x%X gdt=0x%X table=0x%X" %
+                             (pm_entry, host64, gdt, table))
         for name, off in (("tramp_seg", tramp_seg), ("pm_far", pm_far),
                           ("pm_esp", pm_esp), ("table_base", table_base),
                           ("table_count", table_count),
-                          ("gdtdesc_base", gdtdesc_base)):
+                          ("gdtdesc_base", gdtdesc_base),
+                          ("run_far", run_far), ("host64", host64)):
             if not 0 <= off < main_len:
                 raise SystemExit("%s offset 0x%X outside main page 0x%X" %
                                  (name, off, main_len))
@@ -159,6 +169,8 @@ def main():
                       table_count)
             out.write("#define SVM_AP_PARK_OFF_GDTDESC_BASE 0x%X\n" %
                       gdtdesc_base)
+            out.write("#define SVM_AP_PARK_OFF_RUN_FAR    0x%X\n" % run_far)
+            out.write("#define SVM_AP_PARK_OFF_HOST64     0x%X\n" % host64)
             out.write("#define SVM_AP_PARK_OFF_CANARY_SEG 0x%X\n" %
                       canary_seg)
             out.write("#define SVM_AP_PARK_OFF_CANARY_COUNTER 0x100\n\n")

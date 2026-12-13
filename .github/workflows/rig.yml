@@ -1754,7 +1754,7 @@ jobs:
           cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --cpu-model turion64_tyler \
-            --guest rig/guest/guest-normal-1cpu.bin \
+            --guest rig/guest/guest-normal.bin \
             --marker "GUEST: DONE" --timeout 1200 2>&1 | tee rig/run-amd.log
           mkdir -p rig/amd
           for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
@@ -1762,7 +1762,7 @@ jobs:
           done
           cat rig/amd/run-status.txt
 
-      - name: "Assert: KAT, SVM install/identity map/VMRUN, Linux boot, 1 pinned CPU, no crash"
+      - name: "Assert: KAT, SVM install/identity map/VMRUN, Linux boot, 2 CPUs online with the OS-started AP, no crash"
         if: always()
         shell: pwsh
         run: |
@@ -1858,7 +1858,7 @@ jobs:
           cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --cpu-model turion64_tyler \
-            --guest rig/guest/guest-s3-1cpu.bin \
+            --guest rig/guest/guest-s3.bin \
             --marker "GUEST: DONE" --timeout 1500 2>&1 | tee rig/run-amd-s3.log
           cat rig/run-status.txt
 

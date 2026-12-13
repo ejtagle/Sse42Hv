@@ -963,6 +963,18 @@ typedef struct {
   // (which covers only values decided in the ORIGINAL image after the copy).
   //
   BOOLEAN             HltResumable;
+
+  //
+  // The OS-started AP (SvmAp.c).  ApGuestActive is set by the AP's own host
+  // loop before it VMRUNs the OS's SIPI trampoline and read by the dispatcher,
+  // which routes a later INIT to the re-park path instead of stopping the run.
+  // ApReparkRequested is the dispatcher's answer to that INIT: the run ends and
+  // the AP's host loop waits for the next vector.  Both are written and read in
+  // the relocated copy by that CPU's own code; no other CPU touches them.
+  //
+  BOOLEAN             ApGuestActive;
+  BOOLEAN             ApReparkRequested;
+  UINT32              ApStarts;      ///< start VMRUNs this CPU entered
 } SVM_VCPU;
 
 //
@@ -1968,13 +1980,68 @@ SvmVcpuPrepareForLaunch (
   );
 
 /**
+  Direct COM2 evidence from the AP path and from the exit path after
+  ExitBootServices.  Not DEBUG: the serial library's readiness poll is an I/O
+  exit per poll inside the launch guest (docs/SVM_AP_PHASE_A.md section 2), so
+  the park, the re-park and the AP start write the UART themselves.
+**/
+VOID
+SvmApSerial (
+  IN CONST CHAR8  *Text
+  );
+
+VOID
+SvmApSerialHex (
+  IN CONST CHAR8  *Label,
+  IN UINT32        Value
+  );
+
+/**
+  The same two writers for HOST mode (the AP path and the exit handlers), where
+  a transmitter-ready poll is a direct port read rather than an I/O #VMEXIT.
+  They wait, so a shared UART does not truncate the line.
+**/
+VOID
+SvmApSerialHost (
+  IN CONST CHAR8  *Text
+  );
+
+VOID
+SvmApSerialHexHost (
+  IN CONST CHAR8  *Label,
+  IN UINT32        Value
+  );
+
+/**
+  The CPU's current TPR (CR8).  The VMCB's IntCtl.V_TPR is seeded from it at
+  every guest entry that cares, exactly as the BSP launch does.
+**/
+UINT8
+SvmReadTpr (
+  VOID
+  );
+
+/**
+  The OS-started AP's 64-bit host loop (SvmAp.c).  Called by the low-memory
+  stub's long-mode block with the physical address of one SVM_AP_PARK_ENTRY; it
+  never returns.  Its address is published into the parameter table through
+  SvmHostRelocated(), so an AP's exits are dispatched by the relocated copy -
+  the same code the BSP's exits run from.
+**/
+VOID
+EFIAPI
+SvmApGuestEntry (
+  IN UINT32  EntryPa
+  );
+
+/**
   Phase A AP path (SvmAp.c): pre-stage every AP into SVM at driver init, then
   park them from an ExitBootServices notification.  SvmApPrepareLaunch()
   refuses (and the launch is therefore not armed) when an AP cannot be staged
   or the stub cannot be installed; SvmApVerifyLaunchInvariant() refuses the
-  launch unless the guest-visible set is exactly the virtualized BSP and every
-  other machine CPU was pre-staged.  SvmApAllParked() is evidence only - the
-  enforcement is the guest halt in the notification if a park fails.
+  launch unless every CPU the guest will see is one this backend runs under
+  SVM.  SvmApAllParked() is evidence only - the enforcement is the guest halt
+  in the notification if a park fails.
 **/
 EFI_STATUS
 SvmApPrepareLaunch (
@@ -1992,9 +2059,43 @@ SvmApParkAfterEbs (
   VOID
   );
 
+/**
+  Record one exit of an OS-started AP in that AP's status page.  Called from
+  SvmExitDispatch(); the sender's exit path prints the record
+  (SvmApIcrReportStart), because the AP and the BSP share one UART.
+**/
+VOID
+SvmApTraceExit (
+  IN UINTN   CpuIndex,
+  IN UINT32  ExitCode,
+  IN UINT64  GuestRip,
+  IN UINT64  GuestCr0,
+  IN UINT64  GuestCsBase
+  );
+
+//
+// The APIC-ID -> logical-CPU-index table (Vmx.c, also declared in Internal.h).
+// The emulator's per-CPU state resolution uses it, so the SVM backend must
+// publish it into the relocated copy - the copy is made before the table is
+// filled, and an AP whose id is missing is sent to the out-of-range sentinel
+// slot (its CPUID/MSR answers never reach its own registers).
+//
+extern UINT8  mApicIdToCpuIndex[256];
+
 EFI_STATUS
 SvmApVerifyLaunchInvariant (
   IN UINT32  GuestVisibleCpus
+  );
+
+/**
+  The APIC IDs the guest may be told about: the BSP plus every AP that is
+  pre-staged into SVM with the park/start stub installed.  Returns 0 when the AP
+  machinery is not armed, which makes the caller fall back to the one-CPU pin.
+**/
+UINTN
+SvmApGuestCpuSet (
+  OUT UINT32  *ApicIds,
+  IN  UINTN    MaxIds
   );
 
 BOOLEAN
@@ -2191,6 +2292,17 @@ SvmHostTakePendingNmi (
   VOID
   );
 
+/**
+  The physical address of the backend's identity PML4 (0..4 GiB, 2 MiB pages).
+  The AP start path needs it to construct the AP's 64-bit host context after
+  #VMEXIT(INIT): SVM has no HOST_CR3 field, so the host trampoline installs
+  this map itself before it can call the driver's own code.
+**/
+UINT64
+SvmHostIdentityPml4Physical (
+  VOID
+  );
+
 BOOLEAN
 SvmHostNmiGateReady (
   VOID
@@ -2235,13 +2347,15 @@ SvmFillFlatSegment (
   );
 
 /**
-  Note one #VMEXIT of a DEFERRED-LAUNCH guest.  A no-op for every pre-EBS test
-  run (the launch is not armed then), so the dispatcher can call it
-  unconditionally.
+  Note one #VMEXIT of a DEFERRED-LAUNCH guest (CPU0).  A no-op for every
+  pre-EBS test run and for an OS-started AP: the counters below describe the
+  BSP's launch, and an AP's exits are its own evidence (SvmAp.c's [AP-START] /
+  [AP-STOP] lines).
 **/
 VOID
 SvmLaunchNoteExit (
-  IN UINT32  ExitCode
+  IN UINT32  ExitCode,
+  IN UINTN   CpuIndex
   );
 
 /**

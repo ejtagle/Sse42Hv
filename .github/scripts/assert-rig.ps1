@@ -90,10 +90,13 @@ $s3LaunchMode  = $Mode -in @("vtx-s3-legacy", "vtx-s3-pi")
 $svmMode       = $Mode -in @("svm-linux", "svm-linux-s3")
 $linuxMode     = (-not $launcherMode) -and (-not $s3LaunchMode)
 $expectedCpus  = if ($linuxMode -or $s3LaunchMode) { 2 } else { 1 }
-# The SVM launch pins the guest's MADT to the BSP (hw/svm/SvmAp.c): the
-# emulated machine has two vCPUs, the guest is told about one.  The guest
-# build is compiled with EXPECT_CPUS=1 for these arms (hw/ci/guest/init.c).
-$guestCpus     = if ($svmMode) { 1 } else { 2 }
+# The 2026-12-13 SVM AP work: when the AP park/start path is armed the launch
+# advertises every pre-staged CPU and each AP is started by the OS's own SIPI
+# under SVM (hw/svm/SvmAp.c), so the AMD arms are 2-CPU arms like the Intel
+# ones.  The one-CPU fallback still exists for a machine where the AP path
+# cannot be armed; the assertions below require the 2-CPU answer because a rig
+# that silently fell back would hide the feature.
+$guestCpus     = 2
 
 function Read-Text([string]$Path) {
     # .NET APIs, not Test-Path/Get-Content: the latter go through the
@@ -308,7 +311,7 @@ if ($launcherMode -or $s3LaunchMode) {
     Need "guest banner"                $com1Guest 'GUEST: entry build='
     Need "guest kernel version"        $com1Guest 'GUEST: kver=Linux version 6\.10\.14'
     Need "guest processor count"       $com1Guest ('GUEST: cpuinfo processors=' + $guestCpus)
-    Need "guest online set"            $com1Guest $(if ($svmMode) { 'GUEST: online=\[0\]' } else { 'GUEST: online=\[0-1\]' })
+    Need "guest online set"            $com1Guest 'GUEST: online=\[0-1\]'
     Need "guest completion marker"     $com1Guest 'GUEST: DONE'
 
     Forbid "kernel panic"              $com1 'Kernel panic'
@@ -319,11 +322,24 @@ if ($launcherMode -or $s3LaunchMode) {
 
     # The guest's own SMP verdict is required for every Linux arm.
     Need "guest SMP pass marker"       $com1Guest 'GUEST: SMP-OK'
+    Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
+    Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
     if ($svmMode) {
-        Need "kernel counted the pinned CPU" $com1 'smp: Brought up 1 node, 1 CPU'
-    } else {
-        Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
-        Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
+        #
+        # The AMD arms must show the OS *itself* starting its AP under SVM, not
+        # a pinned one-CPU guest: the launch advertises both pre-staged CPUs and
+        # the AP's intercepted SIPI starts it as a VMRUN guest.
+        #
+        Need "SVM advertised both CPUs"  $com2 'SVM: guest CPU pin - MADT enabled=2 of 2 virtualized CPU'
+        Forbid "SVM pinned the guest to one CPU" $com2 'the guest will see 1 CPU'
+        Need "SVM AP was parked"         $com2 '\[AP-PARKED\]'
+        #
+        # The AP's own markers are written from another CPU into a UART this
+        # CPU's DEBUG stream also uses, so they can arrive interleaved; the same
+        # facts are reported by the sender's own exit path
+        # (SvmApIcrReportStart) and that is the line asserted here.
+        #
+        Need "SVM AP started at the guest vector"     $com2 '\[AP-START\][^\r\n]*csbase=0x'
     }
 
     if ($Mode -eq "linux-2cpu") {
@@ -454,7 +470,8 @@ if ($Mode -eq "svm-linux-s3") {
     # with the [AP-PARKED] breadcrumb (measured on the local turion64_tyler S3
     # run); the "S3 ENTRY: parking N AP(s)" text is the VT-x S3 launcher's line.
     Need "S3 parked the AP"              $com2 '\[AP-PARKED\]'
-    Need "every AP parked before sleep"  $com2 'APs pre-staged=1, every other CPU is excluded by the MADT pin'
+    Need "every AP parked before sleep"  $com2 'SVM AP invariant: launch allowed - guest_visible=2'
+    Need "one AP was pre-staged"         $com2 'AP\(s\) pre-staged'
     Need "SLP_EN trapped and classified" $com2 'S3-SVM: PM1 write port=0x[0-9A-Fa-f]+ size=[0-9]+ value=0x[0-9A-Fa-f]+ .*class=1 armed=1'
     Need "both FACS fields stashed"      $com2 'S3 wake: published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed'
     # The AMD S3 exit is not resumed: the handler writes the real OUT and the
@@ -469,7 +486,7 @@ if ($Mode -eq "svm-linux-s3") {
     Need "VM_HSAVE_PA verified"          $com2 'S3-SVM: SVM re-enabled from the reset state.*VM_HSAVE_PA=0x'
     Need "VV cache invalidated"          $com2 'S3-SVM: VV capture cache invalidated'
     Need "every AP re-parked"            $com2 'S3-SVM: AP re-park: 1/1 AP\(s\) back under SVM after the reset'
-    Need "invariant holds after resume"  $com2 'S3-SVM: invariant holds - guest_visible_cpus=1'
+    Need "invariant holds after resume"  $com2 'S3-SVM: invariant holds - guest_visible_cpus=2'
     Need "guest entered at its vector"   $com2 'S3-SVM: VMRUN -> guest at CS:IP [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), real mode'
     Need "guest selected deep sleep"     $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
     Need "guest requested S3"            $com1Guest "S3INIT: writing 'mem' to /sys/power/state"
@@ -615,9 +632,9 @@ $claim = if ($Mode -eq "launcher") {
 } elseif ($Mode -eq "linux-x2apic") {
     "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
 } elseif ($Mode -eq "svm-linux") {
-    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, kernel accepted boot_params, /init ran and executed its syscalls, 1 CPU (the SVM MADT pin), no crash markers"
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, the guest's MADT advertises both virtualized CPUs, the OS's own INIT-SIPI-SIPI is intercepted and each AP is started as a VMRUN guest at the OS's vector, kernel accepted boot_params, /init ran and both CPUs are online, no crash markers"
 } elseif ($Mode -eq "svm-linux-s3") {
-    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), AMD-V 1-vCPU+1-parked-AP S3 through the FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, AP parked, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, AP re-parked, guest VMRUN at its own stashed vector and resumed"
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), AMD-V 2-vCPU S3 through the FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, both CPUs advertised and every AP parked, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, APs re-parked, guest VMRUN at its own stashed vector and resumed"
 } elseif ($Mode -eq "vtx-s3-legacy") {
     "KAT $katTotal/0, VT-x 2-vCPU S3 through the LEGACY FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, 1/1 AP parked, platform reset, stub rebuilt VMX, AP re-parked, guest entered at its own vector in VM86 and idle in HLT"
 } elseif ($Mode -eq "vtx-s3-pi") {

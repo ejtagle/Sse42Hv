@@ -2490,6 +2490,7 @@ typedef struct {
   //
   UINT32      HltIdles;          ///< 0x78 exits resumed, not stopped
   UINT32      HltIdleLogged;     ///< how many of them were printed
+  UINT32      InitExits;         ///< EXITCODE 0x63 on a started AP (re-park)
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
@@ -3906,8 +3907,28 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Written = (UINT64)X86GetGpr32 (REG_RAX) |
                 ((UINT64)X86GetGpr32 (REG_RDX) << 32);
-      Vcpu->MsrApicBaseView = Written;
+      //
+      // APICBASE.BSP (bit 8) is READ-ONLY and identifies THIS processor as the
+      // bootstrap one.  SVM does not virtualize the local APIC, so the guest's
+      // base and enable bits are its own - but the BSP bit is the hardware's,
+      // and a guest write must neither invent it on an AP nor drop it on the
+      // BSP.  Measured: with the write absorbed verbatim, firmware that wrote
+      // the base without bit 8 left the guest's CPU0 view unmarked; Linux
+      // 6.10's topology parser then printed "Enumerated BSP APIC 0 is not
+      // marked in APICBASE MSR / Assuming crash kernel. Limiting to one CPU to
+      // prevent machine INIT" and never brought CPU1 up, with a perfectly valid
+      // two-CPU MADT (docs/SVM_AP_START.md section 6).
+      //
+      Vcpu->MsrApicBaseView = (Written & ~(UINT64)BIT8) |
+                              (AsmReadMsr64 (SVM_MSR_APIC_BASE) & BIT8);
     } else {
+      //
+      // Re-derive the BSP bit from the live MSR on every read: it is not
+      // guest-writable state and the same guest image boots on a CPU that may
+      // be the BSP or an AP.
+      //
+      Vcpu->MsrApicBaseView = (Vcpu->MsrApicBaseView & ~(UINT64)BIT8) |
+                              (AsmReadMsr64 (SVM_MSR_APIC_BASE) & BIT8);
       Value = Vcpu->MsrApicBaseView;
     }
     break;
@@ -4440,7 +4461,21 @@ SvmExitDispatch (
   // one run whose exit path lives in the relocated copy); a pre-EBS test run is
   // a no-op there.
   //
-  SvmLaunchNoteExit ((UINT32)ExitCode);
+  SvmLaunchNoteExit ((UINT32)ExitCode, CpuIndex);
+
+  //
+  // Bounded evidence for an OS-started AP: its first exits are recorded in the
+  // AP's own status page (physical memory), not on COM2.  The AP shares the
+  // UART with this CPU's DEBUG stream and its bytes are measurably swallowed
+  // (`[AP-RUN] cp u`), so the sender's exit path prints the record instead
+  // (SvmApIcrReportStart).  "The AP took no exit at all" is itself the diagnosis
+  // when a start goes wrong: a guest that never reaches its first interceptable
+  // instruction produces no exit to time out on.
+  //
+  if ((CpuIndex != 0) && gSvmVcpu[CpuIndex].ApGuestActive) {
+    SvmApTraceExit (CpuIndex, (UINT32)ExitCode, Guest->OrigRip,
+                    Vmcb->Save.Cr0, Vmcb->Save.Cs.Base);
+  }
 
   //
   // Phase B: arm the ICR capture on the first sender exit after a parked AP
@@ -4479,6 +4514,18 @@ SvmExitDispatch (
   //
   if (gSvmVcpu[CpuIndex].HltResumable || SvmHostLaunchGuestActive ()) {
     Vmcb->Control.Intercept |= SVM_INTERCEPT_HLT;
+  }
+
+  //
+  // An OS-started AP's start VMCB entered with the INIT intercept CLEAR: that
+  // is what lets the pending INIT become the guest's #SX into IVT[30] (the
+  // SIPI vector) instead of an immediate #VMEXIT(INIT).  From the first exit
+  // on, a later INIT must be intercepted again so the AP re-parks.  The exit
+  // path is the right place because every #VMEXIT proves the pending INIT was
+  // already consumed before this point.
+  //
+  if (gSvmVcpu[CpuIndex].ApGuestActive) {
+    Vmcb->Control.Intercept |= SVM_INTERCEPT_INIT;
   }
 
   //
@@ -4591,7 +4638,9 @@ SvmExitDispatch (
     // A sender HLT with the capture armed means no STARTUP can arrive: close
     // the window by name (the AP stays parked and the one-CPU pin stands).
     //
-    SvmApIcrSenderHalted (Vmcb);
+    if (CpuIndex == 0) {
+      SvmApIcrSenderHalted (Vmcb);
+    }
 
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] SVM: CPU%u HLT exit at rip=0x%Lx hltresumable=%u "
@@ -4657,6 +4706,28 @@ SvmExitDispatch (
     }
     SvmWriteBackGuest (Vmcb, Guest);
     return 0;
+  }
+
+  //
+  // The OS reset an AP it had started: the AP is a guest of this VMM now, so
+  // the INIT is #VMEXIT(INIT 0x63) instead of a native core reset.  The INIT
+  // stays pending and GIF is 0 (APM Vol. 2 Table 15-13), which is exactly the
+  // state the AP's host loop needs: it ends this run, waits for the SIPI vector
+  // the OS is about to send, and the next VMRUN - with VM_CR.R_INIT set and
+  // IVT[30] = VV:0000 - turns the pending INIT into the guest's #SX into the
+  // new trampoline.  Never STGI here: taking the INIT would clear EFER.SVME
+  // and reset the core (APM Vol. 2 Table 14-1, section 15.13.4).
+  //
+  if ((ExitCode == SVM_EXIT_INIT) && gSvmVcpu[CpuIndex].ApGuestActive) {
+    Stats->InitExits++;
+    gSvmVcpu[CpuIndex].ApReparkRequested = TRUE;
+    SvmApSerialHost ("[AP-INIT-REPARK]");
+    SvmApSerialHexHost (" cpu=", (UINT32)CpuIndex);
+    SvmApSerialHexHost (" rip=", (UINT32)Guest->OrigRip);
+    SvmApSerialHexHost (" starts=", gSvmVcpu[CpuIndex].ApStarts);
+    SvmApSerialHost ("\r\n");
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 1;
   }
 
   //

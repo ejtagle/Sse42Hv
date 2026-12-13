@@ -85,6 +85,37 @@ Sse42HvMadtKeepOnlyProcessor (
   );
 
 /**
+  Multi-CPU twin of Sse42HvMadtKeepOnlyProcessor(): leave enabled exactly the
+  processor entries whose APIC ID appears in KeepApicIds, and clear the Enabled
+  flag of every other type-0/type-9 processor entry (repairing the checksum).
+
+  The SVM backend applies this once every AP has been pre-staged into SVM:
+  unlike the BSP-only pin, a CPU the guest can see from then on is a CPU this
+  VMM runs, so the whole set can be advertised.  The caller must check that the
+  returned enabled count equals KeepCount: a keep ID missing from the table, or
+  one listed twice, is a CPU set the launch cannot prove and must refuse.
+
+  The undo record is Sse42HvMadtUndoKeepOnlyProcessor()'s; only one pin is ever
+  applied per launch.
+
+  @param[in]  KeepApicIds  APIC IDs to leave enabled (the BSP and every AP).
+  @param[in]  KeepCount    Number of entries in KeepApicIds.
+  @param[out] Found        TRUE when a MADT was located and was modifiable.
+  @param[out] Enabled      Enabled processor entries whose ID is in the set.
+  @param[out] Disabled     Processor entries whose Enabled bit was cleared.
+
+  @return Enabled (convenience copy of *Enabled).
+**/
+UINTN
+Sse42HvMadtKeepProcessorSet (
+  IN  CONST UINT32  *KeepApicIds,
+  IN  UINTN          KeepCount,
+  OUT BOOLEAN        *Found,
+  OUT UINTN          *Enabled,
+  OUT UINTN          *Disabled
+  );
+
+/**
   Undo Sse42HvMadtKeepOnlyProcessor(): restore the Enabled flags it cleared and
   repair the checksum.  Called only when the launch never entered the guest
   (VMRUN refused), so a failed launch leaves the machine's own CPU list exactly

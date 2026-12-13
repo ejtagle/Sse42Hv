@@ -246,6 +246,15 @@ SvmS3BuildWakeVmcb (
   Vmcb->Control.Intercept           = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
                                       SVM_INTERCEPT_IO | SVM_INTERCEPT_MSR |
                                       SVM_INTERCEPT_CPUID;
+  //
+  // The APs were re-parked before this VMCB was built, and their VV cache was
+  // invalidated with the sleep: a re-parked AP's next INIT must be able to ring
+  // this CPU so the scan/capture resolution can run.  The gate was reinstalled
+  // immediately before the re-park, so the decision below is the live one.
+  //
+  if (SvmApDoorbellArmAtLaunch ()) {
+    Vmcb->Control.Intercept |= SVM_INTERCEPT_NMI;
+  }
   Vmcb->Control.InterceptExceptions = BIT6;      // #UD -> the emulator
   Vmcb->Control.IopmBasePa          = Vcpu->Published.IopmPhysical;
   Vmcb->Control.MsrpmBasePa         = Vcpu->Published.MsrpmPhysical;
@@ -417,24 +426,43 @@ S3SvmWakeEntry (
   //    this is the only point at which the APs can be brought back under SVM
   //    before OS code runs.  A failure is fail-closed inside SvmApS3Repark.
   //
+  //    The NMI doorbell's host gate was reset with everything else, and the VV
+  //    cache is gone, so a re-parked AP's later INIT needs the doorbell again to
+  //    give this CPU the exit that runs the scan/ICR resolution.  Install the
+  //    gate BEFORE the re-park so every status page it writes says whether the
+  //    AP may ring.
+  //
+  SvmHostInstallNmiGate ();
   if (!SvmApS3Repark ()) {
     SvmS3Fail (WakePage, 16, 0);
   }
 
   //
-  // 5. Re-verify the launch invariant with the guest's visible set pinned to
-  //    one (the BSP), now that the APs are parked again.
+  // 5. Re-verify the launch invariant with the CPU set the guest was given.  A
+  //    machine whose boot advertised two virtualized CPUs still has two after
+  //    the resume (the same MADT survives in the reserved page), and both are
+  //    re-parked, so the invariant must be asked about that set - not about the
+  //    old BSP-only pin.  SvmHostGuestCpuCount() is 0 before the boot pin, and
+  //    then one CPU is the only set that can be proven.
   //
-  Status = SvmApVerifyLaunchInvariant (1);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3-SVM: launch invariant FAILED after the resume (%r) - "
-            "halting\n", Status));
-    SvmS3Fail (WakePage, 17, (UINT64)Status);
+  {
+    UINT32  Visible;
+
+    Visible = SvmHostGuestCpuCount ();
+    if (Visible == 0) {
+      Visible = 1;
+    }
+    Status = SvmApVerifyLaunchInvariant (Visible);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3-SVM: launch invariant FAILED after the resume (%r) - "
+              "halting\n", Status));
+      SvmS3Fail (WakePage, 17, (UINT64)Status);
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3-SVM: invariant holds - guest_visible_cpus=%u (every "
+            "one of them virtualized), every AP re-parked\n", Visible));
   }
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3-SVM: invariant holds - guest_visible_cpus=1 (the "
-          "virtualized BSP), every other CPU re-parked\n"));
 
   //
   // 6. Enter the guest at the STASHED vector.  Deliberately NOT a resume of the

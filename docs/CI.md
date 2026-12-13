@@ -1087,8 +1087,8 @@ shape and the same pinned Linux 6.10.14 payload as the Intel arms:
 | arm | machine | backend | guest | mode |
 |---|---|---|---|---|
 | `boot-linux-amd` (control) | `core2_penryn_t9600`, 2 vCPUs | VT-x | `guest-normal.bin` | `linux-2cpu` |
-| `boot-linux-amd` (AMD) | `turion64_tyler`, 2 vCPUs | SVM | `guest-normal-1cpu.bin` | `svm-linux` |
-| `boot-linux-amd-s3` | `turion64_tyler`, 2 vCPUs | SVM | `guest-s3-1cpu.bin` | `svm-linux-s3` |
+| `boot-linux-amd` (AMD) | `turion64_tyler`, 2 vCPUs | SVM | `guest-normal.bin` | `svm-linux` |
+| `boot-linux-amd-s3` | `turion64_tyler`, 2 vCPUs | SVM | `guest-s3.bin` | `svm-linux-s3` |
 
 Both AMD arms boot `OVMF-ci-linuxlegacy.fd`: the `linux` platform shape (xAPIC,
 S3 armed, the wake-chain port channel) with
@@ -1096,14 +1096,46 @@ S3 armed, the wake-chain port channel) with
 in `winpe.yml` boots the same ADK media and the same firmware on the AMD model
 (`assert-winpe.ps1 -Backend SVM`); the Intel arm in that job is its control.
 
-**Why the AMD guest is built with `EXPECT_CPUS=1`.** The SVM launch pins the
-guest's MADT to the BSP (`SvmApVerifyLaunchInvariant(1)`, `hw/svm/SvmAp.c`) and
-parks every AP: `SVM: guest CPU pin - MADT enabled=1 ... the guest will see
-1 CPU(s)`.  `hw/ci/guest/init.c` is compiled with `-DEXPECT_CPUS=1` for these
-arms so the guest's SMP verdict is `GUEST: SMP-OK` for the machine it was
-given.  A two-CPU AMD OS boot needs SVM AP virtualization, which the backend
-does not have (`docs/FEATURE_COVERAGE.md` D14); that is the next gap, not a
-passing option.
+**The AMD guest is a two-CPU guest, and the OS starts its own AP (2026-12-13).** The
+SVM launch advertises every CPU it pre-staged (`SvmApGuestCpuSet()`, the MADT
+rewrite in `SvmPinGuestCpuSet()`), the OS's own INIT-SIPI-SIPI is intercepted,
+the VV cascade resolves the vector the OS wrote, and the parked AP is `VMRUN` as
+a guest at that vector - then dispatched by the same `SvmExitDispatch()` the BSP
+uses (`docs/SVM_AP_START.md`). The arms therefore boot `guest-normal.bin` /
+`guest-s3.bin` (the `EXPECT_CPUS=2` media) and assert the OS's own report:
+`smp: Brought up 1 node, 2 CPUs`, `GUEST: cpuinfo processors=2`,
+`GUEST: online=[0-1]`, `GUEST: SMP-OK`, plus the driver's `[AP-PARKED]`,
+`[AP-START] ... csbase=0x...` and `[AP-EXIT]` evidence. The old `-1cpu` media and
+its `EXPECT_CPUS=1` pin are gone from the arms; `assert-rig.ps1` no longer
+accepts a one-CPU answer, so a rig that silently fell back to the BSP-only pin
+goes red instead of hiding the feature.
+
+**Measured locally (same firmware shape, same Bochs build, turion64_tyler, 2
+vCPUs, `guest-normal.bin`).** The run reaches:
+
+```
+[Sse42Hv] SVM: guest CPU pin - MADT enabled=2 of 2 virtualized CPU(s) ...
+[Sse42Hv] SVM AP invariant: launch allowed - guest_visible=2 ...
+HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]...
+[AP-VV] source=Scan origin=Scan vv=0x00000097 ...
+[AP-VV-DB] drop resolved=0x00000002 cpus=0x00000002
+[AP-START] cpu=0x00000001 vv=0x00000097 csbase=0x00097000 starts=0x00000001
+[AP-VECTOR] vv=0x00000097 0xFA 0x0F 0x09 0xEA 0x08 0x10 0x00 0x96
+[AP-EXIT] #1 code=0x00000072 (CPUID) rip=0x1076 ...
+...
+smp: Bringing up secondary CPUs ...
+smp: Brought up 1 node, 2 CPUs
+GUEST: cpuinfo processors=2
+GUEST: online=[0-1]
+GUEST: SMP-OK
+GUEST: DONE
+```
+
+The four defects that had to be fixed to get there - the `MSR_IA32_APICBASE.BSP`
+shadow, the INIT intercept on the start entry, the missing `CR4.OSFXSR` in the
+AP's constructed host context, and the APIC-ID table not published into the
+relocated copy - are named with their evidence in `docs/SVM_AP_START.md` §3 and
+§6. Each one was found by this arm; none is visible on a one-CPU guest.
 
 **Measured progress on `turion64_tyler` (local, the seventeen-patch Bochs series).** The arm gets
 through: driver entry and KAT (`269 passed, 0 failed`), the AMD-V gate, the
