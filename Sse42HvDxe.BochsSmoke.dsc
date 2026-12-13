@@ -80,12 +80,14 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialFifoControl|0x00
   #
   # DebugPrintErrorLevel: include INFO (0x40) so the KAT PASS messages
-  # appear on serial; DEBUG_ERROR (0x80000000) is always on.  Without
-  # this, BaseDebugPrintErrorLevelLib's GetDebugPrintErrorLevel returns
-  # 0 and ALL DEBUG_INFO output is suppressed (only DEBUG_ERROR shows).
+  # appear on serial, plus the driver's one-shot milestone level
+  # (DEBUG_EVENT, 0x00080000; hw/platform/Internal.h) so the backend/KAT
+  # summary/VMX/S3 milestone lines do too.  DEBUG_ERROR (0x80000000) is
+  # always on.  Without this, BaseDebugPrintErrorLevelLib's
+  # GetDebugPrintErrorLevel returns 0 and ALL DEBUG output is suppressed.
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80080040
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80080040
 
 [PcdsFeatureFlag]
   # S3 is unconditional: there is no S3 PCD.

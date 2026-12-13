@@ -53,6 +53,17 @@ typedef struct {
 #define SSE42HV_BOOT_SPLASH_HINT       "Press S for the support page  -  any key to continue"
 
 //
+// The one-line build identity.  The graphics page, the 80x25 menu and the [S]
+// support page all compose this same macro (whose commit comes from the
+// generated Sse42HvBuildId.h through Sse42HvVersion.h), so a text-only boot
+// cannot show a different release identity from the one the graphics page
+// shows.  It is deliberately short enough for the 79-column console row and
+// the support page's 78-column wrapping; the static asserts in
+// Sse42HvBootText.c and Sse42HvBootMenu.c enforce that at build time.
+//
+#define SSE42HV_BOOT_VERSION_LINE      "Version " SSE42HV_VERSION_STRING
+
+//
 // The two words the VT-x toggle offer may use about where the bit came from.
 //
 // This is the boot menu's half of a contract whose other half is

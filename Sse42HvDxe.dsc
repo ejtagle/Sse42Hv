@@ -173,8 +173,10 @@
   # Internal.h (0 = quiet); enable both together to trace exits.
   #
   #
-  # V32/A2: ERROR only.  Verified bit semantics (MdePkg/Include/Library/
-  # DebugLib.h): DEBUG_INFO = 0x00000040, DEBUG_WARN = 0x00000002,
+  # V32/A2: ERROR plus the one-shot MILESTONE level (DEBUG_EVENT).  Verified
+  # bit semantics from this tree's MdePkg/Include/Library/DebugLib.h:
+  # DEBUG_INFO = 0x00000040, DEBUG_WARN = 0x00000002,
+  # DEBUG_VERBOSE = 0x00400000, DEBUG_EVENT = 0x00080000,
   # DEBUG_ERROR = 0x80000000.  The old value 0x80000040 therefore enabled
   # ERROR **and INFO** (not WARN) - which is why DEBUG_WARN lines never
   # appeared and every DEBUG_INFO line in the exit path did.
@@ -182,15 +184,24 @@
   # A shipped build must not print from the VM-exit hot path: one ~100
   # character line at 115200 baud with IF=0 costs ~8.7 ms inside VMX root,
   # during which every pending interrupt waits.  The periodic exit heartbeat
-  # and the CR3 trace are now behind PcdSse42HvExitStats /
-  # PcdSse42HvHotPathTrace (both FALSE), and ERROR-only removes the remaining
-  # INFO chatter.  KAT failures are DEBUG_ERROR, so a bad emulator still
-  # refuses to launch and says why; the PASS counts are visible in a
-  # diagnostic build (PcdDebugPrintErrorLevel 0x80000040 + the two trace
-  # PCDs TRUE).
+  # and the CR3 trace are behind PcdSse42HvExitStats /
+  # PcdSse42HvHotPathTrace (both FALSE), and generic INFO stays off here.
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000000
+  # 2026-12-13 (first real-hardware run): ERROR alone also hid the lines that
+  # attribute a board run - the CPU gate's `backend: ... SELECTED=`, the KAT
+  # summary, `initialising VMX`, `launching BSP guest` and the S3 ARMED/ENTRY
+  # milestones.  Those calls now use SSE42HV_DEBUG_MILESTONE (DEBUG_EVENT,
+  # defined in hw/platform/Internal.h), which this mask enables.  DEBUG_EVENT
+  # is emitted by nothing else in the driver, so the wire gains only those
+  # bounded one-shot lines: INFO, WARN, VERBOSE and the per-exit trace remain
+  # OFF.  Do not replace this with 0x80000040 - that re-enables every INFO
+  # line in the exit path.
+  #
+  # A diagnostic build sets 0x80080040 (ERROR|EVENT|INFO) plus the two trace
+  # PCDs TRUE; see .github/scripts/build-profiles.ps1.
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80080000
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80080000
   #
   # TEST-ONLY CPU-gate fault injection: 0 = production.  The build helper
   # patches this in a private DSC copy to force the family, model, IA-32e
@@ -320,7 +331,8 @@
   #
   # V32/A2: VM-exit path statistics and hot-path trace.  FALSE (default): no
   # periodic serial output from the exit path in a shipped build.  TRUE only
-  # for a diagnostic image (pair with PcdDebugPrintErrorLevel 0x80000040).
+  # for a diagnostic image (pair with PcdDebugPrintErrorLevel 0x80080040:
+  # ERROR|MILESTONE|INFO).
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvExitStats|FALSE
   gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|FALSE

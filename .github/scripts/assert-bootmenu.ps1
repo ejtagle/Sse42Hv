@@ -134,15 +134,22 @@ if ($volumes.Count -lt 2) {
 # Driver / hypervisor facts on COM2.
 #
 # The boot image ships the *prod* driver profile, whose PcdDebugPrintErrorLevel
-# is DEBUG_ERROR (docs/CI.md): the INFO banner and the KAT summary are compiled
-# out on purpose, so this arm must not require them.  What prod does print is
-# the ExitBootServices exit summary - and that is exactly the ordering proof:
-# the CPU was in VMX non-root when the *payload* called ExitBootServices, and
-# the deferred VMLAUNCH had already happened (PcdSse42HvLaunchAtEntry=FALSE in
-# every CI profile).  A KAT failure cannot be asserted here; the menu's own
-# "driver ACTIVE - KAT passed" line is the status proof (the menu checks the
-# protocol after StartImage and refuses to enumerate on failure).
+# is ERROR | the one-shot milestone level (DEBUG_EVENT, 0x80080000; see
+# Sse42HvDxe.dsc and hw/platform/Internal.h).  The milestone lines below are
+# exactly the evidence the first hardware run needs when there is no serial
+# port but a capture is possible: they name the backend, prove the KAT ran,
+# and pin the VMX/launch boundary.  Generic INFO stays off, so these do not
+# depend on the diagnostic profile.
+#
+# The ExitBootServices exit summary is the ordering proof: the CPU was in VMX
+# non-root when the *payload* called ExitBootServices, and the deferred
+# VMLAUNCH had already happened (PcdSse42HvLaunchAtEntry=FALSE in every CI
+# profile).
 # ---------------------------------------------------------------------------
+Need "the shipped backend attribution line"    $com2 '\[Sse42Hv\] backend: .*SELECTED=VMX'
+Need "the shipped KAT summary"                 $com2 '\[KAT\] === Summary: [0-9]+ passed, 0 failed ==='
+Need "the shipped VMX init milestone"          $com2 '\[Sse42Hv\] initialising VMX'
+Need "the shipped launch milestone"            $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
 Need "guest exit summary why=ebs"              $com2 'exit-summary why=ebs'
 Need "a VM exit at ExitBootServices"           $com2 '\[Sse42Hv\] exit-summary why=ebs'
 
@@ -205,7 +212,7 @@ foreach ($line in ($com1 -split "`r?`n")) {
     if ($line -match '\[SELFTEST\]|GUEST:') { $evidence.Add("com1: " + $line.Trim()) }
 }
 foreach ($line in ($com2 -split "`r?`n")) {
-    if ($line -match '\[KAT\] === Summary|exit-summary|launching BSP|ExitBootServices: host|WINPE-') {
+    if ($line -match '\[KAT\] === Summary|backend: .*SELECTED=|initialising VMX|launching BSP|exit-summary|ExitBootServices: host|WINPE-') {
         $evidence.Add("com2: " + $line.Trim())
     }
 }

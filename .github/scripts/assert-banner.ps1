@@ -24,7 +24,14 @@ param(
     # photo; the copyright holder is the AUTHORS/LICENSE holder (ASCII form in
     # the banner); the project name is the identity itself.
     #
-    [string[]]$Require = @("Sse42HvDxe", "ko-fi.com/ejtagle", "Eduardo Jose Tagle")
+    # "Version 0.59 build " is the release identity on the board: the driver
+    # banner, the 80x25 menu row 0 and the [S] support page all compose it from
+    # Sse42HvVersion.h.  Before 2026-12-13 only the graphics page and the
+    # driver's COM2 banner carried it, so a text-only boot with no serial
+    # capture could not tell which image was running.  Asserting the literal
+    # here makes a regression a red build, not a bench-time surprise.
+    #
+    [string[]]$Require = @("Sse42HvDxe", "ko-fi.com/ejtagle", "Eduardo Jose Tagle", "Version 0.59 build ")
 )
 
 $ErrorActionPreference = "Stop"

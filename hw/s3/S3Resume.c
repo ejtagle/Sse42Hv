@@ -3893,7 +3893,7 @@ S3ResumeArm (
   S3PublishArmState ();
   mS3Plan.ArmOk = TRUE;
 
-  DEBUG ((DEBUG_INFO,
+  DEBUG ((SSE42HV_DEBUG_MILESTONE,
           "[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns "
           "the FACS wake vector; stub page 0x%lx, %lu CPU(s).  S3WakeChain "
           "engages only on this (legacy) path - a firmware with the PI stack "
@@ -4050,7 +4050,7 @@ S3ResumeFinish (
   //
   S3PublishArmState ();
 
-  DEBUG ((DEBUG_INFO,
+  DEBUG ((SSE42HV_DEBUG_MILESTONE,
           "[Sse42Hv] S3 ARMED: dispatch hook at 0x%lx, park "
           "page 0x%lx, %lu AP slot(s), %lu CPU(s)\n",
           (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm),
@@ -4366,7 +4366,7 @@ S3PerformArmedSleep (
     }
   }
 
-  DEBUG ((DEBUG_INFO,
+  DEBUG ((SSE42HV_DEBUG_MILESTONE,
           "[Sse42Hv] S3 ENTRY: parking %lu AP(s) before BSP teardown\n",
           (UINT64)(Ctx->S3NumCpus > 0 ? Ctx->S3NumCpus - 1 : 0)));
 

@@ -108,7 +108,7 @@ Sse42HvBackendLog (
   IN CONST CHAR8  *Where
   )
 {
-  DEBUG ((DEBUG_INFO,
+  DEBUG ((SSE42HV_DEBUG_MILESTONE,
           "[Sse42Hv] backend: %a SELECTED=%a VMX-entry-calls=%u "
           "SVM-entry-calls=%u (each back-end refuses to run unless it is the "
           "selected one)\n",
@@ -5964,7 +5964,7 @@ Sse42HvDxeEntry (
   //
   ApicPublishVirtualPlatform ();
 
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
+  DEBUG ((SSE42HV_DEBUG_MILESTONE, "[Sse42Hv] initialising VMX...\n"));
 
   //
   // Root-mode window: from the first CR4.VMXE write (VmxInitialize) until
@@ -6892,7 +6892,7 @@ Sse42HvDeferredLaunch (
     return EFI_SECURITY_VIOLATION;
   }
 
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...\n"));
+  DEBUG ((SSE42HV_DEBUG_MILESTONE, "[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...\n"));
 
   //
   // Exit-path benchmark calibration (measurement builds only; a no-op unless

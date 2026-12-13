@@ -14,12 +14,15 @@
 #   -Transport ring   : PcdSse42HvDebugTransport=1, ring base 0x3FF00000,
 #                       0x11000 bytes (4 KiB header page + 64 KiB ring).
 #                       Requires a Bochs built with BX_LOG_RING.
-#   -Logging prod     : what ships after v32/A2 - DEBUG_ERROR only, exit stats
-#                       and hot-path trace OFF (52 KB of COM2 in a Clover S3
-#                       cycle instead of 293 KB).
+#   -Logging prod     : what ships after v32/A2 plus the one-shot milestone
+#                       level - ERROR|DEBUG_EVENT, exit stats and hot-path
+#                       trace OFF (52 KB of COM2 in a Clover S3 cycle instead
+#                       of 293 KB).
 #   -Logging noisy    : the v32 A/B "A2 off" logging - ERROR|INFO plus the
-#                       exit-path heartbeat and CR3 trace.  Used to re-run the
-#                       A/B arm that crashed 3/4 with the slow transport.
+#                       exit-path heartbeat and CR3 trace (and the milestone
+#                       level, so the summary lines survive too).  Used to
+#                       re-run the A/B arm that crashed 3/4 with the slow
+#                       transport.
 #   -X2               : PcdSse42HvForceX2ApicPlatform + LinuxDropIoApic TRUE
 #                       (the x2APIC Linux profile).
 #
@@ -122,7 +125,7 @@ $txt = $txt.Replace("OUTPUT_DIRECTORY               = Build/Sse42Hv",
 
 $ringVal    = $(if ($Transport -eq "ring") { "1" } else { "0" })
 $ringBase   = $(if ($Transport -eq "ring") { "0x3FF00000" } else { "0" })
-$debugVal   = $(if ($Logging -eq "noisy") { "0x80000040" } else { "0x80000000" })
+$debugVal   = $(if ($Logging -eq "noisy") { "0x80080040" } else { "0x80080000" })
 $statsVal   = $(if ($Logging -eq "noisy") { "TRUE" } else { "FALSE" })
 $x2Val      = $(if ($X2) { "TRUE" } else { "FALSE" })
 

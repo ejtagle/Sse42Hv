@@ -306,6 +306,24 @@
 #define SSE42HV_VM86_REALMODE_THUNKS  1
 
 //
+// The shipped image's ONE-SHOT boot milestones (see Sse42HvDxe.dsc,
+// PcdDebugPrintErrorLevel).  The real-hardware run has no serial port by
+// default, so the release log must carry the lines that attribute the run -
+// the backend gate, the KAT summary, the S3 arm/entry and the VMX/launch
+// boundary - even though the driver is otherwise ERROR-only.
+//
+// DEBUG_EVENT is a standard EDK2 level that nothing else in this driver emits;
+// it is deliberately NOT DEBUG_INFO, because INFO is used throughout the
+// VM-exit path and the v32 measurement in Sse42HvDxe.dsc records that enabling
+// ERROR|INFO puts ~9 ms serial writes inside VMX root.  Raising the shipped
+// mask to ERROR|EVENT therefore enables ONLY the lines that opt in to this
+// level, and no generic INFO/WARN/VERBOSE - and no per-exit trace.
+//
+#include <Library/DebugLib.h>
+
+#define SSE42HV_DEBUG_MILESTONE  DEBUG_EVENT
+
+//
 // Per-VM-exit / per-tick tracing.  Every guest CPUID / RDMSR / external
 // interrupt is a VM exit, and the firmware's timer ISR alone costs 8 exits per
 // 10 ms tick.  At 115200 baud a ~7 ms DEBUG line per exit is several times the

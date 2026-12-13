@@ -43,7 +43,9 @@
   it is not (the same fallback the driver's panic path uses), and mirrored on
   COM1 as plain ASCII so an emulator run is reviewable without a screen.  The
   COM1 lines that start with "SSE42HV-BOOTMENU:" are the machine-readable
-  evidence the release probe asserts on.
+  evidence the release probe asserts on.  In a SHIPPED build COM1 is not
+  programmed (see SerialInit below): the firmware may own that UART, so the
+  COM1 mirror is best-effort and the screen is the board's record.
 
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -112,6 +114,18 @@ extern EFI_GUID  gSse42HvRefusalProtocolGuid;
 // banner exactly when the interesting line is printed.
 //
 #define MENU_COLS            79
+//
+// The 80x25 page carries the build identity on row 0 ("  Version <base> build
+// <commit>"), from the same Sse42HvVersion.h macro the graphics page and the
+// [S] page use.  A row that does not fit is a build defect, not something to
+// discover on a photograph: assert it here, where MENU_COLS is defined, so the
+// width is measured rather than assumed (the recent [D] row overflow is the
+// lesson).
+//
+STATIC_ASSERT (
+  sizeof ("  " SSE42HV_BOOT_VERSION_LINE) <= MENU_COLS + 1,
+  "the 80x25 menu version row must fit MENU_COLS"
+  );
 //
 // The 0xB8000 text framebuffer is 80 columns wide.  MENU_COLS is the printable
 // width (one column is left alone so a firmware cursor/attribute at 79 is not
@@ -866,8 +880,16 @@ AutoBootEntry (
   and COM2 (its terminal console) for the menu's normal port choice; a rig that
   moves LogLine to an unused 16550 (COM3 on 0x3E8) finds it at its reset line
   control of 5 data bits, which truncates every ASCII byte.  This programs the
-  standard divisor and frame once.  Never defined in a shipped build, where the
-  firmware's own port is already configured and must not be disturbed.
+  standard divisor and frame once.
+
+  NEVER DEFINED IN A SHIPPED BUILD (2026-12-13, first-hardware-run gaps): the
+  menu runs inside the firmware's UEFI environment, and COM1 may be the port
+  the firmware's own console/terminal driver is using.  Re-programming its
+  divisor would break that console; the runbook therefore treats the menu's
+  COM1 rows as a BEST-EFFORT mirror, not as a capture target.  The driver's
+  COM2 line is self-programmed (Sse42HvSerialLib) and is the authoritative
+  capture.  Do not remove this #if and call it unconditionally to "fix" COM1:
+  that trades a readable extra channel for a possibly broken firmware console.
 **/
 #if defined(SSE42HV_BOOTMENU_SERIAL_INIT)
 STATIC
@@ -7175,7 +7197,13 @@ PaintMenu (
     VgaClear ();
   }
 
-  PaintRow (0, "");
+  //
+  // Row 0 is the build stamp, not blank: on a text-only boot with no serial
+  // capture this row is the only place the release identity can be read from
+  // the machine itself.  It is painted on every repaint and is not overwritten
+  // by PaintProgress(), which only touches ROW_TITLE.
+  //
+  PaintRow (0, "  " SSE42HV_BOOT_VERSION_LINE);
   PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - generic legacy-BIOS USB boot image");
 
   //

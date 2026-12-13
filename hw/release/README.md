@@ -451,11 +451,14 @@ python3 hw/release/probe_bootmenu.py \
 ```
 
 The release image's driver is the **prod** profile: its
-`PcdDebugPrintErrorLevel` is `DEBUG_ERROR`, so the INFO banner and the KAT
-summary are compiled out.  The arm asserts on what prod does print at the
-handoff (`exit-summary why=ebs`) and on the boot manager's own
-`driver ACTIVE - KAT passed` line - it does not pretend to see a KAT total the
-shipping image does not log.
+`PcdDebugPrintErrorLevel` is `0x80080000` (`DEBUG_ERROR` plus the one-shot
+milestone level `DEBUG_EVENT`; see `Sse42HvDxe.dsc` and
+`hw/platform/Internal.h`).  The banner, the backend gate, the KAT summary,
+`initialising VMX`, `launching BSP guest` and the S3 ARMED/ENTRY lines are
+therefore on the wire; generic INFO and the per-exit trace are not.  The
+release-image arm asserts those milestone lines and the handoff
+(`exit-summary why=ebs`), and the boot manager's own
+`driver ACTIVE - KAT passed` line remains the on-screen status proof.
 
 ## Identity banner, splash and support page
 
@@ -493,12 +496,16 @@ rule (the UEFI console code page and the 8x16 font have no emoji glyphs):
 * **Support page.**  `S` on the menu opens the full "Support the Project" text
   (intro, e-waste sentence, Ko-fi URL on its own line, "Where do donations go?"
   and the two bullets) in the same proportional body face, paginated, any key
-  next page, Esc back.
+  next page, Esc back.  Its first body line is `Version 0.59 build <commit>`,
+  so the text-only page is an identity check too.
 
 **Text-mode fallback.**  No GOP and no VBE (the shipped probe's SeaBIOS answers
 INT 10h but not VBE in this configuration; a UEFI-only machine has GOP instead)
 means the boot manager stays in 80x25: the menu runs, the graphics page is
 skipped, and `S` shows the same support text as a paginated text page.  The
+80x25 menu's **row 0** carries `Version 0.59 build <commit>` and `[S]`'s first
+body line carries it too, from the same macro the graphics page uses, so the
+release identity is visible on the machine even with no serial capture.  The
 menu is never withheld because the display cannot do graphics.
 
 **ASCII substitutions.**  The heart emoji is replaced by the "Support the

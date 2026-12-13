@@ -196,7 +196,9 @@ $env:PATH = (@(
 
 # ---------------------------------------------------------------------------
 # 3) Per-profile PCD rewriting.  Mirrors tools\build_hw.ps1:
-#      prod   shipping PCDs, ERROR only, no stats/trace
+#      prod   shipping PCDs, ERROR + the one-shot MILESTONE level
+#             (DEBUG_EVENT; hw/platform/Internal.h), no generic INFO, no
+#             stats/trace
 #      lin    prod + LinuxDropIoApic
 #      diag   prod + DEBUG INFO + ExitStats + HotPathTrace + ExitDiag,
 #             ASSERT ON, SSE42HV_DEBUG_CHECKS=1
@@ -213,7 +215,9 @@ function Get-ProfileDsc {
     $s3       = ($Profile -eq "s3test")
     $stats    = $diagLike
     $checks   = if ($diagLike) { 1 } else { 0 }
-    $dbg      = if ($diagLike) { "0x80000040" } else { "0x80000000" }
+    # ERROR | DEBUG_EVENT (the milestone level, 0x00080000).  NOT ERROR|INFO:
+    # DEBUG_INFO is used throughout the VM-exit path (see Sse42HvDxe.dsc).
+    $dbg      = if ($diagLike) { "0x80080040" } else { "0x80080000" }
     $prop     = if ($diagLike) { "0x7" } else { "0x6" }
 
     $txt = $dscPristine

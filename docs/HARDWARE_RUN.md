@@ -23,18 +23,19 @@ VT-x launch and the Windows-logo freeze - are `†` for exactly that reason
 (`README.md` §8, "Not verified").  A photograph is a capture; a serial file is
 a capture; "it hung at the logo" is not.
 
-The published release is built from commit `9bede89`; this document is written
-against `origin/master`.  A `git diff -M` between the two shows the boot manager
-(`hw/release/bootmenu/**`), the installer (`hw/install/**`) and the DUET patch
-series **byte-identical**, and the driver's **normal boot path unchanged**: the
-only source differences on shipped paths are (a) a new S3-PI helper
-(`VmxArmS3FirmwareApHalt` in `hw/vmx/VmxExit.c`, called from
-`hw/guest/Sipi.c` only when `S3WakeTransferArmed`, i.e. on an S3 resume),
-(b) the AMD-V fixes in `hw/svm/**` plus 19 lines in the AMD branch of
-`Sse42HvDxeEntry()`, and (c) the source-tree reorganisation.  Stages 1-6
-therefore run the same code in both images; the one thing the release predates
-is the PI-firmware AP-park fix, which this board's legacy (non-PI) S3 path does
-not take anyway.
+This revision of the runbook accompanies the release built from the commit that
+closed the first three gaps recorded below: the release identity is now on the
+80x25 menu and the `[S]` page, the shipped driver log prints the one-shot
+milestone lines (the backend gate, the KAT summary, the VMX/launch boundary and
+the S3 arm/entry lines), and COM1 is explicitly **not** a capture target in a
+shipped build.  The loader and the DUET firmware volume are unchanged (the boot
+manager and the driver are separate files on the FAT32 partition, not part of
+the FV); section 1.4 still holds byte for byte.
+
+The release built from an earlier commit (`9bede89`) is kept in the tables below
+only as the worked verification example; it predates the fixes and its image
+hash, driver hash and menu hash are **not** the current values.  Use the
+`latest` release page and its own `.sha256` / `bootusb_layout.json`.
 
 ---
 
@@ -58,30 +59,40 @@ release notes say about AMD-V.
 
 ### 1.1 The published release
 
-| field | value |
-|---|---|
-| release | tag **`usb-2026.12.13-9bede89`**, published 2026-12-13T03:11:51Z |
-| page | `https://github.com/ejtagle/Sse42Hv/releases/tag/usb-2026.12.13-9bede89` |
-| built from | commit `9bede8954c8b6a1762fdcd3d99b47a491da4cff0` |
-| image | `Sse42Hv_BootUSB.img` |
-| size | **269,980,672 B** (257.5 MiB) |
-| **sha256** | **`27aae082e8288f19252ec8a79657aff02a7c7df9df072301bdf3d4166fc657d3`** |
-| compressed, `.xz` | 940,076 B, sha256 `a530c7dd6ec8f0cd304e79bff1322a301048e128bc57798fb9320748d657f85f` |
-| compressed, `.zip` | 1,248,815 B, sha256 `28f39845136008ec114140df1c8c90af74a200c412489b646f9fefa777cad295` |
+**Use the `latest` release.**  It is the release built from the commit that
+closed gaps 1-3 below, so its menu and `[S]` page carry the version/build id and
+its COM2 log carries the milestone lines.  Read the image hash from the release
+page's `Sse42Hv_BootUSB.img.sha256` asset, not from this document: the image,
+driver and menu hashes change with every release commit.
 
-The `latest` release URL is authoritative; if a newer tag exists, use its
-numbers, not these.  They are the values the release service itself reports for
-that tag, not a rebuild.
+The table below is the **previous** release (`9bede89`); it is kept only as the
+worked example of the fields a release has.  It predates the fixes and its
+hashes are not the current values.
+
+| field | `9bede89` (previous, not current) |
+|---|---|
+| release | tag `usb-2026.12.13-9bede89` |
+| image | `Sse42Hv_BootUSB.img` |
+| size | 269,980,672 B (257.5 MiB) |
+| sha256 | `27aae082e8288f19252ec8a79657aff02a7c7df9df072301bdf3d4166fc657d3` |
+| compressed, `.xz` | 940,076 B |
+| compressed, `.zip` | 1,248,815 B |
 
 **The image contains exactly four files** (`hw/release/README.md` "What the
 image is"; `hw/release/verify_bootusb.py` fails on anything else):
 
-| file on the stick | bytes | sha256 |
+| file on the stick | bytes (`9bede89`) | sha256 (`9bede89`) |
 |---|---|---|
-| `\EFILDR20` | 495,616 | `3e01a64b66acfa80da053e51569fdd211b1a9d3a68958db0482ae3637a516dd6` |
+| `\EFILDR20` | 495,616 | `3e01a64b66acfa80da053e51569fdd211b1a9d3a68958db0482ae3637a516dd6` - **unchanged pin** |
 | `\EFIVAR.BIN` | 16,384 | `71801b7219caceab7dfe0cd419181a92602dfcc492425ed9829b5eeddca2243b` |
-| `\Sse42HvDxe.efi` | 1,400,480 | `56dba350c9237c3259623b947d53374ea172a2e9eacd66a6acc639f9d63c8c1d` |
-| `\EFI\BOOT\BOOTX64.EFI` | 386,944 | `bdb12ebc09e416a429fe28fa3c6df527fdf6a599b65161688135fb7f97c822aa` |
+| `\Sse42HvDxe.efi` | 1,400,480 | `56dba350c9237c3259623b947d53374ea172a2e9eacd66a6acc639f9d63c8c1d` - changes with the driver |
+| `\EFI\BOOT\BOOTX64.EFI` | 386,944 | `bdb12ebc09e416a429fe28fa3c6df527fdf6a599b65161688135fb7f97c822aa` - changes with the menu |
+
+The current release's own `bootusb_layout.json` is the authoritative per-file
+manifest; section 1.3's verifier checks the image against it.  `\EFILDR20` and
+the DUET FV inside it are the one pair that must **not** change (1.4): the boot
+manager and the driver are two separate files on the FAT32 partition, not part
+of the firmware volume.
 
 There is no Microsoft file, no `BOOT.WIM`, no BCD and no third-party loader in
 it (`hw/release/README.md` "Licence").  The OS you intend to boot is **your
@@ -141,7 +152,10 @@ if it boots.
 
 Writing the image is only half the check; the point is to confirm the stick
 carries the **published** firmware, not a local build.  Mount the FAT32
-partition and hash the four files (section 1.1 table).  Two pins matter most:
+partition and hash the four files (section 1.1 table).  Two pins matter most,
+and both are **unchanged** by the gap-fix release: the boot manager and the
+driver are separate files on the FAT32 partition, so changing them does not
+rebuild the DUET firmware volume.  These pins are how you prove that.
 
 * **`\EFILDR20` = 495,616 B,
   `3E01A64B66ACFA80DA053E51569FDD211B1A9D3A68958DB0482AE3637A516DD6`** -
@@ -205,7 +219,7 @@ and then had the files copied onto it will not boot.  Minimum stick 2 GiB
 | writer | port | programmed by | frame |
 |---|---|---|---|
 | **the driver** (all `DEBUG()` output, the banner mirror, `exit-summary`, the refusal lines, the S3 lines) | **COM2, I/O port `0x2F8`** | the driver itself, on first use | **115200, 8N1, no flow control** |
-| **the boot manager** (`SSE42HV-BOOTMENU:` / `SSE42HV-INSTALL:` rows) | **COM1, I/O port `0x3F8`** | *not* programmed in a shipped build - it uses the firmware/UART state | 8N1 when programmed (test builds use divisor 1 = 115200) |
+| **the boot manager** (`SSE42HV-BOOTMENU:` / `SSE42HV-INSTALL:` rows) | **COM1, I/O port `0x3F8`** | **not programmed in a shipped build**, and **not a capture target**: it writes a best-effort mirror at whatever frame the firmware or the add-on card left | unknown; the screen is the record |
 
 The driver's numbers come from:
 
@@ -232,8 +246,11 @@ The driver's numbers come from:
 **What this means for the rig:** the driver does **fixed port I/O at `0x2F8`**.
 A USB-to-serial dongle cannot work (it is not a UART at that I/O port), and a
 PCI/PCIe card whose UARTs are not mapped to the legacy addresses cannot work
-either.  You need a 16550-compatible UART decoding `0x2F8` (and, for the menu,
-`0x3F8`).
+either.  You need a 16550-compatible UART decoding `0x2F8`.  A UART at `0x3F8`
+is optional and is **not** relied on: the shipped boot manager does not program
+it, so a COM1 capture may be unreadable depending on what the card/BIOS left in
+the UART.  The menu's own results are on the screen; the driver's COM2 log is
+the machine-readable capture that matters.
 
 ### 2.2 What to plug in
 
@@ -244,20 +261,21 @@ it must be checked before the board session:
 1. **First choice: the on-board COM2 header.**  Many G41 boards have a 10-pin
    COM header on the PCB even with no bracket fitted.  Check the board manual /
    silkscreen; if it exists, the Super I/O already owns `0x3F8`/`0x2F8`.
-2. **Otherwise: a two-port "DOS-compatible" PCI/PCIe serial card**, one UART at
-   `0x3F8` (COM1) and one at `0x2F8` (COM2).  Two ports are the right choice
-   because the driver and the menu write to **different** ports (2.1).  If the
-   card has base-address jumpers, set them; if the BIOS setup has a
-   "Serial Port 1/2" item, enable both and leave the addresses at the default.
-3. **Verify the mapping on another machine before the bench**: the card's two
-   ports must appear at `0x3F8` and `0x2F8` (Windows Device Manager -> the
-   port's *Resources* tab; Linux `cat /proc/ioports | grep -E '03f8|02f8'`).
-   A card that only appears at, say, `0xC000` will produce **nothing** on the
-   board, and that failure looks exactly like a dead driver.
+2. **Otherwise: a "DOS-compatible" PCI/PCIe serial card with its port at
+   `0x2F8` (COM2)**.  A one-port card is enough; a two-port card is fine but the
+   second port is not needed.  If the card has base-address jumpers, set them;
+   if the BIOS setup has a "Serial Port 1/2" item, enable the port and leave the
+   address at the default.
+3. **Verify the mapping on another machine before the bench**: the port you
+   will capture must appear at `0x2F8` (Windows Device Manager -> the port's
+   *Resources* tab; Linux `cat /proc/ioports | grep -E '02f8'`).  A card that
+   only appears at, say, `0xC000` will produce **nothing** on the board, and
+   that failure looks exactly like a dead driver.  A port at `0x3F8` is not
+   required and is not a capture target.
 4. **Cable**: a null-modem cable between the card's DB9 and the capture PC (both
-   are DTE; a straight-through cable gives nothing readable).  If only COM2 is
-   available, capture COM2 and photograph the screens - the menu's COM1 rows are
-   a duplicate of what is on the screen.
+   are DTE; a straight-through cable gives nothing readable).  Capture **COM2**
+   and photograph the screens; do not plan a COM1 capture - in a shipped build
+   its baud is whatever the firmware/card left behind.
 5. A **PS/2 or USB keyboard** (the menu needs arrow keys and letters) and a
    **monitor** on the board's VGA/DVI output.
 
@@ -285,7 +303,8 @@ it must be checked before the board session:
    photographs.
 4. **Expect the COM2 log to start late**: the driver only initialises the UART
    when it first prints, so the first line on COM2 is the driver banner.  The
-   boot manager's COM1 rows come earlier if that port is up.
+   boot manager's COM1 mirror starts earlier, but it is not a capture target
+   and its frame is unknown (2.1); the screen carries the same menu rows.
 5. If COM2 produces **nothing at all**, that is itself a result: check the port
    address and the BIOS enable, not the driver.  The writer gives up after 8
    consecutive timed-out bytes (`TX_TIMEOUT_LIMIT`, `Sse42HvSerialLib.c:93`) and
@@ -295,11 +314,14 @@ The first line you should see on COM2 is the driver banner, and it carries the
 release identity (`hw/platform/Sse42HvPanic.c:476-545`, `DEBUG_ERROR`):
 
 ```
-[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build 9bede89 | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build <commit> | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
 ```
 
-**Expected build id on the published image: `9bede89`.**  If it says anything
-else, the stick is not that release - stop and re-verify section 1.
+**Expected build id: the short commit of the release you downloaded** (the
+release tag ends in it; e.g. `...-<commit>`).  The same `Version 0.59 build
+<commit>` line is now on the **80x25 menu's top row** and on the **`[S]` page**,
+so a boot with no COM2 capture still shows the identity on the screen.  If the
+three disagree, the stick is not that release - stop and re-verify section 1.
 
 ### 2.5 What to photograph, and at which screen
 
@@ -308,7 +330,7 @@ lost the verdict before.
 
 | # | screen | why |
 |---|---|---|
-| 1 | the boot menu page (80x25 text on this board, unless a VBE mode comes up) | the status block (`hypervisor: ACTIVE ...` / `NOT ACTIVE - <cause>`), CPU count, `S3: armed/absent`, the volume table, the key rows |
+| 1 | the boot menu page (80x25 text on this board, unless a VBE mode comes up) | **row 0: `Version 0.59 build <commit>`** (the board's own release identity), the status block (`hypervisor: ACTIVE ...` / `NOT ACTIVE - <cause>`), CPU count, `S3: armed/absent`, the volume table, the key rows |
 | 2..N | **every `[D]` page** - the header says `page n of N`; page through with any key | the read-only record (section 3.1) |
 | N+1 | the `[V]` screen if it offers something | the derived bit and the PLAN lines |
 | N+2 | the `[A]` disk table and the `I` confirmation screen | the read-only table, then the exact byte ranges before the write |
@@ -379,28 +401,25 @@ three pages"); the list below splits them where a reader needs the fields:
 **Proves / falsifies:** whether the driver came up at all (and if not, its own
 sentence); which CPU and firmware state the run is on; whether the media census
 is the INT13-only world; and what the BIOS says about the stick's drive number.
-**Record:** a photo of every page, and the COM1 `diag screen begin pages=N
-lines=M` line if you have COM1.
+**Record:** a photo of every page.  COM1 is not a capture target (2.1), so the
+`diag screen begin pages=N lines=M` marker is not required evidence.
 
 ### Stage 2 - `[S]` support page
 
-**Do:** `S` at the menu; any key pages, `Esc` returns.  It is the "Support the
-Project" text (intro, e-waste sentence, Ko-fi URL, "Where do donations go?",
-two bullets), paginated in the proportional face, or the same words in 80x25
-(`Sse42HvBootText.c:150-182`, `Sse42HvBootMenu.c:8531-8653`).
+**Do:** `S` at the menu; any key pages, `Esc` returns.  The **first body line**
+is `Version 0.59 build <commit>`, then the "Support the Project" text (intro,
+e-waste sentence, Ko-fi URL, "Where do donations go?", two bullets), paginated
+in the proportional face, or the same words in 80x25
+(`Sse42HvBootText.c`, `Sse42HvBootMenu.c` `ShowSupport()`).
 
 **What it proves:** that the menu application is alive and its text renderer
 and pager work on this display - a cheap check before the stages that need the
-rest of the UI.
-
-> **Gap, recorded here rather than papered over:** the `[S]` page carries **no
-> version or build id**.  `Sse42HvBootTextBuildSupport()` has no version line,
-> and the 80x25 menu page has none either (`PaintMenu()` prints only the title,
-> `Sse42HvBootMenu.c:7179`).  The `Version 0.59 build <commit>` string exists
-> only on the **graphics** menu page (`:6642-6644`, needs a GOP/VBE mode) and in
-> the driver's COM2 banner mirror.  On a text-only boot with no COM2 capture,
-> **the release identity cannot be confirmed from the board**.  That is the
-> strongest reason to make the COM2 capture work before spending bench time.
+rest of the UI - **and, from 2026-12-13, that this is the release it claims to
+be**: the `[S]` page and the 80x25 menu's top row carry the same
+`Version 0.59 build <commit>` line the graphics page and the COM2 banner carry,
+from the same `Sse42HvVersion.h`/generated-build-id source.  Photographing the
+`[S]` first page and the menu's top row is the text-only identity check; no
+serial capture is needed for it.
 
 ### Stage 3 - `[V]` NVRAM / BIOS VT-x enable
 
@@ -468,28 +487,40 @@ record that the reset service failed.
 selection is the one you logged.)  Watch the COM2 log and the screen.
 
 **Expected serial milestones on the shipped image**, in order - this is what a
-good run looks like (the lines are `DEBUG_ERROR`, so `prod` prints them; the
-Bochs reference log is `docs/logs/bootmenu-linux-run-47883925461-com2.txt` and
-`docs/logs/bootmenu-winpe-run-47867737029-com2.txt`):
+good run looks like.  The shipped mask is **`0x80080000` = `DEBUG_ERROR |
+DEBUG_EVENT`** (`Sse42HvDxe.dsc`, `hw/platform/Internal.h`): `ERROR` lines and
+the bounded one-shot **milestone** lines print; generic `DEBUG_INFO`, `WARN`,
+`VERBOSE` and the per-exit trace do **not**.  The previously committed prod logs
+(`docs/logs/bootmenu-linux-run-47883925461-com2.txt`,
+`docs/logs/bootmenu-winpe-run-47867737029-com2.txt`) predate the mask and are
+missing the milestone rows (3, 4 and 6); they are still valid for the ordering
+proof, not as the current expected set.  The Bochs release-image arm now
+asserts the milestone rows 3, 4, 6 and 9
+(`.github/scripts/assert-bootmenu.ps1`).
 
 | # | line (abbreviated) | meaning |
 |---|---|---|
-| 1 | `[Sse42Hv] banner: ... Version 0.59 build 9bede89 ...` | the driver loaded and its UART works |
+| 1 | `[Sse42Hv] banner: ... Version 0.59 build <commit> ...` | the driver loaded and its UART works |
 | 2 | `[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)` | the log is the 16550, not the ring |
-| 3 | `[Sse42Hv] KAT EFER fallback ...: PASS`, `MADT-REWRITE: ...` | the KAT gate and the ACPI policy ran |
-| 4 | `[Sse42Hv] VMX: ...`, `fetch cache: ENABLED`, `TSC offsetting ARMED` | VMX root is set up |
-| 5 | `[Sse42Hv] exit-summary why=ready-to-boot ...` | the pre-handoff arm (optional) |
-| 6 | **`[Sse42Hv] exit-summary why=ebs total=N ...`** | **the deferred VMLAUNCH fired inside the loader's `ExitBootServices`** |
-| 7 | **`[Sse42Hv] MODE CR3w cpu0 rip=... cr3=... efer=...`** | **the guest is executing**; the first line is the loader switching page tables |
-| 8 | `[Sse42Hv] IO exit #n: port=0xB004 ...` / `S3 IO: OUT 0xB004 ...` | the guest reached its ACPI PM1a accesses after the handoff |
-| 9 | `[Sse42Hv] x2APIC capability: ...` | the platform profile the guest got |
+| 3 | **`[Sse42Hv] backend: gate SELECTED=VMX VMX-entry-calls=... SVM-entry-calls=0 ...`** | **the runtime gate chose one backend (milestone)** - this is the attribution line `AGENTS.md` §2 tells you to use |
+| 4 | **`[KAT] === Summary: N passed, 0 failed ===`** | **the whole KAT battery completed (milestone)**; a failure is `DEBUG_ERROR` and refuses the launch |
+| 5 | `[Sse42Hv] KAT EFER fallback ...: PASS`, `MADT-REWRITE: ...` | the EFER KAT and the ACPI policy ran (`ERROR`) |
+| 6 | **`[Sse42Hv] initialising VMX...`** | **the VMX setup begins (milestone)** |
+| 7 | `[Sse42Hv] VMX: ...`, `fetch cache: ENABLED`, `TSC offsetting ARMED` | VMX root is set up (`ERROR`) |
+| 8 | `[Sse42Hv] exit-summary why=ready-to-boot ...` | the pre-handoff arm (optional) |
+| 9 | **`[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...`** | **the deferred launch is about to fire (milestone)** |
+| 10 | **`[Sse42Hv] exit-summary why=ebs total=N ...`** | **the deferred VMLAUNCH fired inside the loader's `ExitBootServices`** |
+| 11 | **`[Sse42Hv] MODE CR3w cpu0 rip=... cr3=... efer=...`** | **the guest is executing**; the first line is the loader switching page tables |
+| 12 | `[Sse42Hv] IO exit #n: port=0xB004 ...` / `S3 IO: OUT 0xB004 ...` | the guest reached its ACPI PM1a accesses after the handoff |
+| 13 | `[Sse42Hv] x2APIC capability: ...` | the platform profile the guest got |
 
 **The freeze map - which last line means what:**
 
 | last line you have | what it means | where the defect is |
 |---|---|---|
-| the banner, nothing after | the driver loaded but stopped before the VMX setup lines, **or** the console was taken away from it | driver bring-up, or the console/UART |
-| KAT / `VMX:` / `fetch cache` but **no** `exit-summary` | the loader never reached `ExitBootServices`, or the menu never started it | the firmware/loader chain **above** the hypervisor - the device, the loader, `LoadImage`/`StartImage` |
+| the banner, and **no** `backend:` line | the driver loaded but stopped before the CPU gate, **or** the console was taken away from it | driver bring-up, or the console/UART |
+| `backend: gate SELECTED=...` but **no** `[KAT] === Summary` | the KAT battery did not complete (or the driver refused earlier) | the emulator/KAT gate; `[KAT] FAIL` is `ERROR` and names the check |
+| `[KAT]` / `initialising VMX` / `VMX:` / `fetch cache` but **no** `exit-summary` | the loader never reached `ExitBootServices`, or the menu never started it | the firmware/loader chain **above** the hypervisor - the device, the loader, `LoadImage`/`StartImage` |
 | `exit-summary why=ready-to-boot` but **never** `why=ebs` | the driver reached `ReadyToBoot`; the handoff call did not happen | the loader |
 | `exit-summary why=ebs` but **no** `MODE CR3w` | VMLAUNCH was requested; the guest did not run far enough to switch page tables | the launch path (VM-entry/exit) |
 | `MODE CR3w` lines, then silence | **the hypervisor handed off and the guest ran and stopped** - this is the Windows-logo class | guest/emulation or the platform the guest sees |
@@ -499,10 +530,12 @@ Bochs reference log is `docs/logs/bootmenu-linux-run-47883925461-com2.txt` and
 recorded result), a photo of the frozen screen, and the last `MODE CR3w` line's
 `rip`/`cr3`/`efer` verbatim.
 
-**Proves / falsifies:** with line 6 present the deferred launch is no longer
-`†` - that alone is a new recorded board result.  If the freeze lands after
-line 7, the defect is above the launch, and the Windows-logo hypothesis can be
-narrowed with the last `rip`.
+**Proves / falsifies:** with the `exit-summary why=ebs` line present the
+deferred launch is no longer `†` - that alone is a new recorded board result.
+If the freeze lands after a `MODE CR3w` line, the defect is above the launch,
+and the Windows-logo hypothesis can be narrowed with the last `rip`.  The
+`backend: gate SELECTED=` line also settles the backend-attribution question
+from the log itself, without inferring it from the CPU.
 
 **Optional control:** `[O]` then `[Y]` boots the entry **natively** (no
 hypervisor, no emulation) and logs that it is doing so
@@ -547,8 +580,9 @@ with `Up/Down` to select, and the keys
 this **install screen** `V` is "verify only, no write".  Same letter, different
 screen, different meaning.
 
-**Record:** photos of the table and the confirmation screen, the COM1
-`SSE42HV-INSTALL:` rows, and the first boot of the disk alone.
+**Record:** photos of the table and the confirmation screen, and the first boot
+of the disk alone.  The menu also emits `SSE42HV-INSTALL:` rows on COM1, but
+COM1 is not a capture target in a shipped build (2.1); the screen is the record.
 **Proves:** the install path and this board's BIOS booting a GPT/ESP disk with
 no stick.  **Does not prove:** a Windows-created ESP (the ESP here was prepared
 by you, not by Windows setup) and any OS boot.
@@ -564,8 +598,19 @@ from the BIOS and that **INT 13h USB reads stop at that moment**, and that
 `Recovery is a REBOOT: POST restores the BIOS emulation. There is no runtime
 undo.`  Press `Y` within 30 s (`Sse42HvBootMenu.c:11135-11169`).
 
-**Look for, on COM1/COM2 and on the screen**
-(`Sse42HvBootMenu.c:11177-11311`):
+**The menu emits these five `SSE42HV-BOOTMENU:` markers on its COM1 mirror**
+(`Sse42HvBootMenu.c` `UsbNativeClaimAndRescan()`), but a shipped build does not
+program COM1 and **COM1 is not a capture target** (2.1): treat them as
+nice-to-have if a capture happens to be readable, not as required evidence.
+The required record is on the screen:
+
+```
+SSE42HV-BOOTMENU: USB native begin - claiming the controllers; the BIOS USB emulation (and INT13 USB) stops now
+SSE42HV-BOOTMENU: USB native claim status=<status> controllers=<n>
+SSE42HV-BOOTMENU: USB connect-until-stable ok passes=<n> usbio=<n> blockio=<n>
+SSE42HV-BOOTMENU: USB native result blocks <a>-><b> new_blocks=<n> volumes <c>-><d> entries=<e>
+SSE42HV-BOOTMENU: USB native OK - native mass storage published <n> block(s), <n> volume(s)
+```
 
 ```
 SSE42HV-BOOTMENU: USB native begin - claiming the controllers; the BIOS USB emulation (and INT13 USB) stops now
@@ -597,8 +642,10 @@ pre-`[U]` value, and `[D]` must show the INT13 rows **live**, not
 `cached before [U]`.  Without that reboot the machine has no storage path to
 the stick (`[U]` is one-way for the boot).
 
-**Record:** both `[D]` photos, the five serial lines, the volume count before
-and after, and the post-reboot census.
+**Record:** both `[D]` photos, the message row (`Native USB active: N
+volume(s)` or `Native USB found no volume`), the volume count before and after,
+and the post-reboot census.  The five COM1 lines are a bonus if the port
+happened to be readable; they are not required (2.1).
 
 ### Stage 7 - S3
 
@@ -611,28 +658,37 @@ is **no key and no operator trigger** in the shipped image: the test-only
 is exercised by **suspending from a running OS** - which is blocked behind
 Stage 4.
 
-The release image predates the S3-PI firmware-AP park fix
-(`VmxArmS3FirmwareApHalt`, `hw/vmx/VmxExit.c`); that path is the PI
+The release built from this runbook's commit includes the S3-PI firmware-AP
+park fix (`VmxArmS3FirmwareApHalt`, `hw/vmx/VmxExit.c`); that path is the PI
 boot-script resume, not the legacy FACS wake chain this board's firmware takes
 (`S3Resume.c` "legacy firmware, no PI S3 stack"), so it does not change what the
-board will do - but do not read a board result through the newer tree's S3
-expectations without saying which image produced it.
+board will do.  It also carries the S3 milestone lines below at the shipped
+milestone level, so they are on COM2 with no diagnostic build.
 
 **What the machine must already show:** the menu's `S3: armed (ACPI rev N,
 \_S3 present in the DSDT)` (or `refused or absent`), and the driver's
 `[Sse42Hv] ReadyToBoot: S3 ARMED - suspend is offered and the hypervisor
 re-arms during the firmware's resume` (a `DEBUG_ERROR` line, so it is on the
-wire: `hw/platform/DxeMain.c:4419-4421`).  Expect also the
-`[Sse42Hv] S3 WARNING: ... no WAIT_FOR_SIPI activity state ... multi-vCPU S3
-resume is UNVALIDATED ...` line if `IA32_VMX_MISC` bit 8 is clear
+wire: `hw/platform/DxeMain.c:4419-4421`).  When the arm path runs, one of the
+milestone lines is also on COM2:
+
+```
+[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns the FACS wake vector; ...
+[Sse42Hv] S3 ARMED: dispatch hook at 0x... , park page 0x..., N AP slot(s), M CPU(s)
+```
+
+Expect also the `[Sse42Hv] S3 WARNING: ... no WAIT_FOR_SIPI activity state ...
+multi-vCPU S3 resume is UNVALIDATED ...` line if `IA32_VMX_MISC` bit 8 is clear
 (`hw/s3/S3Resume.c:3909-3915`) - record whether it appears.
 
 **What must appear after the sleep request:** the guest's sleep write is
-classified (`S3 IO: OUT 0x....` at `DEBUG_ERROR`), the APs are parked, the BSP
-leaves VMX, the platform resets, and the wake path re-enters the guest at its
-own stashed vector.  The visible proof is **the machine resuming into the OS**
-and the driver's `S3 WAKE:` lines.  If it does not resume, the last serial line
-is the evidence - and the screen state (blank? reset? logo?) is the second.
+classified (`S3 IO: OUT 0x....` at `DEBUG_ERROR`), **`[Sse42Hv] S3 ENTRY:
+parking N AP(s) before BSP teardown`** (milestone level, so it is on the wire),
+the APs are parked, the BSP leaves VMX, the platform resets, and the wake path
+re-enters the guest at its own stashed vector.  The visible proof is **the
+machine resuming into the OS** and the driver's `S3 WAKE:` lines.  If it does
+not resume, the last serial line is the evidence - and the screen state
+(blank? reset? logo?) is the second.
 
 **What this proves:** the first real-hardware S3 cycle on either backend.  Until
 Stage 4 completes there is nothing to suspend, and the honest outcome of this
@@ -779,34 +835,38 @@ board.
 ### 6.1 Checklist (tick at the bench)
 
 ```
-[ ] stick: sha256 == 27aae082... (1.1), written in DD mode (1.5)
-[ ] stick: EFILDR20 == 3E01A64B... 495616 B; FV == 7E12BCDE... (1.4)
+[ ] stick: sha256 == the latest release's .sha256 (1.1), written in DD mode (1.5)
+[ ] stick: EFILDR20 == 3E01A64B... 495616 B; FV == 7E12BCDE... (1.4, unchanged)
 [ ] BIOS: VT-x Enabled; Legacy USB Enabled; USB boot on; EHCI Hand-off Enabled
 [ ] serial: UART at 0x2F8 present, 115200 8N1, null-modem, capture logging ON
+[ ] COM1: no capture planned; the menu's mirror is not evidence (2.1)
 [ ] scratch disk: GPT + FAT32 ESP + zeroed MBR code area; no data on it
 [ ] OS disk attached; keyboard; monitor
 [ ] capture started BEFORE power-on; one log file per stage
-[ ] boot the stick -> menu: "hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied"
+[ ] boot the stick -> menu top row: "Version 0.59 build <commit>"
+[ ] menu: "hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied"
 [ ] [D] every page photographed; page 1 shows host CPUID.1:ECX=0x0408e3bd
-[ ] [S] paged through (note: no version/build on it)
+[ ] [S] first page photographed: "Version 0.59 build <commit>" (now present)
 [ ] [V] outcome recorded (expected: no offer / no write)
-[ ] Enter on the OS entry; COM2 log kept; last milestone recorded
+[ ] Enter on the OS entry; COM2 log kept; backend + KAT + VMX/launch + ebs
 [ ] [A]: scratch disk only; V; I + INSTALL typed; reboot from the disk ALONE
 [ ] [U]: [D] before/after; then REBOOT and prove INT13 is back
-[ ] S3: menu says armed; suspend from the OS (or record "not triggered")
+[ ] S3: menu says armed; COM2 has S3 ARMED / S3 ENTRY when it runs
 [ ] photos + logs named and filed with the evidence
 ```
 
 ### 6.2 Log template
 
 One line per observation.  `stage` is the section number above; `screen/serial`
-is `S:<what the screen shows>` or `C2:`/`C1:<the line>`; `pass/fail` is about
-the *check*, not about the machine.
+is `S:<what the screen shows>` or `C2:<the line>` (COM1 is not a capture target
+in a shipped build; if a COM1 capture happens to be readable, mark it `C1?` and
+do not rely on it); `pass/fail` is about the *check*, not about the machine.
 
 ```
 date       stage time     source  observation                                  pass/fail
-2026-12-13 1     14:02:11 C2      banner ... Version 0.59 build 9bede89 ...     PASS  (identity)
-2026-12-13 1     14:02:40 S:menu  hypervisor: ACTIVE - KAT passed, VMXON done   PASS
+2026-12-13 1     14:02:11 C2      banner ... Version 0.59 build <commit> ...    PASS  (identity)
+2026-12-13 1     14:02:40 S:menu  row 0: Version 0.59 build <commit>            PASS  (identity)
+2026-12-13 1     14:02:45 S:menu  hypervisor: ACTIVE - KAT passed, VMXON done   PASS
 2026-12-13 1     14:03:02 S:D p1  VERDICT: hypervisor ACTIVE                    PASS
 2026-12-13 1     14:03:02 S:D p1  host CPUID.1:ECX=0x0408e3bd                   PASS  (recorded)
 2026-12-13 1     14:03:02 S:D p1  MSR 3Ah=0x...5 LOCK=1 SMX-out=1                PASS
@@ -814,21 +874,26 @@ date       stage time     source  observation                                  p
 2026-12-13 1     14:03:30 S:D med 1d fn0-7=PPPP---P                             PASS  (recorded)
 2026-12-13 1     14:03:55 S:D i13 readable before reset: d80                    REC
 2026-12-13 1     14:04:10 S:D i13 readable after reset: not run                  PASS  (shipped)
-2026-12-13 2     14:05:00 S:S     support begin mode=text pages=N  ...           PASS
+2026-12-13 2     14:05:00 S:S p1  Version 0.59 build <commit>                    PASS  (identity)
 2026-12-13 3     14:06:00 S:V     no offer: decision=...                         PASS
-2026-12-13 4     14:10:00 C2      exit-summary why=ebs total=...                 PASS  (handoff)
-2026-12-13 4     14:10:01 C2      MODE CR3w ... rip=... cr3=... efer=...         PASS  (guest ran)
+2026-12-13 4     14:10:00 C2      backend: gate SELECTED=VMX ...                 PASS  (attribution)
+2026-12-13 4     14:10:00 C2      [KAT] === Summary: N passed, 0 failed ===       PASS  (KAT)
+2026-12-13 4     14:10:00 C2      initialising VMX...                            PASS  (milestone)
+2026-12-13 4     14:10:01 C2      launching BSP guest (VMLAUNCH, deferred)...    PASS  (milestone)
+2026-12-13 4     14:10:02 C2      exit-summary why=ebs total=...                 PASS  (handoff)
+2026-12-13 4     14:10:03 C2      MODE CR3w ... rip=... cr3=... efer=...         PASS  (guest ran)
 2026-12-13 4     14:11:30 S:freeze Windows logo                                     †->REC
 2026-12-13 5     14:20:00 S:A     # disk ... verdict=not installable (no ESP)    FAIL  (disk not prepared)
 2026-12-13 6     14:40:00 S:D     USB native result blocks 11->13 new=2 ...      REC
-2026-12-13 6     14:41:00 C1      USB native FAILED - no volume                  FAIL
+2026-12-13 6     14:41:00 S:menu  Native USB found no volume ...                FAIL
 2026-12-13 6     14:50:00 S:menu  after reboot: blk back to 11, INT13 live        PASS
 2026-12-13 7     ...      -       S3: armed, not triggered                       SKIP
 ```
 
 Rules for the file: one line per observation; never overwrite a `FAIL` with a
-later `PASS` - add a line; keep the raw COM1/COM2 logs beside it; a `†` in the
-pass column means "seen, not captured" and must not be counted as a result.
+later `PASS` - add a line; keep the raw COM2 log (and a COM1 capture only if it
+happened to be readable) beside it; a `†` in the pass column means "seen, not
+captured" and must not be counted as a result.
 
 ---
 
@@ -837,46 +902,47 @@ pass column means "seen, not captured" and must not be counted as a result.
 These are recorded as gaps, not described as working.  None of them blocks the
 stages above; each one narrows what a stage can prove.
 
-1. **`[S]` has no version/build id, and the 80x25 page has none either.**
-   `Sse42HvBootTextBuildSupport()` (`Sse42HvBootText.c:150-182`) has no version
-   line, and `PaintMenu()` prints only the title (`Sse42HvBootMenu.c:7179`).
-   The release identity is visible only on the **graphics** page (`:6642`) and
-   in the driver's COM2 banner.  A text-only boot with no COM2 capture cannot
-   confirm the release from the board.
-2. **The menu's COM1 baud is not programmed in a shipped build.**  The divisor
-   write exists only under `SSE42HV_BOOTMENU_SERIAL_INIT`
-   (`Sse42HvBootMenu.c:863-886`), a test-build switch; the shipped writer
-   assumes "the firmware initialises COM1".  So a COM1 capture may be
-   unreadable depending on what the card/BIOS left in the UART.  COM2 (the
-   driver) is programmed and is the capture that matters.
-3. **The shipped log is `DEBUG_ERROR` only.**  The driver's backend line
-   (`[Sse42Hv] backend: ... SELECTED=`, `hw/platform/DxeMain.c:111`), the KAT
-   summary (`DEBUG_INFO`), `S3 ARMED` (`hw/s3/S3Resume.c:3896, 4053`),
-   `S3 ENTRY: parking N AP(s)` (`:4369`) and `initialising VMX` /
-   `launching BSP guest` (`DxeMain.c:5967, 6895`) are **INFO** and therefore
-   not on the wire in the release image.  Backend attribution on the board
-   rests on the CPU being Intel, and the S3 milestones are largely invisible.
-   `AGENTS.md` §2 tells a reader to use the `SELECTED=` line; the shipped image
-   does not print it.
-4. **The INT13 page cannot answer the re-enumeration question.**  `readable
+**The three gaps recorded when this runbook was written were closed on
+2026-12-13** (the release built from this runbook's commit carries them):
+
+* **identity on the board** - the `Version 0.59 build <commit>` line is now
+  painted on the 80x25 menu's row 0 and is the first body line of `[S]`, from
+  the same `Sse42HvVersion.h`/generated build-id source as the graphics page
+  and the COM2 banner.  A text-only boot with no serial capture can now confirm
+  the release from the machine itself.
+* **COM1** - the shipped boot manager still does not program COM1 (deliberately:
+  the firmware may own that UART), so this runbook now states that COM1 is
+  **not a capture target** and every instruction that used it as evidence has
+  been changed to the screen / COM2.  The test-build `SerialInit()` remains for
+  rigs that put the log on an unused 16550.
+* **the shipped log** - the mask is `0x80080000` (`DEBUG_ERROR | DEBUG_EVENT`);
+  the backend gate, the KAT summary, `initialising VMX`, `launching BSP guest`
+  and the S3 ARMED/ENTRY lines are on the wire, and generic INFO / per-exit
+  tracing is still off.  The release-image Bochs arm asserts these lines
+  (`.github/scripts/assert-bootmenu.ps1`).
+
+What is **still** open:
+
+1. **The INT13 page cannot answer the re-enumeration question.**  `readable
    after reset:` is `not run` in a shipped build (3.1); `RE-ENUMERATED` needs
    the test build.  `docs/INT13_BOARD_PROBE.md` §7 asks for a comparison the
    release image cannot produce.
-5. **S3 has no operator trigger.**  It is guest-driven only
+2. **S3 has no operator trigger.**  It is guest-driven only
    (`PcdSse42HvTestTriggerS3` is FALSE in every shipped profile), so Stage 7 is
-   blocked behind the OS boot.
-6. **No diagnostic-profile image is published.**  The release carries nine
-   assets and the image is `prod` (`ERROR` only); the `diag` profile
-   (`INFO`, stats, trace) is built by CI but not shipped.  A board session
-   cannot get the INFO log without building it - which is a firmware change and
-   out of scope here.
-7. **No published asset carries the USB diagnostic image** for this tag.  If
+   blocked behind the OS boot.  When it does run, the arm/entry lines are now
+   on COM2; the trigger is still missing.
+3. **No diagnostic-profile image is published.**  The release carries the
+   `prod` image (`ERROR | MILESTONE`); the `diag` profile (generic `INFO`,
+   stats, trace) is built by CI but not shipped.  A board session cannot get
+   the full INFO log without building it - which is a firmware change and out
+   of scope here.
+4. **No published asset carries the USB diagnostic image** for this tag.  If
    `[U]` fails, the `[D]` media page is the only instrument on the stick.
-8. **The board's serial support is an add-on, and the driver's fixed `0x2F8`
+5. **The board's serial support is an add-on, and the driver's fixed `0x2F8`
    assumption is unverified for a PCI card.**  Nothing in the tree proves that
    any particular card maps its second UART to `0x2F8`; check it off-board
-   (2.2).
-9. **The `[D]` USB-controller page has no CI arm** (`docs/FEATURE_COVERAGE.md`
+   (2.2).  COM1 is not a fallback: it is not a capture target.
+6. **The `[D]` USB-controller page has no CI arm** (`docs/FEATURE_COVERAGE.md`
    B17: "not tested").  It is read-only PCI config space and is the pre-flight
    for `[U]`, but its rendering on real ICH7 is unknown - record whatever
    appears rather than expecting a layout.

@@ -17,7 +17,8 @@
 #            FALSE (never touch 0x4FA..0x4FD on real hardware), ring OFF.
 #   silent : prod + SerialLog=FALSE, HwConsole=FALSE.  A/B control for the
 #            "serial off changes only the transport" claim.
-#   prod   : shipping PCDs (serial ON, S3 off), DebugPropertyMask=0x6.
+#   prod   : shipping PCDs (serial ON, S3 off), DebugPropertyMask=0x6,
+#            ERROR | the one-shot milestone level (DEBUG_EVENT).
 #   lin    : prod + LinuxDropIoApic.
 #   diag   : prod + DEBUG INFO + ExitStats + HotPathTrace, ASSERT ON.
 #   lindiag: diag + LinuxDropIoApic.
@@ -117,7 +118,10 @@ if ($Profile -ne "base") {
     $diagLike = $Profile -in @("diag", "lindiag", "s3test")
     $linuxVal = $(if ($Profile -in @("lin", "lindiag", "s3test", "x2")) { "TRUE" } else { "FALSE" })
     $statsVal = $(if ($diagLike) { "TRUE" } else { "FALSE" })
-    $dbgVal   = $(if ($diagLike) { "0x80000040" } else { "0x80000000" })
+    # ERROR | DEBUG_EVENT (the one-shot milestone level, see Internal.h);
+    # diagnostic builds add INFO.  Not ERROR|INFO: INFO is used in the
+    # VM-exit path (Sse42HvDxe.dsc's v32 note).
+    $dbgVal   = $(if ($diagLike) { "0x80080040" } else { "0x80080000" })
     # 0x6, not 0x4: 0x4 clears BIT1 (DEBUG_PRINT_ENABLED) as well as BIT0.
     # The hardware profile keeps 0x6 - the serial switch moves the bytes, it
     # must not touch this mask.

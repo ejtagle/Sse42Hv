@@ -89,11 +89,12 @@ param(
     # Diagnostic builds only: route the firmware's own DEBUG output (DxeCore's
     # load/dispatch messages, BDS, SMM) to the serial port and raise the print
     # mask to include DEBUG_LOAD/DEBUG_DISPATCH.  The shipped rig variants keep
-    # the default (0x80000040, no firmware debug on the wire) because the
-    # driver's COM2 log is what the assertions parse; this switch exists so a
-    # loader that never dispatches can be diagnosed.  See docs/CI.md.
+    # the default (0x80080040: ERROR | the driver's one-shot milestone level |
+    # INFO, no firmware debug on the wire) because the driver's COM2 log is
+    # what the assertions parse; this switch exists so a loader that never
+    # dispatches can be diagnosed.  See docs/CI.md.
     [switch]$DebugOnSerialPort,
-    [string]$DebugPrintErrorLevel = "0x800000C6"
+    [string]$DebugPrintErrorLevel = "0x800800C6"
 )
 
 $ErrorActionPreference = "Stop"
@@ -377,7 +378,7 @@ function Set-DscFeaturePcd {
     return ([regex]$anchor).Replace($Text, "[PcdsFeatureFlag]$NewLine  $trim$NewLine", 1)
 }
 
-$errorLevel = if ($DebugOnSerialPort) { $DebugPrintErrorLevel } else { '0x80000040' }
+$errorLevel = if ($DebugOnSerialPort) { $DebugPrintErrorLevel } else { '0x80080040' }
 $debugMask  = if ($DiagProfile) { '0x07' } else { '0x06' }
 $dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|$errorLevel" $nl
 $dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|$errorLevel" $nl

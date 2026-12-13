@@ -11,6 +11,17 @@
 #include "Sse42HvBootText.h"
 #include "Sse42HvVersion.h"
 
+//
+// The [S] page is the board's text-only identity proof: the version line must
+// fit the 80-byte line buffer (79 visible columns plus the terminator) before
+// the code below can silently truncate it.  This is a build-time assertion,
+// not a comment; see the failed-build counterfactual in the task report.
+//
+STATIC_ASSERT (
+  sizeof (SSE42HV_BOOT_VERSION_LINE) <= SSE42HV_BOOT_TEXT_LINE_MAX,
+  "SSE42HV_BOOT_VERSION_LINE must fit the support page's line buffer"
+  );
+
 STATIC
 UINTN
 BootTextStrLen (
@@ -164,6 +175,14 @@ Sse42HvBootTextBuildSupport (
     Sse42HvBootTextAdd (Text, "==============================================================================");
     Sse42HvBootTextBlank (Text);
   }
+
+  //
+  // The release identity, on the first page and in both renderers: the 80x25
+  // support page previously carried no version at all, so a text-only board
+  // with no serial capture could not confirm which build it was running.
+  //
+  Sse42HvBootTextAdd (Text, SSE42HV_BOOT_VERSION_LINE);
+  Sse42HvBootTextBlank (Text);
 
   Sse42HvBootTextWrap (Text, SSE42HV_BOOT_SUPPORT_INTRO1, Cols, NULL, NULL);
   Sse42HvBootTextBlank (Text);

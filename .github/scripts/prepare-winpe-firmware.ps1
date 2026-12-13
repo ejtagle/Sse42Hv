@@ -138,8 +138,12 @@ function Set-DscFeaturePcd {
 
 # Driver log on COM2 (the guest owns COM1; winload/cmd must not shred it),
 # DEBUG_INFO on so the KAT summary and the ExitBootServices line are printed.
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040' $nl
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
+# ERROR | the driver's one-shot milestone level (DEBUG_EVENT) | INFO.  The
+# milestone bit is what puts `backend: ... SELECTED=`, the KAT summary,
+# `initialising VMX` and `launching BSP guest` on COM2; INFO keeps the
+# firmware's own probe lines.  See Sse42HvDxe.dsc / hw/platform/Internal.h.
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80080040' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80080040' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 

@@ -11099,7 +11099,7 @@ EmulatorKAT (
   //
   KatFormCoverage ();
 
-  DEBUG ((DEBUG_INFO,
+  DEBUG ((SSE42HV_DEBUG_MILESTONE,
           "[KAT] === Summary: %d passed, %d failed ===\n",
           (UINT32)mKatPass, (UINT32)mKatFail));
   if (mKatFail != 0) {
