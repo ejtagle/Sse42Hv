@@ -111,7 +111,7 @@ this codebase.
 
 | VT-x | SVM | Consequence |
 |---|---|---|
-| **VMCS** via `vmread`/`vmwrite`, field IDs, revision ID | **VMCB**: one 4 KiB page, control area `0x000-0x3FF`, save area `0x400-0x7FF` | Every field access becomes a typed load/store. The 709 `VmxRead`/`VmxWrite` call sites in `VmxExit.c` need a field-mapped twin, but that twin is *cheaper*: no instruction, no VMfailValid, no capability MSR. A packed C structure with `STATIC_ASSERT`s (as in `hw/svm/Svm.h`) is the whole accessor layer. |
+| **VMCS** via `vmread`/`vmwrite`, field IDs, revision ID | **VMCB**: one 4 KiB page, control area `0x000-0x3FF`, save area `0x400-0x7FF` | Every field access becomes a typed load/store. The 709 `VmxRead`/`VmxWrite` call sites in `hw/vmx/VmxExit.c` need a field-mapped twin, but that twin is *cheaper*: no instruction, no VMfailValid, no capability MSR. A packed C structure with `STATIC_ASSERT`s (as in `hw/svm/Svm.h`) is the whole accessor layer. |
 | `CR4.VMXE` + `VMXON` / `VMXOFF`, VMXON region, revision ID | **`EFER.SVME`** (MSR `0xC0000080` bit 12), plus **`VM_CR.SVMDIS`** (MSR `0xC0010114` bit 4) | Enable is one RDMSR/WRMSR pair. No root region, no revision check, no `VMfailInvalid`/`VMfailValid` distinction. Firmware can veto with `VM_CR.SVMDIS` (and can lock it) - a new, named refusal reason. Disable must restore the saved EFER, because the OS/firmware inherits it. |
 | `VMLAUNCH` / `VMRESUME` (and the launch-vs-resume state) | **`VMRUN`** | One instruction and no state distinction. `VMRUN` takes the VMCB physical address in `RAX`; there is no "invalid guest state" instruction-error field (a bad VMCB becomes `VMEXIT_INVALID`). A failed launch is harder to diagnose, not easier - budget debugging time for exactly this. |
 | `VMCALL` | **`VMMCALL`** | Different opcode and different exit code (`0x81`, not 18). Only legal in a guest with SVME; executing it in root is a `#UD`, so the existing VMCALL uses are not a drop-in translation. |
@@ -199,9 +199,9 @@ The product survives; the state adapter does not.
 
 | file(s) | lines | VMX-specific estimate | why |
 |---|---|---|---|
-| `Vmx.c`, `Vmx.h`, `VmxExitAsm.S`, `VmxAsm_sysv.S`, `VmxBench.c/h` | 5,849 | **100%** | VMXON, VMCS setup, VMX intrinsics, the exit trampoline, VMX benchmarking. |
-| `VmxExit.c` | 15,834 | ~40% (6,334) | The exit-reason dispatch and the VMCS accessors are VMX; the guest-facing policy (CPUID/MSR/IO/exception/`#UD` handling, shadow-paging state machine, instruction-length bookkeeping) is reusable C. The 709 `VmxRead`/`VmxWrite` sites are the mechanical part. |
-| `VmxHost.c` | 1,863 | ~15% (279) | PE relocation, identity page tables, GDT/TSS/IDT, the arena, VA->PA, guest physical access. The VMX-specific part is the VMCS host block; the rest is exactly what the HSAVE page needs. |
+| `hw/vmx/Vmx.c`, `hw/vmx/Vmx.h`, `hw/vmx/VmxExitAsm.S`, `hw/vmx/VmxAsm_sysv.S`, `hw/vmx/VmxBench.c/h` | 5,849 | **100%** | VMXON, VMCS setup, VMX intrinsics, the exit trampoline, VMX benchmarking. |
+| `hw/vmx/VmxExit.c` | 15,834 | ~40% (6,334) | The exit-reason dispatch and the VMCS accessors are VMX; the guest-facing policy (CPUID/MSR/IO/exception/`#UD` handling, shadow-paging state machine, instruction-length bookkeeping) is reusable C. The 709 `VmxRead`/`VmxWrite` sites are the mechanical part. |
+| `hw/vmx/VmxHost.c` | 1,863 | ~15% (279) | PE relocation, identity page tables, GDT/TSS/IDT, the arena, VA->PA, guest physical access. The VMX-specific part is the VMCS host block; the rest is exactly what the HSAVE page needs. |
 | `Sipi.c` | 5,944 | ~50% (2,972) | The real-mode interpreter is motivated by VT-x; the launch glue is VMX. The SVM target can run real mode natively, so the interpreter is a candidate for deletion, not porting. |
 | `S3Resume.c` | 3,867 | ~70% (2,707) | The S3 script executes VMXON/VMPTRLD/VMLAUNCH byte sequences; the SVM stub is a different instruction stream. The surrounding S3 plumbing is reusable. |
 | `DxeMain.c` | 4,977 | ~10% (498) | Deferred launch, AP sweep, protocol install are reusable; the CPU gate and the launch call are vendor-specific. |
@@ -221,8 +221,8 @@ not in writing 85k lines; it was in the **exit trampoline and the first
 launch**, where a register leak, a wrong field, or a stale host state is a
 silent triple fault. That is why the history is:
 
-* 166 commits touching `VmxExit.c`, 62 touching `Vmx.c`, 38 touching
-  `VmxHost.c`, over 16 calendar days (2026-11-23 to 2026-12-08);
+* 166 commits touching `hw/vmx/VmxExit.c`, 62 touching `hw/vmx/Vmx.c`, 38 touching
+  `hw/vmx/VmxHost.c`, over 16 calendar days (2026-11-23 to 2026-12-08);
 * `v0.22.7` to `v0.25.10` are still fixing entry-state, trampoline and
   host-state defects after the first VMLAUNCH worked.
 
@@ -266,7 +266,7 @@ The layers, in dependency order:
    `gGuest`, loads the host's registers, and calls the C dispatcher. On
    resume it restores the guest's GPRs and XMM and executes `VMRUN`.
 4. **Dispatch**: an `EXITCODE` switch. The guest-facing handlers (CPUID,
-   MSR, I/O, CR, DR, exceptions, HLT, NPF) are ports of `VmxExit.c` with
+   MSR, I/O, CR, DR, exceptions, HLT, NPF) are ports of `hw/vmx/VmxExit.c` with
    `VmxRead/Write` replaced by VMCB loads/stores; the instruction-length
    decoder is new.
 5. **Shadow paging**: the existing `ShadowPaging`/`ShadowCr3` state machine
@@ -353,7 +353,7 @@ instructions on the prod image (see §8 evidence).
 | `hw/svm/Svm.h` | VMCB packed structures, 76 `STATIC_ASSERT`s pinning every used offset and the three structure sizes, intercept bits, `EXITCODE` values, segment attributes, `SVM_HOST_INFO`, verdict enum, `SvmEnable`/`SvmDisable` and launch-test declarations |
 | `hw/svm/Svm.c` | `SvmProbeHost`, `SvmClassifyHost`, `SvmVerdictName`, `SvmCpuClassName`, `SvmEnable`, `SvmDisable`, and `SvmRunMinimalLaunchTest` behind `SSE42HV_SVM_LAUNCH` |
 | `hw/svm/SvmAsm_sysv.S` | SysV wrappers: `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` |
-| `hw/svm/SvmAsm_ms.S` | the Microsoft x64 twin; exactly one emits symbols per build, selected by `VmxAsmAbi.h` |
+| `hw/svm/SvmAsm_ms.S` | the Microsoft x64 twin; exactly one emits symbols per build, selected by `hw/vmx/VmxAsmAbi.h` |
 | `hw/svm/SvmBuildFlags.h` | the committed build policy (`LAUNCH` 0, `BACKEND` 0) |
 
 Because EDK II modules are flat, the two staging scripts
@@ -624,7 +624,7 @@ arm is green. "Day" = one focused engineer-day.
 |---|---|---|
 | VMCB layer (structures, asserts, field map, HSAVE, enable/disable, unit test) | 3-4 | the scaffold already covers ~2 days of it |
 | Exit trampoline (GPR/XMM swap, per-CPU context, stack, host-state round trip, failure paths) | 3-5 | the highest-risk asm; VT-x's equivalent cost ~2 weeks of the 16 |
-| Dispatch (EXITCODE table, CPUID/MSR/IO/CR/DR/exception/HLT/NPF, event injection) | 6-9 | ports `VmxExit.c` policy, rewrites the accessors, adds the instruction-length decoder |
+| Dispatch (EXITCODE table, CPUID/MSR/IO/CR/DR/exception/HLT/NPF, event injection) | 6-9 | ports `hw/vmx/VmxExit.c` policy, rewrites the accessors, adds the instruction-length decoder |
 | Instruction-length decoder (no NRIP/decode assists) | included above / +2 | every intercepted instruction, not only SSE4.x |
 | MSRPM/IOPM bitmaps (encoders, policy, KAT) | 2-3 | 2-bit MSR permissions, one IOPM |
 | Park VMCBs (per-CPU VMCB/HSAVE, AP bring-up) | 2-3 | the VT-x park state machine has no direct twin |
@@ -791,7 +791,7 @@ implied:
 * **`RAX` at `#VMEXIT` is the host's `RAX`**, which is the VMCB physical
   address `VMRUN` was given - the guest's `RAX` is in the VMCB.  VMX is the
   other way round (the CPU never touches `RAX`), which is why this file cannot
-  be a copy of `VmxExitAsm.S`.
+  be a copy of `hw/vmx/VmxExitAsm.S`.
 * **`RSP` at `#VMEXIT` is the host's**, restored from the HSAVE page, so the
   frame address is stable across every exit in the loop.  That is also what
   makes `gSvmVmrunRsp[]` a *checkable* value: `VM_HSAVE_PA.RSP` must equal it.
@@ -808,7 +808,7 @@ advanced `RIP` reach the guest.
 
 The file is ABI-neutral (it only calls `EFIAPI` functions, and asserts that
 `EFIAPI` is the Microsoft x64 convention at assembly time), so there is no
-per-ABI twin, exactly like `VmxExitAsm.S`.  `SvmAsm_ms.S`/`SvmAsm_sysv.S` keep
+per-ABI twin, exactly like `hw/vmx/VmxExitAsm.S`.  `SvmAsm_ms.S`/`SvmAsm_sysv.S` keep
 their one-instruction wrappers.
 
 ### 11.4 The dispatcher and the emulator hand-off
@@ -953,7 +953,7 @@ visible:
    undone.
 4. **`EVENTINJ`/`EXITINTINFO`** so an unemulated `#UD` (and every fault the
    emulator raises) is re-injected instead of stopping the run, and so the
-   interrupt state machine of `VmxExit.c` has an SVM twin.
+   interrupt state machine of `hw/vmx/VmxExit.c` has an SVM twin.
 5. **`VMLOAD`/`VMSAVE`** for the FS/GS/KernelGS subset (the M2 guest does not
    use them; a real guest does), plus `STGI`/`CLGI` around the root windows
    that must not take a physical interrupt.
@@ -1543,7 +1543,7 @@ OS boot needs before a marker can be reached.
 | # | item | effort | depends on | notes |
 |---|---|---|---|---|
 | 1 | `VMLOAD`/`VMSAVE` + `STGI`/`CLGI` | 2-3 | - | wrappers already assembled; the work is the *sequencing*: host state saved once per root entry (the VMCB fields are guest state, so the host's FS/GS/KernelGS/PAT/STAR must survive in a trampoline-owned VMCB page), `VMSAVE` on entry / `VMLOAD` on exit, and `CLGI`/`STGI` around root windows that must not take an interrupt.  A register-canary KAT is part of it.  (M3 gate) |
-| 2 | MSRPM + IOPM policy and handlers | 4-6 | 1 | 2 bits/MSR over three ranges and 1 bit/port; the encoders are not the VT-x bitmaps.  The handlers are the `Msr.c`/`VmxExit.c` ports: EFER, APIC, PAT/MTRR, SYSENTER, and the FADT `PM1a_CNT` S3 trap.  (M3 gate) |
+| 2 | MSRPM + IOPM policy and handlers | 4-6 | 1 | 2 bits/MSR over three ranges and 1 bit/port; the encoders are not the VT-x bitmaps.  The handlers are the `Msr.c`/`hw/vmx/VmxExit.c` ports: EFER, APIC, PAT/MTRR, SYSENTER, and the FADT `PM1a_CNT` S3 trap.  (M3 gate) |
 | 3 | CPUID overlay reuse | 2-3 | - | `Cpuid.c`'s 1 VMCS read becomes a VMCB read; the CPUID intercept becomes a dispatch entry using the phase-3 decoder for the length (M1's `+2` is already retired).  (M3 gate) |
 | 4 | Deferred launch at `ExitBootServices` | 6-9 | 1,2,3,5,6 | the largest item: relocation + copy-sync manifest + publication, the **host identity map** (§13.3), the EBS notification hook, and the launch/teardown state machine.  (M3 gate) |
 | 5 | AP park + SIPI | 5-8 | 1 | SVM has no `WAIT_FOR_SIPI` and no SIPI intercept: the APs must be parked in a VMCB and released by an INIT intercept plus a host-side `VMRUN`, then handed to the OS.  A redesign, not a port of `Sipi.c`.  (M3 gate) |
@@ -1696,7 +1696,7 @@ grow into the handler at offset 0x100.
 
 `SvmHostPrepare()` allocates an `EfiReservedMemoryType` copy of the image
 **below 4 GiB**, byte-copies it and applies the PE/COFF relocations through
-`PeCoffApplyRelocations()` (VmxHost.c's vendor-neutral walker, made non-static
+`PeCoffApplyRelocations()` (hw/vmx/VmxHost.c's vendor-neutral walker, made non-static
 rather than duplicated; no VMX MSR, VMCS or arena is touched - those are `#GP`
 on a K8).  `SvmHostBuildIdentityPageTables()` builds a 1:1 map of 0-4 GiB with
 2 MiB pages (6 reserved pages, WB below `0xE0000000`, UC above) and that PML4
@@ -2061,7 +2061,7 @@ not assumed.
 
 That assertion now has a CI arm of its own:
 `.github/workflows/svm-profiles.yml`, triggered on any push or pull request
-touching `hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `VmxHost.c` and the
+touching `hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `hw/vmx/VmxHost.c` and the
 build script).  It builds **both** profiles and fails if either does not
 compile, if the shipped image contains one `vmrun`/`vmload`/`vmsave`/
 `vmmcall`/`stgi`/`clgi`, or if the launch image contains no `VMRUN`.  That is
@@ -2152,7 +2152,7 @@ caller's stack, below the returned RSP.  The guest's RSP *is* the caller's RSP,
 so the guest's own first calls overwrite that frame; on the first #VMEXIT the
 trampoline reads it back as garbage and resumes from it.  The VT-x twin does
 not have this problem: `VmxSetupVmcsHost()` points `VMCS_HOST_RSP` at a
-dedicated per-CPU `HostStack` (`Vmx.c`), so a VM exit switches stacks.  The
+dedicated per-CPU `HostStack` (`hw/vmx/Vmx.c`), so a VM exit switches stacks.  The
 fix is the SVM equivalent: `VMRUN` with the host RSP on a dedicated,
 identity-mapped host stack (the VMCB guest RSP stays the caller's), and resume
 the guest from there.  That is a trampoline change plus one page per CPU; it
@@ -2972,7 +2972,7 @@ handle 2 MiB mappings (the OS maps the LAPIC identity page that way), tolerate
 the OS remapping the page, and reproduce the guest's own page-fault semantics.
 `Svm.c` has no shadow MMU - the launch runs with the firmware's CR3 as the live
 CR3, and only the synthetic test guests use the CR handlers.  The VT-x
-backend's shadow pager (`VmxExit.c`) is a separate subsystem, not a transplant.
+backend's shadow pager (`hw/vmx/VmxExit.c`) is a separate subsystem, not a transplant.
 
 **16.1.4 The MSRPM does cover the x2APIC ICR - the one architectural lever.**
 MSR 0x830 (`IA32_X2APIC_ICR`) is inside the MSRPM's first vector: APM Table
@@ -3059,7 +3059,7 @@ half of it is portable.
 * The deferred launch virtualizes the BSP at `ExitBootServices`; the APs are
   virtualized separately (`V40_CPU1_ONLINE.md`), each with its own VMCS, and an
   INIT to an AP in VMX non-root **always** exits (reason 3; there is no opt-out
-  bit in the pin-based controls).  `HandleInit` (`VmxExit.c`) puts that AP into
+  bit in the pin-based controls).  `HandleInit` (`hw/vmx/VmxExit.c`) puts that AP into
   the VMCS `WAIT_FOR_SIPI` activity state without touching its guest RIP/RSP/CR
   state, so the follow-up SIPI can start it in real mode.
 * A SIPI delivered to a non-root CPU in `WAIT_FOR_SIPI` is exit reason 4, and
@@ -3633,7 +3633,7 @@ guest had drawn stays on the screen while the host resumes underneath it - a
 frozen frame with no exception and no message (measured on the AMD-V model as
 `deferred launch guest STOPPED (dispatcher=1)`; see `SVM_HLT_RESUME.md` 4.3).
 
-The VT-x backend already does the right thing (`HandleHlt()` in `VmxExit.c`:
+The VT-x backend already does the right thing (`HandleHlt()` in `hw/vmx/VmxExit.c`:
 advance RIP, park in `GUEST_ACTIVITY_STATE = HLT`; its comment says in as many
 words why it must not resume immediately).  SVM has no activity-state field, so
 its twin is to let the guest execute the instruction for real.

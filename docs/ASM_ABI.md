@@ -1,7 +1,7 @@
 # Hand-written assembly: choosing the x86-64 calling convention
 
 This page is the inventory and the rule for every `.S` file in the driver.
-It exists because of audit finding **L-7**: `VmxAsm_ms.S`'s `AsmVmfunc` read
+It exists because of audit finding **L-7**: `hw/vmx/VmxAsm_ms.S`'s `AsmVmfunc` read
 `%edi` (the System V first-argument register) while the rest of the file
 documented and used `%ecx` (Microsoft x64).  That code compiled and linked
 cleanly and would have executed `VMFUNC` with a garbage EPTP index.  The
@@ -12,11 +12,11 @@ carried by a file name and a hand-maintained macro list - was still present.
 
 | file | built by | ABI(s) implemented | how the ABI was chosen before this change | other ABI present? |
 |---|---|---|---|---|
-| `VmxAsm_ms.S` | `Sse42HvDxe.inf` (main driver, X64) | Microsoft x64 for the VMX intrinsics, register helpers and the launch trampoline | body guarded by `_WIN32 \|\| _MSC_VER \|\| __MINGW32__ \|\| _M_X64 \|\| _M_AMD64`; the file name claimed the ABI too | yes - `VmxAsm_sysv.S`, same symbol set |
-| `VmxAsm_sysv.S` | same | System V AMD64 for the same routines | the exact complement of the list above, duplicated in the twin | yes - `VmxAsm_ms.S` |
-| `VmxExitAsm.S` | same | Microsoft x64 **only** - but it only calls EFIAPI functions, and EDK II defines `EFIAPI` as `__attribute__((ms_abi))` for GCC and clang, so the convention does not depend on the compiler default | no ABI guard needed; the header comment said so | not applicable (no default-ABI callee) |
+| `hw/vmx/VmxAsm_ms.S` | `Sse42HvDxe.inf` (main driver, X64) | Microsoft x64 for the VMX intrinsics, register helpers and the launch trampoline | body guarded by `_WIN32 \|\| _MSC_VER \|\| __MINGW32__ \|\| _M_X64 \|\| _M_AMD64`; the file name claimed the ABI too | yes - `hw/vmx/VmxAsm_sysv.S`, same symbol set |
+| `hw/vmx/VmxAsm_sysv.S` | same | System V AMD64 for the same routines | the exact complement of the list above, duplicated in the twin | yes - `hw/vmx/VmxAsm_ms.S` |
+| `hw/vmx/VmxExitAsm.S` | same | Microsoft x64 **only** - but it only calls EFIAPI functions, and EDK II defines `EFIAPI` as `__attribute__((ms_abi))` for GCC and clang, so the convention does not depend on the compiler default | no ABI guard needed; the header comment said so | not applicable (no default-ABI callee) |
 | `harness/BootProtocolAsm.S` | `harness/SelfTest.inf` (out-of-tree test loader; `SelfTest` is **not** in the shipped DSC) | Microsoft x64, because `AsmJumpKernel64` is declared `EFIAPI` | none - it hardcoded `%ecx/%edx/%r8d` with no statement of *why* those registers are correct | not applicable |
-| `hw/svm/SvmExitAsm.S` | `Sse42HvDxe.inf` (main driver, X64), staged from `hw/svm/` like `Svm.c`; assembled only when `SSE42HV_SVM_LAUNCH` is 1 | Microsoft x64 **only** - the SVM exit trampoline calls `SvmExitDispatch()` (EFIAPI), so the same argument as `VmxExitAsm.S` applies | new file (phase 2): it includes `VmxAsmAbi.h` and `#error`s unless `SSE42HV_ASM_EFIAPI_IS_MS`, so an unknown toolchain fails at assembly time | not applicable (no default-ABI callee) |
+| `hw/svm/SvmExitAsm.S` | `Sse42HvDxe.inf` (main driver, X64), staged from `hw/svm/` like `Svm.c`; assembled only when `SSE42HV_SVM_LAUNCH` is 1 | Microsoft x64 **only** - the SVM exit trampoline calls `SvmExitDispatch()` (EFIAPI), so the same argument as `hw/vmx/VmxExitAsm.S` applies | new file (phase 2): it includes `hw/vmx/VmxAsmAbi.h` and `#error`s unless `SSE42HV_ASM_EFIAPI_IS_MS`, so an unknown toolchain fails at assembly time | not applicable (no default-ABI callee) |
 | `hw/svm/SvmAsm_ms.S`, `hw/svm/SvmAsm_sysv.S` | same | the one-instruction SVM wrappers (`VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`), the same MS/SysV twin pair as the VMX intrinsics | the same `SSE42HV_ASM_ABI` guard as their VMX twins | yes - each is the other's twin |
 | `tools/bootprobe.asm`, `tools/lba_probe.asm` | not built by EDK II | 16/32-bit bare-metal probe payloads (NASM) | not a C ABI; out of scope | not applicable |
 
@@ -29,16 +29,16 @@ are listed in the INF and exactly one body may emit.
 These are the failures that **compile, link and pass review**, then fail in
 the guest:
 
-* `VmxAsm_sysv.S` selected for a Windows/COFF target (or vice versa): the
+* `hw/vmx/VmxAsm_sysv.S` selected for a Windows/COFF target (or vice versa): the
   `Asm*` helpers read their arguments from the wrong registers.  `VMXON`
   receives a garbage physical address and fails; a `VMLAUNCH` trampoline
   passes the wrong `CpuIndex`.  Nothing in the build complains.
 * `AsmVmfunc` reading the other ABI's arg-1 register (the L-7 case): the
   instruction executes with a garbage EPTP index.
-* An EFIAPI callee of `VmxExitAsm.S` losing its `EFIAPI` annotation: the
+* An EFIAPI callee of `hw/vmx/VmxExitAsm.S` losing its `EFIAPI` annotation: the
   callee becomes a default-convention (SysV on GCC/clang) function while the
   assembly still passes `RCX` and reserves the MS home area.  The first VM
-  exit calls it with the wrong registers.  `VmxExit.h`/`Internal.h` keep
+  exit calls it with the wrong registers.  `hw/vmx/VmxExit.h`/`Internal.h` keep
   static assertions on those prototypes for exactly this reason.
 
 The assembler can catch none of these.  What it *can* catch is an unknown
@@ -46,7 +46,7 @@ toolchain, so that is a hard `#error`.
 
 ## 2. The mechanism
 
-`VmxAsmAbi.h` is the single decision point, included by every `.S` above:
+`hw/vmx/VmxAsmAbi.h` is the single decision point, included by every `.S` above:
 
 ```c
 #if defined(_MSC_VER)            /* MSVC and clang-cl */
@@ -72,8 +72,8 @@ a default.
 Each twin asserts its variant against that one enum:
 
 ```c
-#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_MS     /* VmxAsm_ms.S */
-#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_SYSV   /* VmxAsm_sysv.S */
+#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_MS     /* hw/vmx/VmxAsm_ms.S */
+#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_SYSV   /* hw/vmx/VmxAsm_sysv.S */
 ```
 
 A single enum cannot satisfy both guards (duplicate symbols) or neither
@@ -91,11 +91,11 @@ belongs to.
 the declared variant, the exported functions and the ABI argument registers
 used, and fails when:
 
-* a `.S` that participates in the UEFI build does not include `VmxAsmAbi.h`;
+* a `.S` that participates in the UEFI build does not include `hw/vmx/VmxAsmAbi.h`;
 * the MS twin lacks the `SSE42HV_ASM_ABI_MS` guard (or the SysV twin the
   `SSE42HV_ASM_ABI_SYSV` guard);
-* `VmxAsm_ms.S` uses a SysV argument register (`%rdi/%rsi/%edi/%esi`) in
-  code, or `VmxAsm_sysv.S` uses `%r8/%r9`, the MS arg-3/arg-4 registers;
+* `hw/vmx/VmxAsm_ms.S` uses a SysV argument register (`%rdi/%rsi/%edi/%esi`) in
+  code, or `hw/vmx/VmxAsm_sysv.S` uses `%r8/%r9`, the MS arg-3/arg-4 registers;
 * an exported function whose first argument is known reads the wrong ABI's
   arg-1 register (`AsmVmfunc` is the case that found L-7: `%ecx` in the MS
   twin, `%edi` in the SysV twin);
@@ -103,7 +103,7 @@ used, and fails when:
   ELF/PIE link rejects or relocates as a text relocation - use a RIP-relative
   `leaq ASM_PFX(name)(%rip)` instead;
 * a C function called from a `.S` file does not have the ABI the assembly
-  assumes: every `call ASM_PFX(Name)` in `VmxExitAsm.S` or
+  assumes: every `call ASM_PFX(Name)` in `hw/vmx/VmxExitAsm.S` or
   `hw/svm/SvmExitAsm.S` must resolve to an EFIAPI declaration/definition,
   while `VmxLaunchGuestForCpu` (called from the ABI twins) must deliberately
   not be EFIAPI.  The SVM trampoline was added to this table in phase 2, which

@@ -37,9 +37,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # file -> (expected ABI, guard text, EFIAPI-only?)
 FILES = {
-    "VmxAsm_ms.S": ("MS", "#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_MS", False),
-    "VmxAsm_sysv.S": ("SYSV", "#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_SYSV", False),
-    "VmxExitAsm.S": ("MS", None, True),
+    "hw/vmx/VmxAsm_ms.S": ("MS", "#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_MS", False),
+    "hw/vmx/VmxAsm_sysv.S": ("SYSV", "#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_SYSV", False),
+    "hw/vmx/VmxExitAsm.S": ("MS", None, True),
     "harness/BootProtocolAsm.S": ("MS", None, True),
     #
     # SVM (AMD-V) phase 2: the exit trampoline calls only EFIAPI functions, so
@@ -142,15 +142,15 @@ def classify(reg):
 # intrinsics call VmxLaunchGuestForCpu with the compiler's default convention
 # instead, so that one must NOT be EFIAPI.
 ASM_CALLEES = {
-    "VmxExitAsm.S": {
+    "hw/vmx/VmxExitAsm.S": {
         "VmxExitDispatch": True,
         "VmxResumeFailure": True,
         "Sse42HvPanicHalt": True,
         "VmxRootFatalException": True,
         "VmxHostPageFaultFatal": True,
     },
-    "VmxAsm_ms.S": {"VmxLaunchGuestForCpu": False},
-    "VmxAsm_sysv.S": {"VmxLaunchGuestForCpu": False},
+    "hw/vmx/VmxAsm_ms.S": {"VmxLaunchGuestForCpu": False},
+    "hw/vmx/VmxAsm_sysv.S": {"VmxLaunchGuestForCpu": False},
     "hw/svm/SvmExitAsm.S": {"SvmExitDispatch": True},
 }
 
@@ -158,12 +158,22 @@ ASM_CALLEES = {
 def check_asm_callees(errors):
     """Every C callee of an .S file must have the ABI the .S assumes."""
     sources = {}
-    for name in ("Internal.h", "Sse42HvPanic.h", "hw/svm/Svm.h"):
+    #
+    # The driver is modular (hw/vmx/, hw/emu/, hw/cpuid/, hw/s3/, hw/guest/,
+    # hw/platform/, hw/gfx/) since the 2026-12-12 source-tree reorganisation,
+    # so a header is named with every location it has had - a pre-reorg
+    # checkout still checks, and so does the current one.
+    #
+    for name in ("Internal.h", "hw/platform/Internal.h",
+                 "Sse42HvPanic.h", "hw/platform/Sse42HvPanic.h",
+                 "hw/svm/Svm.h"):
         path = ROOT / name
         if path.exists():
-            sources[name] = path.read_text(encoding="utf-8", errors="replace")
-    for path in ROOT.glob("*.c"):
-        sources[path.name] = path.read_text(encoding="utf-8", errors="replace")
+            sources[path.name] = path.read_text(encoding="utf-8", errors="replace")
+    for directory in ("", "hw/vmx", "hw/emu", "hw/cpuid", "hw/s3", "hw/guest",
+                      "hw/platform", "hw/gfx"):
+        for path in (ROOT / directory).glob("*.c"):
+            sources[path.name] = path.read_text(encoding="utf-8", errors="replace")
     all_text = "\n".join(sources.values())
 
     for asm_file, callees in ASM_CALLEES.items():

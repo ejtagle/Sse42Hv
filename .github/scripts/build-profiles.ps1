@@ -87,13 +87,16 @@ Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     $synced++
 }
 #
-# The AMD-V backend lives in the repository's hw/svm/ tree.  EDK II modules
-# are flat, so stage those files next to the root sources; the INF lists them
-# by bare name and fails loudly if this copy is missing.
+# The source tree is modular: the VT-x backend lives in hw/vmx/ and the AMD-V
+# backend in hw/svm/.  EDK II modules are flat, so stage every module tree next
+# to the root sources; the INF lists them by bare name and fails loudly if this
+# copy is missing.
 #
-$svmSrc = Join-Path (Join-Path $RepoRoot "hw") "svm"
-if (Test-Path $svmSrc) {
-    Get-ChildItem $svmSrc -File | ForEach-Object {
+$moduleDirs = @("vmx", "svm")
+foreach ($moduleDir in $moduleDirs) {
+    $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
+    if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }
+    Get-ChildItem $moduleSrc -File | ForEach-Object {
         Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
         $synced++
     }

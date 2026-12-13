@@ -28,8 +28,8 @@ booting CPU in **VMX root**; the guest is the eventual OS loader and kernel in
 The exit set is deliberately small: `#UD` is the primary intercept, CPUID exits
 unconditionally, and the MSR and I/O bitmaps, CR3 load/store exiting, the
 CR0/CR4 guest/host masks and the INIT/SIPI exits provide the rest
-([`Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Vmx.c),
-[`VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxExit.c)).  An
+([`hw/vmx/Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/Vmx.c),
+[`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c)).  An
 exit reason the dispatcher does not implement advances the guest RIP and counts
 itself; `PcdSse42HvHaltOnUnhandledExit=TRUE` makes that fatal instead.
 
@@ -40,7 +40,7 @@ is a machine-physical address**.  While the guest runs, its own CR3 is loaded;
 on every exit the CPU loads the host CR3, which is the driver's identity PML4:
 a 1:1 map of the part's 36-bit physical space (64 GiB) using 2 MiB pages, RAM
 write-back and the device window uncached
-([`VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxHost.c),
+([`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
 `VmxHostBuildIdentityPageTables`).  The low 4 GiB are mapped user-accessible
 because a VM86 guest runs at CPL 3 and legacy PAE PDPTEs cannot carry a user
 bit.
@@ -73,8 +73,8 @@ anyway.  When the guest clears `PG`, the driver:
 
 The guest's later `PG=1` write commits the deferred CR3 and ends the illusion.
 The CR read/write shadows are per-CPU and published into the relocated image, so
-the exit path sees them ([`VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxExit.c),
-[`Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Vmx.c)).
+the exit path sees them ([`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c),
+[`hw/vmx/Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/Vmx.c)).
 
 ## 4. The two images
 
@@ -113,7 +113,7 @@ this design depends on are listed in `mCopySyncFields[]` and compared between
 original and copy before the guest is launched - and at `ReadyToBoot` when an
 entry-time launch has already happened - **in every build**.  Drift shows up as
 a refused launch or a startup line, not as a later fault
-([`VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxHost.c),
+([`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
 `VmxHostCheckCopySync`; [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c)).
 
 The exit path itself:
@@ -179,7 +179,7 @@ With `PcdSse42HvThunkNestedPm=TRUE` the model also handles a thunk that leaves
 VM86 for **32-bit protected mode with paging off** and comes back - SeaBIOS's
 USB `INT 13h` handler does exactly that.  Every `mov cr0` inside a thunk is
 classified by one pure function, `VmxThunkCr0Action()`
-([`VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxExit.c)):
+([`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c)):
 
 | Guest writes | From | Meaning |
 |---|---|---|
@@ -207,7 +207,7 @@ guest sends INIT or SIPI, the exit is taken on the **receiving** CPU (reasons 3
 and 4); the driver runs that AP's real-mode startup trampoline in software until
 it switches to protected mode, then launches it under VMX
 ([`Sipi.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Sipi.c),
-[`VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxExit.c)).  An AP
+[`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c)).  An AP
 that the OS later parks with `cli; hlt` is not taken over: a per-CPU HLT-park
 ownership predicate, pinned by its own six-case KAT, refuses to park an
 OS-owned CPU.
@@ -380,10 +380,10 @@ a captured screen is in
 ---
 
 *Sources:* [`README.md` §3-§4](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#3-what-it-does),
-[`Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Vmx.c),
-[`VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxHost.c),
-[`VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxExit.c),
-[`VmxExitAsm.S`](https://github.com/ejtagle/Sse42Hv/blob/master/VmxExitAsm.S),
+[`hw/vmx/Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/Vmx.c),
+[`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
+[`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c),
+[`hw/vmx/VmxExitAsm.S`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExitAsm.S),
 [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c),
 [`Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Cpuid.c),
 [`Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Msr.c),

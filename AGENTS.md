@@ -159,7 +159,7 @@ though they appear in current AMD documents:
 | path | what |
 |---|---|
 | `hw/svm/` | AMD backend: `Svm.c` (dispatcher), `SvmHost.c` (launch/publish), `SvmAp.c` (AP park), `SvmDecode.c`, `SvmExitAsm.S`, `Svm.h` (VMCB layout + `STATIC_ASSERT`s) |
-| root `Vmx*.c`, `Vmx*Asm*.S` | VT-x backend and the exit trampoline |
+| `hw/vmx/` | Intel VT-x backend: `Vmx.c` (VMCS/launch), `VmxHost.c`, `VmxExit.c` (the exit dispatcher), `VmxExitAsm.S`, `VmxAsm_ms.S`/`VmxAsm_sysv.S`, `VmxAsmAbi.h`, `VmxBench.c` |
 | `Cpuid.c`, `Msr.c`, `Apic.c`, `MadtX2Apic.c`, `Sipi.c`, `AcpiSleep.c`, `S3Resume.c`, `DxeMain.c` | shared CPUID/MSR/APIC policy, AP start, ACPI+S3, driver entry and the deferred launch |
 | `Emulator*.c/.h` | the instruction emulator, its KAT battery and the generated oracle tables |
 | `hw/duet/patches/` (13) + `hw/duet/README.md` | DUET FV/loader patches, the single-`BlockIo` rule, reproducibility |

@@ -225,8 +225,9 @@ Write-Output "=== variant $Variant : x2=$ForceX2Apic linuxDropIoApic=$LinuxDropI
 
 # ---------------------------------------------------------------------------
 # 1) Stage the repository as an EDK II package, plus the CI-only loader.
-#    The driver sources live in Sse42Hv/Sse42HvDxe (so VmxAsmAbi.h and every
-#    other root source are found next to the INF); the loader sources are
+#    The driver sources are staged flat into Sse42Hv/Sse42HvDxe from the
+#    repository root and from every module tree under hw/ (so VmxAsmAbi.h and
+#    every other source are found next to the INF); the loader sources are
 #    staged into their own module directory.  SelfTest needs VmxAsmAbi.h for
 #    BootProtocolAsm.S, so it is copied next to it.
 # ---------------------------------------------------------------------------
@@ -244,13 +245,16 @@ foreach ($ext in $exts) {
     }
 }
 #
-# The AMD-V backend lives in the repository's hw/svm/ tree (the task's layout),
-# but EDK II modules are flat: stage its files next to the root sources.  The
-# INF lists them by bare name, so a build without this copy fails loudly.
+# The VT-x backend lives in the repository's hw/vmx/ tree and the AMD-V backend
+# in hw/svm/ (the task's layout), but EDK II modules are flat: stage every
+# module tree next to the root sources.  The INF lists them by bare name, so a
+# build without this copy fails loudly.
 #
-$svmSrc = Join-Path (Join-Path $RepoRoot "hw") "svm"
-if (Test-Path $svmSrc) {
-    Get-ChildItem $svmSrc -File | ForEach-Object {
+$moduleDirs = @("vmx", "svm")
+foreach ($moduleDir in $moduleDirs) {
+    $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
+    if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }
+    Get-ChildItem $moduleSrc -File | ForEach-Object {
         Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
     }
 }
@@ -313,7 +317,7 @@ $selfTestSrc = Join-Path $RepoRoot "harness"
 foreach ($name in @("SelfTest.c", "SelfTest.inf", "BootProtocolAsm.S")) {
     Copy-Item (Join-Path $selfTestSrc $name) (Join-Path $pkg "SelfTest") -Force
 }
-Copy-Item (Join-Path $RepoRoot "VmxAsmAbi.h") (Join-Path $pkg "SelfTest") -Force
+Copy-Item (Join-Path $RepoRoot "hw\vmx\VmxAsmAbi.h") (Join-Path $pkg "SelfTest") -Force
 
 # ---------------------------------------------------------------------------
 # 2) Copy the pristine platform DSC/FDF to rig-private names and patch the

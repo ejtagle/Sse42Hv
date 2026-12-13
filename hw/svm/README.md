@@ -11,7 +11,7 @@ this file is only the build/run recipe.
 | `Svm.c` | `SvmProbeHost` / `SvmClassifyHost` / `SvmVerdictName` / `SvmCpuClassName`, `SvmEnable` / `SvmDisable`, the minimal VMRUN test (`SSE42HV_SVM_LAUNCH`), the per-CPU context/trampoline dispatcher (M2), the backend-supplied paging state, M3a, the CR intercept policy with its boot KAT (`SvmCr0Action`/`SvmCr3Action`/`SvmCr4Action`, `SvmRunCrPolicySelfTest`), M3b (the guest that pages, with its two controls) and the EVENTINJ test |
 | `SvmDecode.c`, `SvmDecode.h` | instruction-length decoder for intercepts the emulator does not own (CR/DR, MSR, INVD/WBINVD, INVLPG, CPUID, I/O, HLT, IRET, ...), bounds-checked through the guest's paging; fail-closed on encodings it does not cover |
 | `SvmDecodeTests.h` | generated table of 100 NASM-assembled encodings consumed by the decoder self-test (`tools/svm_decode_corpus.py`) |
-| `SvmAsm_sysv.S`, `SvmAsm_ms.S` | `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` wrappers; exactly one ABI variant emits symbols, selected by `VmxAsmAbi.h` (a root source, staged next to these files) |
+| `SvmAsm_sysv.S`, `SvmAsm_ms.S` | `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` wrappers; exactly one ABI variant emits symbols, selected by `hw/vmx/VmxAsmAbi.h` (a root source, staged next to these files) |
 | `SvmExitAsm.S` | the GPR/XMM trampoline around `vmrun` and the C dispatcher |
 | `SvmBuildFlags.h` | committed build policy: `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0` - one image with both back-ends; the header `#error`s on a build that drops this one.  `SSE42HV_SVM_BACKEND` was deleted 2026-12-12: it was pinned to 1 by the same `#error` and read only by a dead OR term, so it could not change behaviour |
 

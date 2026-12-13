@@ -39,9 +39,9 @@ on:
       - 'Sse42HvDxe.inf'
       - 'Sse42HvDxe.dsc'
       - 'DxeMain.c'
-      - 'Vmx.c'
+      - 'hw/vmx/Vmx.c'
       - 'Sse42HvBackend.h'
-      - 'VmxHost.c'
+      - 'hw/vmx/VmxHost.c'
       - '.github/scripts/build-profiles.ps1'
       - '.github/workflows/svm-profiles.yml'
   pull_request:
@@ -50,9 +50,9 @@ on:
       - 'Sse42HvDxe.inf'
       - 'Sse42HvDxe.dsc'
       - 'DxeMain.c'
-      - 'Vmx.c'
+      - 'hw/vmx/Vmx.c'
       - 'Sse42HvBackend.h'
-      - 'VmxHost.c'
+      - 'hw/vmx/VmxHost.c'
       - '.github/scripts/build-profiles.ps1'
       - '.github/workflows/svm-profiles.yml'
   workflow_dispatch:

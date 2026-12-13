@@ -29,7 +29,7 @@ $pkgSrc = Join-Path $edk "Sse42Hv"
 $pkg    = Join-Path $edk "Sse42HvRepro"
 $outEfi = Join-Path $root "out\Sse42HvDxe_$Label.efi"
 
-if (-not (Test-Path (Join-Path $Repo "VmxExit.c"))) { throw "missing repo: $Repo" }
+if (-not (Test-Path (Join-Path $Repo "hw/vmx/VmxExit.c"))) { throw "missing repo: $Repo" }
 
 $busy = @(Get-CimInstance Win32_Process -Filter "Name='bochs.exe'" -ErrorAction SilentlyContinue)
 if ($busy.Count -gt 0) {
@@ -47,6 +47,21 @@ foreach ($e in $exts) {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
     $synced++
   }
+}
+#
+# The driver is modular: hw/vmx/, hw/emu/, hw/cpuid/, hw/s3/, hw/guest/,
+# hw/platform/, hw/gfx/ and the AMD-V backend in hw/svm/.  EDK II modules
+# have no subdirectories and the INF lists bare names, so every module
+# tree is staged flat next to the root sources (the rule
+# .github/scripts/build-profiles.ps1 uses).  A tree this checkout does not
+# have is skipped, so a partial tree still builds the modules it has.
+foreach ($moduleDir in @("vmx", "emu", "cpuid", "s3", "guest", "platform", "gfx", "svm")) {
+    $moduleSrc = Join-Path (Join-Path $Repo "hw") $moduleDir
+    if (Test-Path $moduleSrc) {
+        Get-ChildItem $moduleSrc -File | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
+        }
+    }
 }
 Get-ChildItem (Join-Path $Repo "Sse42HvSerialLib") -File | ForEach-Object {
   Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force

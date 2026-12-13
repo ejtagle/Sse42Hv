@@ -506,7 +506,7 @@ In the default profile the guest drives the real xAPIC MMIO page; the driver
 catches the INIT and SIPI the guest sends on the **receiving** CPU (VM exits 3
 and 4), runs the AP's real-mode startup trampoline in software until the AP
 switches to protected mode, and then launches it under VMX (`Sipi.c`,
-`VmxExit.c`).  In the opt-in x2APIC profile
+`hw/vmx/VmxExit.c`).  In the opt-in x2APIC profile
 (`PcdSse42HvForceX2ApicPlatform=TRUE`) MSRs `0x800`-`0x8FF` are trapped and
 forwarded to the real xAPIC, ICR writes are intercepted, and the MADT is
 rewritten with type-9 records (`Apic.c`, `MadtX2Apic.c`).  *Why:* this CPU has no
@@ -550,7 +550,7 @@ VM entry with `CR0.PG=0` is rejected.  When the guest clears PG, the driver
 keeps real `PG=1`, switches the real CR3 to its identity PML4, remembers the
 guest's value in `ShadowCr3`, and reports `PG=0`/`PAE=0` through the CR read
 shadows and `LME=0` through the EFER shadow.  The guest's later `PG=1` write
-commits the deferred CR3 and ends the illusion (`VmxExit.c`, `Vmx.c`).
+commits the deferred CR3 and ends the illusion (`hw/vmx/VmxExit.c`, `hw/vmx/Vmx.c`).
 *Why:* legacy boot protocols and the Windows 11 25H2 boot manager's own
 64-bit-to-32-bit "call unpaged code" thunk clear paging; without the illusion
 the VM entry is invalid or the guest runs on the wrong page tables.
@@ -563,7 +563,7 @@ the long-mode state snapshotted and restored on return.  With
 `PcdSse42HvThunkNestedPm=TRUE` the driver also models a thunk that leaves VM86
 for 32-bit protected mode with paging off (SeaBIOS's USB `INT 13h` handler does)
 and comes back, and refuses loudly with POST `0xE4` and the panic screen if the
-thunk turns paging on (`VmxExit.c`).  *Why:* the firmware executes real-mode
+thunk turns paging on (`hw/vmx/VmxExit.c`).  *Why:* the firmware executes real-mode
 transitions that a guest without Unrestricted Guest cannot make; the alternative
 is to keep the firmware in VMX root until it has finished its I/O, which is why
 the default launch point is ExitBootServices.
@@ -632,7 +632,7 @@ After `VMLAUNCH` the machine has two worlds:
   the bitmaps and the per-CPU host stacks.  VM exits load host state from the
   VMCS — host CR3 is the driver's identity PML4, host RSP a per-CPU stack, host
   RIP `VmxAsmHostEntry` in the relocated image, host GDT/IDT/TSS the driver's
-  own (`Vmx.c`, `VmxExitAsm.S`).
+  own (`hw/vmx/Vmx.c`, `hw/vmx/VmxExitAsm.S`).
 * **VMX non-root** runs the guest: the APs from driver entry, then — after the
   launch — the OS loader and the kernel.  Guest `#UD`, CPUID, RDMSR/WRMSR, CR
   accesses, I/O port accesses and the INIT/SIPI delivery exits switch to root;
@@ -657,7 +657,7 @@ every exit the CPU switches to the host CR3, the driver's identity map, so root
 code sees physical memory 1:1.  When the emulator has to read a memory operand
 it walks the guest's page tables in software, with a small translation cache;
 the walker enforces the part's 36-bit physical width (`GuestMemory.c`,
-`VmxHost.c`).
+`hw/vmx/VmxHost.c`).
 
 This property is the source of every memory-isolation limitation in this
 document: there is no boundary between guest memory and hypervisor memory, and
@@ -679,7 +679,7 @@ image.  `VmxHostPrepare()`, called at driver entry, therefore:
    absolute address in the copy;
 3. points `HOST_RIP` at the copy's `VmxAsmHostEntry` and allocates the per-CPU
    VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks) in the same
-   reserved memory below 4 GiB (`VmxHost.c`).
+   reserved memory below 4 GiB (`hw/vmx/VmxHost.c`).
 
 The copy is a **snapshot**, not a shared mapping.  Every mutable global that code
 running from the copy reads must be explicitly published into the copy after it
@@ -1307,13 +1307,13 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   (`docs/V48_AUDIT_FIXES.md`).  The VM86 thunk map even grants CPL3 write access
   to all of 0-4 GiB, including the hypervisor image and page tables, because the
   firmware's own thunks write low memory; that is an accepted design constraint
-  (the `N9` comment in `VmxHost.c`), not an accident.
+  (the `N9` comment in `hw/vmx/VmxHost.c`), not an accident.
 * **MTRR and PERF pass-through.**  A guest `WRMSR` to an MTRR or to
   `IA32_PERF_STATUS`/`IA32_PERF_CTL` reaches the real MSRs and changes the host's
   memory types or performance requests.  This is documented as a host-integrity
   exposure in `Msr.c` and accepted on this CPU class.
 * **No VPID.**  Guest translations are not tagged; CR3 load/store exiting is
-  requested, so every address-space switch is a VM exit (`Vmx.c`).
+  requested, so every address-space switch is a VM exit (`hw/vmx/Vmx.c`).
 * **The half-armed edge if `ExitBootServices` is never called.**  The APs are
   already in VMX non-root at driver entry, while the BSP is still native.  A
   loader that never calls `ExitBootServices` leaves a split machine: native BSP,
@@ -1479,11 +1479,11 @@ X64, CLANGPDB or the GCC family).  The build helper scripts are the ones that
 reproduce the published profiles; see `hw/README.md` and `hw/duet/README.md`
 for the upstream trees, toolchain versions and absolute paths they expect.
 
-**Calling convention.** The hand-written `.S` files (`VmxAsm_ms.S`,
-`VmxAsm_sysv.S`, `VmxExitAsm.S`, `harness/BootProtocolAsm.S`) are assembled
+**Calling convention.** The hand-written `.S` files (`hw/vmx/VmxAsm_ms.S`,
+`hw/vmx/VmxAsm_sysv.S`, `hw/vmx/VmxExitAsm.S`, `harness/BootProtocolAsm.S`) are assembled
 with the compiler's default x86-64 convention, and that default differs
 between Microsoft x64 (MSVC, clang-cl, MinGW: `rcx, rdx, r8, r9`) and System
-V AMD64 (GCC and clang on ELF: `rdi, rsi, rdx, rcx`).  `VmxAsmAbi.h` makes the
+V AMD64 (GCC and clang on ELF: `rdi, rsi, rdx, rcx`).  `hw/vmx/VmxAsmAbi.h` makes the
 choice from the toolchain and each file asserts which variant it is;
 `docs/ASM_ABI.md` is the inventory.  A mismatch **compiles and links cleanly
 and fails only at run time** - VMXON with a garbage region address, VMFUNC

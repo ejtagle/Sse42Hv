@@ -259,7 +259,7 @@ for a debugger.
 | `\EFILDR20` / DUET | DUET's console (up to `WELCOME TO EFI WORLD!`), `SSE42HV-BDS:` debug prints, or a black screen / reset loop | `hw/duet/README.md`, patch 0006 |
 | boot manager | `DRIVER FAILED - LoadImage returned %r`, `... entry point returned %r`, `... no hypervisor protocol after entry`, `DRIVER MISSING - \Sse42HvDxe.efi is not on any volume`, then the fail-closed halt `DRIVER FAILED - not starting anything`; `Boot failed: ...` for a selected entry; `Halted: no bootable EFI media...` | `Sse42HvBootMenu.c` |
 | driver entry | `Sse42Hv: KAT PASS` / `Sse42Hv: KAT FAILED (<status>) - guest NOT launched` on the hardware console; a CPU-gate refusal returns from the entry point and the firmware continues natively | `DxeMain.c`, `CpuGate.h` |
-| any fatal driver path | the panic screen with `FATAL: <path>`, a POST code (`0xE3` fail-closed, `0xE4` a thunk that turned paging on inside the thunk, `0xEE` a guest triple fault, `0xEF` the forced panic test) and the guest/root state | `Sse42HvPanic.c`, `VmxExit.c` |
+| any fatal driver path | the panic screen with `FATAL: <path>`, a POST code (`0xE3` fail-closed, `0xE4` a thunk that turned paging on inside the thunk, `0xEE` a guest triple fault, `0xEF` the forced panic test) and the guest/root state | `Sse42HvPanic.c`, `hw/vmx/VmxExit.c` |
 | the loader / OS | whatever that loader prints | the OS |
 
 A frozen banner and a reappearing POST screen are **different failures** on the

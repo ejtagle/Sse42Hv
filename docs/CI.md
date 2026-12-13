@@ -376,7 +376,7 @@ CHANNEL SMOKE: PASS - re-accept-per-command works and the framing is identical o
 2. **The debugger channel was Win32-only.**  Patch 0001 was made portable
    (Win32 named pipe / POSIX Unix socket, same protocol); the Bochs job
    proves it over the Unix socket on every run.
-3. **The driver's assembly ABI was file-name-selected.**  `VmxAsmAbi.h` now
+3. **The driver's assembly ABI was file-name-selected.**  `hw/vmx/VmxAsmAbi.h` now
    chooses MS x64 vs System V from the toolchain, with an `#error` for an
    unknown toolchain; this exposed and fixed C callees that were missing
    `EFIAPI` and two PIE-unsafe symbol stores.
@@ -674,8 +674,8 @@ Phase 5's M3c code sat outside `#if SSE42HV_SVM_LAUNCH` and called launch-only
 encoders, so the shipped profile stopped compiling while the launch profile
 still did.  `build.yml` runs on master and pull requests only, so a branch push
 could carry that defect as far as a rebase.  This workflow is path-filtered to
-`hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `Vmx.c`, `Sse42HvBackend.h`,
-`VmxHost.c` and `build-profiles.ps1`) and runs on any push or pull request that
+`hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `hw/vmx/Vmx.c`, `Sse42HvBackend.h`,
+`hw/vmx/VmxHost.c` and `build-profiles.ps1`) and runs on any push or pull request that
 touches them.
 
 **The compile-time gating it guarded is gone (2026-12-12).**  One image now
@@ -2505,7 +2505,7 @@ on a build flag is a defect, not a footnote.
 
 One exception is defined, reported and kept short: **`RIP_PROGRESS`**.  The
 VM-exit RIP-progress detector and the KAT that proves it ran are compiled only
-with `SSE42HV_DEBUG_CHECKS` (`VmxExit.c`, next to the "deliberately excluded"
+with `SSE42HV_DEBUG_CHECKS` (`hw/vmx/VmxExit.c`, next to the "deliberately excluded"
 exit-reason list), so the shipping firmware has no such label to compare
 against.  The guard treats `RIP_PROGRESS` as an expected diagnostic-only label,
 prints it with the reason and writes it into the JSON evidence
