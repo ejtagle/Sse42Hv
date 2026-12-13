@@ -525,7 +525,7 @@ jobs:
           # shape the build.  The init/initramfs sources are deliberately NOT
           # part of this key: they do not change the kernel image and are
           # rebuilt unconditionally below.
-          key: linux-${{ runner.os }}-${{ env.LINUX_TAG }}-v1-${{ hashFiles('hw/ci/guest/x86_64_ci.config', 'hw/ci/guest/build-kernel.sh', 'hw/ci/guest/merge-fragment.sh') }}
+          key: linux-${{ runner.os }}-${{ env.LINUX_TAG }}-v2-${{ hashFiles('hw/ci/guest/x86_64_ci.config', 'hw/ci/guest/build-kernel.sh', 'hw/ci/guest/merge-fragment.sh') }}
 
       - name: Build the pinned Linux kernel
         if: steps.kernel-cache.outputs.cache-hit != 'true'

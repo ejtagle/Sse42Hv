@@ -229,7 +229,12 @@ if ($svmMode) {
     Need "AMD: identity map proved"        $com2 'SVM identity map: PASS'
     Need "AMD: deferred launch armed"      $com2 'SVM: deferred launch ARMED'
     Need "AMD: ExitBootServices handoff"   $com2 'SVM: ExitBootServices handoff'
-    Need "AMD: guest pinned to the BSP"    $com2 'SVM: guest CPU pin - MADT enabled=1'
+    # The pin line carries the count the MADT rewrite actually published; the
+    # 2-CPU SVM arms (and the two-model arm) advertise 2 of 2 since a9d2568.
+    # Assert the line's shape, not a fixed count: the exact number is asserted
+    # by the arm-specific pattern below, and "the guest will see 1 CPU" is
+    # forbidden for every SVM arm.
+    Need "AMD: guest CPU pin line"         $com2 'SVM: guest CPU pin - MADT enabled='
     Need "AMD: launch invariant holds"     $com2 'SVM AP invariant: launch allowed'
     Need "AMD: VMRUN entered the guest"    $com2 'SVM: launch guest.s first #VMEXIT code=0x[0-9A-Fa-f]+'
     Forbid "AMD: no VMX initialisation"    $com2 'initialising VMX'
@@ -339,7 +344,12 @@ if ($launcherMode -or $s3LaunchMode) {
         # facts are reported by the sender's own exit path
         # (SvmApIcrReportStart) and that is the line asserted here.
         #
-        Need "SVM AP started at the guest vector"     $com2 '\[AP-START\][^\r\n]*csbase=0x'
+        # The sender's report prints one field per line (SvmApSerialHexHost),
+        # so the pattern spans lines: [AP-START] cpu= ... csbase= ... starts=
+        # within a bounded window.  Measured on run 49076427785, rig/amd/
+        # com2.out: "[AP-START] cpu=0x00000001 / vv=0x00000097 /
+        # csbase=0x00097000 / starts=0x00000001".
+        Need "SVM AP started at the guest vector"     $com2 '\[AP-START\][\s\S]{0,200}csbase=0x[\s\S]{0,200}starts=0x'
     }
 
     if ($Mode -eq "linux-2cpu") {
