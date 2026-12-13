@@ -164,7 +164,7 @@ GUEST: SMP-OK
 GUEST: DONE
 ```
 
-`[AP-VECTOR]` is Linux's `trampoline_start` byte for byte (`cli; wbinvd; ljmpw
+The committed capture is `docs/logs/svm-ap-start-2cpu.txt` (with the pre-fix counterfactual), and `docs/logs/svm-ap-s3-2cpu.txt` is the S3 cycle.  `[AP-VECTOR]` is Linux's `trampoline_start` byte for byte (`cli; wbinvd; ljmpw
 $0x9600,$0x1008`), so the scan's vector and the state the AP starts in agree
 with the OS's own image.
 

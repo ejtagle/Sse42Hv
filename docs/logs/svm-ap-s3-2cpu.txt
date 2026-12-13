@@ -1,0 +1,39 @@
+SVM two-CPU OS S3 cycle - the OS's AP parked, re-parked and brought back
+Same rig and firmware shape as svm-ap-start-2cpu.txt, guest-s3.bin (S3_ARM,
+EXPECT_CPUS=2).  Firmware OVMF-after.fd sha256
+7C9FF7F5D417DA05D3BB94E8CB8EA29BF7519BD75108905A5EDCE9DC5F7A01E5 (adds the re-park
+builder fix to the boot above).
+
+--- COM2 (driver): SLP_EN trap, package reset, re-park, resume ---
+[Sse42Hv] S3-SVM: preparing the FACS wake chain from the AMD-V gate (2 CPU(s), with MP services)
+[Sse42Hv] S3 wake: page 0x9D000 (stub 0x9D000, block 0x9D200, gdt 0x9D280), identity PML4 0x0, wake-guest PDPT 0x0
+[Sse42Hv] S3-SVM: wake chain prepared - page 0x9D000, 2 CPU(s); the FACS is cached at ReadyToBoot and published into the relocated copy
+[Sse42Hv] S3 wake: FADT not found (call 1)
+[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot
+[AP-START] cpu=0x00000001
+[Sse42Hv] S3-SVM: PM1 write port=0xB004 size=2 value=0x401 -> pm1=0x0401 SLP_TYP=1 class=0 armed=1
+[Sse42Hv] S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 -> pm1=0x2401 SLP_TYP=1 class=1 armed=1
+[Sse42Hv] S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x971D0 X_FWV=0x0 page=0x9D000 backend=2
+[Sse42Hv] S3 wake: block magic=0x4B573353 0x314B4C42 vec=0x971D0 entry=0x3EAE0032 stack=0x9DEF0
+[Sse42Hv] S3 wake: stub far=0x8:0x9D0D6 gdtr=0x9D280/0x1F gdt1=0xAF9B000000FFFF gdt2=0xCF93000000FFFF cr0=0xE0000031 cr4=0x620
+[Sse42Hv] S3 wake: published stub 0x9D000 - guest FWV 0x971D0 stashed (block+0x68), X_FWV 0x0 stashed (block+0x70); FACS+0x0C=0x9D000   (the rest of this line was lost to the shared UART; the FACS hook is asserted by the arm)
+[Sse42Hv] S3 WAKE: stage 3 (C) entered, wake page 0x9D000, vector 0x971D0
+[Sse42Hv] S3-SVM: post-reset entry - wake page 0x9D000, guest vector 0x971D0 (stashed raw 0x971D0/0x0), 2 CPU(s), HSAVE=0x3FB49000 VMCB=0x3FB48000
+[Sse42Hv] S3-SVM: VM_CR=0x0 SVMDIS=0 LOCK=0
+[Sse42Hv] S3-SVM: SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=0x3FB49000, host identity CR3=0x3FB60000
+[Sse42Hv] S3-SVM: VV capture cache invalidated (Vv/scan result cleared: the trampoline may have moved across the sleep)
+[AP-S3-REPARK]HP[AP-S3-OK][Sse42Hv] S3-SVM: AP re-park: 1/1 AP(s) back under SVM after the reset (0 failure(s))
+[AP-S3-PARKED][Sse42Hv] SVM AP invariant: launch allowed - guest_visible=2 (BSP APIC 0 + 1 pre-staged AP(s)), machine CPUs=2, every visible CPU is one this VMM runs; the park runs after the firmware's ExitBootServices handshake and each AP's own intercepted SIPI starts[Sse42Hv] S3-SVM: invariant holds - guest_visible_cpus=2 (every one of them virtualized), every AP re-parked
+[Sse42Hv] S3-SVM: VMRUN -> guest at CS:IP 971D:0000 (linear 0x971D0), real mode, the guest's own stashed waking vector
+[Sse42Hv] S3-SVM: PM1 write port=0xB004 size=2 value=0x1 -> pm1=0x0001 SLP_TYP=0 class=0 armed=1
+[AP-START] cpu=0x00000001
+
+--- COM1 (guest): suspend, resume, the OS's own AP bring-up ---
+GUEST: SMP-OK
+S3INIT: writing 'mem' to /sys/power/state (deep = ACPI S3)
+[    4.701268] CPU1 is up
+S3INIT: WAKE-OK (suspend returned 0x0000000000000000)
+GUEST: s3: cpu1_online=1
+GUEST: online now = [0-1]
+GUEST: S3-OK cpu1_online=1 online=[0-1]
+GUEST: DONE

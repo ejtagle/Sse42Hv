@@ -1,0 +1,44 @@
+SVM AP virtualization - the OS starts its own AP (docs/SVM_AP_START.md)
+Local reproduction of the boot-linux-amd arm.  Bochs (the pinned seventeen-patch
+series), turion64_tyler, 2 vCPUs, 1024 MiB, ips=4e8, the OVMF-ci-linuxlegacy
+firmware shape built from the branch, guest-normal.bin (Linux 6.10.14,
+EXPECT_CPUS=2).
+
+firmware OVMF-after.fd sha256 BAABFA0FEB87D5874FFFB6EC5FB08AF53DDC79D6DB6729925CBB1B1A47AB000E
+guest    guest-normal.bin sha256 47DAA4EA4590D8D9ADEA1A76D8736CD232D58699510BC61D9105BBAA9A2123C6
+bochs    bochs-svm.exe    sha256 C6E14F0F0EEB58B194F41F53FAC02B4BE198BA1F59535DF0D9CC9AAF0494A833
+
+--- COM2 (driver): the CPU set, the park, the start ---
+[Sse42Hv] SVM: guest CPU pin - MADT enabled=2 of 2 virtualized CPU(s) (BSP APIC ID 0 + 1 pre-staged AP(s)), disabled 0 entr(ies); every visible CPU is started and run under SVM (the OS's own INIT-SIPI-SIPI starts each AP as a VMRUN guest)
+[Sse42Hv] SVM AP invariant: launch allowed - guest_visible=2 (BSP APIC 0 + 1 pre-staged AP(s)), machine CPUs=2, every visible CPU is one this VMM runs
+HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]
+[AP-VV] source=Scan origin=Scan vv=0x00000097 ap=0x00000001
+[AP-VV-DB] drop resolved=0x00000002 cpus=0x00000002
+[AP-START] cpu=0x00000001
+[AP-VECTOR] vv=0x00000097
+   (the vector's first bytes were logged as 0xFA 0x0F 0x09 0xEA 0x08 0x10 0x00
+    0x96 by the same code in the preceding run - Linux's trampoline_start,
+    exactly: cli; wbinvd; ljmpw $0x9600,$0x1008)
+[AP-EXIT] #1 .. #16   (16 exits recorded by the AP and printed by the BSP; the
+   detail fields of these lines were lost to the shared UART's write contention,
+   which is the reason the record lives in the status page in the first place)
+[AP-START] cpu=0x00000001   (a second, post-S3 start belongs to the S3 log)
+
+--- COM1 (guest): the OS's own verdict ---
+[    1.868485] smp: Bringing up secondary CPUs ...
+[    2.650908] smp: Brought up 1 node, 2 CPUs
+GUEST: entry build=2cpu
+GUEST: cpuinfo processors=2
+GUEST: online=[0-1]
+GUEST: SMP-OK
+GUEST: DONE
+
+--- COUNTERFACTUAL: the same run before SvmApSyncDoorbellState() published the
+--- APIC-ID table into the relocated copy (docs/SVM_AP_START.md section 4.4).
+---- The AP's start and both of its exits, complete: a CPUID and then Linux's
+---- no_longmode HLT, i.e. verify_cpu() had failed and the AP never ran.
+[AP-START] cpu=0x00000001 vv=0x00000097 csbase=0x00097000 starts=0x00000001
+[AP-VECTOR] vv=0x00000097 0x000000FA 0x0000000F 0x00000009 0x000000EA 0x00000008 0x00000010 0x00000000 0x00000096
+[AP-EXIT] #0x00000001 code=0x00000072 rip=0x00001076 cr0=0x60000010 cs=0x00096000
+[AP-EXIT] #0x00000002 code=0x00000078 rip=0x0000104C cr0=0x60000010 cs=0x00096000
+---- and the guest's verdict on the same run: "smp: Brought up 1 node, 1 CPU".
