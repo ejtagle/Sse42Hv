@@ -69,6 +69,7 @@
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/SynchronizationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/MpService.h>
 
@@ -2354,9 +2355,58 @@ SvmApSerialHex (
   SvmApSerial (Line);
 }
 
+//
+// Per-CPU line assembly for the host-mode COM2 writers, plus the COM2 UART
+// lock they share.  Measured on the 3-vCPU two-model arm (run 49076427785):
+// the BSP's exit handler prints "[AP-VV] source=Cache ..." and "[AP-VV-DB]
+// drop ..." while an AP's own exit handler prints its [AP-START]/[AP-VECTOR]
+// lines, and because the per-field writers below poll THRE only per field,
+// the characters of two CPUs' lines interleave on the shared UART and neither
+// line is legible.  The fix is line-atomics: every host-mode fragment is
+// appended to the CALLING CPU's own pending-line buffer, and a completed line
+// (up to and including its '\n') is emitted in one go under the UART lock, so
+// no other CPU's characters can land inside it.  The buffers are per CPU, so
+// appending never needs the lock; the lock is held only across the UART write
+// of one whole line.  Pre-EBS callers run on the BSP alone and index buffer 0.
+//
+STATIC UINT32  mSvmApUartLock;
+STATIC CHAR8   mSvmApLineBuf[SVM_MAX_VCPU][192];
+STATIC UINTN   mSvmApLineLen[SVM_MAX_VCPU];
+
 /**
-  Write one string to COM2 from HOST mode, waiting for the transmitter to be
-  ready before each byte.
+  Emit one assembled line to COM2 atomically and reset the buffer.  The longest
+  line this file prints is "[AP-VECTOR] vv=0x........" plus eight byte fields
+  (~140 chars); 192 leaves headroom.  A fragment longer than the buffer is a
+  defect in the caller, not here: the partial line is flushed so nothing is
+  dropped and the remainder starts a new (split) line.
+**/
+STATIC
+VOID
+SvmApUartFlushLine (
+  IN UINTN  Cpu
+  )
+{
+  UINTN  Spin;
+
+  if (mSvmApLineLen[Cpu] == 0) {
+    return;
+  }
+  while (InterlockedCompareExchange32 (&mSvmApUartLock, 0, 1) != 0) {
+    CpuPause ();
+  }
+  for (Spin = 0; Spin < mSvmApLineLen[Cpu]; Spin++) {
+    while ((IoRead8 (0x2FD) & 0x20u) == 0) {   // LSR.THRE
+      CpuPause ();
+    }
+    IoWrite8 (0x2F8, (UINT8)mSvmApLineBuf[Cpu][Spin]);
+  }
+  InterlockedCompareExchange32 (&mSvmApUartLock, 1, 0);
+  mSvmApLineLen[Cpu] = 0;
+}
+
+/**
+  Write one string to COM2 from HOST mode, line-atomically (see the buffer
+  comment above).
 
   The raw writer above deliberately does not wait: in the launch guest a
   readiness poll is one I/O #VMEXIT per byte, and the park path was measured to
@@ -2364,21 +2414,29 @@ SvmApSerialHex (
   poll is a direct port read, and a 40-character line does not fit the UART's
   16-byte FIFO: measured on the 2-CPU arm, an AP's `[AP-START]` line arrived as
   `[AP-RUN] cp u` because the BSP was writing COM2 at the same time.  The host
-  writer waits, so bytes are not dropped; it does not make two CPUs' lines
-  atomic, which is why the *start* is also reported by the BSP's own exit path
-  (SvmApIcrReportStart).
+  writer waits, and since run 49076427785 it also assembles each line before
+  emitting it under the UART lock, so two CPUs' lines stay whole.
 **/
 VOID
 SvmApSerialHost (
   IN CONST CHAR8  *Text
   )
 {
-  while (*Text != '\0') {
-    while ((IoRead8 (0x2FD) & 0x20u) == 0) {   // LSR.THRE
-      CpuPause ();
+  UINTN  Cpu;
+  UINTN  Index;
+
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SVM_MAX_VCPU) {
+    Cpu = 0;                    // out-of-range sentinel: the BSP owns buffer 0
+  }
+  for (Index = 0; Text[Index] != '\0'; Index++) {
+    if (mSvmApLineLen[Cpu] >= (sizeof (mSvmApLineBuf[0]) - 1)) {
+      SvmApUartFlushLine (Cpu);   // degenerate: caller's line exceeded the buffer
     }
-    IoWrite8 (0x2F8, (UINT8)*Text);
-    Text++;
+    mSvmApLineBuf[Cpu][mSvmApLineLen[Cpu]++] = Text[Index];
+    if (Text[Index] == '\n') {
+      SvmApUartFlushLine (Cpu);
+    }
   }
 }
 
