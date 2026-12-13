@@ -143,7 +143,7 @@ before.
 ## 3. What was measured
 
 The local reproduction of the `boot-linux-amd` arm (OVMF `linuxlegacy` shape
-built from this branch, the CI twenty-patch Bochs, `turion64_tyler`, 2 vCPUs,
+built from this branch, the pinned Bochs with the seventeen-patch harness series, `turion64_tyler`, 2 vCPUs,
 `guest-normal.bin`) reaches, end to end:
 
 ```

@@ -1135,7 +1135,29 @@ The four defects that had to be fixed to get there - the `MSR_IA32_APICBASE.BSP`
 shadow, the INIT intercept on the start entry, the missing `CR4.OSFXSR` in the
 AP's constructed host context, and the APIC-ID table not published into the
 relocated copy - are named with their evidence in `docs/SVM_AP_START.md` §3 and
-§6. Each one was found by this arm; none is visible on a one-CPU guest.
+§4. Each one was found by this arm; none is visible on a one-CPU guest.
+
+**The S3 arm, measured the same way (`guest-s3.bin`).** The OS brings its AP up,
+suspends (`S3INIT: writing 'mem' to /sys/power/state`), the SLP_EN write is
+trapped, the package resets, the wake entry rebuilds SVM, **re-parks the AP with
+the same builder the cold boot used**, resumes the guest at its own FACS vector,
+and then the OS brings its AP back up under SVM:
+
+```
+[AP-S3-REPARK] HP [AP-S3-OK]
+S3-SVM: AP re-park: 1/1 AP(s) back under SVM after the reset (0 failure(s))
+S3-SVM: invariant holds - guest_visible_cpus=2 ...
+S3-SVM: VMRUN -> guest at CS:IP 971D:0000 (linear 0x971D0), real mode
+[AP-START] cpu=0x00000001
+CPU1 is up
+S3INIT: WAKE-OK (suspend returned 0x0000000000000000)
+GUEST: S3-OK cpu1_online=1 online=[0-1]
+GUEST: DONE
+```
+
+The re-park defect this arm found is the fifth in the list above and is named in
+`docs/SVM_AP_START.md` §5: with a *started* AP the VMCB holds the OS-start
+state, so the re-park has to rebuild the park VMCB instead of patching it.
 
 **Measured progress on `turion64_tyler` (local, the seventeen-patch Bochs series).** The arm gets
 through: driver entry and KAT (`269 passed, 0 failed`), the AMD-V gate, the
