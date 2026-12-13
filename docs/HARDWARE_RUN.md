@@ -718,6 +718,54 @@ current high-water mark and it is `†` - seen, never captured (`README.md` §8;
   the next boot stage overwrites it, so what survives as evidence is the
   capture, not the screen.
 
+#### 4.1.1 The old "S3 disabled" image, tested: it is not the reproducer
+
+One candidate for the frozen logo was that the test image had a boot-critical
+feature disabled.  The documented case is the old
+`PcdSse42HvS3Enable=FALSE` behaviour: S3 stays disarmed and the driver renames
+`\_S3` out of the ACPI namespace (`hw/s3/AcpiSleep.c`, "Unarmed: `\_S3` is
+removed").  Two firmwares were built from the same `3a757f0` tree with the same
+OVMF recipe, PCD set, WinPE media and Bochs, differing only in S3 arming:
+
+| arm | source | S3 | firmware |
+|---|---|---|---|
+| A | `3a757f0` + one local statement: `S3ResumePrepare()` returns `EFI_UNSUPPORTED` (the old documented behaviour) | disarmed, `\_S3` removed | `84B133FC2B138FFF28916A6D6877557260EE9BFD28F5D57C8AC216A4CAA33BC0` |
+| B | `3a757f0`, S3 unconditional | armed, `\_S3` kept | `2597E72E7B958AC9CD1FB00555DEB4DFBCA99F70C1D6A452D000DD5F8C2EEE68` |
+
+Both ran on 2 vCPU, 3 GiB, `core2_penryn_t9600` and the same pristine WinPE
+10.0.26100.1 disk.  **Both reached the WinPE console.**  A reached it at 933 s
+with `\_S3` removed and its own `SLP_TYP=S3` write (`0x2400`) to PM1a_CNT
+refused by the driver; B at 760 s.  The console frames are **byte-identical**,
+not merely similar, and the milestones before them were the same: driver
+entry/KAT, `BdsDxe: starting Boot0002`, the loader's `ExitBootServices` under
+VMX, and Windows' own `CPU1: SIPI vec=0x87` / `vec=0x01 -> launch`.
+
+**What this means at the bench:**
+
+* A frozen logo **after** `exit-summary why=ebs` is not explained by `\_S3`
+  being absent.  Do not flash an "all features on" build expecting this to
+  change: S3 has been unconditional since `2326133` (2026-12-11), and the
+  `PcdSse42HvS3Enable` / `PcdSse42HvS3TestArm` PCDs are no longer in the tree
+  or in the `usb-2026.12.12-*` images at all.  Each of those tags descends from
+  `2326133`; at the newest pre-deletion tag (`c1899dc`) `S3ResumePrepare`
+  reads both PCDs only inside one `DEBUG()` line and says the gates are gone.
+  The "PCD FALSE removes `\_S3`" behaviour is pre-2026-12-11 history, not a
+  property of a tagged release.
+* If the menu's status says `S3: armed (ACPI rev N, \_S3 present)`, the old
+  condition is not present.  If it says `S3: refused or absent`, that is a
+  different image, or ACPI tables the driver could not trust - record it, but
+  this experiment says it is not by itself a reason Windows cannot boot.
+* The guest's *sleep* support is a separate question: WinPE reports S3 is not
+  available in its own power policy (`docs/WINPE_S3.md`), so no
+  `SetSuspendState` reaches PM1a even with `\_S3` kept.  The freeze is not
+  WinPE sleep.
+
+**Instrument note.**  On this host the patched Bochs' `BX_TRACE` 1 Hz RIP
+sampler crashes `bochs.exe` (`0xc0000005`, RVA `0x115f63`) under this guest at
+25-250 s; the A/B runs above used the VGA framebuffer capture with the RIP
+trace off, and were stable to the console.  A Bochs crash is an instrument
+failure, never a guest observation.
+
 ### 4.2 `[U]` publishes block devices but no file system
 
 The board's recorded result: `blk 11 -> 13` (two new `BlockIo` handles), `part`
