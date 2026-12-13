@@ -461,13 +461,26 @@ SvmEnable (
   }
   gSse42HvSvmEntryCalls++;
 
+  //
+  // Write the out-parameter BEFORE any refusal below.  It is the live EFER, the
+  // value the caller must restore, and SvmEnable has changed nothing when it
+  // refuses - so a caller that unwinds with SvmDisable(*SavedEfer) puts back
+  // exactly what it found.  Leaving it unwritten is not a style issue: the
+  // value is then whatever the caller's stack held, and SvmDisable writes it
+  // straight into EFER.  Measured: a WRMSR of 0 to MSR_EFER with CR0.PG=1 is a
+  // #GP, and in the host's fail-closed IDT that is a shutdown, i.e. a silent
+  // machine reset in the middle of a guest boot.
+  //
+  Efer = AsmReadMsr64 (SVM_MSR_EFER);
+  *SavedEfer = Efer;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: SvmEnable - live EFER=0x%Lx saved for the restore, "
+          "HSAVE_PA=0x%Lx\n", Efer, HsavedPa));
+
   VmCr = AsmReadMsr64 (SVM_MSR_VM_CR);
   if ((VmCr & SVM_VM_CR_SVMDIS) != 0) {
     return EFI_UNSUPPORTED;
   }
-
-  Efer = AsmReadMsr64 (SVM_MSR_EFER);
-  *SavedEfer = Efer;
 
   if ((Efer & SVM_EFER_SVME) == 0) {
     AsmWriteMsr64 (SVM_MSR_EFER, Efer | SVM_EFER_SVME);
@@ -536,6 +549,21 @@ SvmDisable (
   // is the saved value with LMA masked; LME (bit 8) stays writable and is
   // restored as saved.
   //
+  // The value is also refused when it would not survive the architecture's own
+  // rule, rather than letting the #GP land in the host's fail-closed IDT (which
+  // is a reset).  A saved EFER with LME=0 while CR0.PG=1 cannot be written, and
+  // a zero EFER is never a state this backend handed the firmware.
+  //
+  if (((SavedEfer & SVM_EFER_LME) == 0) && ((AsmReadCr0 () & BIT31) != 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: SvmDisable would restore EFER=0x%Lx (LME=0) with "
+            "CR0.PG=1 - a #GP in the host's fail-closed IDT; leaving EFER alone\n",
+            SavedEfer));
+    return EFI_DEVICE_ERROR;
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: SvmDisable restores EFER=0x%Lx -> 0x%Lx (LMA masked)\n",
+          SavedEfer, SavedEfer & ~(UINT64)BIT10));
   AsmWriteMsr64 (SVM_MSR_EFER, SavedEfer & ~(UINT64)BIT10);
   return EFI_SUCCESS;
 }
@@ -1461,9 +1489,11 @@ SvmM2FillVmcb (
   payload, and publish the physical addresses.  Idempotent: a second call on the
   same CPU reuses the block.
 
-  Runtime-typed pages on purpose: they survive ExitBootServices, which is what a
-  later phase's deferred launch needs, and the address a guest's #VMEXIT returns
-  to must not be recycled underneath it.
+  RESERVED pages on purpose: they must survive ExitBootServices (the deferred
+  launch and the S3 wake entry use them after the firmware is gone) and the
+  guest OS must never be told they are usable RAM, because the address a
+  guest's #VMEXIT returns to must not be recycled underneath it.  See the
+  allocation's own comment for the measured failure the wrong type caused.
 **/
 STATIC
 EFI_STATUS
@@ -1488,9 +1518,27 @@ SvmVcpuPrepare (
 
   Pages      = SVM_VCPU_BLOCK_PAGES;
   MaxAddress = 0x00000000FFFFFFFFULL;
+  //
+  // EfiReservedMemoryType, NOT EfiRuntimeServicesData.
+  //
+  // The requirement is "survives ExitBootServices and the OS never reuses it".
+  // EfiRuntimeServicesData satisfies the first half and fails the second: the
+  // Linux boot protocol's e820 hand-off reports it as usable RAM (this tree's
+  // own loader maps it to E820 type 1 in harness/SelfTest.c), so the OS is
+  // entitled to allocate over the VMCB, the HSAVE page, the IOPM/MSRPM and this
+  // CPU's host stack.  Measured on the AMD-V real-OS arm: Linux 6.10.14's early
+  // memory init reused 0x3F945000 - this block's HSAVE page - the model caught
+  // the host state-save page no longer holding what VMRUN wrote
+  // ("HSAVE-PAGE-CORRUPTED"), the host resumed on a clobbered frame and the
+  // machine triple-faulted and reset, in every boot, at t=1.28 s.
+  //
+  // EfiReservedMemoryType is what the VT-x backend allocates its own per-CPU
+  // VMX-state arena and relocated copy as (VmxHost.c), for exactly this reason,
+  // and it survives ExitBootServices too: the OS keeps it out of its map.
+  //
   Status = gBS->AllocatePages (
                   AllocateMaxAddress,
-                  EfiRuntimeServicesData,
+                  EfiReservedMemoryType,
                   Pages,
                   &MaxAddress
                   );
@@ -1663,6 +1711,42 @@ SvmGetGuestPagingState (
   }
   SvmPagingStateFromVmcb (Vcpu->Vmcb, State);
   return EFI_SUCCESS;
+}
+
+/**
+  Publish the AMD-V guest-paging provider for an OS-facing run.
+
+  EmulatorGetPagingState() falls back to the VT-x machine model when no
+  provider is registered, and on this backend that model is not the guest's:
+  the guest's CR0/CR3/CR4/EFER live in the VMCB and are refreshed on every
+  #VMEXIT.  The pre-EBS self-tests publish the provider themselves, but the
+  two runs that execute an *OS* must publish it too, or the emulator's
+  instruction fetch walks the wrong page tables.  Measured before this was
+  wired: Linux's first emulated instruction after the kernel installed its own
+  CR3 was fetched at a kernel virtual address interpreted as a physical one,
+  which is outside the 0..4 GiB host identity map, and the host took #GP inside
+  EmulatorFetchGuestInstruction (RIP resolved to that function).
+
+  Pair every call with SvmPagingStateProviderOff(); the provider pointer is
+  per-CPU global state, not a stack value.
+**/
+VOID
+SvmPagingStateProviderOn (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  EmulatorSetPagingStateProvider (SvmGetGuestPagingState, Vcpu);
+}
+
+/**
+  Withdraw the AMD-V guest-paging provider (see SvmPagingStateProviderOn).
+**/
+VOID
+SvmPagingStateProviderOff (
+  VOID
+  )
+{
+  EmulatorClearPagingStateProvider ();
 }
 
 STATIC
@@ -3699,18 +3783,101 @@ SvmHandleMsrExit (
   }
 
   //
+  // PDPTR investigation: the instrumentation docs/CI.md cites for the fix.
+  //
+  // Every MSR intercept is logged for the first 64 accesses, because the two
+  // questions the blocker turns on - "was this access intercepted at all?" and
+  // "in what order did the guest touch EFER, CR0 and CR3?" - cannot be answered
+  // from the markers alone.  A native (unintercepted) access leaves no line
+  // here and does leave one in the model's own log, which is the control.
+  //
+  if ((Vcpu->MsrWrites + Vcpu->MsrReads) < 64) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u MSR exit #%u %a msr=0x%x at rip=0x%Lx\n",
+            Vcpu->Published.CpuIndex, (UINT32)(Vcpu->MsrWrites + Vcpu->MsrReads),
+            IsWrite ? "WRMSR" : "RDMSR", (UINT32)Msr, Guest->OrigRip));
+  }
+
+  //
   // Shadow rows.  The read answer comes from the guest's view, never from the
   // live MSR: the host's value is the host's.
   //
   switch (Msr) {
   case 0xC0000080u:                                  // EFER
+    //
+    // THE AUTHORITY IS THE VMCB, NOT THE SOFTWARE MIRROR.  On SVM the guest's
+    // EFER is VMCB.Save.Efer: VMRUN loads that field and every #VMEXIT writes
+    // the guest's live value back into it.  `Vcpu->MsrEferView` is only a copy
+    // of it, and the copy is per-image: this backend runs the OS-facing guest
+    // from a RELOCATED image copy (SvmHostPrepare) while the driver that seeded
+    // the mirror at launch lives in the original image.  Whichever image's
+    // dispatcher answers the read, the architectural value is the same, so the
+    // read must come from the VMCB - otherwise a RDMSR can answer a stale 0.
+    //
+    // Measured (docs/CI.md, "The AMD-V real-OS arms"): Linux 6.10.14's
+    // `common_startup_64` does `rdmsr EFER; bts SCE/NX; wrmsr`.  The RDMSR
+    // answered 0 while Save.Efer was 0x1D01, so the write carried 0x801 - no
+    // LME - and the VMCB then described a 32-bit PAE guest with CR0.PG=1 and a
+    // kernel PML4 in CR3.  VMRUN refused it ("VMRUN PDPTR check failed"), which
+    // is the architecture doing its job: the guest state was wrong.
+    //
     if (IsWrite) {
+      UINT64  EferViewBefore;
+      UINT64  EferSaveBefore;
+
       Written = (UINT64)X86GetGpr32 (REG_RAX) |
                 ((UINT64)X86GetGpr32 (REG_RDX) << 32);
+      EferViewBefore = Vcpu->MsrEferView;
+      EferSaveBefore = Vmcb->Save.Efer;
       Vcpu->MsrEferView = SvmMsrEferVisible (Written);
+      //
+      // EFER.LMA is read-only: the processor derives it as LME & CR0.PG, and
+      // the VMCB's EFER field is what VMRUN loads as the guest's EFER.  A
+      // guest write never carries LMA, so writing the view through verbatim
+      // would describe a long-mode guest as 32-bit PAE the moment it writes
+      // EFER.  Derive LMA here from the same two bits the paging walker uses,
+      // so the VMCB field always describes the mode the guest runs in.
+      //
+      Vcpu->MsrEferView &= ~(UINT64)SVM_EFER_LMA;
+      if (((Vmcb->Save.Cr0 & BIT31) != 0) &&
+          ((Vcpu->MsrEferView & SVM_EFER_LME) != 0)) {
+        Vcpu->MsrEferView |= SVM_EFER_LMA;
+      }
       Vmcb->Save.Efer   = Vcpu->MsrEferView | SVM_EFER_SVME;
+      //
+      // The value the guest asked for, where it came from, and what the VMCB
+      // now holds.  RAX:RDX are printed separately because a guest RMW
+      // (Linux: rdmsr, bts SCE/NX, xor edx, wrmsr) carries LME only if the
+      // RDMSR that fed it returned LME - which is the whole question here.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u WRMSR EFER at rip=0x%Lx rax=0x%x rdx=0x%x "
+              "written=0x%Lx lme=%u lma=%u | view 0x%Lx -> 0x%Lx | "
+              "Save.Efer 0x%Lx -> 0x%Lx | Save.Cr0=0x%Lx pg=%u cr3=0x%Lx "
+              "dispatcher=0x%Lx\n",
+              Vcpu->Published.CpuIndex, Guest->OrigRip,
+              (UINT32)X86GetGpr32 (REG_RAX), (UINT32)X86GetGpr32 (REG_RDX),
+              Written,
+              (UINT32)((Written & SVM_EFER_LME) != 0),
+              (UINT32)((Written & SVM_EFER_LMA) != 0),
+              EferViewBefore, Vcpu->MsrEferView,
+              EferSaveBefore, Vmcb->Save.Efer,
+              Vmcb->Save.Cr0, (UINT32)((Vmcb->Save.Cr0 & BIT31) != 0),
+              Vmcb->Save.Cr3, (UINT64)(UINTN)SvmExitDispatch));
     } else {
-      Value = Vcpu->MsrEferView;
+      //
+      // The guest's own EFER is the architectural field, SVME masked off (the
+      // host's bit).  See the comment at the top of this case.
+      //
+      Value = SvmMsrEferVisible (Vmcb->Save.Efer);
+      Vcpu->MsrEferView = Value;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u RDMSR EFER at rip=0x%Lx -> 0x%Lx "
+              "lme=%u lma=%u (from Save.Efer=0x%Lx) dispatcher=0x%Lx\n",
+              Vcpu->Published.CpuIndex, Guest->OrigRip, Value,
+              (UINT32)((Value & SVM_EFER_LME) != 0),
+              (UINT32)((Value & SVM_EFER_LMA) != 0),
+              Vmcb->Save.Efer, (UINT64)(UINTN)SvmExitDispatch));
     }
     break;
   case 0x00000277u:                                  // PAT
@@ -3744,11 +3911,33 @@ SvmHandleMsrExit (
       Value = Vcpu->MsrApicBaseView;
     }
     break;
+  //
+  // SYSCALL / SYSENTER: the VMCB field is the guest's saved view, but the
+  // instruction executes against the LIVE MSR.  VMRUN/#VMEXIT do NOT load or
+  // save these MSRs - AMD64 APM Vol. 2 section 15.5.2 lists FS, GS, TR, LDTR,
+  // KernelGsBase, STAR, LSTAR, CSTAR, SFMASK and SYSENTER_CS/ESP/EIP as the
+  // state VMSAVE/VMLOAD transfer, "complement[ing] the state save/restore
+  // abilities of VMRUN and #VMEXIT"; the KVM/SVM entry path is the proof that
+  // this is how silicon behaves (arch/x86/kvm/svm/vmenter.S does `vmload` of
+  // the guest VMCB before `vmrun` and `vmsave` of it after `#vmexit`, and
+  // `svm_copy_vmrun_state()` copies only the fields VMRUN handles).
+  //
+  // This backend does not call VMSAVE/VMLOAD around the OS-facing guest yet,
+  // so a shadowed write must also reach the hardware MSR or the guest's very
+  // first `syscall` executes with LSTAR=0 / STAR=0.  Measured on the AMD Linux
+  // arm: the kernel reached `Run /init` at t=2.41 s, /init's `syscall` jumped
+  // to CS=0:RIP=0 and the instruction fetch at 0 took #PF(0x10) at CPL 0 on the
+  // user stack, which is the double fault the arm used to report.  The VT-x
+  // backend makes the same choice for the same reason (Msr.c: "the guest's
+  // SYSCALL/SYSRET/SWAPGS execute against the hardware MSR ... Write it
+  // through"), and nothing that runs in the VMM uses these MSRs.
+  //
   case 0xC0000081u:                                  // STAR
     if (IsWrite) {
       Vcpu->MsrStarView = (UINT64)X86GetGpr32 (REG_RAX) |
                           ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Star   = Vcpu->MsrStarView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrStarView);
     } else {
       Value = Vcpu->MsrStarView;
     }
@@ -3758,6 +3947,7 @@ SvmHandleMsrExit (
       Vcpu->MsrLstarView = (UINT64)X86GetGpr32 (REG_RAX) |
                            ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Lstar   = Vcpu->MsrLstarView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrLstarView);
     } else {
       Value = Vcpu->MsrLstarView;
     }
@@ -3767,6 +3957,7 @@ SvmHandleMsrExit (
       Vcpu->MsrCstarView = (UINT64)X86GetGpr32 (REG_RAX) |
                            ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Cstar   = Vcpu->MsrCstarView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrCstarView);
     } else {
       Value = Vcpu->MsrCstarView;
     }
@@ -3776,6 +3967,7 @@ SvmHandleMsrExit (
       Vcpu->MsrFmaskView = (UINT64)X86GetGpr32 (REG_RAX) |
                            ((UINT64)X86GetGpr32 (REG_RDX) << 32);
       Vmcb->Save.Fmask   = Vcpu->MsrFmaskView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrFmaskView);
     } else {
       Value = Vcpu->MsrFmaskView;
     }
@@ -3784,6 +3976,7 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Vcpu->MsrSysenterCsView  = (UINT64)X86GetGpr32 (REG_RAX);
       Vmcb->Save.SysenterCs    = Vcpu->MsrSysenterCsView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrSysenterCsView);
     } else {
       Value = Vcpu->MsrSysenterCsView;
     }
@@ -3792,6 +3985,7 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Vcpu->MsrSysenterEspView = (UINT64)X86GetGpr32 (REG_RAX);
       Vmcb->Save.SysenterEsp   = Vcpu->MsrSysenterEspView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrSysenterEspView);
     } else {
       Value = Vcpu->MsrSysenterEspView;
     }
@@ -3800,6 +3994,7 @@ SvmHandleMsrExit (
     if (IsWrite) {
       Vcpu->MsrSysenterEipView = (UINT64)X86GetGpr32 (REG_RAX);
       Vmcb->Save.SysenterEip   = Vcpu->MsrSysenterEipView;
+      AsmWriteMsr64 (Msr, Vcpu->MsrSysenterEipView);
     } else {
       Value = Vcpu->MsrSysenterEipView;
     }
@@ -4046,7 +4241,18 @@ SvmHandleIoExit (
     SleepHandled = FALSE;
     if (SvmS3IsSleepPort (Port)) {
       Status = SvmS3HandleSleepWrite (Vcpu, Guest, Port, Size, Value);
-      if (EFI_ERROR (Status)) {
+      //
+      // EFI_UNSUPPORTED is the hook's "this is a PM1 write but not a sleep
+      // write" answer - the contract documented above is that it must be
+      // forwarded exactly like any other OUT.  EFI_ERROR() is true for it (the
+      // error bit is set), so testing EFI_ERROR() alone stopped the run on the
+      // FIRST write of the ACPI sequence: Linux writes SLP_TYP alone (0x0401,
+      // no SLP_EN) before writing SLP_TYP|SLP_EN, and that write is class NONE.
+      // Measured on the AMD S3 arm: "PM1 write ... SLP_TYP=1 class=0 armed=1"
+      // followed immediately by "STOP-UNWIND REFUSED ... last exit=0x7B", so
+      // the guest never reached the SLP_EN write.
+      //
+      if (EFI_ERROR (Status) && (Status != EFI_UNSUPPORTED)) {
         return Status;
       }
       SleepHandled = (BOOLEAN)(Status == EFI_SUCCESS);
@@ -4271,7 +4477,7 @@ SvmExitDispatch (
   // gated on the same per-VCPU policy that makes the 0x78 case resumable; the
   // M1/M2/M3 VMCBs keep byte-identical control areas from VMRUN to VMRUN.
   //
-  if (gSvmVcpu[CpuIndex].HltResumable) {
+  if (gSvmVcpu[CpuIndex].HltResumable || SvmHostLaunchGuestActive ()) {
     Vmcb->Control.Intercept |= SVM_INTERCEPT_HLT;
   }
 
@@ -4387,7 +4593,14 @@ SvmExitDispatch (
     //
     SvmApIcrSenderHalted (Vmcb);
 
-    if (!gSvmVcpu[CpuIndex].HltResumable) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u HLT exit at rip=0x%Lx hltresumable=%u "
+            "launchactive=%u\n",
+            (UINT64)CpuIndex, Guest->OrigRip,
+            (UINT32)gSvmVcpu[CpuIndex].HltResumable,
+            (UINT32)SvmHostLaunchGuestActive ()));
+
+    if (!gSvmVcpu[CpuIndex].HltResumable && !SvmHostLaunchGuestActive ()) {
       //
       // A synthetic test guest's HLT is the run's completion signal: write the
       // guest back and end the run, exactly as every M1/M2/M3 test expects.
@@ -4509,7 +4722,23 @@ SvmExitDispatch (
     Stats->UdExits++;
     Stats->LastUdRip = Guest->OrigRip;
     if (Stats->UdExits == 1) {
+      UINT8   UdBytes[4];
+      UINT64  UdLinear;
+
       Stats->FirstUdRip = Guest->OrigRip;
+      UdLinear = Vmcb->Save.Cs.Base + Guest->OrigRip;
+      if (!SvmGuestIs64Bit (Vmcb)) {
+        UdLinear &= 0xFFFFFFFFULL;
+      }
+      ZeroMem (UdBytes, sizeof (UdBytes));
+      (VOID)SvmReadGuestLinear (Vmcb, UdLinear, UdBytes, sizeof (UdBytes),
+                                TRUE, NULL, NULL);
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u first #UD after the launch at rip=0x%Lx "
+              "bytes=%02x %02x %02x %02x launchactive=%u\n",
+              (UINT64)CpuIndex, Guest->OrigRip, (UINT32)UdBytes[0],
+              (UINT32)UdBytes[1], (UINT32)UdBytes[2], (UINT32)UdBytes[3],
+              (UINT32)SvmHostLaunchGuestActive ()));
     } else if (Stats->UdExits == 2) {
       Stats->SecondUdRip = Guest->OrigRip;
     }
@@ -4638,6 +4867,41 @@ SvmExitDispatch (
   Stats->OtherExits++;
   if (Stats->OtherExits == 1) {
     Stats->OtherExitCode = ExitCode;
+    //
+    // Name the first exit that stopped the run.  Without this the caller can
+    // only report "the guest STOPPED": a real-OS boot that ends on an
+    // unexpected exit would leave no record of *which* exit it was, and the
+    // exit code is the whole diagnosis (SHUTDOWN 0x7F is a guest triple fault,
+    // 0xFFFFFFFF is a VMRUN that never entered).  One line per CPU, so an
+    // AP's stop is attributable too.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u unexpected #VMEXIT 0x%Lx at rip=0x%Lx cpl=%u "
+            "cr3=0x%Lx cr0=0x%Lx - no handler for it, the run stops\n",
+            (UINT64)CpuIndex, ExitCode, Guest->OrigRip, (UINT64)Vmcb->Save.Cpl,
+            Vmcb->Save.Cr3, Vmcb->Save.Cr0));
+    //
+    // PDPTR investigation: an EXITCODE of 0xFFFFFFFF... is the model refusing
+    // the VMRUN before it entered (SVM_EXIT_ERR), so the VMCB below is the state
+    // the rejected launch would have loaded.  Print the fields the model's own
+    // check reads - EFER (LME/LMA), CR0.PG, CR4.PAE, CR3 - plus the guest's
+    // software EFER view, because "the VMCB says 32-bit PAE" and "the guest was
+    // told 0" are different defects with the same symptom.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u refused-VMRUN state: Save.Efer=0x%Lx lme=%u "
+            "lma=%u | Save.Cr0=0x%Lx pg=%u | Save.Cr4=0x%Lx pae=%u | "
+            "Save.Cr3=0x%Lx | CS=0x%x attrib=0x%x L=%u | MsrEferView=0x%Lx | "
+            "exit=0x%Lx\n",
+            (UINT64)CpuIndex, Vmcb->Save.Efer,
+            (UINT32)((Vmcb->Save.Efer & SVM_EFER_LME) != 0),
+            (UINT32)((Vmcb->Save.Efer & SVM_EFER_LMA) != 0),
+            Vmcb->Save.Cr0, (UINT32)((Vmcb->Save.Cr0 & BIT31) != 0),
+            Vmcb->Save.Cr4, (UINT32)((Vmcb->Save.Cr4 & BIT5) != 0),
+            Vmcb->Save.Cr3, (UINT32)Vmcb->Save.Cs.Selector,
+            (UINT32)Vmcb->Save.Cs.Attrib,
+            (UINT32)((Vmcb->Save.Cs.Attrib & 0x0200u) != 0),
+            gSvmVcpu[CpuIndex].MsrEferView, ExitCode));
   }
   SvmWriteBackGuest (Vmcb, Guest);
   return 1;

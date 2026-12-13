@@ -1815,6 +1815,25 @@ SvmDeferredLaunchArmed (
   );
 
 /**
+  Publish the AMD-V guest-paging provider (the VMCB's CR0/CR3/CR4/EFER) to the
+  instruction emulator for an OS-facing VMRUN, and withdraw it afterwards.
+
+  The pre-EBS self-tests do this for their own runs; the deferred launch
+  (SvmHost.c) and the S3 wake entry (SvmS3.c) must do it too, or an emulated
+  instruction fetched at a guest virtual address is read as if it were
+  physical.
+**/
+VOID
+SvmPagingStateProviderOn (
+  IN SVM_VCPU  *Vcpu
+  );
+
+VOID
+SvmPagingStateProviderOff (
+  VOID
+  );
+
+/**
   Stop the firmware's periodic timer and drain its pending notifications before
   the capture launch.  The launch runs inside the ExitBootServices wrapper with
   the TPL raised, so the guest's first instruction is the caller's
@@ -1855,6 +1874,31 @@ SvmLaunchResetCounters (
 EFI_STATUS
 SvmDeferredLaunch (
   IN BOOLEAN  BootServicesIntact
+  );
+
+/**
+  TRUE once SvmDeferredLaunch has entered the guest.  The exit dispatcher uses
+  it to keep the OS-facing launch's HLT an idle even if the per-VCPU BOOLEAN is
+  not visible from the image the dispatcher runs from.  This is the same
+  cross-image rule the EFER read follows: the answer must not depend on which
+  copy of a software flag is live.
+**/
+BOOLEAN
+SvmHostLaunchGuestActive (
+  VOID
+  );
+
+/**
+  The launch stop refusal, called by AsmSvmLaunchGuest's unwind with RSP on the
+  VMM-owned host stack AFTER the guest has run.  It never returns: it names the
+  stop, restores EFER from the VMM-owned saved value, and halts.  Returning to
+  the caller's frame is impossible by construction - that frame is guest stack
+  once the first #VMEXIT has happened.
+**/
+VOID
+EFIAPI
+SvmHostStopRefuse (
+  IN UINTN  Status
   );
 
 /**

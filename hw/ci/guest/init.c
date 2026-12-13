@@ -58,10 +58,29 @@
 #define S3_ARM  0
 #endif
 
+//
+// How many CPUs this guest expects.  The Intel arms boot a 2-vCPU machine and
+// the kernel brings both up; the AMD-V arm's launch pins the guest's MADT to
+// the BSP (hw/svm/SvmAp.c), so the SVM guest is built with -DEXPECT_CPUS=1 and
+// asserts a one-CPU boot instead of reporting a failure for the CPU the
+// backend cannot present yet.  Same kernel, same loader, one constant.
+//
+#ifndef EXPECT_CPUS
+#define EXPECT_CPUS 2
+#endif
+
 #if defined(GUEST_BUILD_S3)
+#if EXPECT_CPUS >= 2
 #define GUEST_BUILD  "s3"
 #else
+#define GUEST_BUILD  "s3-1cpu"
+#endif
+#else
+#if EXPECT_CPUS >= 2
 #define GUEST_BUILD  "2cpu"
+#else
+#define GUEST_BUILD  "1cpu"
+#endif
 #endif
 
 #define ARRAY_SIZE(a)  (sizeof (a) / sizeof ((a)[0]))
@@ -517,20 +536,29 @@ OnlineHasAllCpus (
   )
 {
   size_t  I;
-  int     Has0 = 0;
-  int     Has1 = 0;
+  int     Seen[EXPECT_CPUS];
+  int     Cpu;
+
+  for (Cpu = 0; Cpu < EXPECT_CPUS; Cpu++) {
+    Seen[Cpu] = 0;
+  }
 
   for (I = 0; Online[I] != 0; I++) {
-    if (Online[I] == '0') {
-      Has0 = 1;
-    } else if (Online[I] == '1') {
-      Has1 = 1;
+    if ((Online[I] >= '0') && (Online[I] < (char)('0' + EXPECT_CPUS))) {
+      Seen[Online[I] - '0'] = 1;
     }
   }
 
-  return Has0 && Has1;
+  for (Cpu = 0; Cpu < EXPECT_CPUS; Cpu++) {
+    if (!Seen[Cpu]) {
+      return 0;
+    }
+  }
+
+  return 1;
 }
 
+#if EXPECT_CPUS >= 2
 static int
 Cpu1Online (
   void
@@ -573,6 +601,7 @@ WaitForCpu1 (
   }
   Puts ("\n");
 }
+#endif /* EXPECT_CPUS >= 2 */
 
 static void
 S3Arm (
@@ -640,19 +669,33 @@ S3Arm (
   PutHex ((uint64_t)((Ret < 0) ? (uint64_t)(-Ret) : 0));
   Puts (")\n");
 
+#if EXPECT_CPUS >= 2
   WaitForCpu1 ();
+#endif
 
   if (ReadFile ("/sys/devices/system/cpu/online", Sleep, sizeof (Sleep)) >= 0) {
     Trim (Sleep);
     Puts ("GUEST: online now = [");
     Puts (Sleep);
     Puts ("]\n");
-    if (OnlineHasAllCpus (Sleep) && (Cpu1Online () == 1)) {
-      Puts ("GUEST: S3-OK cpu1_online=1 online=[");
+    if (OnlineHasAllCpus (Sleep)
+#if EXPECT_CPUS >= 2
+        && (Cpu1Online () == 1)
+#endif
+        )
+    {
+      Puts ("GUEST: S3-OK");
+#if EXPECT_CPUS >= 2
+      Puts (" cpu1_online=1");
+#else
+      Puts (" cpus=");
+      PutUint ((uint64_t)EXPECT_CPUS);
+#endif
+      Puts (" online=[");
       Puts (Sleep);
       Puts ("]\n");
     } else {
-      Puts ("GUEST: S3-FAIL cpu1 did not come back online\n");
+      Puts ("GUEST: S3-FAIL the expected CPU set is not online after the wake\n");
     }
   } else {
     Puts ("GUEST: S3-FAIL cannot read /sys/devices/system/cpu/online\n");
@@ -764,7 +807,7 @@ GuestMain (
     Puts ("GUEST: X2APIC-ABSENT\n");
   }
 
-  if ((Processors >= 2) && OnlineHasAllCpus (Online)) {
+  if ((Processors == EXPECT_CPUS) && OnlineHasAllCpus (Online)) {
     Puts ("GUEST: SMP-OK\n");
   } else {
     Puts ("GUEST: SMP-FAIL\n");

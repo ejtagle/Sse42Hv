@@ -30,6 +30,18 @@
 #                 (S3VmxReArm), which rebuilds VMX, re-parks the APs and
 #                 re-launches the BSP; OVMF then transfers to the guest's own
 #                 FACS waking vector, which runs under the hypervisor.
+#   svm-linux     a real Linux guest on the AMD-V backend (turion64_tyler).
+#                 The driver installs SVM, proves the host identity map,
+#                 VMRUNs at ExitBootServices, and the kernel boots from the
+#                 loader's boot_params.  The SVM launch pins the guest's MADT
+#                 to the BSP (hw/svm/SvmAp.c), so the guest runs on ONE CPU
+#                 and the arm asserts that, not two: the two-CPU claim needs
+#                 AP virtualization the SVM backend does not have yet.
+#   svm-linux-s3  the same guest with S3_ARM=1 on the AMD-V backend through
+#                 the FACS wake chain the AMD path owns (SvmS3.c): the SLP_EN
+#                 trap, both FACS fields stashed/patched, the real OUT, the
+#                 reset, VM_CR/EFER.SVME/VM_HSAVE_PA re-armed, the APs
+#                 re-parked and the guest entered at its own stashed vector.
 #
 #   powershell -File .github\scripts\assert-rig.ps1 `
 #       -Com1 out\ci-rig\com1.out -Com2 out\ci-rig\com2.out `
@@ -42,7 +54,8 @@ param(
     [Parameter(Mandatory = $true)][string]$BochsLog,
     [string]$KatAudit = "",
     [ValidateSet("launcher", "linux-2cpu", "linux-x2apic", "linux-s3",
-                 "vtx-s3-legacy", "vtx-s3-pi")]
+                 "vtx-s3-legacy", "vtx-s3-pi",
+                 "svm-linux", "svm-linux-s3")]
     [string]$Mode = "launcher"
 )
 
@@ -74,8 +87,13 @@ trap {
 $errors = New-Object System.Collections.Generic.List[string]
 $launcherMode  = $Mode -eq "launcher"
 $s3LaunchMode  = $Mode -in @("vtx-s3-legacy", "vtx-s3-pi")
+$svmMode       = $Mode -in @("svm-linux", "svm-linux-s3")
 $linuxMode     = (-not $launcherMode) -and (-not $s3LaunchMode)
 $expectedCpus  = if ($linuxMode -or $s3LaunchMode) { 2 } else { 1 }
+# The SVM launch pins the guest's MADT to the BSP (hw/svm/SvmAp.c): the
+# emulated machine has two vCPUs, the guest is told about one.  The guest
+# build is compiled with EXPECT_CPUS=1 for these arms (hw/ci/guest/init.c).
+$guestCpus     = if ($svmMode) { 1 } else { 2 }
 
 function Read-Text([string]$Path) {
     # .NET APIs, not Test-Path/Get-Content: the latter go through the
@@ -142,9 +160,24 @@ $evidencePath = Join-Path $resultDir "assertion-evidence.txt"
 # (269 vs 265 at the last measurement).  This asserts both "the whole battery
 # ran" and "nothing failed" without pinning a total that a new KAT would
 # invalidate.
+#
+# The AMD-V arms do not run it and must not be asserted to.  The battery is a
+# VT-x machine-model harness (it drives the VMCS-backed paging provider and
+# leaves state the SVM launch does not expect); the AMD entry path installs the
+# SVM backend and defers the launch, and calling EmulatorKAT() there was
+# measured to stall the arm (13 min where the same arm without it stopped at
+# 26 s) and was reverted.  Requiring the line here would be an assertion that
+# can never pass.  The AMD arms' instruction-level evidence is the guest
+# itself: the identity-map test, VMRUN, the kernel, /init and its syscalls,
+# and GUEST: DONE.  "KAT not run on this back-end" is the honest statement,
+# not a pass.
 # ---------------------------------------------------------------------------
-$katMatch = [regex]::Match($com2, '\[KAT\] === Summary: (\d+) passed, (\d+) failed ===')
 $katTotal = 0
+if ($svmMode) {
+    $katNotApplicable = $true
+    Write-Output "KAT: not required for mode $Mode (VT-x machine-model battery; the AMD entry path does not run it - see docs/CI.md)"
+} else {
+$katMatch = [regex]::Match($com2, '\[KAT\] === Summary: (\d+) passed, (\d+) failed ===')
 if (-not $katMatch.Success) {
     $errors.Add("MISSING: '[KAT] === Summary: <N> passed, 0 failed ===' in COM2 - the KAT battery did not complete (or reported failures)")
 } else {
@@ -171,17 +204,39 @@ if ($floor -le 0) {
 if ($katTotal -lt $floor) {
     $errors.Add("KAT SHORT: run reported $katTotal passes, but the source has $floor KAT_PASS call sites - part of the battery was skipped")
 }
+}
 
 # ---------------------------------------------------------------------------
 # The driver banner / entry path (all DEBUG_INFO on COM2).  The CPU count is
 # part of the claim: 1 vCPU for the original launcher arm, 2 for every Linux
 # arm (S3 must exercise the AP park/re-arm path, not a single-CPU resume).
 # ---------------------------------------------------------------------------
-Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ==='
+if (-not $svmMode) { Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ===' }
 Need "driver CPU detection line"    $com2 ("\[Sse42Hv\] detected " + $expectedCpus + " logical CPU\(s\)")
-Need "driver VMX initialisation"    $com2 '\[Sse42Hv\] initialising VMX'
-Need "deferred launch decision"     $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
-Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
+if ($svmMode) {
+    #
+    # The AMD-V launch path.  It has no VMCS and no VMLAUNCH, so asserting the
+    # VT-x lines here would fail on a correct AMD boot; the positive proof is
+    # the SVM install, the identity-map test, the deferred launch arm and the
+    # handoff line, plus the guest itself in the Linux section below.
+    #
+    Need "AMD: the gate selected SVM"      $com2 '\[Sse42Hv\] backend: gate SELECTED=SVM'
+    Need "AMD: no VMX entry"               $com2 'VMX-entry-calls=0'
+    Need "AMD: the backend installed"      $com2 'the SVM backend is INSTALLED'
+    Need "AMD: identity map proved"        $com2 'SVM identity map: PASS'
+    Need "AMD: deferred launch armed"      $com2 'SVM: deferred launch ARMED'
+    Need "AMD: ExitBootServices handoff"   $com2 'SVM: ExitBootServices handoff'
+    Need "AMD: guest pinned to the BSP"    $com2 'SVM: guest CPU pin - MADT enabled=1'
+    Need "AMD: launch invariant holds"     $com2 'SVM AP invariant: launch allowed'
+    Need "AMD: VMRUN entered the guest"    $com2 'SVM: launch guest.s first #VMEXIT code=0x[0-9A-Fa-f]+'
+    Forbid "AMD: no VMX initialisation"    $com2 'initialising VMX'
+    Forbid "AMD: no VMLAUNCH"              $com2 'VMLAUNCH'
+    Forbid "AMD: no VmxInitialize"         $com2 'VmxInitialize'
+} else {
+    Need "driver VMX initialisation"    $com2 '\[Sse42Hv\] initialising VMX'
+    Need "deferred launch decision"     $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
+    Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
+}
 Forbid "deferred launch failure"    $com2 'deferred launch FAILED'
 Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
@@ -252,8 +307,8 @@ if ($launcherMode -or $s3LaunchMode) {
     Need "kernel ran init"             $com1 'Run /init as init process'
     Need "guest banner"                $com1Guest 'GUEST: entry build='
     Need "guest kernel version"        $com1Guest 'GUEST: kver=Linux version 6\.10\.14'
-    Need "guest processor count"       $com1Guest 'GUEST: cpuinfo processors=2'
-    Need "guest online set"            $com1Guest 'GUEST: online=\[0-1\]'
+    Need "guest processor count"       $com1Guest ('GUEST: cpuinfo processors=' + $guestCpus)
+    Need "guest online set"            $com1Guest $(if ($svmMode) { 'GUEST: online=\[0\]' } else { 'GUEST: online=\[0-1\]' })
     Need "guest completion marker"     $com1Guest 'GUEST: DONE'
 
     Forbid "kernel panic"              $com1 'Kernel panic'
@@ -264,8 +319,12 @@ if ($launcherMode -or $s3LaunchMode) {
 
     # The guest's own SMP verdict is required for every Linux arm.
     Need "guest SMP pass marker"       $com1Guest 'GUEST: SMP-OK'
-    Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
-    Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
+    if ($svmMode) {
+        Need "kernel counted the pinned CPU" $com1 'smp: Brought up 1 node, 1 CPU'
+    } else {
+        Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
+        Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
+    }
 
     if ($Mode -eq "linux-2cpu") {
         # -------------------------------------------------------------------
@@ -383,6 +442,48 @@ if ($launcherMode -or $s3LaunchMode) {
 }
 
 # ---------------------------------------------------------------------------
+# The AMD-V S3 cycle (docs/S3_SVM_AP_RESUME.md section 4).  On SVM the S3
+# #VMEXIT is never resumed: the platform is a package reset, so the driver
+# publishes a stub, executes the real OUT, the machine restarts at the stub,
+# SVM is rebuilt from the reset state (VM_CR / EFER.SVME / VM_HSAVE_PA), every
+# AP is re-parked and the guest is VMRUN at its own stashed waking vector.
+# ---------------------------------------------------------------------------
+if ($Mode -eq "svm-linux-s3") {
+    Need "S3 armed in the driver"        $com2 'S3 ARMED|S3-SVM: wake chain prepared'
+    # The AMD path parks the AP at the ExitBootServices notification and marks it
+    # with the [AP-PARKED] breadcrumb (measured on the local turion64_tyler S3
+    # run); the "S3 ENTRY: parking N AP(s)" text is the VT-x S3 launcher's line.
+    Need "S3 parked the AP"              $com2 '\[AP-PARKED\]'
+    Need "every AP parked before sleep"  $com2 'APs pre-staged=1, every other CPU is excluded by the MADT pin'
+    Need "SLP_EN trapped and classified" $com2 'S3-SVM: PM1 write port=0x[0-9A-Fa-f]+ size=[0-9]+ value=0x[0-9A-Fa-f]+ .*class=1 armed=1'
+    Need "both FACS fields stashed"      $com2 'S3 wake: published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed'
+    # The AMD S3 exit is not resumed: the handler writes the real OUT and the
+    # platform restarts at the published stub.  "S3 WAKE: stage 3 (C) entered"
+    # is the measured proof that the OUT reached the chipset, and the bochs.log
+    # "cpu reset: S3 resume, waking vector" assertion below is the model's half.
+    Need "real sleep OUT reached the chipset" $com2 'S3 WAKE: stage 3 \(C\) entered'
+    Need "platform reset at the stub"    $log  'cpu reset: S3 resume, waking vector 0x'
+    Need "post-reset entry ran"          $com2 'S3-SVM: post-reset entry'
+    Need "VM_CR read after the reset"    $com2 'S3-SVM: VM_CR=0x[0-9A-Fa-f]+ SVMDIS=[01] LOCK=[01]'
+    Need "SVM re-enabled from reset"     $com2 'S3-SVM: SVM re-enabled from the reset state'
+    Need "VM_HSAVE_PA verified"          $com2 'S3-SVM: SVM re-enabled from the reset state.*VM_HSAVE_PA=0x'
+    Need "VV cache invalidated"          $com2 'S3-SVM: VV capture cache invalidated'
+    Need "every AP re-parked"            $com2 'S3-SVM: AP re-park: 1/1 AP\(s\) back under SVM after the reset'
+    Need "invariant holds after resume"  $com2 'S3-SVM: invariant holds - guest_visible_cpus=1'
+    Need "guest entered at its vector"   $com2 'S3-SVM: VMRUN -> guest at CS:IP [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), real mode'
+    Need "guest selected deep sleep"     $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
+    Need "guest requested S3"            $com1Guest "S3INIT: writing 'mem' to /sys/power/state"
+    Need "guest resumed"                 $com1Guest 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
+    Need "guest S3 verdict"              $com1Guest 'GUEST: S3-OK'
+    Forbid "S3 refused"                  $com2 'S3-SVM: REFUSED|S3-SVM: nothing serviceable'
+    Forbid "S3 fail-closed"              $com2 'S3-SVM: FATAL'
+    Forbid "S3 did not suspend"          $com2 'S3-SVM: the platform did not suspend'
+    Forbid "S3 wake chain refused"       $com2 'S3-SVM: the wake chain refused'
+    Forbid "guest S3 failure"            $com1Guest 'GUEST: S3-FAIL'
+    Forbid "guest S3INIT failure"        $com1Guest 'S3INIT: FAIL'
+}
+
+# ---------------------------------------------------------------------------
 # The VT-x S3 cycle (both resume mechanisms).  These are the milestones the
 # AMD-V proof established (docs/S3_SVM_AP_RESUME.md section 4), asserted here on
 # the Intel backend: guest publishes its own FACS waking vector and writes
@@ -468,14 +569,15 @@ $key2 = @($com2 -split "`n" | Where-Object {
 $key1 = @($com1 -split "`n" | Where-Object {
     $_ -match 'CI-LAUNCHER: (DXE|ReadyToBoot|ExitBootServices|guest CPUID|guest workload)|SELFTEST\]|Linux version|smp: Brought|GUEST:|S3INIT:'
 } | Select-Object -Last 12) -join " | "
-$evidenceText = ("mode=" + $Mode + " KAT=" + $katTotal + " floor=" + $floor +
+$katLabel = if ($svmMode) { "n/a" } else { "$katTotal/0" }
+$evidenceText = ("mode=" + $Mode + " KAT=" + $katLabel + " floor=" + $floor +
     " driverlines=" + $driverLines + " status=[" + $statusText + "]`nCOM2=[" +
     $key2 + "]`nCOM1=[" + $key1 + "]")
 [System.IO.File]::WriteAllText($evidencePath, $evidenceText)
 [System.IO.File]::WriteAllText($errorsPath, ($errors -join "`n"))
 
 Write-Output "assert mode          : $Mode (expected $expectedCpus vCPU)"
-Write-Output "KAT total reported   : $katTotal (floor from source: $floor)"
+Write-Output "KAT total reported   : $katLabel (floor from source: $floor)"
 Write-Output "driver lines (COM2)  : $driverLines"
 Write-Output "driver log bytes     : $($com2.Length)"
 Write-Output "guest/launcher bytes : $($com1.Length)"
@@ -512,6 +614,10 @@ $claim = if ($Mode -eq "launcher") {
     "KAT $katTotal/0, Linux 6.10 guest booted under VMX from the loader's initramfs (kernel accepted boot_params, RAMDISK, Run /init), 2 CPUs online, framebuffer console on the VESA LFB, no crash markers"
 } elseif ($Mode -eq "linux-x2apic") {
     "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
+} elseif ($Mode -eq "svm-linux") {
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, kernel accepted boot_params, /init ran and executed its syscalls, 1 CPU (the SVM MADT pin), no crash markers"
+} elseif ($Mode -eq "svm-linux-s3") {
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), AMD-V 1-vCPU+1-parked-AP S3 through the FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, AP parked, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, AP re-parked, guest VMRUN at its own stashed vector and resumed"
 } elseif ($Mode -eq "vtx-s3-legacy") {
     "KAT $katTotal/0, VT-x 2-vCPU S3 through the LEGACY FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, 1/1 AP parked, platform reset, stub rebuilt VMX, AP re-parked, guest entered at its own vector in VM86 and idle in HLT"
 } elseif ($Mode -eq "vtx-s3-pi") {
@@ -563,7 +669,20 @@ if ($s3LaunchMode) {
     $blob = [regex]::Match($com1, 'RV346573534476483200006578M334E4753')
     if ($blob.Success) { $evidence += ("guest resume blob: " + $blob.Value) }
 }
-$notice = ("KAT " + $katTotal + "/0 " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
+if ($Mode -eq "svm-linux-s3") {
+    foreach ($pattern in @(
+        'S3-SVM: PM1 write[^\r\n]*',
+        'S3 wake: published stub[^\r\n]*',
+        'S3-SVM: post-reset entry[^\r\n]*',
+        'S3-SVM: SVM re-enabled from the reset state[^\r\n]*',
+        'S3-SVM: VMRUN -> guest at CS:IP[^\r\n]*',
+        'S3INIT: WAKE-OK[^\r\n]*',
+        'GUEST: S3-OK[^\r\n]*')) {
+        $m = [regex]::Match($com2 + "`n" + $com1, $pattern)
+        if ($m.Success) { $evidence += $m.Value }
+    }
+}
+$notice = ("KAT " + $katLabel + " " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
 Write-Output ("::notice title=RIG PASS (" + $Mode + ")::" + $notice)
 
 Write-Output ""

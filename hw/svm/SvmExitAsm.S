@@ -428,15 +428,35 @@ ASM_PFX(AsmSvmLaunchReturnPc):
     ret
 
 # -----------------------------------------------------------------------------
-# The launch unwind (also the prepare-failure path, where RAX already holds the
-# status).  The frame, the saved callee registers and the caller's RSP/RIP all
-# live on the host stack; return to the caller's stack with the exact state a
-# normal `ret` would produce.  The guest may have overwritten the original
-# return-address slot below its RSP, so the slot is rewritten from the frame
-# before `ret`; RAX (the status) is never touched.
+# The launch unwind.
+#
+# There are two cases, and conflating them was the round-5 defect:
+#
+#   * the guest NEVER RAN (SvmLaunchGuestPrepare failed, or the VMRUN itself
+#     was refused): mSvmLaunchStopped is 0, the caller's frame is untouched,
+#     and returning to it with the exact state a normal `ret` would produce is
+#     correct.  The guest may still have overwritten the original return-address
+#     slot below its RSP in the refused-VMRUN case, so the slot is rewritten
+#     from the frame before `ret`.
+#
+#   * the guest RAN and then stopped (the dispatcher returned nonzero):
+#     mSvmLaunchStopped is 1, and every byte below the caller's RSP belongs to
+#     the guest - an OS reuses it.  Returning there would read a clobbered
+#     frame (measured: SavedEfer 0xD01 -> 0x0) and then execute the relocated
+#     copy with the guest's CR3 installed (#GP, silent reset).  RSP is still on
+#     the VMM-owned host stack here, so the stop is refused there instead:
+#     SvmHostStopRefuse() reads only VMM-owned state and does not return.
+#
+# RAX (the status) is preserved across the decision in the frame's stop-kind
+# slot; it is no longer needed once the launch has run.
 # -----------------------------------------------------------------------------
 .Llaunch_return:
     mov    %eax, %eax               # zero-extend the status in RAX
+    mov    %rax, F_STOP_KIND(%rsp)  # keep the status for the refusal
+    lea    ASM_PFX(mSvmLaunchStopped)(%rip), %rax
+    cmpl   $0, (%rax)
+    jne    .Llaunch_refuse
+    mov    F_STOP_KIND(%rsp), %rax
     mov    0x48(%rsp), %r15
     mov    0x50(%rsp), %r14
     mov    0x58(%rsp), %r13
@@ -451,6 +471,20 @@ ASM_PFX(AsmSvmLaunchReturnPc):
     sub    $8, %rsp
     mov    %r11, (%rsp)             # restore the return address slot
     ret                             # RAX = status, RSP = caller RSP
+
+.Llaunch_refuse:
+    #
+    # The guest ran.  Stay on the host stack: 0x28 keeps the Microsoft x64
+    # 32-byte home area and puts the call site at 16-byte alignment (the frame
+    # base is 8 mod 16).  SvmHostStopRefuse never returns.
+    #
+    mov    F_STOP_KIND(%rsp), %rcx
+    sub    $0x28, %rsp
+    call   ASM_PFX(SvmHostStopRefuse)
+1:
+    cli
+    hlt
+    jmp    1b
 
 # -----------------------------------------------------------------------------
 # The NMI doorbell's host gate (IDT vector 2, 64-bit interrupt gate).

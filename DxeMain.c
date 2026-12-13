@@ -5175,6 +5175,25 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] entry: AMD-V (SVM) backend installed - returning before "
             "the VT-x machine model (no VMCS, no VMXON, no VMX AP bring-up)\n"));
+    //
+    // The machine CPU count is the same quantity the VT-x path prints as
+    // "detected N logical CPU(s)", and the AMD arm's assertion reads that line.
+    // Locate MP services here (the VT-x locate is below the AMD return) so the
+    // evidence is emitted on both backends.
+    //
+    {
+      EFI_MP_SERVICES_PROTOCOL  *SvmMp = NULL;
+      UINTN                      SvmCpus = 0;
+      UINTN                      SvmEnabled = 0;
+
+      if (!EFI_ERROR (gBS->LocateProtocol (&gEfiMpServiceProtocolGuid, NULL,
+                                           (VOID **)&SvmMp)) &&
+          (SvmMp != NULL)) {
+        (VOID)SvmMp->GetNumberOfProcessors (SvmMp, &SvmCpus, &SvmEnabled);
+      }
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] detected %lu logical CPU(s)\n",
+              (UINT64)SvmCpus));
+    }
     Sse42HvHwConsole (
       L"Sse42Hv: AMD-V (SVM) backend selected - driver installed\r\n");
     Sse42HvHwConsole (

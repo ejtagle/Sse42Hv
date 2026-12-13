@@ -38,6 +38,11 @@
 #              the driver take the FACS wake-chain branch; the rig-only port
 #              channel (PcdSse42HvS3WakeChainPorts) is on so Bochs restarts at
 #              the stub the driver published.
+#   linuxlegacy : the `linux` platform shape with PcdSse42HvS3ForceWakeChain=TRUE.
+#              The AMD-V S3 path owns the FACS wake chain and has no PI
+#              boot-script re-arm (hw/svm/SvmS3.c), so the AMD Linux S3 arm runs
+#              this firmware; the same firmware on a Penryn (core2_penryn_t9600)
+#              is the Intel control for that arm.
 #
 # The edk2 tree must be checked out at the pinned commit (EDK2_SHA in
 # .github/workflows/rig.yml).  On Windows its BaseTools are expected to be
@@ -49,7 +54,7 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [string]$OutDir = "out/ci-rig",
     [string]$PackageName = "Sse42Hv",
-    [ValidateSet("launcher", "linux", "x2", "diag", "s3launcher", "s3legacy", "amd")]
+    [ValidateSet("launcher", "linux", "x2", "diag", "s3launcher", "s3legacy", "amd", "linuxlegacy")]
     [string]$Variant = "launcher",
     [string]$Toolchain = "CLANGPDB",
     [string]$PythonCommand = "",
@@ -165,6 +170,23 @@ switch ($Variant) {
         $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
         $LoaderStage        = "CiLauncher"
         $DiagProfile        = $true
+    }
+    "linuxlegacy" {
+        # The AMD-V S3 arm: the `linux` platform shape (xAPIC, S3 armed, the
+        # wake-chain port channel) with the FACS wake chain forced.  The
+        # AMD backend has no PI boot-script re-arm - SvmS3.c rebuilds SVM from
+        # the reset state at the FACS wake chain - so this is the only firmware
+        # on which the SVM S3 cycle can run.  On a Penryn the same firmware is
+        # the Intel control: one firmware, two back-ends.  PcdSse42HvS3WakeChain
+        # is TRUE by default in the driver's DEC (there is no S3 build switch),
+        # so no variant sets it.
+        $ForceX2Apic        = $false
+        $LinuxDropIoApic    = $true
+        $S3WakeChainPorts   = $true
+        $S3ForceWakeChain   = $true
+        $Verbose            = $false
+        $LoaderInf          = "Sse42Hv/SelfTest/SelfTest.inf"
+        $LoaderStage        = "SelfTest"
     }
     "s3launcher" {
         # The S3 cycle with the PI boot-script dispatch resume.  xAPIC: the

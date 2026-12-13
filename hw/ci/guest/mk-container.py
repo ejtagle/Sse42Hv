@@ -47,6 +47,29 @@ def main():
         raise SystemExit("empty kernel image")
     if not initrd:
         raise SystemExit("empty initramfs")
+    #
+    # The kernel decides "this is a compressed initramfs" from the first two
+    # bytes.  Prove the stream here, at the one point every container passes
+    # through, instead of discovering it in the guest as
+    # "Initramfs unpacking failed: invalid magic at start of compressed archive".
+    # A host-side text pipeline (PowerShell 5.1's `>` re-encodes a native
+    # command's stdout as UTF-16LE) turns 1f 8b into ff fe 1f 00 and every
+    # invalid UTF-8 byte into U+FFFD: a 2.4 KiB gzip becomes a 4.8 KiB
+    # non-archive that no later stage can recognise.  Measured on the AMD-V
+    # arm's guest-normal-1cpu.bin; the Intel containers, built through a
+    # binary-safe path, carried 1f 8b.
+    #
+    if initrd[:2] != b"\x1f\x8b":
+        raise SystemExit(
+            "initramfs is not a gzip stream (first bytes %s, expected 1f8b); "
+            "it was produced through a text-mode pipeline"
+            % initrd[:4].hex()
+        )
+    if kernel[:4] != b"\x7fELF":
+        raise SystemExit(
+            "kernel is not a raw ELF vmlinux (first bytes %s)"
+            % kernel[:4].hex()
+        )
 
     with open(args.output, "wb") as handle:
         handle.write(MAGIC)

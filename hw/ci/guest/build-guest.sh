@@ -65,6 +65,11 @@ build_init() {
 echo "=== building the guest inits ==="
 build_init "$OUT/init"
 build_init "$OUT/init-s3" -DS3_ARM=1 -DGUEST_BUILD_S3=1
+# The AMD-V arm's guest: the SVM launch pins the MADT to the BSP, so this
+# variant expects ONE CPU (hw/ci/guest/init.c, EXPECT_CPUS).  Same kernel, same
+# loader, same init source; only the expected CPU count differs.
+build_init "$OUT/init-1cpu" -DEXPECT_CPUS=1
+build_init "$OUT/init-s3-1cpu" -DS3_ARM=1 -DGUEST_BUILD_S3=1 -DEXPECT_CPUS=1
 
 # The guest CPU is a Penryn: an instruction it does not implement is a #UD in
 # user space, and there is no console to report it.  -march=core2 above pins
@@ -85,22 +90,60 @@ isa_check_init() {
 }
 isa_check_init "$OUT/init"
 isa_check_init "$OUT/init-s3"
+isa_check_init "$OUT/init-1cpu"
+isa_check_init "$OUT/init-s3-1cpu"
 
 mkdir -p "$OUT/initramfs"
 for name in dev proc sys tmp; do
     mkdir -p "$OUT/initramfs/$name"
 done
 
+# The kernel's initramfs unpacker dispatches on the first two bytes of the
+# stream (1f 8b for gzip).  A redirection through a text-mode host pipeline
+# silently replaces those bytes, and the guest then reports only
+# "invalid magic at start of compressed archive" - after a two-minute boot.
+# Prove the artefact here, where the failure names the file and the bytes.
+check_initrd() {
+    local gz="$1" cpio="$2" magic
+    magic="$(od -An -tx1 -N2 "$gz" | tr -d ' \n')"
+    if [ "$magic" != "1f8b" ]; then
+        echo "$gz is not a gzip stream (first bytes $magic); it was produced" >&2
+        echo "through a text-mode pipeline.  Build it with a binary redirect:" >&2
+        echo "    gzip -9 -n -c $cpio > $gz" >&2
+        exit 1
+    fi
+    gzip -t "$gz"
+    if [ "$(od -An -tc -N6 "$cpio" | tr -d ' \n')" != "070701" ]; then
+        echo "$cpio is not a newc cpio archive" >&2
+        exit 1
+    fi
+    echo "initrd check: $(basename "$gz") is a gzip stream ($magic) over newc"
+}
+
 echo "=== packing the initramfs ==="
 python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-normal.cpio" \
     --dir dev --dir proc --dir sys --dir tmp \
     --file "init=$OUT/init"
 gzip -9 -n -c "$OUT/initramfs-normal.cpio" > "$OUT/initramfs-normal.cpio.gz"
+check_initrd "$OUT/initramfs-normal.cpio.gz" "$OUT/initramfs-normal.cpio"
 
 python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-s3.cpio" \
     --dir dev --dir proc --dir sys --dir tmp \
     --file "init=$OUT/init-s3"
 gzip -9 -n -c "$OUT/initramfs-s3.cpio" > "$OUT/initramfs-s3.cpio.gz"
+check_initrd "$OUT/initramfs-s3.cpio.gz" "$OUT/initramfs-s3.cpio"
+
+python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-1cpu.cpio" \
+    --dir dev --dir proc --dir sys --dir tmp \
+    --file "init=$OUT/init-1cpu"
+gzip -9 -n -c "$OUT/initramfs-1cpu.cpio" > "$OUT/initramfs-1cpu.cpio.gz"
+check_initrd "$OUT/initramfs-1cpu.cpio.gz" "$OUT/initramfs-1cpu.cpio"
+
+python3 "$ROOT/hw/ci/guest/mk-cpio.py" "$OUT/initramfs-s3-1cpu.cpio" \
+    --dir dev --dir proc --dir sys --dir tmp \
+    --file "init=$OUT/init-s3-1cpu"
+gzip -9 -n -c "$OUT/initramfs-s3-1cpu.cpio" > "$OUT/initramfs-s3-1cpu.cpio.gz"
+check_initrd "$OUT/initramfs-s3-1cpu.cpio.gz" "$OUT/initramfs-s3-1cpu.cpio"
 
 rm -rf "$OUT/initramfs"
 
@@ -111,6 +154,12 @@ python3 "$ROOT/hw/ci/guest/mk-container.py" \
 python3 "$ROOT/hw/ci/guest/mk-container.py" \
     --kernel "$KERNEL" --initrd "$OUT/initramfs-s3.cpio.gz" \
     "$OUT/guest-s3.bin"
+python3 "$ROOT/hw/ci/guest/mk-container.py" \
+    --kernel "$KERNEL" --initrd "$OUT/initramfs-1cpu.cpio.gz" \
+    "$OUT/guest-normal-1cpu.bin"
+python3 "$ROOT/hw/ci/guest/mk-container.py" \
+    --kernel "$KERNEL" --initrd "$OUT/initramfs-s3-1cpu.cpio.gz" \
+    "$OUT/guest-s3-1cpu.bin"
 
 cp "$KERNEL" "$OUT/guest-kernel"
 if [ -s "$KERNEL_DIR/bzImage" ]; then
@@ -121,7 +170,7 @@ if [ -s "$KERNEL_DIR/kernel.config" ]; then
 fi
 
 # BX_LOADFILE refuses files >= 64 MiB; the vmlinux + initrd must stay under it.
-for image in guest-normal.bin guest-s3.bin; do
+for image in guest-normal.bin guest-s3.bin guest-normal-1cpu.bin guest-s3-1cpu.bin; do
     bytes=$(wc -c < "$OUT/$image")
     if [ "$bytes" -ge $((64 * 1024 * 1024)) ]; then
         echo "$image is $bytes bytes, over the 64 MiB BX_LOADFILE limit" >&2
@@ -129,6 +178,6 @@ for image in guest-normal.bin guest-s3.bin; do
     fi
 done
 
-( cd "$OUT" && sha256sum guest-kernel guest-normal.bin guest-s3.bin \
-    initramfs-normal.cpio.gz initramfs-s3.cpio.gz > SHA256SUMS )
+( cd "$OUT" && sha256sum guest-kernel guest-normal.bin guest-s3.bin guest-normal-1cpu.bin guest-s3-1cpu.bin \
+    initramfs-normal.cpio.gz initramfs-s3.cpio.gz initramfs-1cpu.cpio.gz initramfs-s3-1cpu.cpio.gz > SHA256SUMS )
 cat "$OUT/SHA256SUMS"

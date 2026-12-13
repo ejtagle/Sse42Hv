@@ -1047,6 +1047,327 @@ never run on a K8/K10 board, and the Prescott arm proves the *refusal*, not
 that any real BIOS exposes the same CPUID words.  The three models are Bochs
 models, not silicon.
 
+### The AMD-V real-OS arms (added 2026-12-12) - required
+
+**The gap they close.** Every real-OS test in this project was VT-x. The AMD-V
+backend had the synthetic `boot-amd` launcher and a synthetic S3 cycle in which
+the rig asserted the AP park itself; nothing had ever booted an operating
+system on `turion64_tyler`. Two required arms now try, with the same firmware
+shape and the same pinned Linux 6.10.14 payload as the Intel arms:
+
+| arm | machine | backend | guest | mode |
+|---|---|---|---|---|
+| `boot-linux-amd` (control) | `core2_penryn_t9600`, 2 vCPUs | VT-x | `guest-normal.bin` | `linux-2cpu` |
+| `boot-linux-amd` (AMD) | `turion64_tyler`, 2 vCPUs | SVM | `guest-normal-1cpu.bin` | `svm-linux` |
+| `boot-linux-amd-s3` | `turion64_tyler`, 2 vCPUs | SVM | `guest-s3-1cpu.bin` | `svm-linux-s3` |
+
+Both AMD arms boot `OVMF-ci-linuxlegacy.fd`: the `linux` platform shape (xAPIC,
+S3 armed, the wake-chain port channel) with
+`PcdSse42HvS3ForceWakeChain=TRUE`, the branch `SvmS3.c` owns.  The AMD WinPE arm
+in `winpe.yml` boots the same ADK media and the same firmware on the AMD model
+(`assert-winpe.ps1 -Backend SVM`); the Intel arm in that job is its control.
+
+**Why the AMD guest is built with `EXPECT_CPUS=1`.** The SVM launch pins the
+guest's MADT to the BSP (`SvmApVerifyLaunchInvariant(1)`, `hw/svm/SvmAp.c`) and
+parks every AP: `SVM: guest CPU pin - MADT enabled=1 ... the guest will see
+1 CPU(s)`.  `hw/ci/guest/init.c` is compiled with `-DEXPECT_CPUS=1` for these
+arms so the guest's SMP verdict is `GUEST: SMP-OK` for the machine it was
+given.  A two-CPU AMD OS boot needs SVM AP virtualization, which the backend
+does not have (`docs/FEATURE_COVERAGE.md` D14); that is the next gap, not a
+passing option.
+
+**Measured progress on `turion64_tyler` (local, the seventeen-patch Bochs series).** The arm gets
+through: driver entry and KAT (`269 passed, 0 failed`), the AMD-V gate, the
+identity-map self-test (`SVM identity map: PASS ... cpuid=1 hlt=1 other=0`),
+`SVM: deferred launch ARMED`, the ExitBootServices handoff, `VMRUN` into the
+grub-less `harness/SelfTest` loader (first `#VMEXIT 0x72`), the loader's
+container/boot_params/e820 handoff, and the jump to the kernel entry.
+
+**The `VMRUN PDPTR check failed` blocker is diagnosed and fixed.** The branch's
+own next step was to log the guest's `RAX:RDX` and the `Written` value of every
+`WRMSR EFER` plus the VMCB state at the refused launch.  Done
+(`hw/svm/Svm.c`, `SvmHandleMsrExit` and the invalid-exit diagnostic); the run
+that used to stop at the kernel entry now prints, in order:
+
+```
+[Sse42Hv] SVM: CPU0 MSR exit #1 RDMSR msr=0xC0000080 at rip=0xFFFFFFFF90027BBD
+[Sse42Hv] SVM: CPU0 RDMSR EFER at rip=0xFFFFFFFF90027BBD -> 0x0 lme=0 lma=0 (view) / Save.Efer=0x1D01
+[Sse42Hv] SVM: CPU0 MSR exit #2 WRMSR msr=0xC0000080 at rip=0xFFFFFFFF90027BDE
+[Sse42Hv] SVM: CPU0 WRMSR EFER at rip=0xFFFFFFFF90027BDE rax=0x801 rdx=0x0 written=0x801 lme=0 lma=0
+           | view 0x0 -> 0x801 | Save.Efer 0x1D01 -> 0x1801 | Save.Cr0=0x80010033 pg=1 cr3=0x10DBC000
+[Sse42Hv] SVM: CPU0 unexpected #VMEXIT 0xFFFFFFFFFFFFFFFF at rip=0xFFFFFFFF90027BE0 cpl=0 cr3=0x10DBC000 cr0=0x80010033
+[Sse42Hv] SVM: CPU0 refused-VMRUN state: Save.Efer=0x1801 lme=0 lma=0 | Save.Cr0=0x80010033 pg=1
+           | Save.Cr4=0xF0 pae=1 | Save.Cr3=0x10DBC000 | CS=0x10 attrib=0xA9B L=1 | MsrEferView=0x801
+# bochs.log:
+[CPU0  ] SVM: VMRUN PDPTR check failed !
+```
+
+What that establishes, exactly:
+
+* **Which write set LME.**  The guest's, and only the guest's: `RAX:RDX` was
+  `0x801:0x0` at `0xFFFFFFFF90027BDE`.  That is Linux 6.10.14's
+  `common_startup_64` block verbatim (`arch/x86/kernel/head_64.S`: `movl
+  $MSR_EFER,%ecx; rdmsr; movl %eax,%edx; btsl $_EFER_SCE,%eax; btsl
+  $_EFER_NX,%eax; cmpl %edx,%eax; je 1f; xor %edx,%edx; wrmsr`) - a
+  read-modify-write of the **low 32 bits only**, so it preserves LME *if the
+  RDMSR that fed it returned LME*.  It did not: the RDMSR one instruction
+  earlier answered `0x0` while the VMCB held `0x1D01`, so the guest's own
+  arithmetic produced `0x801` (SCE|NXE) and LME was never in it.
+* **Whether it was applied.**  It was, correctly: `Save.Efer 0x1D01 -> 0x1801`.
+  The VMCB then described a 32-bit PAE guest (`LME=0`, `CR0.PG=1` with a
+  firmware `CR0=0x80010033` and a **kernel PML4** in `CR3=0x10DBC000`), which is
+  precisely the state the architecture refuses.
+* **Whether something later cleared it.**  No.  Nothing rewrites `Save.Efer`
+  between that write and the refused `VMRUN`; the value the VMRUN rejected is
+  the value the guest's write produced.
+* **The ordering question, answered the other way round.**  The `CR0` write that
+  enables paging is *not* part of this failure, and cannot be on this VMCB: the
+  OS-facing launch sets no CR intercepts (`intercept=0x99040002` - I/O, MSR,
+  CPUID, HLT, SHUTDOWN, #UD only), so the guest's CRs are its own and
+  `Save.Cr0`/`Save.Cr3`/`Save.Cr4` are whatever the CPU wrote back at the last
+  exit.  The ordering error is entirely inside EFER: **LME was lost on the read,
+  not on the write, and it was lost one instruction before the write.**
+
+**Why the read was wrong, and the fix (`hw/svm/Svm.c`).**  On SVM the guest's
+EFER *is* `VMCB.Save.Efer`: VMRUN loads that field and every `#VMEXIT` writes the
+guest's live value back into it.  `Vcpu->MsrEferView` is only a copy of it, and
+that copy lives in the image's BSS - this backend runs the OS-facing guest from a
+**relocated copy** of the driver, so which of the two `gSvmVcpu[]` arrays the
+answering dispatcher reads decides the answer.  The RDMSR path answered from the
+mirror; the VMCB's architectural field was right the whole time.  The read now
+derives from `Save.Efer` (`SvmMsrEferVisible (Vmcb->Save.Efer)`, SVME masked as
+the host's bit) and refreshes the mirror, so no answer can depend on which
+image's mirror is live.  The write path keeps deriving `LMA = LME & CR0.PG` from
+the previous round's fix.
+
+**A correction to this section's earlier claim.**  Bochs does *not* derive the
+guest's `EFER.LMA` as `CR0.PG & EFER.LME` at VMRUN.  `svm_vmrun` does
+`BX_CPU_THIS_PTR efer.set32(guest.efer.get32())` - a bit-for-bit copy of the
+VMCB field, LMA included - and `long_mode()` tests `efer.LMA`; the
+`CheckPDPTR` under `CR0.PG && CR4.PAE && !long_mode()` then runs whenever that
+bit is clear.  Both halves therefore have to be right in the VMCB: LME as the
+guest wrote it, and LMA derived from it.  The model's behaviour is the
+architecture's: a VMCB that describes a 32-bit PAE guest with a kernel PML4 in
+CR3 is invalid, and refusing it is the check doing its job.
+
+**Two defects this arm already found and fixed in the round before (`hw/svm/`).**
+
+1. *The emulator's guest-paging provider was missing on the deferred launch.*
+   `EmulatorGetPagingState()` falls back to the VT-x machine model when no
+   provider is registered, and this backend never fills that model in.  The
+   pre-EBS self-tests registered the VMCB-backed provider; the OS-facing launch
+   and the S3 wake VMRUN did not.  Symptom: once Linux installed its own page
+   tables, the first emulated instruction was fetched at a kernel *virtual*
+   address read as if physical, outside the 0..4 GiB host identity map, and
+   the host took `#GP` inside `EmulatorFetchGuestInstruction` (RIP resolved to
+   that function in the relocated copy).  Fixed by
+   `SvmPagingStateProviderOn()/Off()` around `AsmSvmLaunchGuest`
+   (`SvmHost.c`) and the S3 wake `AsmSvmRunLoop` (`SvmS3.c`).
+2. *The EFER write path dropped the read-only LMA bit from the VMCB.*  The
+   handler stored the guest-visible EFER view - which never carries LMA -
+   into `Save.Efer`; the write now derives `LMA = LME & CR0.PG`, the same rule
+   the paging walker uses (`SvmPagingStateFromVmcb`).
+
+**Two more defects the same run then exposed, and their fixes.**
+
+3. *The per-CPU VMCB/HSAVE/IOPM/MSRPM/host-stack block was allocated as
+   `EfiRuntimeServicesData`.*  The Linux boot protocol's e820 hand-off reports
+   that type as usable RAM (this tree's loader maps it to E820 type 1), so the
+   OS is entitled to allocate over the hypervisor's per-CPU block.  Measured:
+   Linux 6.10.14's early memory init reused `0x3F945000` - the HSAVE page - and
+   the model caught the host state-save page no longer holding what VMRUN wrote
+   (`VMEXIT: HSAVE-PAGE-CORRUPTED`); the host then resumed on a clobbered frame
+   and the machine triple-faulted and reset, in every boot, at t=1.28 s.  The
+   block is now `EfiReservedMemoryType`, which is what the VT-x backend
+   allocates its per-CPU VMX-state arena as for the same reason, and which also
+   survives `ExitBootServices`.
+4. *`SvmEnable()` left its `SavedEfer` out-parameter unwritten when it refused.*
+   A caller that unwinds with `SvmDisable (*SavedEfer)` then wrote an
+   arbitrary stack value into `EFER`: measured as `WRMSR EFER=0x0` with
+   `CR0.PG=1`, a `#GP` inside the host's fail-closed IDT copy - a silent machine
+   reset with no serial trace at all.  The out-parameter is now written on every
+   path (the live EFER, which is what the caller must restore), and
+   `SvmDisable()` refuses by name a restore whose LME=0 would fault with paging
+   on, instead of letting the `#GP` land in the host's IDT.
+
+5. *The AMD arm's one-CPU initramfs was not an archive.*  The local media had
+   been assembled through a host-side text pipeline, and PowerShell 5.1's `>`
+   re-encodes a native command's stdout as UTF-16LE: the Intel containers
+   carried `initrd 2399 bytes, 1f 8b 08 00`, while
+   `guest-normal-1cpu.bin` carried `initrd 4770 bytes, ff fe 1f 00`: a UTF-16LE
+   BOM, every second byte zero where the text pipeline wrote a character
+   (1244 of 2385), the rest `0xFF` from U+FFFD replacements, and the gzip magic
+   gone.  The kernel named it exactly: `Initramfs unpacking failed: invalid magic
+   at start of compressed archive`.  The Linux recipe in `build-guest.sh` was
+   already binary-safe; nothing proved the media it produced.  `build-guest.sh` now
+   checks each stream (`1f 8b`, `gzip -t`, newc `070701`) and
+   `mk-container.py` refuses a non-gzip initrd or a non-ELF kernel, so a text
+   pipeline fails at build time by name.  The rebuilt media has `initrd 2502
+   bytes, 1f 8b 08 00`; the kernel reports `RAMDISK: [mem ...]` and `Freeing
+   initrd memory: 4K` with no unpacking error.
+6. *The launch's stop-unwind read the caller's stack after the guest had used
+   it.*  `SvmDeferredLaunch`'s C frame lives on the caller's stack; on a capture
+   launch the caller's continuation is the guest, so from the first `#VMEXIT`
+   that frame is guest stack and an OS reuses it.  Measured: `SvmEnable` logged
+   `live EFER=0xD01`, the stop read `SavedEfer=0x0` from the same frame,
+   `SvmDisable` refused (LME=0 with `CR0.PG=1`), and the host then returned
+   through the relocated copy with the guest's CR3 installed - a `#GP` with no
+   handler, the silent reset the arm kept showing (`SecCoreStartupWithStack`
+   in COM1).  The EFER restore value, the "guest ever ran" bit and the last exit
+   code are now copied into the relocated copy's BSS before `VMRUN`;
+   `AsmSvmLaunchGuest`'s unwind branches on that bit, returns normally only
+   when the guest never ran (a prepare failure, frame intact), and otherwise
+   calls `SvmHostStopRefuse()` on the host stack.  That function reads only
+   VMM-owned state, restores EFER from the saved `0xD01` (`0x901`, LMA masked),
+   keeps the identity CR3 installed and halts - it never returns to the
+   clobbered frame.  Measured after the fix: `STOP-UNWIND REFUSED - dispatcher=1
+   last exit=0x78`, `STOP-UNWIND VMM state: saved EFER=0xD01 ...`,
+   `SvmDisable restores EFER=0xD01 -> 0x901`, and **no reset**.
+
+**Where it stops now (measured, with 1-4 fixed).**  The kernel boots through
+`Linux version 6.10.14`, e820/memblock, the firmware ACPI tables, PCI, ttyS0,
+i8042 - and now **into user mode**: `Run /init as init process`.  That last
+step needed one more fix:
+
+* *The HLT policy keyed on a per-VCPU BOOLEAN the exit dispatcher did not see.*
+  The launch printed `live EFER=...` and the guest reached i8042, then the
+  dispatcher read `hltresumable=0` while the launch was active, treated the
+  kernel's `hlt` in `msleep`/idle as a stop and unwound.  The dispatcher now
+  also asks `SvmHostLaunchGuestActive()` - a flag `SvmDeferredLaunch` sets in the
+  same relocated copy the dispatcher runs from - so a launch guest's HLT is the
+  architectural idle.  Measured: `HLT exit ... hltresumable=0 launchactive=1`
+  then `HLT idle 1 ... intercept dropped`, and the boot continued from
+  t=2.09 s to `Run /init` at t=2.40 s.
+
+**The remaining blocker was NOT the model's task-state handling.**  The guest
+reached `Run /init` and then double-faulted, which an earlier round attributed
+to Bochs' SVM not saving/loading TR/FS/GS in `VMRUN`/`#VMEXIT`.  That
+attribution is wrong on the architecture and was disproved by measurement:
+
+* **The architecture.**  `VMRUN`/`#VMEXIT` load/save the ES/CS/SS/DS segment
+  records plus GDTR/IDTR, EFER, CR0/2/3/4, DR6/7, RFLAGS, RIP/RSP/RAX and CPL
+  - they do **not** touch FS, GS, TR, LDTR, KernelGsBase, STAR, LSTAR, CSTAR,
+  SFMASK or SYSENTER_CS/ESP/EIP.  Those are the VMSAVE/VMLOAD set: AMD64 APM
+  Vol. 2 section 15.5.2 says those instructions "transfer additional guest
+  register context ... complement the state save/restore abilities of VMRUN
+  instruction and #VMEXIT" and lists exactly that state, and the VMCB layout
+  figure marks those fields as VMSAVE/VMLOAD state.  KVM's entry path is the
+  executable proof that silicon behaves this way: `arch/x86/kvm/svm/vmenter.S`
+  does `vmload` of the guest VMCB before `vmrun` and `vmsave` of it after
+  `#vmexit`, while `svm_copy_vmrun_state()` copies only the fields VMRUN
+  handles.  QEMU's TCG SVM draws the same line (`helper_vmrun`/`do_vmexit` vs
+  `helper_vmload`/`helper_vmsave`).  Bochs 3.1.devel is therefore faithful
+  here; teaching its `VMRUN`/`#VMEXIT` to load those fields would fabricate
+  behaviour silicon does not have, and would hide a real defect.
+* **The measurement.**  The double fault was traced in a diagnostic build that
+  logs the long-mode IRET frame, every CPL3->0 delivery and the TSS.RSP0 read.
+  The ring-3 -> ring-0 transition works: the user-mode #PFs are delivered
+  through the TSS (TR=0x40, valid, base `0xfffffe0000003000`, `RSP0` = the
+  entry-stack top), the kernel handles them and `iretq`s back to CPL3 with the
+  right frame.  The failure is the **first `syscall`**: the guest's `syscall`
+  lands at CS=0:RIP=0 because STAR/LSTAR are still zero, the instruction fetch
+  at 0 takes `#PF(0x10)` at CPL0 on the user stack, and the resulting recursion
+  is the double fault.  `liveTR=0x40 vmcbTR=0x0` was a symptom of the same
+  split, not the cause: on the model, TR is never clobbered, which is why the
+  guest's TSS kept working up to that point.
+
+**The fix (`hw/svm/Svm.c`).**  The SVM backend intercepts STAR/LSTAR/CSTAR/
+FMASK and SYSENTER_CS/ESP/EIP, shadows them into the VMCB and relied on VMRUN
+to load them - which the architecture does not do.  The handler now also
+writes the guest's value through to the live MSR, which is exactly the VT-x
+backend's own choice for the same MSRs (`Msr.c`: "the guest's
+SYSCALL/SYSRET/SWAPGS execute against the hardware MSR ... Write it through",
+and nothing in the VMM uses them).  This is not a workaround for a model gap:
+it is the architecture's own VMSAVE/VMLOAD state, applied without the
+instructions this backend does not call yet.
+
+**Measured after the fix (local, the full seventeen-patch Bochs series, `turion64_tyler`).**  The
+AMD guest boots to user mode and completes:
+
+```
+[    2.408463] Run /init as init process
+GUEST: entry build=1cpu
+GUEST: cpuinfo processors=1
+GUEST: SMP-OK
+GUEST: DONE
+```
+
+`GUEST: DONE` is the guest's own completion marker after its first syscalls
+(mount, syslog, /proc and /sys reads).  `bochs.log` contains **zero**
+`fetch_ss_descriptor: SS.AR byte not writable data` lines and **zero** double
+faults, against hundreds of the former and a double fault on the pre-fix run
+of the same media.  `.github/scripts/assert-rig.ps1 -Mode svm-linux` passes on
+that run's captures.
+
+**S3 on AMD: the full cycle now runs.**  `boot-linux-amd-s3` uses the same
+kernel and the same `linuxlegacy` firmware.  After the MSR fix the guest
+reached `/init`, printed `PM: suspend entry (deep)` and wrote `mem` to
+`/sys/power/state`; that exposed one more driver defect, and one more fix:
+`SvmHandleIoExit` treated the S3 hook's `EFI_UNSUPPORTED` ("a PM1 write, but not
+a sleep write") as an error, because `EFI_ERROR()` is true for it.  The guest's
+first write is SLP_TYP alone (`0x0401`, no SLP_EN), so the run stopped on it
+(`STOP-UNWIND REFUSED ... last exit=0x7B`) before the SLP_EN write.  The
+handler now forwards `EFI_UNSUPPORTED` exactly as the contract above says.
+Measured on the local `turion64_tyler` run, the whole cycle executes:
+
+```
+S3-SVM: PM1 write port=0xB004 size=2 value=0x401 ... class=0 armed=1
+S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 ... class=1 armed=1
+S3 wake: FACS=0x3FBFB000 ... guest FWV=0x971D0 X_FWV=0x0 page=0x9D000 backend=2
+S3 wake: published stub 0x9D000 - guest FWV 0x971D0 stashed (block+0x68) ...
+S3 WAKE: stage 3 (C) entered
+S3-SVM: post-reset entry - wake page 0x9D000, guest vector 0x971D0 ...
+S3-SVM: SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=...
+AP-S3-REPARK ... AP re-park: 1/1 AP(s) back under SVM after the reset
+S3-SVM: VMRUN -> guest at CS:IP 971D:0000 (linear 0x971D0), real mode
+S3INIT: WAKE-OK (suspend returned 0x0000000000000000)
+GUEST: S3-OK cpus=1 online=[0]
+GUEST: DONE
+```
+
+That is the SLP_EN trap, the FACS stash/patch, the AP park, the real OUT (the
+platform restarted at the published stub), the SVM re-arm from the reset state,
+the re-park and the entry at the guest's own waking vector.  `assert-rig.ps1
+-Mode svm-linux-s3` passes on that run's captures; four of its AP/sleep
+patterns were corrected to the messages this backend actually emits
+(`[AP-PARKED]`, `AP re-park: 1/1 AP(s) back under SVM`, `S3 WAKE: stage 3 (C)
+entered`), which the VT-x launcher's text had masked.
+
+**The KAT evidence gap, resolved honestly.**  The AMD entry path returns before
+the VT-x machine-model KAT and must: calling `EmulatorKAT()` there was measured
+to stall the arm (13 min vs 26 s) because the battery is written against the
+VMX-backed paging provider.  Requiring its line on the AMD arms was an
+assertion that could never pass, so `assert-rig.ps1` no longer asks for it in
+`svm-linux`/`svm-linux-s3`; it asserts the AMD path's own evidence (gate
+SELECTED=SVM, identity map, deferred launch, VMRUN, and the guest's execution)
+and reports the KAT as `n/a` instead of a total.  The instruction-level KAT
+remains the VT-x arms' evidence; this is stated, not papered over.
+
+**A base-branch regression the same run exposed.**  `s3legacy` did not set
+`PcdSse42HvS3WakeChain` (the global default is FALSE and only `linuxlegacy` set
+it), so the required VT-x S3 legacy leg printed `S3: wake chain DISABLED ...
+S3 stays REFUSED` and every S3 assertion was missing.  `prepare-ovmf.ps1` now
+sets it for `s3legacy` too; `s3launcher` keeps it FALSE because the PI
+boot-script path does not use the wake chain.  This is independent of the AMD
+back-end, and the run at `8c84d63` confirms it: both VT-x S3 legs pass
+(`armed=1`, 1/1 AP parked and re-parked, the real OUT, the guest entered at its
+vector).
+**Not proven.**  Two CPUs on AMD (D14), WinPE on AMD, any AMD silicon, and a
+second suspend/resume cycle.  Both required AMD arms are green locally on the
+firmware this branch builds (`svm-linux` and `svm-linux-s3` assertions pass on
+their own captures), so the release gate is no longer blocked by the AMD arms;
+the board and a multi-CPU AMD guest remain open.
+
+
+
+**A local-build trap that cost a round.** The shared local MSVC Bochs tree did
+not carry `hw/bochs/patches/0011-svm-harness-fidelity.patch` and
+`0016-svm-iopm-all-cpl.patch`.  On that build the AMD install's identity-map
+test fails (`SVM identity map: FAIL ... cpuid=0 hlt=0 other=1`) and the driver
+fail-closes; the same firmware on the full seventeen-patch build reports
+`cpuid=1 hlt=1 other=0`.  A local AMD result is meaningless unless the
+emulator is the full series.
+
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
 **The gap it closes.**  The firmware's BIOS-ROM read path has two rungs

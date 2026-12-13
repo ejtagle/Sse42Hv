@@ -143,6 +143,24 @@ STATIC UINT64   mSvmLaunchHostCr3 = 0;
 STATIC UINT64   mSvmLaunchHsavedCr3 = 0;
 STATIC UINT64   mSvmLaunchHsavedRip = 0;
 STATIC UINT32   mSvmLaunchExitCount = 0;
+//
+// VMM-owned launch state.  SvmDeferredLaunch and the trampoline run from the
+// relocated copy, but the C locals of SvmDeferredLaunch are on the CALLER's
+// stack.  Once the guest has run that stack is the guest's (an OS reuses it),
+// so the stop path must not read a single byte of it.  These live in the copy's
+// BSS - memory the VMM allocated and the OS was told is reserved - and are the
+// only state the stop refusal may use.
+//
+STATIC UINT64   mSvmLaunchSavedEfer = 0;
+UINT64          mSvmLaunchLastExit = 0;
+//
+// Set by SvmLaunchNoteExit() on the first #VMEXIT of the launch.  The launch
+// trampoline reads it before returning to the caller's stack: zero means the
+// guest never ran (a prepare failure), so the caller's frame is intact and a
+// normal return is safe; nonzero means the caller's frame is guest memory and
+// the stop must be refused on the VMM-owned stack instead.
+//
+volatile UINT32 mSvmLaunchStopped = 0;
 
 //
 // The OS-facing CPU set (docs/SVM_DESIGN.md section 16).  The deferred launch
@@ -957,6 +975,26 @@ SvmLaunchGuestPrepare (
   Vcpu->MsrInterceptsOn = TRUE;
   Vcpu->IoInterceptsOn  = TRUE;
   SvmVcpuViewsFromVmcb (Vcpu);
+  //
+  // PDPTR investigation: the guest-visible EFER/CR views this VMCB seeds, and
+  // the intercepts that will be active at VMRUN.  A guest that reads EFER from a
+  // stale shadow writes a stale value straight back into the VMCB's EFER field,
+  // so the seed is the first thing to rule out.
+  //
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: launch views - Save.Efer=0x%Lx (lme=%u lma=%u) "
+          "MsrEferView=0x%Lx (lme=%u) | Save.Cr0=0x%Lx (pg=%u) "
+          "GuestCr0View=0x%Lx ShadowPaging=%u | Save.Cr4=0x%Lx pae=%u | "
+          "intercept=0x%Lx msrpm=0x%Lx cs.attrib=0x%x\n",
+          Vmcb->Save.Efer,
+          (UINT32)((Vmcb->Save.Efer & SVM_EFER_LME) != 0),
+          (UINT32)((Vmcb->Save.Efer & SVM_EFER_LMA) != 0),
+          Vcpu->MsrEferView, (UINT32)((Vcpu->MsrEferView & SVM_EFER_LME) != 0),
+          Vmcb->Save.Cr0, (UINT32)((Vmcb->Save.Cr0 & BIT31) != 0),
+          Vcpu->GuestCr0View, Vcpu->ShadowPaging ? 1 : 0,
+          Vmcb->Save.Cr4, (UINT32)((Vmcb->Save.Cr4 & BIT5) != 0),
+          Vmcb->Control.Intercept, Vmcb->Control.MsrpmBasePa,
+          (UINT32)Vmcb->Save.Cs.Attrib));
 
   //
   // Section 18: this is the OS-facing guest, so its HLT is an idle and not the
@@ -1215,6 +1253,17 @@ SvmDeferredLaunch (
     AsmWriteCr3 ((UINTN)HostCr3);
     return Status;
   }
+  //
+  // Publish the EFER restore value into VMM-owned memory BEFORE the guest can
+  // run.  SavedEfer is a C local of this function, and this function's frame is
+  // on the caller's stack - after the first #VMEXIT that stack belongs to the
+  // guest, and an OS will reuse it.  The stop path therefore reads the copy's
+  // BSS, never this frame.  Measured before this fix: the frame held 0x0 by the
+  // time the unwind ran, and SvmDisable(0x0) with CR0.PG=1 is a #GP.
+  //
+  mSvmLaunchSavedEfer = SavedEfer;
+  mSvmLaunchStopped   = 0;
+  mSvmLaunchLastExit  = 0;
 
   //
   // The OS-facing CPU set.  The guest must see exactly the CPUs this backend
@@ -1297,9 +1346,19 @@ SvmDeferredLaunch (
   //
   SvmLaunchResetCounters (CpuIndex);
 
+  //
+  // The emulator must translate guest linear addresses through the guest's own
+  // page tables for this run.  Without the VMCB-backed provider it falls back
+  // to the VT-x machine model, which this backend never fills in, so the first
+  // emulated instruction after the OS installs its page tables is fetched at a
+  // virtual address read as physical (measured: Linux, host #GP inside
+  // EmulatorFetchGuestInstruction).
+  //
+  SvmPagingStateProviderOn (Vcpu);
   Result = AsmSvmLaunchGuest (Vcpu->Published.VmcbPhysical,
                               (UINT64)(UINTN)Vmcb, Guest, CpuIndex,
                               (UINTN)Vcpu->HostStackTop);
+  SvmPagingStateProviderOff ();
 
   //
   // Which mode is this?  The host runs with the identity map installed above;
@@ -1322,9 +1381,9 @@ SvmDeferredLaunch (
   SvmHostRestoreNmiGate ();
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] SVM: deferred launch guest STOPPED (dispatcher=%lu) after "
-          "%u exit(s); guest rip=0x%Lx cr3=0x%Lx, host CR3=0x%Lx\n",
-          (UINT64)Result, mSvmLaunchExitCount, mSvmLaunchGuestRip,
-          mSvmLaunchGuestCr3, (UINT64)AsmReadCr3 ()));
+          "%u exit(s); last exit=0x%Lx; guest rip=0x%Lx cr3=0x%Lx, host CR3=0x%Lx\n",
+          (UINT64)Result, mSvmLaunchExitCount, mSvmLaunchLastExit,
+          mSvmLaunchGuestRip, mSvmLaunchGuestCr3, (UINT64)AsmReadCr3 ()));
   //
   // No exit at all means the VMRUN itself did not enter the guest (or the
   // guest halted before the harness could count one): put back the Enabled
@@ -1375,6 +1434,13 @@ SvmLaunchNoteExit (
   if (!mSvmLaunchEntered) {
     return;
   }
+  //
+  // The guest ran: from here on the caller's stack frame is guest memory.  The
+  // first exit is recorded before anything reads the frame, and the trampoline's
+  // unwind decision uses it.
+  //
+  mSvmLaunchStopped = 1;
+  mSvmLaunchLastExit = ExitCode;
   mSvmLaunchExitCount++;
   if (mSvmLaunchExitCount == 1) {
     SVM_VMCB  *CanonicalVmcb;
@@ -1478,6 +1544,98 @@ SvmLaunchEvidence (
   }
 }
 
+/**
+  TRUE once the deferred launch has entered the guest.  The HLT policy and the
+  stop refusal key on this, not only on the per-VCPU BOOLEAN: the launch runs
+  from the relocated copy, and this flag is set by SvmDeferredLaunch in the same
+  copy the exit dispatcher runs from.  It answers "is this the OS-facing
+  launch?", which is the question the HLT branch actually asks.
+**/
+BOOLEAN
+SvmHostLaunchGuestActive (
+  VOID
+  )
+{
+  return mSvmLaunchEntered;
+}
+
+/**
+  The launch stop refusal: the last word of a deferred launch whose guest ran
+  and then stopped.
+
+  WHY THIS IS NOT A NORMAL RETURN
+  ===============================
+  The launch guest IS the caller's context: its first instruction is the one
+  after the `call AsmSvmLaunchGuest`, and it runs on the caller's stack.  Every
+  C frame between that call and the ExitBootServices wrapper - including
+  SvmDeferredLaunch's locals - is therefore guest stack from the first #VMEXIT
+  on, and an OS reuses it.  A stop that "returns" to SvmDeferredLaunch reads
+  that frame: measured on the AMD-V Linux arm, the frame's SavedEfer read 0x0
+  while the live EFER was 0xD01, SvmDisable refused (LME=0 with CR0.PG=1), and
+  the return then executed the relocated copy with the GUEST's CR3 installed -
+  a #GP with no handler, i.e. a silent machine reset.
+
+  So the trampoline never returns to that frame once the guest has run.  It
+  calls this function with RSP still on the VMM-owned host stack, the identity
+  map still in CR3, and every input read from VMM-owned state (the copy's BSS).
+  This function cannot restore the caller's context - the caller's stack is
+  gone - so it does not pretend to: it reports the stop by name, restores EFER
+  from the saved live value (the one thing that is provably safe), and halts.
+  The alternative, resuming firmware on a half-restored context, is the reset
+  this function exists to prevent.
+
+  @param[in] Status  The dispatcher's return value (already in RAX).
+**/
+VOID
+EFIAPI
+SvmHostStopRefuse (
+  IN UINTN  Status
+  )
+{
+  EFI_STATUS  Restore;
+
+  //
+  // Put the pre-launch IDTR back before any STGI.  With the NMI gate still
+  // installed, an interrupt taken in this unwind would land on the halt gate.
+  //
+  SvmHostRestoreNmiGate ();
+
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: STOP-UNWIND REFUSED - dispatcher=%lu last exit=0x%Lx "
+          "exits=%u\n",
+          (UINT64)Status, mSvmLaunchLastExit, mSvmLaunchExitCount));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: STOP-UNWIND VMM state: saved EFER=0x%Lx live CR3=0x%Lx "
+          "identity=0x%Lx guest CR3=0x%Lx hltresumable=%u\n",
+          mSvmLaunchSavedEfer, (UINT64)AsmReadCr3 (),
+          (UINT64)mSvmPml4Physical, (UINT64)mSvmGuestCr3,
+          (UINT32)gSvmVcpu[0].HltResumable));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: STOP-UNWIND evidence: exit path in copy=%u, launch "
+          "entered=%u, VCPU=0x%Lx\n",
+          mSvmLastExitInCopy, (UINT32)mSvmLaunchEntered,
+          (UINT64)(UINTN)&gSvmVcpu[0]));
+
+  //
+  // EFER is the one register the refusal can restore honestly: the value was
+  // captured into VMM-owned memory at SvmEnable, before the guest could touch
+  // the stack.  SvmDisable() itself refuses a value that would fault, so an
+  // implausible saved value leaves EFER alone instead of turning the refusal
+  // into a #GP.
+  //
+  Restore = SvmDisable (mSvmLaunchSavedEfer);
+  DEBUG ((EFI_ERROR (Restore) ? DEBUG_ERROR : DEBUG_INFO,
+          "[Sse42Hv] SVM: STOP-UNWIND REFUSED - EFER restore from 0x%Lx: %r; "
+          "the identity map stays installed and the machine halts on the "
+          "VMM-owned stack\n",
+          mSvmLaunchSavedEfer, Restore));
+
+  DisableInterrupts ();
+  for ( ; ; ) {
+    CpuDeadLoop ();
+  }
+}
+
 #else // SSE42HV_SVM_LAUNCH
 
 //
@@ -1552,6 +1710,9 @@ SvmDeferredLaunch (IN BOOLEAN BootServicesIntact)
 
 VOID
 SvmLaunchNoteExit (IN UINT32 ExitCode) { (VOID)ExitCode; }
+
+BOOLEAN
+SvmHostLaunchGuestActive (VOID) { return FALSE; }
 
 VOID
 SvmLaunchEvidence (OUT UINT64 *GuestRip, OUT UINT64 *GuestCr3,
