@@ -369,7 +369,7 @@ Emulating those two would be a large, security-sensitive surface built for one
 purpose - getting past a check - and it would still not let Setup proceed.  The
 CPU check is the disqualifier: Setup reads the processor's family/model and
 brand string and compares them against its supported list, and the driver does
-not change either.  `Cpuid.c` patches the **feature bits** (SSE4.1, SSE4.2,
+not change either.  `hw/cpuid/Cpuid.c` patches the **feature bits** (SSE4.1, SSE4.2,
 POPCNT, XSAVE, and clears VT-x/AVX/...) and passes the extended leaves
 `0x80000000..0x80000004` - the brand string - through unchanged; the
 family/model the host reports is the real one.  A Core 2 therefore fails the CPU

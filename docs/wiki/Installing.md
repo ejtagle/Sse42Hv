@@ -206,7 +206,7 @@ Windows 11 Setup checks three things this machine cannot satisfy: **TPM 2.0**,
 virtual TPM or a virtual Secure Boot, and the reason is that it would not help:
 
 * Setup reads the processor's family/model and brand string and compares them
-  with its supported list, and the driver changes neither - `Cpuid.c` patches the
+  with its supported list, and the driver changes neither - `hw/cpuid/Cpuid.c` patches the
   **feature bits** and passes the brand string and the real family/model through
   unchanged.  A Core 2 fails the CPU check whatever a virtual TPM or variable
   store would answer, so emulating them would buy a larger attack surface and

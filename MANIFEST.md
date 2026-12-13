@@ -29,7 +29,7 @@ Two files:
 
 | path | contents | size |
 |---|---|---|
-| `tools/` (root, 190 files) | all build scripts (`build_v*.ps1`, `build_hw.ps1`, `build_efi.ps1`, ...), KD tooling (`kd_ack.py`, `kd_cpuprobe.py`, `win_syms.py`, `crash_detect.py`, `merge_audit.py`), FAT/image tools, probe scripts, small probe `.bin`s, `backup/S3Resume.c.preWin` | 1.4 MB |
+| `tools/` (root, 190 files) | all build scripts (`build_v*.ps1`, `build_hw.ps1`, `build_efi.ps1`, ...), KD tooling (`kd_ack.py`, `kd_cpuprobe.py`, `win_syms.py`, `crash_detect.py`, `merge_audit.py`), FAT/image tools, probe scripts, small probe `.bin`s, `backup/hw/s3/S3Resume.c.preWin` | 1.4 MB |
 | `tools/bochstest/` | 107 rig `.ps1` drivers + `sse42hv.bochsrc`; `par/` runner scripts, 163 JSON specs and 38 claim files | 0.9 MB |
 | `hw/duet/` | six `git apply` patches against `edk2-stable201808`, `series`, README, 32 build/probe scripts and helpers, `bs32.dis.txt`, build provenance | 0.4 MB |
 | `hw/bochs/` | USB-enabled Bochs `config.h`, `config-usb.diff`, `bxversion.h`, VS2019 project files, README and the 2.5 MiB prebuilt `bochs-3.1-usb-uhci-ehci-ohci.exe` | 2.5 MB |
@@ -275,7 +275,7 @@ recorded above.
 ### 3.5 Workspace-root scratch that was not imported
 
 `build_nf.log` (20 MB), `com2_st.*.out` (serial logs), `lb_u.bin` (34.7 MB
-lifeboat container), `DxeMain.c`/`Msr.c`/`S3Resume.c`/`hw/vmx/VmxExit.c` copies,
+lifeboat container), `DxeMain.c`/`Msr.c`/`hw/s3/S3Resume.c`/`hw/vmx/VmxExit.c` copies,
 `fixes_c6_c8.patch` (103 KB) and the empty `build_v36.ps1`/`run_m2.ps1` stubs
 are scratch copies of files that already exist in the hypervisor repo history.
 They were left in place (nothing was moved or deleted) and are **not** in git.

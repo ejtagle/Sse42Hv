@@ -269,7 +269,7 @@ function) with the reasons below.
 | `0F C7 F0` (x2) | `rdrand eax` | same | `#UD` -> emulated DRBG; soft check only (two draws differ) |
 | `66 0F 3A 63 C8 41` (x5) | `pcmpistri xmm1, xmm0, 0x41` | `hw/vmx/VmxExitAsm.S`, `VmxAsmPcmpistriStorm` / `...Storm4` | measurement instrument; callers are compiled to no-ops unless `SSE42HV_EXIT_BENCH=1`; executed in guest mode |
 | `66 0F 3A 63 0A 41` | `pcmpistri xmm1, [rdx], 0x41` | same | same; the memory form adds the data page walk |
-| all `VMX*` mnemonics | `VMXON`/`VMCLEAR`/... | `VmxAsm_*.S`, `hw/vmx/VmxExitAsm.S`, `S3Resume.c` stub | VT-x is a hardware requirement of the product (`README.md` §5); the gate refuses a CPU without it |
+| all `VMX*` mnemonics | `VMXON`/`VMCLEAR`/... | `VmxAsm_*.S`, `hw/vmx/VmxExitAsm.S`, `hw/s3/S3Resume.c` stub | VT-x is a hardware requirement of the product (`README.md` §5); the gate refuses a CPU without it |
 
 `GuestModeSelfTest()` is a single-call `STATIC` function and clang inlines it
 into `Sse42HvDeferredLaunch()` at `-Oz`, so function attribution is not by

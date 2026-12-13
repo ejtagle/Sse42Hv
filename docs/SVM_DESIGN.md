@@ -180,8 +180,8 @@ the number of lines.
 | Instruction emulator (SSE4.1, SSE4.2, POPCNT, CRC32, XSAVE, crypto) | `hw/emu/Emulator.c` 3,094 + `hw/emu/EmulatorSse41.h` 880 + `hw/emu/EmulatorSse41Fp.h` 1,151 + `hw/emu/EmulatorPcmpxstr.h` 291 | Operates on `GUEST_CPU_STATE` (spilled GPR/XMM) and a `GUEST_PAGING_STATE`; it never reads a VMCS field directly except through the state adapter below. |
 | KAT battery and its tables | `hw/emu/EmulatorKAT.c` 8,203 + `hw/emu/EmulatorKATSse41.h` 7,369 + `hw/emu/EmulatorKATPcmpxstr.h` 4,227 + `hw/emu/EmulatorKATPopcnt.h` 251 + `hw/emu/EmulatorKAT.h` 256 | Same values, same instruction streams, same pass/fail labels. A KAT is a property of the emulator, not of the container. |
 | Guest memory walker | `GuestMemory.c` 750, `GuestMemory.h` 147 | Takes CR0/CR3/CR4/EFER/CPL as a value structure. No VMX dependency (verified: zero `VmxRead` calls). |
-| CPUID / MSR overlays | `Cpuid.c` 983 (1 VMCS access), `Msr.c` 2,517 (33 accesses, mostly policy) | The overlay logic (what the guest sees) is CPU-agnostic; the small state-fetch prologue is the adapter. |
-| APIC, MADT, x2APIC, ACPI sleep | `Apic.c` 1,476, `MadtX2Apic.c` 1,608, `AcpiSleep.c` 2,031 | The guest sees an emulated interrupt controller regardless of the host VM extension; AVIC is absent on K8/K10, so the same emulation is the only option. |
+| CPUID / MSR overlays | `hw/cpuid/Cpuid.c` 983 (1 VMCS access), `Msr.c` 2,517 (33 accesses, mostly policy) | The overlay logic (what the guest sees) is CPU-agnostic; the small state-fetch prologue is the adapter. |
+| APIC, MADT, x2APIC, ACPI sleep | `hw/cpuid/Apic.c` 1,476, `hw/cpuid/MadtX2Apic.c` 1,608, `hw/s3/AcpiSleep.c` 2,031 | The guest sees an emulated interrupt controller regardless of the host VM extension; AVIC is absent on K8/K10, so the same emulation is the only option. |
 | Graphics, panic, fonts, refusal record | `Sse42HvGfx*`, `Sse42HvPanic*`, `Sse42HvRefusal*` | Nothing here knows what a VMCS is. |
 | Boot chain and product shell | DUET/Clover blobs, `hw/release/bootmenu`, install tooling, CI harness, SPI reader | 100% reusable; it boots whatever firmware/EFI image the driver produces. |
 | Bochs harness | remote debugger, VGA capture, `usbswap`, ICH7 SPI, Merom model | Vendor-neutral capabilities. The SVM model needs a build switch, not a new harness. |
@@ -203,7 +203,7 @@ The product survives; the state adapter does not.
 | `hw/vmx/VmxExit.c` | 15,834 | ~40% (6,334) | The exit-reason dispatch and the VMCS accessors are VMX; the guest-facing policy (CPUID/MSR/IO/exception/`#UD` handling, shadow-paging state machine, instruction-length bookkeeping) is reusable C. The 709 `VmxRead`/`VmxWrite` sites are the mechanical part. |
 | `hw/vmx/VmxHost.c` | 1,863 | ~15% (279) | PE relocation, identity page tables, GDT/TSS/IDT, the arena, VA->PA, guest physical access. The VMX-specific part is the VMCS host block; the rest is exactly what the HSAVE page needs. |
 | `Sipi.c` | 5,944 | ~50% (2,972) | The real-mode interpreter is motivated by VT-x; the launch glue is VMX. The SVM target can run real mode natively, so the interpreter is a candidate for deletion, not porting. |
-| `S3Resume.c` | 3,867 | ~70% (2,707) | The S3 script executes VMXON/VMPTRLD/VMLAUNCH byte sequences; the SVM stub is a different instruction stream. The surrounding S3 plumbing is reusable. |
+| `hw/s3/S3Resume.c` | 3,867 | ~70% (2,707) | The S3 script executes VMXON/VMPTRLD/VMLAUNCH byte sequences; the SVM stub is a different instruction stream. The surrounding S3 plumbing is reusable. |
 | `DxeMain.c` | 4,977 | ~10% (498) | Deferred launch, AP sweep, protocol install are reusable; the CPU gate and the launch call are vendor-specific. |
 | `Msr.c` | 2,517 | ~10% (252) | Mostly MSR policy; the VMCS-shadow bits are VMX. |
 | `hw/emu/Emulator.c` | 3,094 | ~5% (155) | The 23 state-fetch sites and the XMM guards. |
@@ -1519,7 +1519,7 @@ whole OS-facing surface:
   instructions execute natively - wrong values for an OS that expects a
   virtualized machine, and the serial marker would never appear because the
   guest would own the real UART.
-* **CPUID overlay** - `Cpuid.c`'s overlay (the product's whole reason to exist
+* **CPUID overlay** - `hw/cpuid/Cpuid.c`'s overlay (the product's whole reason to exist
   on Intel) has a VMCS state-fetch prologue, not a VMCB one.
 * **The deferred launch itself** - install at `ExitBootServices`, with the
   relocation *and* the host identity map of §13.3.
@@ -1544,10 +1544,10 @@ OS boot needs before a marker can be reached.
 |---|---|---|---|---|
 | 1 | `VMLOAD`/`VMSAVE` + `STGI`/`CLGI` | 2-3 | - | wrappers already assembled; the work is the *sequencing*: host state saved once per root entry (the VMCB fields are guest state, so the host's FS/GS/KernelGS/PAT/STAR must survive in a trampoline-owned VMCB page), `VMSAVE` on entry / `VMLOAD` on exit, and `CLGI`/`STGI` around root windows that must not take an interrupt.  A register-canary KAT is part of it.  (M3 gate) |
 | 2 | MSRPM + IOPM policy and handlers | 4-6 | 1 | 2 bits/MSR over three ranges and 1 bit/port; the encoders are not the VT-x bitmaps.  The handlers are the `Msr.c`/`hw/vmx/VmxExit.c` ports: EFER, APIC, PAT/MTRR, SYSENTER, and the FADT `PM1a_CNT` S3 trap.  (M3 gate) |
-| 3 | CPUID overlay reuse | 2-3 | - | `Cpuid.c`'s 1 VMCS read becomes a VMCB read; the CPUID intercept becomes a dispatch entry using the phase-3 decoder for the length (M1's `+2` is already retired).  (M3 gate) |
+| 3 | CPUID overlay reuse | 2-3 | - | `hw/cpuid/Cpuid.c`'s 1 VMCS read becomes a VMCB read; the CPUID intercept becomes a dispatch entry using the phase-3 decoder for the length (M1's `+2` is already retired).  (M3 gate) |
 | 4 | Deferred launch at `ExitBootServices` | 6-9 | 1,2,3,5,6 | the largest item: relocation + copy-sync manifest + publication, the **host identity map** (§13.3), the EBS notification hook, and the launch/teardown state machine.  (M3 gate) |
 | 5 | AP park + SIPI | 5-8 | 1 | SVM has no `WAIT_FOR_SIPI` and no SIPI intercept: the APs must be parked in a VMCB and released by an INIT intercept plus a host-side `VMRUN`, then handed to the OS.  A redesign, not a port of `Sipi.c`.  (M3 gate) |
-| 6 | MADT | 2-3 | 5 | the vCPU list/APIC IDs the OS uses to start the APs (`MadtX2Apic.c` reuse).  (M3 gate) |
+| 6 | MADT | 2-3 | 5 | the vCPU list/APIC IDs the OS uses to start the APs (`hw/cpuid/MadtX2Apic.c` reuse).  (M3 gate) |
 | 7 | S3 re-arm | 4-6 | 4 | an SVM wake stub (restore `EFER.SVME`, rebuild HSAVE/VMCB) replacing the VMXON/VMPTRLD/VMLAUNCH byte stream. |
 | 8 | Guest self-test | 2-3 | 2,3 | the product's KAT as a guest-visible self-test, so an OS boot has a canary that does not depend on the VMM's own serial log. |
 | 9 | KAT parity | 3-4 | 1,2 | the VMX-path boot KATs that are pure policy: the CR policy table exists now (35 cases); add the mask/entry-state KAT, the GPR/XMM register-file canary (§11.6 item 7), and the AP-park KAT. |
@@ -2987,7 +2987,7 @@ The catch is the same one VT-x has: a K8 also has no x2APIC
 that the platform is x2APIC - faking the CPUID bit and publishing MADT type-9
 entries - and then emulating every x2APIC MSR the OS touches: TPR/EOI, APIC ID,
 LDR/DFR, SVR, ISR/TMR/IRR, the LVT entries, the timer and the ICR/self-IPI.
-That is a virtual platform (the VT-x backend's `Cpuid.c` + `MadtX2Apic.c` +
+That is a virtual platform (the VT-x backend's `hw/cpuid/Cpuid.c` + `hw/cpuid/MadtX2Apic.c` +
 `Msr.c` x2APIC path, which is itself an optional `PcdSse42HvForceX2ApicPlatform`
 profile), not an intercept-bit change.
 
@@ -3104,7 +3104,7 @@ the test that would let it be retired is in section 16.6.
 
 Four pieces, all inside `#if SSE42HV_SVM_LAUNCH` except the MADT helper:
 
-1. **`Sse42HvMadtKeepOnlyProcessor()`** (`MadtX2Apic.c` / `.h`).  Locates the
+1. **`Sse42HvMadtKeepOnlyProcessor()`** (`hw/cpuid/MadtX2Apic.c` / `.h`).  Locates the
    firmware MADT through the RSDP/RSDT/XSDT exactly like the existing MADT
    rewrite, validates its length and checksum, then walks the type-0 and type-9
    processor structures.  Every entry whose APIC ID is not the BSP has its
@@ -3762,7 +3762,7 @@ rows; every number is from a run of the image named beside it.
 | **VT-x 2-CPU fix and result** | `ApicPublishVirtualPlatform()` seeds and publishes `mApicBaseMsr`/`mApicBaseValid`/`mX2ApicMode` after `VmxHostPrepare()` and at the x2APIC lock.  After: `apic=1 mode=2 apicbase=0xFEE00C00 idx=1`, `RelocateApLoop entered`, `WhoAmI Success`, `exit-summary why=ebs total=146 (0=119 1=27)` (the summary precedes the wake), `MpInitChangeApLoopCallback() done!`, marker on COM1.  VT-x 1 CPU unchanged: `total=146`, marker. |
 | **Profiles (post-merge re-measure, `1debd79`)** | `build-profiles.ps1 -Profiles prod` warning-free: **632,096 B**, SHA256 `0DB43C82F84708AE49AEEA775767ACCCA77E42B8871C1E994692230FE4FF0E29`, **0** SVM instructions; the same build with `-SvmLaunch`: **697,792 B**, SHA256 `436B10DE03331F70BFEA6144C03E73E4D8640F366FA445AFA6DA1C25ABB6F9FE`, exactly **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The +640 B shipped / +640 B launch over the phase-5b rows is master's post-branch work landing beside the SVM branch (the `hw/emu/EmulatorKAT.c` XSAVE_LEGACY_FDP fix among it), not new SVM code: the shipped image still contains **0** SVM instructions.  `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are unchanged. |
 
-| **§16 CPU-set pin, code** | `Sse42HvMadtKeepOnlyProcessor()` / `Sse42HvMadtUndoKeepOnlyProcessor()` in `MadtX2Apic.c`; `SvmPinGuestCpuSet()` + `SvmHostGuestCpuCount()` in `hw/svm/SvmHost.c`, called from `SvmDeferredLaunch()` after `SvmEnable()` and before `VMRUN`; `CPUID.1H:EBX[23:16]` / `CPUID.80000008H:ECX[7:0]` masked in `SvmHandleCpuidExit()` once the pin has run; the launch VMCB now sets `InterceptExceptions = BIT6` (the #UD emulation path).  Refusal on any pin failure. |
+| **§16 CPU-set pin, code** | `Sse42HvMadtKeepOnlyProcessor()` / `Sse42HvMadtUndoKeepOnlyProcessor()` in `hw/cpuid/MadtX2Apic.c`; `SvmPinGuestCpuSet()` + `SvmHostGuestCpuCount()` in `hw/svm/SvmHost.c`, called from `SvmDeferredLaunch()` after `SvmEnable()` and before `VMRUN`; `CPUID.1H:EBX[23:16]` / `CPUID.80000008H:ECX[7:0]` masked in `SvmHandleCpuidExit()` once the pin has run; the launch VMCB now sets `InterceptExceptions = BIT6` (the #UD emulation path).  Refusal on any pin failure. |
 | **§16 fallback runs (this tree, `turion64_tyler`)** | 1 CPU **809** (`cpuid=9 io=796 msr=4`), 2 CPUs **1171** (`cpuid=20 io=1142 msr=9`), both markers reached and `SVM M2: PASS on 2 CPU(s)`.  The unmodified tree run on the same rig reproduces **810** (9/797/4) and **1164** (20/1135/9).  Pin log: `guest CPU pin - MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 1 AP entr(ies)`; launch log `guest CPUs=1 (MADT-pinned)`.  The movement is all I/O, the first 64 logged exits are identical, and it is the fragile-fingerprint class of section 15.12.5.  Logs: `docs/logs/svm-k8-osap-cpupin-1cpu-*.txt`, `-2cpu-*.txt`. |
 | **§16 feature-consistency proof** | The test-only launcher (`CI_LAUNCHER_AP_PROOF=1`, default 0) runs after `ExitBootServices` returned: `guest MADT: enabled=1 of 2 processor entr(ies), bsp_id=0 ids=0E,1D`; `guest CPUID.1H:ECX=0x00002001 SSE4.2=0`; `guest SSE4.2 popcnt(0x12345678)=13 crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4`; `AP proof PASS`.  Before the #UD intercept landed, the same launcher stopped the guest with an OVMF `X64 Exception Type - 06(#UD)` - the launch guest did not intercept #UD, so the emulation was not active on the OS-facing CPU.  Logs: `docs/logs/svm-k8-osap-proof-*.txt`. |
 | **§16 VT-x 2-CPU regression (this tree)** | `core2_penryn_t9600`, 2 CPUs, same launcher: `launching BSP guest (VMLAUNCH, deferred)`, `guest CPUID hypervisor leaf OK`, `exit-summary why=ebs total=155 ... cpu-exits 0=128 1=27`, `MpInitChangeApLoopCallback() done!`, then COM1 `ExitBootServices returned` / `guest CPUID.40000000H eax=0x40000001 ...` / `guest workload done - halting`.  The exit-summary count is 155 here rather than the older 146 (boot timing on this tree); the marker and the AP handshake are the regression.  Logs: `docs/logs/svm-k8-osap-vtx-2cpu-*.txt`. |

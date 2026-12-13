@@ -152,7 +152,7 @@ instructions, and synthesizes the CPUID leaves and MSRs the guest expects.  The
 result is a guest-visible CPU with POPCNT, SSE4.2, XSAVE/OSXSAVE and (on parts
 that lack it) SSE4.1, while the host is a 2008-era Core 2.  The driver hides
 VT-x from the guest, sets the hypervisor-present bit, and identifies itself as
-`Sse42HvDxe` (`Cpuid.c`, `Internal.h`).
+`Sse42HvDxe` (`hw/cpuid/Cpuid.c`, `Internal.h`).
 
 ### The two backends
 
@@ -328,7 +328,7 @@ that was actually used.
 
 Windows 11 25H2 treats **POPCNT** and **SSE4.2** as hard requirements, and its
 loader also requires **XSAVE/OSXSAVE** and does not reach the kernel without
-them (`Cpuid.c`, `hw/emu/Xsave.c`).  A Wolfdale has **SSE4.1** but none of POPCNT,
+them (`hw/cpuid/Cpuid.c`, `hw/emu/Xsave.c`).  A Wolfdale has **SSE4.1** but none of POPCNT,
 SSE4.2 or XSAVE; the silicon predates the whole XSAVE architecture and raises
 `#UD` for XSAVE/XRSTOR/XGETBV/XSETBV.  It does have Intel 64 and VT-x.
 
@@ -372,7 +372,7 @@ Read as a contract, it has **three tiers**, and each tier has a check:
 
 | Tier | What it covers | How a change is checked |
 |---|---|---|
-| **1. Add** | What the OS requires and the hardware lacks: SSE4.2, POPCNT and XSAVE/OSXSAVE everywhere, SSE4.1 on 65 nm parts. | The boot KAT replays oracle-pinned vectors for every emulated instruction (the SSE4.1 and PCMPxSTRx tables come from a separate model and are audited against hardware), the guest self-test runs in VMX non-root, and an OS accepts the CPUID bits and boots.  A bit is advertised only when the mechanism behind it exists - the "withdrawn" list in `Cpuid.c` is the other half of this rule. |
+| **1. Add** | What the OS requires and the hardware lacks: SSE4.2, POPCNT and XSAVE/OSXSAVE everywhere, SSE4.1 on 65 nm parts. | The boot KAT replays oracle-pinned vectors for every emulated instruction (the SSE4.1 and PCMPxSTRx tables come from a separate model and are audited against hardware), the guest self-test runs in VMX non-root, and an OS accepts the CPUID bits and boots.  A bit is advertised only when the mechanism behind it exists - the "withdrawn" list in `hw/cpuid/Cpuid.c` is the other half of this rule. |
 | **2. Preserve** | Everything the machine already had: **S3, every CPU, USB, the BIOS's INT13 path, the ACPI tables** (MADT/DSDT/SSDT/FACS), **SMBIOS**, the **ACPI MCFG/IOMMU surface** (none on this platform) and **device enumeration**. | The feature still works **with the hypervisor active** - the same marker, log line or screen the bare machine produces, with the backend named.  The `[D]` page, `docs/CAPABILITIES.md` §2 and its two-track table name the observable for each one. |
 | **3. Hide** | The machine's own features that collide with booting or reliability, plus the emulated extras deliberately not published for performance (the four-state taxonomy below separates the two); each with its reason written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy - which is why PCID and TSC_DEADLINE were masked on 2026-12-11 instead of left advertised-but-unhonoured. |
 
@@ -442,7 +442,7 @@ collision has to be named.
 ### CPUID virtualization
 
 Every guest CPUID exits and is answered from the host's real CPUID with the
-feature bits patched (`Cpuid.c`): SSE4.1 (bit 19), SSE4.2 (20), POPCNT (23) and
+feature bits patched (`hw/cpuid/Cpuid.c`): SSE4.1 (bit 19), SSE4.2 (20), POPCNT (23) and
 XSAVE (26) are set; OSXSAVE (27) is derived from the guest's virtual
 `CR4.OSXSAVE`; VT-x (5), AES-NI (25), PCLMULQDQ (1), MOVBE (22), RDRAND (30) and
 the AVX/AVX-512 bits are cleared.  The maximum basic leaf is raised to `0x0D` so
@@ -509,7 +509,7 @@ switches to protected mode, and then launches it under VMX (`Sipi.c`,
 `hw/vmx/VmxExit.c`).  In the opt-in x2APIC profile
 (`PcdSse42HvForceX2ApicPlatform=TRUE`) MSRs `0x800`-`0x8FF` are trapped and
 forwarded to the real xAPIC, ICR writes are intercepted, and the MADT is
-rewritten with type-9 records (`Apic.c`, `MadtX2Apic.c`).  *Why:* this CPU has no
+rewritten with type-9 records (`hw/cpuid/Apic.c`, `hw/cpuid/MadtX2Apic.c`).  *Why:* this CPU has no
 APIC virtualization and no Unrestricted Guest, so a SIPI cannot start a
 real-mode guest by itself, while Windows and Linux both bring APs up with
 INIT-SIPI-SIPI and wait for them.  x2APIC is not the default because Windows'
@@ -521,7 +521,7 @@ no IOMMU; the measured result is a `0x5C` bugcheck (`Sse42HvDxe.dec`).
 The FADT is parsed at driver entry and the PM1a_CNT port is placed in the I/O
 bitmap, so a sleep write traps.  **S3 is armed whenever the platform can
 service it.**  There is no S3 build switch: `PcdSse42HvS3Enable` and
-`PcdSse42HvS3TestArm` were deleted on 2026-12-12 because `S3Resume.c` had come
+`PcdSse42HvS3TestArm` were deleted on 2026-12-12 because `hw/s3/S3Resume.c` had come
 to read them only to print them, so a build with either FALSE behaved exactly
 like one with it TRUE.  When the platform cannot service S3 (no FACS, no park
 slot, no resume hook) the driver removes `\_S3`
@@ -530,7 +530,7 @@ S3 boot-script dispatch entry that points at `S3VmxReArm` in the relocated
 image, re-enables VMX and re-launches the boot-script executor before the wake
 vector, and parks the APs in a stub below 1 MiB.  On firmware without the PI S3
 stack it takes over the FACS wake vector instead (`PcdSse42HvS3WakeChain`)
-(`AcpiSleep.c`, `S3Resume.c`).  *Why:* an OS that resumes on bare metal will
+(`hw/s3/AcpiSleep.c`, `hw/s3/S3Resume.c`).  *Why:* an OS that resumes on bare metal will
 execute emulated instructions on hardware that raises `#UD` for them; resume
 has to happen under VMX or not at all.
 
@@ -539,7 +539,7 @@ has to happen under VMX or not at all.
 The MADT processor list is truncated to the CPUs this driver actually
 virtualized, and in the x2APIC profile type-0 (Local APIC), type-4 (Local APIC
 NMI) and type-5 (Local APIC Address Override) records are converted or dropped
-(`MadtX2Apic.c`).  *Why:* a guest that is told about a CPU the driver did not
+(`hw/cpuid/MadtX2Apic.c`).  *Why:* a guest that is told about a CPU the driver did not
 virtualize will try to start it natively, and the first POPCNT on that CPU
 faults on bare metal.
 
@@ -1008,7 +1008,7 @@ is the cheapest rule in the project:
 | | **Intel VT-x** - the board actually used: ASUS P5G41T-M LX, E7500, G41 + ICH7, AMI legacy BIOS | **AMD-V (SVM)** - the other target: K8 rev F / K10 |
 |---|---|---|
 | **hypervisor launches** | **partially proved.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where that path ran - [`V60`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) records the board's own driver run and KAT gate.  But the launch itself has no committed capture: it is **board-observed** (†), and under the project's rule that is not "proved on hardware" (`AGENTS.md` §1).  The image also carries the AMD-V backend, which the gate does not select on this CPU. | **Bochs only.**  `VMRUN` on the K8/K10 models; one image carries both back-ends and the gate selects SVM on an AuthenticAMD CPU, then installs it (Bochs: install, AP park, `VV` cascade, deferred `VMRUN`).  No AMD board has run it. |
-| **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` host word (`0x0408E3BD`; VMX and PDCM set) is a recorded board result, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
+| **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` host word (`0x0408E3BD`; VMX and PDCM set) is a recorded board result, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`hw/cpuid/Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
 | **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **never attempted.**  No OS has booted under SVM; the guest-side proof is a synthetic launcher. |
 | **APs under the hypervisor** | **VT-x park path.**  The APs are parked in VMX non-root at driver entry and the OS's own INIT-SIPI bring-up runs through the SIPI emulation ([`docs/V40_CPU1_ONLINE.md`](docs/V40_CPU1_ONLINE.md)).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade.**  Scan -> cache -> capture -> pin, all four tiers proved in Bochs, including a decoy the scan must reject ([`SVM_AP_CASCADE.md`](docs/SVM_AP_CASCADE.md) §4). |
 | **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`). |

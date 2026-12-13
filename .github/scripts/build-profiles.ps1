@@ -92,7 +92,7 @@ Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
 # to the root sources; the INF lists them by bare name and fails loudly if this
 # copy is missing.
 #
-$moduleDirs = @("vmx", "emu", "svm")
+$moduleDirs = @("vmx", "emu", "cpuid", "s3", "svm")
 foreach ($moduleDir in $moduleDirs) {
     $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
     if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }

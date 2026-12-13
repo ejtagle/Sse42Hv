@@ -215,7 +215,7 @@ OS-owned CPU.
 For S3, each AP gets a **park slot** in one reserved page below 1 MiB, 256 bytes
 per AP, containing a stub and a per-AP **park VMCS** built by the BSP
 (`S3AllocateParkSlots`/`S3BuildParkVmcs`,
-[`S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/S3Resume.c)).  The
+[`hw/s3/S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/S3Resume.c)).  The
 AP is reset and woken by an 8-bit SIPI vector into the stub; the stub
 `VMPTRLD`s its park VMCS and enters in the `WAIT_FOR_SIPI` activity state, so the
 OS's later INIT-SIPI-SIPI is delivered as a VM exit and handled by the normal
@@ -225,8 +225,8 @@ reach a page below 1 MiB, and the park VMCS must survive the OS.
 In the opt-in x2APIC profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) MSRs
 `0x800`-`0x8FF` are trapped and forwarded to the real xAPIC, ICR writes are
 intercepted, and the MADT is rewritten with type-9 records
-([`Apic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Apic.c),
-[`MadtX2Apic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/MadtX2Apic.c)).
+([`hw/cpuid/Apic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/cpuid/Apic.c),
+[`hw/cpuid/MadtX2Apic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/cpuid/MadtX2Apic.c)).
 x2APIC is not the default: Windows' HAL makes interrupt remapping mandatory for
 native x2APIC and this machine has no IOMMU; the measured result is a `0x5C`
 bugcheck ([`Sse42HvDxe.dec`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvDxe.dec)).
@@ -238,7 +238,7 @@ POPCNT on that CPU faults on bare metal.
 ## 8. CPUID and MSR virtualization
 
 Every guest CPUID exits and is answered from the host's real CPUID with the
-feature bits patched ([`Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Cpuid.c)):
+feature bits patched ([`hw/cpuid/Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/cpuid/Cpuid.c)):
 SSE4.1 (bit 19), SSE4.2 (20), POPCNT (23) and XSAVE (26) are set; OSXSAVE (27)
 is derived from the guest's virtual `CR4.OSXSAVE`; VT-x (5), AES-NI (25),
 PCLMULQDQ (1), MOVBE (22), RDRAND (30) and the AVX/AVX-512 bits are cleared.
@@ -269,8 +269,8 @@ points at `S3VmxReArm` **in the relocated image**, re-enables VMX and
 re-launches the boot-script executor before the wake vector, and parks the APs in
 the stub described in §7.  On
 firmware without the PI S3 stack it takes over the FACS wake vector instead
-(`PcdSse42HvS3WakeChain`) ([`AcpiSleep.c`](https://github.com/ejtagle/Sse42Hv/blob/master/AcpiSleep.c),
-[`S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/S3Resume.c)).  The
+(`PcdSse42HvS3WakeChain`) ([`hw/s3/AcpiSleep.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/AcpiSleep.c),
+[`hw/s3/S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/S3Resume.c)).  The
 reason is simple: an OS that resumes on bare metal executes emulated instructions
 on hardware that raises `#UD` for them, so resume has to happen under VMX or not
 at all.
@@ -385,9 +385,9 @@ a captured screen is in
 [`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c),
 [`hw/vmx/VmxExitAsm.S`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExitAsm.S),
 [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c),
-[`Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Cpuid.c),
+[`hw/cpuid/Cpuid.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/cpuid/Cpuid.c),
 [`Msr.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Msr.c),
-[`S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/S3Resume.c),
+[`hw/s3/S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/S3Resume.c),
 [`hw/emu/EmulatorKAT.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/emu/EmulatorKAT.c),
 [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).
 

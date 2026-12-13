@@ -486,7 +486,7 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   deleted 2026-12-12).  `PcdSse42HvS3Enable` and `PcdSse42HvS3TestArm` were
   declared but **gated nothing**: every build arms S3 whenever the platform can
   service it, and the arm allows multiple vCPUs because the resume re-parks
-  every AP (`docs/S3_SVM_AP_RESUME.md`).  `S3Resume.c` read them only to print
+  every AP (`docs/S3_SVM_AP_RESUME.md`).  `hw/s3/S3Resume.c` read them only to print
   them, so both were removed from the DEC/DSC/INF together with the
   `build-profiles.ps1` rewrites and the OVMF rig's per-variant settings.  What
   replaces the rig's PCD assertion is an assertion of **absence**:
@@ -2255,7 +2255,7 @@ handle's LBA 0 is its own boot record, not an entry.
 The CPUID block is labelled in three parts because two of them used to look
 like one: `host CPUID.1:ECX=0x...` is the **menu's own** answer (read before any
 guest exists), `guest CPUID.1:ECX=0x...` is the word the **driver published**
-through `Sse42HvCpuidEvidence.h` (or the page says it is not published yet, and
+through `hw/cpuid/Sse42HvCpuidEvidence.h` (or the page says it is not published yet, and
 never substitutes the host word), and `guest policy (target, not a decode)` is
 the driver's target vocabulary with each bit's target value.  `x2APIC=` in that
 policy line, and in the COM1 `diag emulator-guest-policy` line, is taken from the
