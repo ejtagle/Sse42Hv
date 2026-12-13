@@ -24,13 +24,17 @@ VT-x launch and the Windows-logo freeze - are `†` for exactly that reason
 a capture; "it hung at the logo" is not.
 
 The published release is built from commit `9bede89`; this document is written
-against `origin/master` `3a757f0`.  Between them: the boot manager
+against `origin/master`.  A `git diff -M` between the two shows the boot manager
 (`hw/release/bootmenu/**`), the installer (`hw/install/**`) and the DUET patch
-series are **byte-identical** (verified with `git diff`/blob comparison); the
-driver differs only by 19 lines added to the AMD-V branch of
-`Sse42HvDxeEntry()` (`hw/platform/DxeMain.c` vs `9bede89:DxeMain.c`), and the
-rest is the source-tree reorganisation.  On this Intel board the two are the
-same binary behaviour.
+series **byte-identical**, and the driver's **normal boot path unchanged**: the
+only source differences on shipped paths are (a) a new S3-PI helper
+(`VmxArmS3FirmwareApHalt` in `hw/vmx/VmxExit.c`, called from
+`hw/guest/Sipi.c` only when `S3WakeTransferArmed`, i.e. on an S3 resume),
+(b) the AMD-V fixes in `hw/svm/**` plus 19 lines in the AMD branch of
+`Sse42HvDxeEntry()`, and (c) the source-tree reorganisation.  Stages 1-6
+therefore run the same code in both images; the one thing the release predates
+is the PI-firmware AP-park fix, which this board's legacy (non-PI) S3 path does
+not take anyway.
 
 ---
 
@@ -606,6 +610,13 @@ is **no key and no operator trigger** in the shipped image: the test-only
 (`.github/scripts/build-profiles.ps1:238`; `hw/s3/S3Resume.c:4537-4545`).  So S3
 is exercised by **suspending from a running OS** - which is blocked behind
 Stage 4.
+
+The release image predates the S3-PI firmware-AP park fix
+(`VmxArmS3FirmwareApHalt`, `hw/vmx/VmxExit.c`); that path is the PI
+boot-script resume, not the legacy FACS wake chain this board's firmware takes
+(`S3Resume.c` "legacy firmware, no PI S3 stack"), so it does not change what the
+board will do - but do not read a board result through the newer tree's S3
+expectations without saying which image produced it.
 
 **What the machine must already show:** the menu's `S3: armed (ACPI rev N,
 \_S3 present in the DSDT)` (or `refused or absent`), and the driver's
