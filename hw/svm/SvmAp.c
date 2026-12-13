@@ -1708,8 +1708,8 @@ SvmApS3Repark (
   UINTN                Parked = 0;
   UINTN                Failed = 0;
   SVM_AP_PARK_STATUS  *Status;
-  SVM_AP_PARK_ENTRY   *Entry;
-  SVM_VMCB            *Vmcb;
+
+
   EFI_STATUS           IpiStatus;
   UINT8                StubVector;
   UINT64               ApicBase;
@@ -1764,29 +1764,27 @@ SvmApS3Repark (
     Status->StageStatus  = EFI_SUCCESS;
 
     //
-    // Restore the AP's VMCB to the state the stub expects on its FIRST entry.
-    // The cold-boot park left it in the second-entry state: the stub cleared
-    // the VMMCALL intercept (bit 33), pointed RIP past the `vmmcall` (to 3) and
-    // then VMRUNed the `hlt` with the HLT intercept deliberately clear, so the
-    // AP halted natively inside its VMCB.
+    // Rebuild the AP's park VMCB - the same builder the cold-boot park used,
+    // not a field patch.
     //
-    // Re-entering that VMCB as-is is what the first S3 re-park attempt did: the
-    // VMRUN went straight to `hlt`, never exited, and the stub never reached
-    // its handshake - measured as [AP-S3-TIMEOUT] with every status field zero
-    // and no AP marker on COM2.  Re-arming VMMCALL and RIP=0 makes the re-park
-    // repeat the cold-boot handshake exactly.
+    // Two different states can be in that page across the sleep:
+    //   * the second-entry cold-boot park (VMMCALL cleared, RIP=3, the guest
+    //     halted in its `hlt`), or
+    //   * the OS-start state, when the OS had brought this AP up before the
+    //     suspend (SvmApBuildStartVmcb: CS.base = VV<<12, the INIT intercept
+    //     armed, no VMMCALL intercept).
+    // Re-entering either as-is does not run the stub's handshake: the first
+    // parked AP went straight to `hlt` and never exited (measured as
+    // [AP-S3-TIMEOUT] with every status field zero), and a started AP's VMCB
+    // would execute its stale trampoline.  After the reset the AP is parked
+    // from scratch, so its VMCB is the cold-boot park VMCB again.
     //
-    Entry = (SVM_AP_PARK_ENTRY *)((UINT8 *)(UINTN)mSvmApStubPa +
-                                  SVM_AP_PARK_OFF_TABLE) + (Cpu - 1);
-    if (Entry->VmcbPa != 0) {
-      Vmcb = (SVM_VMCB *)(UINTN)Entry->VmcbPa;
-      Vmcb->Control.Intercept |= (UINT64)SVM_INTERCEPT_VMMCALL;
-      Vmcb->Control.TlbControl = 1;
-      Vmcb->Control.ExitCode   = SVM_EXIT_INVALID;
-      Vmcb->Save.Rip = 0;
-      Vmcb->Save.Rax = 0;
-      MemoryFence ();
-    } else {
+    gSvmVcpu[Cpu].ApGuestActive     = FALSE;
+    gSvmVcpu[Cpu].ApReparkRequested = FALSE;
+    gSvmVcpu[Cpu].HltResumable      = FALSE;
+    gSvmVcpu[Cpu].ApStarts          = 0;
+    SvmApBuildParkVmcb (Cpu);
+    if (gSvmVcpu[Cpu].Published.VmcbPhysical == 0) {
       Failed++;
       continue;
     }

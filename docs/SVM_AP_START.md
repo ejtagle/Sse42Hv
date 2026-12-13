@@ -210,6 +210,17 @@ the NMI intercept in the wake VMCB, so a re-parked AP's post-resume INIT can
 still give the BSP the exit that runs the resolution (the VV cache is
 invalidated with the sleep).
 
+One defect this arm found, again only with a started AP: **the re-park must
+rebuild the AP's park VMCB, not patch the one in RAM.**  Before this round the
+AP was never started, so its VMCB was always the cold-boot park state and
+re-arming the VMMCALL intercept and RIP was enough.  With a started AP the page
+holds the *OS-start* state (CS.base = `VV << 12`, the INIT intercept armed, no
+VMMCALL intercept), and the stub's handshake never runs: the measured symptom is
+`[AP-S3-REPARK]` followed by `[AP-S3-TIMEOUT]` with every status field zero and
+`SVM: AP re-park: 0/1 AP(s) back under SVM after the reset` (fail-closed: the
+resume is refused).  `SvmApS3Repark()` now calls `SvmApBuildParkVmcb()` for
+every AP, which is the same builder the cold-boot park used.
+
 ## 6. What is still model-only, and what a board must confirm
 
 * The whole path is Bochs (`turion64_tyler`) only.  No K8/K10 board has run the
