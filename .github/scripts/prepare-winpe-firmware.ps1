@@ -81,16 +81,19 @@ foreach ($ext in $exts) {
     }
 }
 #
-# The AMD-V backend lives in the repository's hw/svm/ tree.  EDK II modules are
-# flat and Sse42HvDxe.inf lists those files by bare name, so they have to be
-# flattened next to the root sources - the same copy build-profiles.ps1 and
+# The driver's modules live in the repository's hw/ trees (vmx, emu, cpuid,
+# s3, guest, platform, gfx and the AMD-V svm).  EDK II modules are flat and
+# Sse42HvDxe.inf lists those files by bare name, so every module tree has to
+# be flattened next to the root sources - the same copy build-profiles.ps1 and
 # prepare-ovmf.ps1 do.  Without it the build stops at
-# "File/directory not found in workspace ... Svm.c" before the driver (and so
-# any PCD) is compiled at all.
+# "File/directory not found in workspace ... DxeMain.c" (or Svm.c, Vmx.c, ...)
+# before the driver (and so any PCD) is compiled at all.
 #
-$svmSrc = Join-Path (Join-Path $RepoRoot "hw") "svm"
-if (Test-Path $svmSrc) {
-    Get-ChildItem $svmSrc -File | ForEach-Object {
+$moduleDirs = @("vmx", "emu", "cpuid", "s3", "guest", "platform", "gfx", "svm")
+foreach ($moduleDir in $moduleDirs) {
+    $moduleSrc = Join-Path (Join-Path $RepoRoot "hw") $moduleDir
+    if (-not (Test-Path $moduleSrc)) { throw "missing module source tree: $moduleSrc" }
+    Get-ChildItem $moduleSrc -File | ForEach-Object {
         Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
     }
 }
