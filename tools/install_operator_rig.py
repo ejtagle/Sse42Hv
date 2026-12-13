@@ -559,6 +559,233 @@ def boot_b_verify_uninstall(skip_refusal=False):
 
 
 # ---------------------------------------------------------------------------
+# the two-disk arm: the backup must be the TARGET's file, not the stick's
+# ---------------------------------------------------------------------------
+#
+# The boots above run the menu from the target's own ESP, so FindSourceVolume()
+# returns that same ESP: source and target are one volume and a backup taken
+# from "the volume we booted from" is indistinguishable from a backup taken from
+# the target.  The distinction only exists with TWO volumes, which is the real
+# operator case: the menu boots from the stick and installs to an internal disk.
+#
+# So this arm boots the stick, installs to a target whose
+# \EFI\BOOT\BOOTX64.EFI is deliberately not the stick's copy (one flipped byte in
+# the PE DOS stub, so the file still loads), and asserts the bytes:
+#
+#   * after [I], \SSE42HV\backup\files\BOOTX64.EFI is the TARGET's original file
+#     (the bug left the stick's copy there);
+#   * the installed \EFI\BOOT\BOOTX64.EFI is the stick's copy;
+#   * after [U], the TARGET's original bytes are back on the target - an undo.
+#
+# A model, not a Windows boot manager (no Microsoft binary can be committed):
+# what is asserted is which volume the bytes came from, and the flipped byte
+# makes the two volumes' copies differ, which is the only property the fix is
+# about.
+
+STICK = os.path.join(OUT, "stick.img")
+BACKUP_MENU = "SSE42HV/backup/files/BOOTX64.EFI"
+MENU_PATH = "EFI/BOOT/BOOTX64.EFI"
+SCAN_RE = re.compile(
+    r"SSE42HV-INSTALL: scan disk (\d+): (\d+) MiB[^\r\n]*verdict=([^\s,]+)")
+
+
+def boot_two(tag):
+    """Boot the STICK as disk 0 and the target as disk 1, under SeaBIOS/DUET."""
+    run_obj = capture_screens.Run(tag, STICK, TARGET, vga="vbe", camera="none")
+    run_obj.start()
+    wait_for(run_obj, r"SSE42HV-BOOTMENU: entries=\d+", what=tag, timeout=900)
+    return run_obj
+
+
+def select_target(run_obj, want_mib, since):
+    """Move the [A] table's selection to the row whose size is the target's.
+
+    The selection is confirmed with `V` (verify-only), whose log line names the
+    disk index it ran on - so the row is a measurement, not an assumption.  A
+    wrong row would install to the stick, and the offline assertions below would
+    fail loudly instead of passing on the wrong disk.
+    """
+    text = com1(run_obj)[since:]
+    rows = [(int(index), int(mib), verdict)
+            for index, mib, verdict in SCAN_RE.findall(text)]
+    say("  scanned rows: %s" % ", ".join(
+        "%d=%d MiB/%s" % row for row in rows))
+    matches = [index for index, mib, _verdict in rows if mib == want_mib]
+    check("two-disk: exactly one scanned row is the %d MiB target" % want_mib,
+          len(matches) == 1, "rows %s" % [(i, m) for i, m, _ in rows])
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    #
+    # Bochs patch 0003 reads the injection file as raw bytes: 0x12 is the Down
+    # scan code (\\D in hw/release/probe_menu_features.py's escape map), 0x11 is
+    # Up.  A literal "down" is just four ASCII characters the firmware ignores,
+    # which is how the first run of this arm selected nothing.
+    #
+    # The sleep is not cosmetic: `disks=N` is logged *before* the table is
+    # painted and the key loop starts, so a Down in that window is delivered to
+    # no one (measured: 'a', 0x12, 'v' were written, `verify-only disk=0` came
+    # back).  Two seconds is one full paint.
+    #
+    time.sleep(2.0)
+    for _ in range(row):
+        run_obj.key(b"\x12".decode("latin-1"))
+        time.sleep(0.8)
+    probe_since = offset(run_obj)
+    run_obj.key("v")
+    wait_new(run_obj, r"SSE42HV-INSTALL: verify-only disk=", probe_since,
+             what="verify-only on the selected row")
+    chosen = re.search(r"SSE42HV-INSTALL: verify-only disk=(\d+)",
+                       com1(run_obj)[probe_since:])
+    check("two-disk: the selected row is the target (row %d)" % row,
+          bool(chosen) and int(chosen.group(1)) == row,
+          "verify-only ran on disk %s" % (chosen.group(1) if chosen else "?"))
+    return row if (chosen and int(chosen.group(1)) == row) else None
+
+
+def typed_word(run_obj, word, what):
+    since = offset(run_obj)
+    type_slowly(run_obj, word)
+    run_obj.key("\r")
+    wait_new(run_obj, r"SSE42HV-INSTALL: (install|uninstall) status=", since,
+             what=what)
+    return since
+
+
+def two_disk_backup_proof(argv):
+    say("")
+    say("=== building the stick and a target whose loader differs from it ===")
+    capture_screens.build_stick(STICK, argv.driver, argv.menu)
+    #
+    # The target: the same GPT/ESP input the single-disk arm uses (stage 1
+    # zeroes), with ONE byte flipped in the menu's PE DOS stub so its
+    # \\EFI\\BOOT\\BOOTX64.EFI differs from the stick's copy while still being a
+    # loadable image.  That difference is the only property this arm needs: it
+    # is what tells "the backup came from the target" apart from "the backup
+    # came from the stick".
+    #
+    capture_screens.build_target(TARGET, argv.driver, argv.menu,
+                                 zero_stage1=True)
+    pre_extract = os.path.join(OUT, "two-disk-pre", "target-as-built.efi")
+    os.makedirs(os.path.dirname(pre_extract), exist_ok=True)
+    run([sys.executable, os.path.join(INSTALL, "patch_espfile.py"),
+         "--image", TARGET, "--path", MENU_PATH, "--read-to", pre_extract])
+    flipped = bytearray(read_bytes(pre_extract))
+    flipped[0x80] ^= 0xFF
+    patched = os.path.join(OUT, "two-disk-pre", "target-foreign.efi")
+    write_bytes(patched, bytes(flipped))
+    run([sys.executable, os.path.join(INSTALL, "patch_espfile.py"),
+         "--image", TARGET, "--path", MENU_PATH, "--replace-with", patched])
+    # mkgptdisk writes our menu; patch_espfile flipped one PE-stub byte, and the
+    # target is re-zeroed in stage 1 so the install has something to write.
+    say("stick  %d B sha256 %s" % (os.path.getsize(STICK), sha256(STICK)))
+    say("target %d B sha256 %s" % (os.path.getsize(TARGET), sha256(TARGET)))
+
+    pre_dir = os.path.join(OUT, "two-disk-pre")
+    os.makedirs(pre_dir, exist_ok=True)
+    target_menu = os.path.join(pre_dir, "target-BOOTX64.EFI")
+    if not extract(TARGET, MENU_PATH, target_menu):
+        raise SystemExit("the target has no %s" % MENU_PATH)
+    target_bytes = read_bytes(target_menu)
+    #
+    # The stick is an MBR FAT32 image (mk_bootusb), which patch_espfile.py - a
+    # GPT reader - cannot open, so the stick's copy of the menu is taken from
+    # the file mk_bootusb was given: it writes --bootmenu verbatim to
+    # \EFI\BOOT\BOOTX64.EFI (the build log lists it at lba=5632).
+    #
+    stick_bytes = read_bytes(argv.menu)
+    check("two-disk: the target's loader differs from the stick's copy",
+          target_bytes != stick_bytes,
+          "target %d B %s / stick %d B %s"
+          % (len(target_bytes), hashlib.sha256(target_bytes).hexdigest()[:16],
+             len(stick_bytes), hashlib.sha256(stick_bytes).hexdigest()[:16]))
+    target_mib = os.path.getsize(TARGET) >> 20
+    stick_sha = sha256(STICK)
+
+    say("")
+    say("=== boot 1: the STICK's menu -> [A] -> target row -> I -> INSTALL ===")
+    run_obj = boot_two("two-disk-install")
+    try:
+        enter_install(run_obj)
+        if select_target(run_obj, target_mib, 0) is None:
+            raise SystemExit("could not select the target row")
+        since = offset(run_obj)
+        run_obj.key("i")
+        wait_new(run_obj, r"SSE42HV-INSTALL: \| CONFIRM INSTALL", since,
+                 what="confirm install (two disks)")
+        typed_word(run_obj, "install", "install (two disks)")
+        status = [line for line in com1(run_obj).splitlines()
+                  if "install status=" in line]
+        say("  " + (status[-1] if status else "(no install status line)"))
+        check("two-disk: InstallApply reported success, verified",
+              bool(status) and "status=Success verified=1" in status[-1])
+        since = offset(run_obj)
+        run_obj.key("\x1b")
+        wait_new(run_obj, r"SSE42HV-INSTALL: end", since, what="leave install")
+    finally:
+        run_obj.stop()
+
+    say("")
+    say("=== disk state after the two-disk install ===")
+    check("two-disk: the STICK was not the disk written", sha256(STICK) == stick_sha)
+    check("two-disk: the target's stage 1 is the committed bytes",
+          read_sector(TARGET, 0)[:446] == mkgptdisk.stage1_bytes())
+    directory = os.path.join(OUT, "two-disk-after-install")
+    os.makedirs(directory, exist_ok=True)
+    backup = os.path.join(directory, "backup-BOOTX64.EFI")
+    check("two-disk: the backup is the TARGET's original loader, not the stick's",
+          extract(TARGET, BACKUP_MENU, backup)
+          and read_bytes(backup) == target_bytes,
+          "backup sha256 %s"
+          % (hashlib.sha256(read_bytes(backup)).hexdigest()[:16]
+             if os.path.isfile(backup) else "absent"))
+    installed = os.path.join(directory, "installed-BOOTX64.EFI")
+    check("two-disk: the installed loader is the stick's copy",
+          extract(TARGET, MENU_PATH, installed)
+          and read_bytes(installed) == stick_bytes,
+          "installed sha256 %s"
+          % (hashlib.sha256(read_bytes(installed)).hexdigest()[:16]
+             if os.path.isfile(installed) else "absent"))
+
+    say("")
+    say("=== boot 2: the STICK's menu -> target row -> U -> UNINSTALL ===")
+    run_obj = boot_two("two-disk-uninstall")
+    try:
+        enter_install(run_obj)
+        if select_target(run_obj, target_mib, 0) is None:
+            raise SystemExit("could not select the target row for the uninstall")
+        since = offset(run_obj)
+        run_obj.key("u")
+        wait_new(run_obj, r"SSE42HV-INSTALL: \| CONFIRM UNINSTALL", since,
+                 what="confirm uninstall (two disks)")
+        typed_word(run_obj, "uninstall", "uninstall (two disks)")
+        status = [line for line in com1(run_obj).splitlines()
+                  if "uninstall status=" in line]
+        say("  " + (status[-1] if status else "(no uninstall status line)"))
+        check("two-disk: InstallUninstall reported success",
+              bool(status) and "status=Success" in status[-1])
+        since = offset(run_obj)
+        run_obj.key("\x1b")
+        wait_new(run_obj, r"SSE42HV-INSTALL: end", since, what="leave uninstall")
+    finally:
+        run_obj.stop()
+
+    say("")
+    say("=== disk state after the two-disk uninstall: is it an undo? ===")
+    restored = os.path.join(OUT, "two-disk-after-uninstall", "BOOTX64.EFI")
+    os.makedirs(os.path.dirname(restored), exist_ok=True)
+    check("two-disk: [U] put the TARGET's original loader back",
+          extract(TARGET, MENU_PATH, restored)
+          and read_bytes(restored) == target_bytes,
+          "restored sha256 %s"
+          % (hashlib.sha256(read_bytes(restored)).hexdigest()[:16]
+             if os.path.isfile(restored) else "absent"))
+    check("two-disk: [U] restored the pre-install stage 1 (zeroes)",
+          read_sector(TARGET, 0)[:446] == bytes(446))
+    return report()
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -567,6 +794,14 @@ def build():
     say("=== building the shipped menu and the prod driver from this tree ===")
     menu = capture_screens.build_menu("shipped", "")
     driver = capture_screens.build_driver()
+    #
+    # capture_screens builds into its own OUT (out/screen-capture/build/...),
+    # not into this rig's OUT, so the destination directories have to exist
+    # before the copy.  Without this the rig failed with FileNotFoundError on
+    # the first --build run of the two-disk arm.
+    #
+    os.makedirs(os.path.dirname(MENU), exist_ok=True)
+    os.makedirs(os.path.dirname(DRIVER), exist_ok=True)
     shutil.copyfile(menu, MENU)
     shutil.copyfile(driver, DRIVER)
     say("menu   %d B %s" % (os.path.getsize(MENU), sha256(MENU)))
@@ -592,6 +827,13 @@ def main(argv=None):
     parser.add_argument("--reuse-installed", action="store_true",
                         help="skip boot A and resume at boot B on the target "
                              "disk boot A already installed")
+    parser.add_argument("--two-disk", action="store_true",
+                        help="the backup-source arm: boot the stick, install to "
+                             "a target whose loader differs from the stick's, "
+                             "and assert the backup and the [U] restore bytes. "
+                             "Needs a Bochs built from the CURRENT patch 0003 "
+                             "(its cursor-key half): a binary that has only the "
+                             "text injection ignores the 0x12 Down byte")
     args = parser.parse_args(argv)
 
     bochs = args.bochs or (DEFAULT_BOCHS if os.path.exists(DEFAULT_BOCHS)
@@ -638,6 +880,14 @@ def main(argv=None):
         % (args.menu, os.path.getsize(args.menu), sha256(args.menu)))
     say("driver: %s (%d B sha256 %s)"
         % (args.driver, os.path.getsize(args.driver), sha256(args.driver)))
+
+    if args.two_disk:
+        #
+        # The backup-source counterfactual needs two volumes.  It is a
+        # separate flow because the single-disk one boots from the target and
+        # therefore cannot see the difference.
+        #
+        return two_disk_backup_proof(args)
 
     if args.reuse_installed:
         #

@@ -88,27 +88,19 @@
   gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
 
 [PcdsFeatureFlag]
-  # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script
-  # dispatch hook (S3ResumeInit -> S3VmxReArm), keep \_S3 in the ACPI
-  # tables, and allow S3-typed PM1a_CNT writes.  Verified that the
-  # reference OVMF (Fedora edk2-ovmf, which boots under Bochs) ships
-  # with S3 enabled (S3SaveStateDxe + S3Resume2Pei + BootScriptExecutorDxe
-  # present; _S3 found at runtime, EFI_S3_SAVE_STATE_PROTOCOL installed),
-  # so the firmware side is no longer the blocker.
+  # S3 is unconditional: there is no S3 PCD.
   #
-  # v0.24.1 - DISABLED for first boot.  The S3 path has never been
-  # exercised end-to-end (the boot-script DISPATCH_OPCODE Write still
-  # returns EFI_OUT_OF_RESOURCES - see Docs/S3_ROOT_CAUSE_CORRECTION.md
-  # and download/S3_TEST_REPORT_2026-11-20.md -5).  Until the dispatch
-  # hook is verified to re-arm the hypervisor on a real resume, the
-  # safer default is to REFUSE S3 (the v0.18.0 behaviour): \_S3 is
-  # removed from the ACPI tables and S3-typed PM1a_CNT writes are
-  # dropped by HandleIoInstruction.  The OS simply never offers
-  # suspend-to-RAM, which is strictly better than suspending and
-  # resuming on bare metal where every emulated instruction would #UD.
-  # Flip to TRUE only after a successful end-to-end suspend->resume
-  # cycle under Bochs has been observed.
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE
+  # This block used to set PcdSse42HvS3Enable, first TRUE and then FALSE
+  # ("DISABLED for first boot ... the S3 path has never been exercised
+  # end-to-end").  Both are history: the boot-script DISPATCH_OPCODE Write
+  # defect was fixed, and the complete 2-vCPU cycle is proved in Bochs on both
+  # resume mechanisms - the legacy FACS wake chain and the PI boot-script
+  # dispatch (docs/S3_VTX_AP_RESUME.md, docs/S3_SVM_AP_RESUME.md; the required
+  # CI arm is boot-ovmf-s3).  Nothing read the switch except a DEBUG() line, so
+  # it was removed from the DEC/DSC/INF on 2026-12-12.
+  #
+  # Serviceability decides instead (S3Resume.c): a FACS, a park slot that can be
+  # re-run and a resume hook.  No board S3 cycle exists.
 
   # v0.24.0 - CloverEFI deployment target.  Build with this set to TRUE
   # for the ASUS P5G41T-M LX + CloverEFI rev boot7 + Wolfdale production

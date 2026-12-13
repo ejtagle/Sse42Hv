@@ -1,5 +1,11 @@
 # S3 with the hypervisor and every AP: the FACS hook, the AMD-V resume, the re-park
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-11.  Task: "do our best to make S3 work in the OS with all APs" -
 "if it works on the emulator, it is not optional, it will always be compiled
 in".  Base `origin/master` (fetched 2026-12-11).  Scope: the S3/wake path
@@ -17,7 +23,8 @@ an OS result unless it says so.
 
 ### 1.1 What it did
 
-The shipped policy (before this change) had three parts:
+The policy before this change (2026-12-11; the two arming PCDs below were deleted
+on 2026-12-12, so this is a description of what was removed) had three parts:
 
 1. **Arming.**  `S3ResumePrepare` built a plan behind two PCDs:
    `PcdSse42HvS3Enable` ("S3 may be armed at all", default **FALSE**) and
@@ -179,11 +186,12 @@ one CPU (the virtualized BSP) and every other machine CPU is parked under SVM.
 ### 3.5 Unconditional in the shipped build
 
 `S3ResumePrepare` no longer reads `PcdSse42HvS3Enable` or
-`PcdSse42HvS3TestArm`.  Both PCDs stay **declared** (the release build scripts
-and the OVMF rig assert their values) but they gate nothing: a build with
-either FALSE behaves exactly like one with them TRUE.  What decides whether S3
-may sleep is serviceability - no FACS, no park, no resume hook means S3Armed
-stays FALSE, `\_S3` is removed and an S3-typed write is dropped.  The rig-only
+`PcdSse42HvS3TestArm`.  Those two PCDs were **deleted on 2026-12-12**: they had
+been declared (and the release build scripts and the OVMF rig asserted their
+values) but they gated nothing, because a build with either FALSE behaved
+exactly like one with them TRUE.  What decides whether S3 may sleep is
+serviceability - no FACS, no park, no resume hook means S3Armed stays FALSE,
+`\_S3` is removed and an S3-typed write is dropped.  The rig-only
 `PcdSse42HvS3WakeChainPorts` adds the emulator's private vector channel and
 cannot disable the hook either.
 

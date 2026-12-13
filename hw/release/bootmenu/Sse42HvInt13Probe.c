@@ -800,7 +800,7 @@ Int13ProbeRun (
     AsciiSPrint (
       mStatus,
       sizeof (mStatus),
-      "skipped: no INT13 block driver (this firmware has no BIOS disk view)"
+      "skipped: no INT13 driver (no BIOS disk view)"
       );
     return;
 #endif

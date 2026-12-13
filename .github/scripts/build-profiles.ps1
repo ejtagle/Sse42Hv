@@ -50,7 +50,15 @@ $ErrorActionPreference = "Stop"
 
 $EdkRoot  = (Resolve-Path $EdkRoot).Path
 $RepoRoot = (Resolve-Path $RepoRoot).Path
-$OutDir   = Join-Path $RepoRoot $OutDir
+#
+# -OutDir may be absolute (tools/capture_screens.py and the operator rig pass an
+# absolute path) or relative to the repo root (the workflow's default).  Join-Path
+# does not handle an absolute child: it concatenates into "C:\repo\C:\repo\out"
+# and New-Item then fails with "the provided path format is not supported".
+#
+if ($OutDir -notmatch '^[A-Za-z]:[\\/]|^\\\\|^/') {
+    $OutDir = Join-Path $RepoRoot $OutDir
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $profiles = @($Profiles | Where-Object { $_ })
@@ -135,7 +143,8 @@ $dscPristine = [System.IO.File]::ReadAllText($dscPath)
 
 #
 # ONE IMAGE, BOTH BACK-ENDS.  SvmBuildFlags.h carries the committed policy
-# (SSE42HV_SVM_LAUNCH 1, SSE42HV_SVM_BACKEND 1): every profile - including the
+# (SSE42HV_SVM_LAUNCH 1; SSE42HV_SVM_BACKEND was deleted 2026-12-12): every
+# profile - including the
 # five shipped ones - contains the VT-x path and the AMD-V/SVM path, and the CPU
 # gate picks one at runtime from the CPUID vendor string (Sse42HvBackend.h).
 # There is nothing to rewrite for a normal build.  The evidence build only turns
@@ -189,7 +198,8 @@ $env:PATH = (@(
 #      diag   prod + DEBUG INFO + ExitStats + HotPathTrace + ExitDiag,
 #             ASSERT ON, SSE42HV_DEBUG_CHECKS=1
 #      x2     prod + ForceX2ApicPlatform + LinuxDropIoApic
-#      s3test diag + S3Enable + S3TestArm + S3WakeChainPorts
+#      s3test diag + S3WakeChainPorts (S3 itself has no PCD - it is
+#             unconditional, so the profile only adds the rig port channel)
 # ---------------------------------------------------------------------------
 function Get-ProfileDsc {
     param([string]$Profile)
@@ -226,8 +236,8 @@ function Get-ProfileDsc {
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)\d+", ('${1}' + $CpuGateFault))
     $txt = [regex]::Replace($txt, "(PcdSse42HvForceX2ApicPlatform\|)(TRUE|FALSE)", ('${1}' + (& $bool $x2)))
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", ('${1}' + (& $bool $s3)))
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3Enable\|)(TRUE|FALSE)", ('${1}' + (& $bool $s3)))
+    # S3 itself has no build switch (the two legacy PCDs were deleted
+    # 2026-12-12); only the rig-only wake-vector announce ports are flipped.
     $txt = [regex]::Replace($txt, "(PcdSse42HvS3WakeChainPorts\|)(TRUE|FALSE)", ('${1}' + (& $bool $s3)))
     $txt = [regex]::Replace($txt, "(PcdSse42HvSerialLog\|)(TRUE|FALSE)", '${1}TRUE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvHwConsole\|)(TRUE|FALSE)", '${1}FALSE')

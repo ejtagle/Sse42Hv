@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\m2_s3_2cpu.ps1
 #
-# The regression is cf7a3da: with PcdSse42HvS3TestArm=TRUE and two vCPUs, the
+# The regression is cf7a3da: with the multi-vCPU S3 arm and two vCPUs, the
 # wake chain reports S3INIT: WAKE-OK on CPU0 but CPU1 never reports alive
 # ("CPU1 failed to report alive state") and CPU1 triple-faults at rip=0xFF65.
 # This is a KNOWN-RED that the merge is not expected to fix; the check is that
@@ -13,7 +13,8 @@ $b    = Join-Path $root "bochstest"
 $log  = Join-Path $root "tmp\m2_s3_2cpu.log"
 "START $(Get-Date -Format o)" | Set-Content $log
 
-# 1) the multi-vCPU S3 test arm needs PcdSse42HvS3TestArm=TRUE (test-only)
+# 1) build the s3test profile (it adds the rig-only S3 port channel; the arm
+#    itself no longer needs a PCD - S3 is unconditional)
 & powershell -ExecutionPolicy Bypass -File (Join-Path $root "tools\build_m2.ps1") -Profile s3test 2>&1 |
     Select-String -Pattern 'build rc=|compiler warnings|driver    :' | ForEach-Object { $_.Line } |
     Add-Content $log

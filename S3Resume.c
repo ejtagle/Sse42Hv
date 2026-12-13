@@ -2264,6 +2264,148 @@ S3WakeChainPublish (
 }
 
 /**
+  CR0 the AP park stub loads, from the CPU's own VMX capability MSRs.
+**/
+STATIC
+UINT32
+S3ParkSlotCr0 (
+  IN UINT64  Cr0Fixed0,
+  IN UINT64  Cr0Fixed1
+  )
+{
+  return (UINT32)((Cr0Fixed0 | CR0_PE | CR0_PG | BIT5 /*NE*/ | BIT4 /*ET*/ |
+                   BIT30 /*CD*/ | BIT29 /*NW*/) & Cr0Fixed1);
+}
+
+/**
+  CR4 the AP park stub loads, from the CPU's own VMX capability MSRs.
+
+  CR4.VMXE MUST stay set: the whole point of the stub is to reach VMXON, and
+  VMXON with CR4.VMXE = 0 raises #UD/#GP.  The old expression explicitly ANDed
+  it out, so even a correctly laid-out stub could never bring the AP under VMX -
+  measured: the AP took #GP at the `vmxon 0x80` instruction with CR4 = 0x620
+  (PAE|OSFXSR|OSXMMEXCPT, no VMXE) and triple-faulted the box.
+**/
+STATIC
+UINT32
+S3ParkSlotCr4 (
+  IN UINT64  Cr4Fixed0,
+  IN UINT64  Cr4Fixed1
+  )
+{
+  return (UINT32)((Cr4Fixed0 | CR4_VMXE | BIT5 /*PAE*/ |
+                   CR4_OSFXSR | BIT10 /*OSXMMEXCPT*/) & Cr4Fixed1);
+}
+
+/**
+  Write one AP's park slot page: stub template + patched parameters + park
+  guest code + the GDT/GDTR/far pointer the 64-bit entry needs.
+
+  ONE definition, used both when the slot is first built (S3BuildParkVmcs, at
+  arming time) and when it is re-published after the S3 reset
+  (S3RepublishParkSlots).  The two used to be the same code inline, which is
+  why a page the firmware had overwritten looked "armed" but contained someone
+  else's code.
+
+  @param[in] SlotPa   Physical address of the 4 KiB SIPI page.
+  @param[in] CpuIndex AP whose slot this is (its Vmxon region and park VMCS).
+  @param[in] SlotCr0  CR0 the stub loads.
+  @param[in] SlotCr4  CR4 the stub loads.
+**/
+STATIC
+VOID
+S3FillParkSlot (
+  IN UINTN   SlotPa,
+  IN UINT32  CpuIndex,
+  IN UINT32  SlotCr0,
+  IN UINT32  SlotCr4
+  )
+{
+  UINT8  *Slot = (UINT8 *)(UINTN)SlotPa;
+
+  SetMem (Slot, SIZE_4KB, 0);
+  CopyMem (Slot + PARK_SLOT_CODE_OFF, S3ParkStubTemplate,
+           (UINTN)S3ParkStubTemplateEnd - (UINTN)S3ParkStubTemplate);
+  *(UINT64 *)(Slot + PARK_SLOT_VMXON_OFF) = gVmxContext[CpuIndex].VmxonRegionPhys;
+  *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF)  = gVmxContext[CpuIndex].ParkVmcsPhys;
+  *(UINT32 *)(Slot + PARK_SLOT_CR0_OFF)   = SlotCr0;
+  *(UINT32 *)(Slot + PARK_SLOT_CR3_OFF)   = (UINT32)gVmxHostBlock.Pml4Phys;
+  *(UINT32 *)(Slot + PARK_SLOT_CR4_OFF)   = SlotCr4;
+  CopyMem (Slot + PARK_SLOT_GUEST_OFF, mParkGuestCode, sizeof (mParkGuestCode));
+  //
+  // The 64-bit entry is reached through the host block's GDT (0x08 = 64-bit
+  // code, 0x10 = flat data) and a 32-bit far pointer whose offset is this
+  // slot's physical address plus the entry's offset inside the template.  Long
+  // mode ignores the descriptor bases, so CS.base becomes 0 and the offset is
+  // the linear address the stub then runs at (identity mapped).
+  //
+  CopyMem (Slot + PARK_SLOT_GDT_OFF, gVmxHostBlock.GuestGdt, 0x28);
+  *(UINT16 *)(Slot + PARK_SLOT_GDTR_OFF + 0) = 0x27;
+  *(UINT32 *)(Slot + PARK_SLOT_GDTR_OFF + 2) = (UINT32)(SlotPa + PARK_SLOT_GDT_OFF);
+  *(UINT32 *)(Slot + PARK_SLOT_FARPTR_OFF + 0) =
+    (UINT32)(SlotPa + (UINTN)(S3ParkStubEntry64 - S3ParkStubTemplate));
+  *(UINT16 *)(Slot + PARK_SLOT_FARPTR_OFF + 4) = 0x08;
+  *(UINT64 *)(Slot + PARK_SLOT_RSP_OFF) = (UINT64)(SlotPa + PARK_SLOT_SIZE);
+}
+
+/**
+  RE-PUBLISH every AP's park slot page after the platform reset.
+
+  WHY THIS IS NEEDED (PI S3 path, measured): a SIPI vector starts the AP at
+  `vector << 12` in the first MiB, so the park page has to live there.  OVMF's
+  S3 resume re-runs PEI, and PeiMpLib's GetWakeupBuffer() takes the HIGHEST free
+  page below 1 MiB for its own AP wakeup buffer.  A DXE EfiReservedMemoryType
+  page is not in the PEI HOB allocation list, so the firmware cannot see the
+  park page: with it at 0x9F000 the firmware's buffer landed on top of it and the
+  AP's SIPI ran firmware code (measured: `CPU1 failed to report alive state`,
+  then the fail-closed AP containment halted the BSP).  The allocation above
+  therefore caps the PI path at 0x9EFFF, and this rewrite is the second guard.
+
+  The slot content is position-independent and its parameters live in the CPU
+  context, so the repair is a rewrite: same template, same offsets, same
+  physical addresses.  Called at the start of S3ReArmApsForOs, i.e. on both S3
+  resume chains, so a firmware that reuses the page cannot leave a stale stub
+  behind on either.
+**/
+STATIC
+VOID
+S3RepublishParkSlots (
+  VOID
+  )
+{
+  UINTN   i;
+  UINT64  Cr0Fixed0;
+  UINT64  Cr0Fixed1;
+  UINT64  Cr4Fixed0;
+  UINT64  Cr4Fixed1;
+  UINT32  SlotCr0;
+  UINT32  SlotCr4;
+  UINTN   Republished = 0;
+
+  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  SlotCr0 = S3ParkSlotCr0 (Cr0Fixed0, Cr0Fixed1);
+  SlotCr4 = S3ParkSlotCr4 (Cr4Fixed0, Cr4Fixed1);
+
+  for (i = 1; i < SSE42HV_MAX_VCPU; i++) {
+    if (gVmxContext[i].ParkSlotAddr == 0 || gVmxContext[i].ParkVmcsPhys == 0) {
+      continue;
+    }
+    S3FillParkSlot ((UINTN)gVmxContext[i].ParkSlotAddr, (UINT32)i, SlotCr0, SlotCr4);
+    gVmxContext[i].ParkFlagAddr = gVmxContext[i].ParkSlotAddr + PARK_SLOT_FLAG_OFF;
+    Republished++;
+  }
+  if (Republished != 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 park: re-published %lu AP slot(s) after the reset - "
+            "a SIPI now lands on our stub, not on firmware code that reused "
+            "the page\n", (UINT64)Republished));
+  }
+}
+
+/**
   Bring every AP back under the hypervisor after the S3 reset and leave it in
   the cold-boot park state.
 
@@ -2307,6 +2449,14 @@ S3ReArmApsForOs (
   if (ApicBase == 0) {
     return 0;
   }
+
+  //
+  // The platform reset may have reused the park pages (OVMF's S3 wakeup buffer
+  // is 0x9F000, the highest free page below 1 MiB, which is exactly where the
+  // park page allocator lands on that firmware): rewrite every slot before any
+  // SIPI is sent.  See S3RepublishParkSlots.
+  //
+  S3RepublishParkSlots ();
 
   //
   // The reset cleared the LAPIC's software-enable bit; INIT/SIPI delivery via
@@ -2380,6 +2530,13 @@ S3ReArmApsForOs (
     // HandleSipi would turn into an OS trampoline launch at the park vector.
     //
     gVmxContext[i].ProbeSipiPending = 0;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] %a: AP%lu park slot=0x%lx (SIPI vector 0x%lx) vmcs=0x%lx "
+            "flag=0x%lx - sending the park SIPI\n",
+            Phase, (UINT64)i, (UINT64)gVmxContext[i].ParkSlotAddr,
+            (UINT64)(gVmxContext[i].ParkSlotAddr >> 12),
+            gVmxContext[i].ParkVmcsPhys,
+            (UINT64)gVmxContext[i].ParkFlagAddr));
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
                        IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
       DEBUG ((DEBUG_ERROR,
@@ -2905,6 +3062,7 @@ EFI_STATUS
 S3AllocateParkSlots (
   IN  EFI_MP_SERVICES_PROTOCOL  *MpServices,
   IN  UINTN                      NumCpus,
+  IN  EFI_PHYSICAL_ADDRESS       MaxAddress,  ///< highest address a park page may end at
   OUT EFI_PHYSICAL_ADDRESS      *Pages,       ///< [8] park pages
   OUT UINTN                     *ApCountOut
   )
@@ -2952,7 +3110,7 @@ S3AllocateParkSlots (
   for (i = 0; i < ApCount; i++) {
     EFI_PHYSICAL_ADDRESS  Page;
 
-    Page = 0xFFFFF;                 // AllocateMaxAddress: highest page <= 1MB
+    Page = MaxAddress;              // AllocateMaxAddress: highest page <= MaxAddress
     Status = gBS->AllocatePages (
                      AllocateMaxAddress,
                      EfiReservedMemoryType,
@@ -3048,23 +3206,15 @@ S3BuildParkVmcs (
   // reset (see the template above), so compute the CR0/CR4 it loads from the
   // CPU's own VMX capability MSRs and point its CR3 at the host block's
   // identity PML4 (reserved memory that survives S3).  These are the same
-  // fixed-bit rules the wake stub's 16-bit stage uses.
+  // fixed-bit rules the wake stub's 16-bit stage uses - shared with the
+  // post-reset re-publish below, so the two can never disagree.
   //
   Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
   Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
   Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
   Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
-  SlotCr0 = (UINT32)((Cr0Fixed0 | CR0_PE | CR0_PG | BIT5 /*NE*/ | BIT4 /*ET*/ |
-                      BIT30 /*CD*/ | BIT29 /*NW*/) & Cr0Fixed1);
-  //
-  // CR4.VMXE MUST stay set: the whole point of this stub is to reach VMXON, and
-  // VMXON with CR4.VMXE = 0 raises #UD/#GP.  The old expression explicitly
-  // ANDed it out, so even a correctly laid-out stub could never bring the AP
-  // under VMX - measured: the AP took #GP at the `vmxon 0x80` instruction with
-  // CR4 = 0x620 (PAE|OSFXSR|OSXMMEXCPT, no VMXE) and triple-faulted the box.
-  //
-  SlotCr4 = (UINT32)((Cr4Fixed0 | CR4_VMXE | BIT5 /*PAE*/ |
-                      CR4_OSFXSR | BIT10 /*OSXMMEXCPT*/) & Cr4Fixed1);
+  SlotCr0 = S3ParkSlotCr0 (Cr0Fixed0, Cr0Fixed1);
+  SlotCr4 = S3ParkSlotCr4 (Cr4Fixed0, Cr4Fixed1);
   if (gVmxHostBlock.Pml4Phys == 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3: no host identity PML4 - the park stub cannot "
@@ -3108,34 +3258,6 @@ S3BuildParkVmcs (
     UINTN  ParkVmcsPhys;
 
     Slot = (UINT8 *)(UINTN)Pages[i - 1];      // each AP owns a SIPI page
-
-    //
-    // Slot content: stub template + patched parameters + park guest code +
-    // the GDT/GDTR/far pointer the 64-bit entry needs.
-    //
-    SetMem (Slot, SIZE_4KB, 0);
-    CopyMem (Slot + PARK_SLOT_CODE_OFF, S3ParkStubTemplate,
-             (UINTN)S3ParkStubTemplateEnd - (UINTN)S3ParkStubTemplate);
-    *(UINT64 *)(Slot + PARK_SLOT_VMXON_OFF) = gVmxContext[i].VmxonRegionPhys;
-    *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF) = 0;        // patched below
-    *(UINT32 *)(Slot + PARK_SLOT_CR0_OFF)  = SlotCr0;
-    *(UINT32 *)(Slot + PARK_SLOT_CR3_OFF)  = (UINT32)gVmxHostBlock.Pml4Phys;
-    *(UINT32 *)(Slot + PARK_SLOT_CR4_OFF)  = SlotCr4;
-    CopyMem (Slot + PARK_SLOT_GUEST_OFF, mParkGuestCode, sizeof (mParkGuestCode));
-    //
-    // The 64-bit entry is reached through the host block's GDT (0x08 = 64-bit
-    // code, 0x10 = flat data) and a 32-bit far pointer whose offset is this
-    // slot's physical address plus the entry's offset inside the template.
-    // Long mode ignores the descriptor bases, so CS.base becomes 0 and the
-    // offset is the linear address the stub then runs at (identity mapped).
-    //
-    CopyMem (Slot + PARK_SLOT_GDT_OFF, gVmxHostBlock.GuestGdt, 0x28);
-    *(UINT16 *)(Slot + PARK_SLOT_GDTR_OFF + 0) = 0x27;
-    *(UINT32 *)(Slot + PARK_SLOT_GDTR_OFF + 2) = (UINT32)((UINTN)Slot + PARK_SLOT_GDT_OFF);
-    *(UINT32 *)(Slot + PARK_SLOT_FARPTR_OFF + 0) =
-      (UINT32)((UINTN)Slot + (UINTN)(S3ParkStubEntry64 - S3ParkStubTemplate));
-    *(UINT16 *)(Slot + PARK_SLOT_FARPTR_OFF + 4) = 0x08;
-    *(UINT64 *)(Slot + PARK_SLOT_RSP_OFF) = (UINT64)((UINTN)Slot + PARK_SLOT_SIZE);
 
     ParkVmcs = VmxHostAllocPages (1);
     if (ParkVmcs == NULL) {
@@ -3199,6 +3321,11 @@ S3BuildParkVmcs (
     gVmxContext[i].ParkVmcsPhys  = (UINT64)ParkVmcsPhys;
     gVmxContext[i].ParkSlotAddr  = (UINT32)(UINTN)Slot;
     gVmxContext[i].ParkFlagAddr  = (UINT32)(UINTN)(Slot + PARK_SLOT_FLAG_OFF);
+    //
+    // Build the slot CONTENT through the same helper the post-reset re-publish
+    // uses, so the two can never drift (see S3RepublishParkSlots).
+    //
+    S3FillParkSlot ((UINTN)Slot, (UINT32)i, SlotCr0, SlotCr4);
     //
     // NOTE: S3Armed is deliberately NOT set here - the caller sets it only
     // once the whole arming (dispatch hook or wake-chain publish) exists.
@@ -3305,7 +3432,7 @@ S3ResumePrepare (
   VmxFetchCacheFlushAll ();
 
   //
-  // S3 IS NOT OPTIONAL.
+  // S3 IS NOT OPTIONAL, AND IT HAS NO BUILD SWITCH.
   //
   // The user's directive is explicit: "if it works on the emulator, it is
   // not optional, it will always be compiled in".  The old
@@ -3315,23 +3442,26 @@ S3ResumePrepare (
   // happen, and refusing S3 entirely is not an option on a machine whose whole
   // purpose is to keep the OS running through a suspend.
   //
-  // The two PCDs stay DECLARED because the release build scripts and the OVMF
-  // rig assert their values, but they no longer gate anything: a build with
-  // either set FALSE behaves exactly like one with them TRUE.  The rig-only
-  // PcdSse42HvS3WakeChainPorts only ADDS the emulator's private port channel
-  // (0x4FA..0x4FD); it cannot disable the FACS hook either.
+  // Those two PCDs were DELETED on 2026-12-12.  Until then they stayed declared
+  // (and the release build scripts and the OVMF rig asserted their values) even
+  // though they gated nothing: after the "S3 with the hypervisor and all APs"
+  // round this function read them only to print them, so a build with either
+  // set FALSE behaved exactly like one with them TRUE.  A switch that cannot
+  // turn a boot-critical feature off is not an option; it only lets a release
+  // believe an untested S3 is "disabled".  The rig-only
+  // PcdSse42HvS3WakeChainPorts still only ADDS the emulator's private port
+  // channel (0x4FA..0x4FD); it cannot disable the FACS hook either.
   //
   // What actually decides whether S3 may sleep is SERVICEABILITY, below: with
   // no FACS, no park slot or no resume hook, S3Armed stays FALSE, \_S3 is
   // removed and an S3-typed SLP_EN write is dropped.  The gates only ever
   // chose between "the machine keeps running" and "the machine might sleep",
-  // and that choice is now made from evidence instead of a build flag.
+  // and that choice is made from evidence instead of a build flag.
   //
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3: unconditional arm - legacy PCDs ignored "
-          "(S3Enable=%d S3TestArm=%d, %lu vCPU(s)); serviceability decides\n",
-          (UINTN)FeaturePcdGet (PcdSse42HvS3Enable),
-          (UINTN)FeaturePcdGet (PcdSse42HvS3TestArm), (UINT64)NumCpus));
+          "[Sse42Hv] S3: unconditional arm (no S3 build switch exists), "
+          "%lu vCPU(s); serviceability decides\n",
+          (UINT64)NumCpus));
   if (NumCpus > 1) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3: multi-vCPU arm - every AP is parked before the "
@@ -3453,8 +3583,8 @@ S3ResumePrepare (
     //
     mS3Plan.PiPath = FALSE;
     if (!SvmBackend) {
-      Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
-                                    &mS3Plan.ApCount);
+      Status = S3AllocateParkSlots (MpServices, NumCpus, 0xFFFFF,
+                                    mS3Plan.ParkPages, &mS3Plan.ApCount);
       if (EFI_ERROR (Status)) {
         DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] S3: legacy wake chain park slots unavailable (%r) - "
@@ -3526,9 +3656,67 @@ S3ResumePrepare (
   // be parked, because the boot-script dispatch cannot run before the OS owns
   // the machine and a half-armed state would resume on bare metal.
   //
+  // 0x9EFFF, not 1 MiB: OVMF's PEI MP library takes the HIGHEST free page below
+  // 1 MiB as its AP wakeup buffer when the S3 resume re-runs PEI, and that page
+  // is invisible to it (a DXE EfiReservedMemoryType page is not in the PEI HOB
+  // allocation list).  With the park page at 0x9F000 the firmware's buffer
+  // landed on it and the AP's re-park SIPI ran firmware code (measured:
+  // `CPU1 failed to report alive state`, then the fail-closed AP containment
+  // halted the BSP).  Staying one page below the top makes the firmware pick
+  // 0x9F000 and leaves the park page alone; S3RepublishParkSlots still rewrites
+  // it as belt-and-braces.  The legacy chain keeps 1 MiB (its firmware has no
+  // PI PEI phase to re-run, and its proven address there is 0x9E000 anyway
+  // because the wake page takes 0x9F000).
+  //
   mS3Plan.PiPath = TRUE;
-  Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
-                                &mS3Plan.ApCount);
+  //
+  // THE TOP PAGE BELOW 1 MiB IS A BATTLEFIELD, so reserve it for the FIRMWARE
+  // and keep the hypervisor's own pages below it.
+  //
+  // Three different things want the highest free page <= 1 MiB on this path:
+  //
+  //   * OVMF's S3-resume PEI: PeiMpLib's GetWakeupBuffer() takes the highest
+  //     free page below 1 MiB for its AP wakeup buffer, and a DXE
+  //     EfiReservedMemoryType page is invisible to it (not in the PEI HOB
+  //     allocation list) - so it WILL use 0x9F000;
+  //   * the OS: Linux's reserve_real_mode() puts its SIPI trampoline in the
+  //     highest free page below 1 MiB that the firmware's memory map says is
+  //     unavailable-free - i.e. the same page, unless it is reserved;
+  //   * this driver's AP park page, which the re-park SIPI executes.
+  //
+  // Measured with the park page at 0x9F000: the firmware overwrote the stub and
+  // the AP ran firmware code (`CPU1 failed to report alive state`, fail-closed AP
+  // containment halting the BSP).  Measured with the park page at 0x9E000 and
+  // 0x9F000 left free: the firmware overwrote the KERNEL's trampoline, with the
+  // same AP symptom - the OS cannot come back.
+  //
+  // Reserving 0x9F000 as a dummy EfiReservedMemoryType page before the OS boots
+  // settles it: the firmware may clobber it (nothing of ours lives there), the
+  // kernel's trampoline lands lower (exactly what the legacy chain already
+  // does: its wake page occupies 0x9F000, and its kernel trampoline is at
+  // 0x98000), and the park page is allocated one page below the top
+  // (S3AllocateParkSlots(0x9EFFF)) where no firmware wakeup buffer goes.
+  //
+  {
+    EFI_PHYSICAL_ADDRESS  GuardPage = 0xFFFFF;
+
+    Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, 1,
+                                 &GuardPage);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: cannot reserve the top page below 1 MiB (%r) - S3 "
+              "stays REFUSED rather than arm a resume whose firmware wakeup "
+              "buffer and the OS trampoline race for it\n", Status));
+      return Status;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 park: reserved dummy page 0x%lx (top page below 1 MiB) "
+            "so the firmware's S3 wakeup buffer and the OS's SIPI trampoline "
+            "cannot land on the AP park page or on each other\n",
+            (UINT64)GuardPage));
+  }
+  Status = S3AllocateParkSlots (MpServices, NumCpus, 0x9EFFF,
+                                mS3Plan.ParkPages, &mS3Plan.ApCount);
   if (EFI_ERROR (Status)) {
     return Status;
   }
@@ -4044,6 +4232,30 @@ S3VmxReArm (
     S3MarkRearmFailure (Ctx, 5, (UINT64)Status);
     return;
   }
+
+  //
+  // PI S3: ARM THE 16-BIT TRANSFER DETECTION, now that we are the guest.
+  //
+  // BootScriptExecutorDxe is the next thing to run and it ends this resume with
+  // ONE transfer, chosen from the FACS it was handed:
+  //
+  //   * Facs->FirmwareWakingVector (32-bit field 0x0C, X_FWV == 0):
+  //     AsmTransferControl.  It clears CR0.PE and then executes
+  //     `mov ecx,0xC0000080 / rdmsr / ... / wrmsr` and `mov cr4` in what is
+  //     architecturally RING-0 REAL MODE, then far-jumps to the OS's 16-bit
+  //     wake vector.  A real kernel that publishes only FWV (Linux does)
+  //     always takes this path on PI firmware.
+  //   * X_FirmwareWakingVector (or the 64-bit FACS fields): AsmDisablePaging64
+  //     / SwitchStack, which keep PE=1.
+  //
+  // The first CR0 write after this point is therefore the transfer, and if it
+  // clears PE it is the 16-bit one: HandleCrAccess routes exactly that write to
+  // the ring-0 real-mode view (VmxEnterWakeReal) instead of turning it into a
+  // CPL-3 VM86 guest.  The flag is consumed by that first CR0 write either way
+  // (a PE=1 write means this resume took a 32/64-bit vector, so no 16-bit
+  // transfer follows and the flag must not outlive it).
+  //
+  Ctx->S3WakeTransferArmed = TRUE;
 
   //
   // We are the guest now.  Everything from here to the OS wake vector

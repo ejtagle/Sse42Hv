@@ -105,7 +105,7 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **D13** APs under SVM (park, re-park, invariant) | INIT intercept parks each AP in a stub below 1 MiB; launch pins the guest-visible MADT to the virtualized set; S3 re-parks every AP | required `boot-amd` requires `[AP-PARKED]`; local logs `svm-k8-phase-a-park-*`, `svm-ap-park-placement-*`, `svm-k8-osap-cpupin-*`, `svm-k8-m3-2cpu-*`; invariant `guest_visible_cpus <= virtualized_cpus`, launch refused if unprovable.  No OS, no board | synthetic CI launcher | turion64_tyler | proved in Bochs |
 | **D14** one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) | the SVM launch truncates the MADT to the virtualized CPUs, disables the unvirtualized AP entries, repairs the checksum, and refuses if it cannot prove one visible CPU (the BSP) | local logs `svm-k8-osap-cpupin-1cpu-com2.txt` (809 exits), `...-2cpu-com2.txt` (1171, `MADT pin: disabled processor entry APIC ID 1`), `svm-k8-osap-proof-com1.txt` (`enabled=1 of 2`, `SSE4.2=0`, `popcnt=13`, `AP proof PASS`); **required `boot-linux-amd` applies the pin to a real OS boot: `SVM: guest CPU pin - MADT enabled=1 (BSP APIC ID 0, kept entry 0), disabled 1 AP entr(ies); the guest will see 1 CPU(s)`; the guest is built with `EXPECT_CPUS=1` (`GUEST: cpuinfo processors=1`, `online=[0]`)**.  A two-CPU OS boot needs SVM AP virtualization; that is the gap this row records, not a passing option | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler | real OS in Bochs (one CPU only) |
 | **D15** S3 on VT-x (suspend + resume, APs, both resume chains) | FACS waking-vector hook, both FACS fields, AP park, VMX rebuild, PI boot-script dispatch and legacy FACS wake chain; unconditional arm | **required** `rig.yml` `boot-ovmf-s3` (two dedicated firmwares, 2 vCPU): asserts the SLP_EN exit is trapped and not resumed, every AP parked/re-parked, the platform reset, VMX rebuilt, guest entered at its own stashed vector under VMX; evidence `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-legacy-measured.txt`, `s3-vtx-pi-measured.txt`; required since 2026-12-11.  No board, no real OS | synthetic 2-vCPU S3 launcher | core2_penryn_t9600 + OVMF | proved in Bochs |
-| **D16** S3 on SVM (suspend + resume, APs) | package-reset model: FACS hook, `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA` rebuild, BSP VMCB at the stashed vector, AP re-park, `VV` cache invalidated, invariant re-checked | local Bochs: `docs/logs/s3-svm-ap-resume-bochs.txt`, `-com1.txt`, `-com2.txt`, `docs/logs/S3_SVM_AP_MEASURED.md`, `docs/S3_SVM_AP_RESUME.md` section 4.  `boot-linux-s3` remains EXPERIMENTAL; no CI S3-on-SVM arm; no board | synthetic S3 launcher | turion64_tyler | proved in Bochs |
+| **D16** S3 on SVM (suspend + resume, APs) | package-reset model: FACS hook, `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA` rebuild, BSP VMCB at the stashed vector, AP re-park, `VV` cache invalidated, invariant re-checked | local Bochs: `docs/logs/s3-svm-ap-resume-bochs.txt`, `-com1.txt`, `-com2.txt`, `docs/logs/S3_SVM_AP_MEASURED.md`, `docs/S3_SVM_AP_RESUME.md` section 4.  `boot-linux-s3` still completes only the **OS half** of the PI resume (the real Linux guest takes OVMF's 16-bit FACS transfer and resumes, `S3INIT: WAKE-OK`); the AP half is open - OVMF's own `EndOfS3Resume` waits for every AP and the approved "drop the firmware SIPI" fix was measured to stall the resume and reverted (`docs/S3_PI_16BIT_TRANSFER.md` section 7) - so the arm remains EXPERIMENTAL.  The AMD-V **PI** path is a named limitation, not a regression (L2 below): `SvmCr0RejectLongModePe` refuses the transfer's `PE 1->0` write, and the AMD S3 arm uses the legacy chain.  No CI S3-on-SVM arm; no board | synthetic S3 launcher; real Linux 6.10.14 (VT-x/PI arm, OS half) | turion64_tyler; core2_penryn_t9600 | proved in Bochs |
 | **D17** HLT: resume after interrupt (SVM) and the VT-x/VM86 HLT policy | a guest `HLT` is an idle, not a stop: the intercept is dropped, the guest halts natively until an interrupt and resumes at the next instruction; the VM86 thunk's `HLT` with `IF=0`/`VIF=0` is retired | SVM: local Bochs `docs/logs/svm-hlt-resume-com1/2.txt`, `docs/SVM_HLT_RESUME.md` (6 HLTs, `ticks>=1` read immediately after each HLT, guest still running); VT-x/VM86: KAT `KAT: VM86 HLT policy: PASS (12/12)` in the driver log (`docs/logs/two-model-penryn-com2.txt`).  No CI arm for the SVM run, no board | synthetic CI launcher | turion64_tyler; core2_penryn_t9600 | proved in Bochs |
 | **D18** MSR virtualization / policy | pass-through of the Wolfdale MSRs; trap and emulate absent/newer ones; shadow EFER/PAT/APIC_BASE/MCG; absent MSR -> `#GP(0)`; MTRR/PERF pass-through documented as a host exposure | KAT `MSR_CORE2_PASSTHROUGH`, `MSR_DEVIATION_ALLOWLIST`, `MSR_WRITE_BITMAP`; real Linux 6.10.14 and WinPE boot under the hypervisor (they program EFER/STAR/LSTAR/APIC_BASE); x2APIC MSR path is opt-in | synthetic CI launcher; Linux 6.10.14; WinPE | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
 | **D19** xAPIC and INIT/SIPI emulation | the guest drives the real `0xFEE00000` LAPIC; INIT/SIPI exits are caught on the receiving CPU, the AP trampoline runs in software, then the AP is launched under VMX | required `boot-linux-2cpu` (2 CPUs online), WinPE 2-CPU; KAT `APIC_SELF_IPI_DECODE`, `APIC_SELF_IPI_ROUTES`, `SIPI_VECTOR_RANGE`, `SIPI_VM86_GP_INTERCEPT`; local logs `vtx-2cpu-apwake-fixed-*.txt` | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600 | proved in Bochs |
@@ -122,7 +122,7 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **D30** SPI flash reader (rungs 0-3) | `VtxReadRom()`: memory alias, ICH7, AMD SB, nVidia MCP; read-only, marker-validated, refuses by name | required `rig.yml` `boot-spi` (two arms): the emulated ICH7 controller returns the exact ROM bytes and refuses PAGE PROGRAM; the unmodified reader reaches rung 1 against a synthetic 1 MiB AMI flash and its dump is byte-identical; rungs 2/3 are local/`verify.yml` mocks (`docs/SPI_ROM_BACKENDS.md` section 5).  No real flash read | none | core2_penryn_t9600 + Bochs ICH7 model | proved in Bochs |
 | **S1** storage: the BIOS INT13 path | `DuetPkg/Int13BlockIoDxe`: the BIOS's INT 13h drives become `BlockIo`, read **and write** (`AH=43h`, CHS fallback, reset after write); unmatched USB/legacy drives stay exposed | required `bootmenu-gpt` phases boot the image as an ATA disk and as an OHCI USB disk and require the menu + driver; Arm 14 requires `INT13: DEDUP ... native BlockIo wins`; release `probe` `usb-release`/`ata-release`.  Board: the INT13 driver published a drive and the FAT32 volume was read - **recorded board result** (`docs/INT13_BOARD_PROBE.md` section 2) | none; board | core2_penryn_t9600 + SeaBIOS; board P5G41T-M LX | proved on hardware |
 | **S2** storage: native ATA / SCSI | the unified DUET volume carries `AtaAtapiPassThru -> AtaBus -> ScsiBus -> ScsiDisk`; the installer writes through it; the dedup rule makes it own a matched medium | required `bootmenu-gpt` install arm selects `PciRoot(0x0)/Pci(0x1,0x1)/Ata(Secondary,Master,0x0)` (native `ScsiDisk`, not `VenHw`), writes/reads back/re-scans `healthy`; installed disk boots; `docs/CI.md` 2026-12-11 status; `hw/duet/README.md` "The installer picks the native path" | none | core2_penryn_t9600 + SeaBIOS | proved in Bochs |
-| **S3** storage: NVMe | `NvmExpressDxe` is in the FV; the BAR0 diagnostic extension is a follow-up; "NVMe works" is not claimed | `tools/fv_block_producers.py` asserts the file is present; **Bochs 3.1 has no NVMe model**, so no boot/read test exists; no board | none | none | unprovable in the emulator - Bochs 3.1 has no NVMe controller model |
+| **S3** storage: NVMe | `NvmExpressDxe` is in the FV; patch **0017** adds a small Bochs NVMe 1.3 model (one PCI function, admin + two I/O queue pairs, one 512-byte namespace backed by an image file, no MSI) | `hw/bochs/nvme/run-nvme.ps1` boots the DUET chain with the model attached: the driver binds (`Identify Controller`, `Identify Namespace`, `Create I/O CQ/SQ`), the namespace enumerates as `PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)`, the install autotest writes stage 1 and one ESP file through it and reads back `verified=1`, and the host re-reads the backing image (stage 1 `ours`, the rewritten ESP file's SHA256 equals the source).  Without `BX_NVME=1` the same arm sees no GPT disk (`autotest no installable disk`) - the must-fail.  **A model, not a controller**: polling only, no MSI/MSI-X, one namespace, two queues, no async events/log pages/resets/SGL/metadata, and the arm runs on Bochs' rombios because SeaBIOS 1.16's own NVMe INT13h path conflicts with the DUET driver; no board | `nvme-rig` (manual, `hw/bochs/nvme/README.md`) | core2_penryn_t9600 + Bochs rombios | proved in Bochs only |
 | **S4** storage: USB mass storage (native stack) | `UsbMassStorageDxe` over UHCI/EHCI/OHCI; depex-gated on the native-USB policy; publishes `BlockIo`, `DiskIo`, then partition/FAT; no-media LUN must publish a sane `BlockSize` | local Bochs test-only builds: claim-only arm over a READ CAPACITY(16) no-media fixture -> `blk04 512B last=0 ... mp=0 dio=1`, `read: No Media`; media arm -> `blk04/05`, `FAT32 "USBTARGET" 100MiB`, 104,857,600 B (`hw/duet/README.md`; `docs/out/USBMASS_BLOCKSIZE_AB.md`).  Board: block devices appeared, no file system (recorded) | none | core2_penryn_t9600 + SeaBIOS (test-only FV); board partial | proved in Bochs |
 | **S5** GPT/ESP legacy boot chain (stage 1 + ESP VBR) | 446-byte stage 1 in the protective MBR walks the GPT to the ESP and far-jumps to its VBR; the VBR is DUET `bs32` + this ESP's BPB with `BPB_HiddSec`; then `\EFILDR20` -> DUET -> menu | required `bootmenu-gpt` phase0 arms: GPT/FAT32 ESP boots the whole chain with no stick, over ATA **and** OHCI USB, requiring `begin` + `driver ACTIVE - KAT passed`; structural `mkgptdisk.py --verify`; `hw/install/README.md` measured matrix (`gpt-ata`, `gpt-usb`).  No board | none | core2_penryn_t9600 + SeaBIOS | proved in CI only |
 | **S6** the release image (layout, compressed assets, publishing) | 257.5 MiB raw image: MBR + active FAT32 partition, `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI`; `.img`, `.sha256`, `.zip`, `.xz` with their own hashes; nine assets | `.github/workflows/release.yml` (triggered by `workflow_run` of verify/build/rig; refuses unless all three green for the same commit): builds from source, `verify_bootusb.py`, probes USB and ATA, decompresses both archives and compares hashes, publishes and reads the release back; `rig.yml` `bootmenu-*` boot the release candidate; `docs/CI.md`, `hw/release/README.md`.  Board: the published image ran (reached the Windows logo) - **†** | none; board † | core2_penryn_t9600 + SeaBIOS/OHCI USB; board P5G41T-M LX (†) | proved in CI only |
@@ -153,21 +153,22 @@ fixed the kernel boots - version banner, e820/memblock, ACPI tables read from th
 firmware, PCI, the 8250 console, `i8042` - and, after the initrd and HLT fixes,
 **into user mode**: `Run /init as init process` at t=2.40 s.
 
-**The remaining blocker is the model's task-state path, not the launch.**  The
-first ring-3 -> ring-0 transition after `Run /init` double-faults: the `#PF`
-handler is entered on the user stack (RSP ~`0x7fff...`, CR2 = RSP-8), the model
-logs `fetch_ss_descriptor: SS.AR byte not writable data`, and the kernel panics
-with `Fatal exception in interrupt`.  Bochs's SVM (`cpu/svm.cc`) saves/loads only
-ES/CS/SS/DS in `VMRUN`/`#VMEXIT`; FS/GS base, LDTR and TR are `VMLOAD`/`VMSAVE`-
-only, so the VMCB's `Save.Tr` stays at the launch value (`0`, the firmware's null
-TR) while Linux executes `ltr 0x40` (`liveTR=0x40 vmcbTR=0x0`).  The same firmware
-and kernel on the VT-x backend reach `/init` and `GUEST: DONE`, so the guest and
-media are sound.  The honest resolution is to extend the pinned Bochs SVM model
-to save/load TR/LDTR/FS/GS/KERNEL_GS_BASE (one hunk in an existing harness patch,
-not a new patch) or to prove on silicon that the driver's reliance on the
-hardware's `VMRUN`/`#VMEXIT` save/restore is correct.  The S3 arm stops at the
-same point - `/init` never runs, so Linux never writes `mem` to
-`/sys/power/state` and no S3-SVM milestone executes.
+**The remaining blocker was not the model's task-state path.**  The earlier
+round attributed the post-`Run /init` double fault to Bochs' SVM not
+saving/loading TR/FS/GS in `VMRUN`/`#VMEXIT`.  That is not the architecture:
+`VMRUN`/`#VMEXIT` handle the ES/CS/SS/DS records plus GDTR/IDTR, EFER,
+CR0/2/3/4, DR6/7, RFLAGS, RIP/RSP/RAX and CPL, while FS, GS, TR, LDTR,
+KernelGsBase, STAR, LSTAR, CSTAR, SFMASK and SYSENTER_CS/ESP/EIP are the
+VMSAVE/VMLOAD set (APM Vol. 2 section 15.5.2; KVM's `vmenter.S` does exactly
+that vmload/vmrun/vmsave sequence).  Measured instead: the ring-3 -> ring-0
+transition works, and the failure is the guest's first `syscall`, which landed
+at CS=0:RIP=0 because STAR/LSTAR were still zero.  `hw/svm/Svm.c` now writes
+those intercepted MSRs through to the live register (the VT-x backend's own
+choice for the same MSRs), and the AMD guest reaches user mode and prints
+`GUEST: DONE` (docs/CI.md, "The AMD-V real-OS arms").  The S3 arm now reaches
+the guest's suspend path: `/init` runs, the kernel prints `PM: suspend entry
+(deep)`, the guest writes `mem` and the first SLP_TYP write is decoded; the
+full S3 cycle has not been observed yet.
 
 Both arms are still **red**.  The rows whose feature needs a *completed* boot
 (S3, the MADT-driven AP path, the WinPE guest, the ACPI classifier on a resumed
@@ -175,14 +176,18 @@ OS, a user-space program) are **not** upgraded here: a partial run is not
 evidence for a feature that never executed.  The board column stays untouched:
 no AMD silicon exists.
 
-**A note on the `[D]` pager ("five pages").**  `MENU_DIAG_PAGE_ROWS` is 21 and
-`Pages` is computed from the line count, so the operator sees 3-5 pages
-depending on how many media rows exist.  The source has **four content
-sections** in this order: (1) hypervisor verdict/refusal + CPUID/policy +
-MSR 3Ah + VT NVRAM, (2) media/VOLDIAG/per-driver/PciIo/`1d`/`same=`, (3) the
-INT13 live probe, (4) the USB controllers.  The 2026-12-08 test-only capture
-logged `pages=3 lines=60` before the USB-controller block; "five pages" is a
-page count, not a fifth data source.
+**`[D]` is three pages.**  `MENU_DIAG_PAGE_ROWS` is 21 and `Pages` is
+`(mDiagLineCount + 20) / 21`, so the number is derived from the line count and
+not a constant - but on every build measured it is **3**.  The 2026-12-12
+`bootmenu-features` `screens` arm logs `diag screen begin pages=3 lines=55` and
+pages through all three; both stored 2026-12-08/10 test-only captures log
+`diag-autotest PASS pages=3 lines=60` (the v4 build `lines=62`).  The content,
+in order, is (1) the hypervisor verdict/refusal plus CPUID/MSR/policy, (2) the
+virtualization NVRAM report, (3) `MEDIA` - `VOLDIAG`, per-driver counts,
+`PciIo`, the `1d` mask and the `same=` rows, (4) the `BIOS INT13` live probe and
+(5) `USB CONTROLLERS`.  Those five blocks are packed by the pager into three
+pages; an earlier revision of this note called the result "five pages", which
+was the block count mistaken for a page count.
 
 ## The Install answer, explicitly
 
@@ -278,9 +283,11 @@ screen is the same code both paths exercise.
    door with no runtime undo.
 8. **D25 - shutdown/triple-fault intercept.**  Compiled into every launch VMCB,
    never exercised; a guest triple fault is the case it exists for.
-9. **S3 (NVMe).**  Present in the FV, unprovable in Bochs, untested on
-   hardware; "NVMe works" is not claimed but nothing tests the absence of a
-   regression either.
+9. **S3 (NVMe).**  The boot driver's bind/enumerate/read/write is proved in
+   Bochs against the patch-0017 model.  A real NVMe controller (MSI/MSI-X,
+   multiple namespaces, resets, async events, SGL/metadata, a real link) and
+   the board remain untested; the model also runs on Bochs' rombios rather
+   than SeaBIOS (see `hw/bochs/nvme/README.md`).
 10. **D24 - a real S5 shutdown.**  The classifier KAT and the S3 branch are
     proved; no guest is driven to S5.
 
@@ -314,6 +321,18 @@ screen is the same code both paths exercise.
 22. **B1/B25 screenshots** predate the v60 `[D]`/`[U]` key line (see
     "Contradictions").
 
+## Named limitations (recorded, not fixed)
+
+Two behaviours the S3 round's audit found and deliberately did **not** change.
+Both were rows in the audit table of `docs/S3_PI_16BIT_TRANSFER.md` section 6;
+they are repeated here as standing limitations so that neither is an
+undiscovered risk and neither is mistaken for the S3 defect that was fixed.
+
+| # | site | what it does today | why it is benign now | what would break, and the follow-up |
+|---|---|---|---|---|
+| **L1** (audit row 1) | `VmxEnterVm86RealMode` - the BSP firmware-BIOS thunk (`PcdSse42HvVm86RealModeThunks`) | Runs the thunk as a CPL-3 VM86 guest.  EDK2's `AsmThunk16._ToUserCode` clears `CR0.PE` and then executes `rdmsr`/`wrmsr`/`mov cr4` - **the same instruction shape** as OVMF's 16-bit FACS transfer - and in VM86 those `#GP` and the generic fallback **skips** them. | The skipped effect (EFER.LME/SCE and PAE clear) is not needed by a 16-bit BIOS call that returns to protected mode; the measured Windows path through Claro/SeaBIOS works and is the strongest Windows evidence in the tree (D23). | A thunk that **depended on the effect** of those writes would silently misbehave - the skip is invisible to it.  The ring-0 real-mode view built for the S3 transfer is the model that would fix it (once thunk segment loads are modelled).  Not changed here on purpose: it is not this task's path to disturb. |
+| **L2** (audit row 7) | `SvmCr0RejectLongModePe` (AMD-V CR0 classifier) | **Refuses `PE 1 -> 0` while `EFER.LME=1`** by name.  That is exactly the write `AsmTransferControl` makes (`PE=0, LME=1`), so the **AMD-V PI S3 path cannot work today**. | Fail-closed, not silent: the classifier refuses and the caller is told.  The AMD-V S3 arm uses the **legacy** FACS wake chain (D16), which is measured and unaffected, so there is no regression. | An AMD-V PI S3 target (a UEFI/OVMF S3 stack on AMD-V) would need this classifier taught the same real-mode transition the VT-x ring-0 view models.  Follow-up if such a target ever matters; nothing in the shipped path hits it. |
+
 ## Hardware-only: what can only be closed on silicon
 
 The board has **no serial port**, so every item below needs either a
@@ -332,7 +351,7 @@ are models.
 | **B10/H3** Install on a real Windows ESP, and the disk booting without the stick | Windows' own ESP layout and the board's BIOS boot-device choice | a Windows setup/MBR2GPT ESP, `[A]`/`I`/`INSTALL` on the board, then remove the stick and boot the disk |
 | **H2** a full Windows 11 installation | no Microsoft media in CI; the board's real boot is the target | Windows 11 installation media, setup, OOBE and a driver/servicing pass |
 | **D9-D14** AMD-V on a K8/K10 machine | no AMD board has ever run the backend; Bochs' K8/K10 are models | an AMD K8/K10 machine (SVM enabled in its BIOS), **COM2**, the same image, and the M1-M3c markers |
-| **S3 (NVMe)** | Bochs 3.1 has no NVMe model | a real NVMe controller on a supported board (not the G41) and a boot/read test |
+| **S3 (NVMe)** | a model-backed boot-driver test proves the DUET driver against patch 0017; real controllers, MSI, resets and a board do not | a real NVMe controller on a supported board (not the G41) and a boot/read/write test |
 | **D30** real flash read | Bochs models ICH7/SB/MCP, not the real chipset | a board read with the SPI reader, compared with a known ROM image, plus a write-protect check |
 | **D25/D24** shutdown/triple fault and S5 | a guest-driven reset/power-off on real firmware | a guest that triple-faults and one that writes S5, observed on the board |
 | **D23** the board's own IGD VGA BIOS return | the rig uses Bochs's VGA BIOS, not the G41 IGD option ROM | a photo/capture of the board booting the PCI-VGA thunk path |

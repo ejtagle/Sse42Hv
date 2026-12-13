@@ -22,25 +22,36 @@ than a lost round.
   (`Sse42HvDxe.inf`, entry `Sse42HvDxeEntry`) that virtualizes the CPU and
   emulates SSE4.1/SSE4.2/POPCNT/XSAVE so Windows 11 can boot on a 2008-era Core 2
   that cannot execute those instructions natively.
-- Two backends behind one interface: **Intel VT-x** (shipping: VMCS,
-  `VMXON`/`VMLAUNCH`, EPT-less shadow paging) and **AMD-V/SVM** (K8/K10: VMCB,
-  `VMRUN`; in progress, not shipping). The emulator, KAT battery, CPUID/MSR
+- Two back-ends behind one interface: **Intel VT-x** (VMCS, `VMXON`/`VMLAUNCH`,
+  EPT-less shadow paging) and **AMD-V/SVM** (K8/K10: VMCB, `VMRUN`).  **Both are
+  compiled into every shipped profile** and the CPU gate selects one at runtime
+  from the CPUID vendor string (§2).  "Ships" is a statement about the image, not
+  about hardware support: the AMD-V back-end ships as code, is proved in Bochs
+  and has never run on a K8/K10 board.  The emulator, KAT battery, CPUID/MSR
   overlays, APIC/MADT/S3 policy and toolchain are shared; only the container
   changes (`docs/SVM_DESIGN.md` §3).
 - The BSP stays native through the firmware boot. The guest is launched at the
   loader's `ExitBootServices` through a wrapper on `gBS->ExitBootServices`
   (`DxeMain.c`); the APs are virtualized at driver entry.
-- Every green result is Bochs 3.1. Nothing is proven on hardware: no CMOS write,
-  no `rdmsr` confirmation, no real flash read, no OS boot on the board. Do not
-  write a sentence that upgrades emulation evidence to hardware evidence.
+- **Three different things, and they are named separately:** what *ships* (in the
+  image), what is *proved in Bochs* (the model is named), and what has *actually
+  run on the board*.  The board has run the driver entry, the KAT gate and the
+  VT-x launch attempt - that is "proved on hardware, partial"
+  (`docs/CAPABILITIES.md`, "the two tracks"); the launch itself is board-observed
+  with no committed capture, and no OS boot has completed.  **Not proved on any
+  hardware:** a completed OS boot, a CMOS write, an `rdmsr` confirmation, a real
+  flash read, an S3 cycle.  Do not write a sentence that upgrades emulation
+  evidence to hardware evidence - or the other way round.
 
 ## 2. The machine it is tested on, and the trap that costs the most rounds
 
 - Tested board: **ASUS P5G41T-M LX, E7500 (Penryn core), G41 + ICH7, AMI legacy
   BIOS, no UEFI, no serial port. This is the Intel VT-x board.**
 - **One image, both back-ends** (2026-12-12). `hw/svm/SvmBuildFlags.h` sets
-  `SSE42HV_SVM_LAUNCH 1` and `SSE42HV_SVM_BACKEND 1` and `#error`s on a
-  one-backend build; the CPU gate (`Sse42HvBackend.h`, `ShouldRunHere()` in
+  `SSE42HV_SVM_LAUNCH 1` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12: pinned
+  to 1 by the same `#error` and read only by a dead OR term and a `DEBUG()`
+  field) and `#error`s on a build that drops the back-end; the CPU gate
+  (`Sse42HvBackend.h`, `ShouldRunHere()` in
   `DxeMain.c`) picks the backend at runtime from the CPUID vendor string:
   GenuineIntel -> VT-x, AuthenticAMD -> SVM, anything else -> a named refusal.
   The shipped profile is therefore **no longer "0 SVM instructions"**: it
@@ -152,7 +163,7 @@ though they appear in current AMD documents:
 | `Cpuid.c`, `Msr.c`, `Apic.c`, `MadtX2Apic.c`, `Sipi.c`, `AcpiSleep.c`, `S3Resume.c`, `DxeMain.c` | shared CPUID/MSR/APIC policy, AP start, ACPI+S3, driver entry and the deferred launch |
 | `Emulator*.c/.h` | the instruction emulator, its KAT battery and the generated oracle tables |
 | `hw/duet/patches/` (13) + `hw/duet/README.md` | DUET FV/loader patches, the single-`BlockIo` rule, reproducibility |
-| `hw/bochs/patches/` (16) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |
+| `hw/bochs/patches/` (17) + `hw/bochs/README.md` | the pinned Bochs harness series and its model gaps |
 | `hw/release/bootmenu/` | boot manager, `[D]` diagnostics, `[V]`/`[U]` flows, installer entry points |
 | `hw/blobs/` + `hw/blobs/SHA256SUMS` | pinned FV/loader/boot-sector/hypervisor blobs — **the reproducibility contract** |
 | `hw/bios/` | ROM analyser and the read-only flash ladder |
@@ -180,8 +191,8 @@ though they appear in current AMD documents:
   `git -c core.whitespace=cr-at-eol diff --check <base>..HEAD` (CRLF is the repo
   convention; `*.patch` files are exempt).
 - **Profiles — one image, both back-ends.** The committed policy is
-  `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`, `SSE42HV_SVM_SELFTEST 0`,
-  and `SvmBuildFlags.h` `#error`s on a build that drops either backend. The
+  `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0`, and `SvmBuildFlags.h`
+  `#error`s on a build that drops the AMD-V back-end. The
   shipped prod image therefore contains **8** SVM instructions — three `vmrun`
   plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi` — and 2 `vmxon` + 3
   `vmlaunch`. `.github/workflows/svm-profiles.yml` asserts exactly 8, the
@@ -238,8 +249,13 @@ though they appear in current AMD documents:
   launch; the same driver/image pass with an ATA disk (`README.md` §8).
 - Bochs stores reserved ICR bits where silicon reads them as zero
   (`docs/SVM_ICR_READBACK.md`); mask before comparing.
-- Bochs 3.1 has no NVMe model, so NVMe is present in the FV but unproved
-  (`hw/duet/README.md`).
+- Bochs 3.1 has no NVMe model upstream; **patch 0017** adds a small one and
+  proves the DUET `NvmExpressDxe` bind/read/write in Bochs (see
+  `hw/bochs/nvme/README.md`).  That is a model-backed boot-driver test, not a
+  real controller: MSI/MSI-X, resets, multiple namespaces and the board are
+  untested.  The arm runs on Bochs' rombios because SeaBIOS 1.16 exposes the
+  namespace through its own NVMe INT13h handler, which conflicts with the DUET
+  driver (reported, not worked around in the firmware).
 - SeaBIOS always offers EDD, so the CHS `INT 13h` path is compiled but never
   exercised (`hw/duet/README.md`).
 

@@ -48,8 +48,8 @@
 #include <Library/BaseLib.h>
 
 //
-// Build policy (SSE42HV_SVM_LAUNCH / SSE42HV_SVM_BACKEND) lives in one small
-// header so the bring-up scripts can rewrite the staged copy instead of
+// Build policy (SSE42HV_SVM_LAUNCH) lives in one small header so the bring-up
+// scripts can rewrite the staged copy instead of
 // passing a global -D that would warn in every translation unit that does not
 // use it.  See SvmBuildFlags.h.
 //

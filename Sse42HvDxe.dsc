@@ -199,40 +199,20 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault|0
 
 [PcdsFeatureFlag]
-  # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script
-  # dispatch hook (S3ResumeInit -> S3VmxReArm), keep \_S3 in the ACPI
-  # tables, and allow S3-typed PM1a_CNT writes.  Verified that the
-  # reference OVMF (Fedora edk2-ovmf, which boots under Bochs) ships
-  # with S3 enabled (S3SaveStateDxe + S3Resume2Pei + BootScriptExecutorDxe
-  # present; _S3 found at runtime, EFI_S3_SAVE_STATE_PROTOCOL installed),
-  # so the firmware side is no longer the blocker.
+  # S3 IS UNCONDITIONAL - THERE IS NO S3 PCD.
   #
-  # V38A (audit P2-4): the SHIPPED default is FALSE, matching
-  # Sse42HvDxe.dec.  This line previously said TRUE, i.e. the shipped image
-  # contradicted both the DEC and this file's own "real-hardware S3 is
-  # unproven" reasoning: a real Penryn/Wolfdale with IA32_VMX_MISC bit 8 = 0
-  # cannot re-launch a parked AP, so a 2-vCPU sleep would resume with the BSP
-  # only and the OS would wait forever.  The 1-CPU end-to-end cycle remains
-  # available to the rigs through PcdSse42HvS3TestArm (below) and to a
-  # dedicated test build through tools\build_v38a.ps1 -Profile s3test.
-  # 2026-12-01 - READ docs/S3_REAL_HARDWARE_UNVALIDATED.md BEFORE CHANGING.
+  # PcdSse42HvS3Enable and PcdSse42HvS3TestArm were removed from this DSC (and
+  # from the DEC) on 2026-12-12.  Since the "S3 with the hypervisor and all APs"
+  # round (2026-12-11, docs/S3_SVM_AP_RESUME.md) S3Resume.c read them only to
+  # print them: every build arms S3 whenever the platform can service it, and a
+  # multi-vCPU platform arms too because the resume RE-RUNS the AP park.  A
+  # switch that cannot turn the feature off is not an option - the project's
+  # rule is that a feature required to boot is a precondition - and it let a
+  # release believe an untested S3 was "disabled".
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE
-
-  #
-  # Multi-vCPU S3 TEST ARM (separate from PcdSse42HvS3Enable above, which is
-  # deliberately NOT repurposed): a platform with more than one vCPU arms S3
-  # only when this is TRUE.  FALSE here is the shipped default: a multi-core
-  # machine must not sleep into an unvalidated real-hardware resume by
-  # accident, so the driver refuses the arm, removes \_S3 and drops the SLP_EN
-  # write instead.  Rig builds set this TRUE so the Clover 2-CPU S3 cycle keeps
-  # running where we can run it (the V45 fix made that cycle green: "CPU1 is
-  # up" + WAKE-OK, docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6).  Real-hardware
-  # multi-vCPU resume is UNVALIDATED either way -
-  # docs/S3_REAL_HARDWARE_UNVALIDATED.md (H-2).
-  # Never ship a build with this TRUE.
-  #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE
+  # Serviceability decides instead (S3Resume.c): a FACS, a park slot that can be
+  # re-run and a resume hook.  What the rigs assert is the behaviour
+  # ('S3 ARMED', 'S3 ENTRY: parking N AP(s)'), never a build flag.
 
   #
   # Release-profile DEBUG transport switch (see the DEC).  TRUE here so the
@@ -274,11 +254,12 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE
   #
   # Graphics-mode panic screen.  On by default: it is last-resort code and the
-  # text screen is still painted first.  The active framebuffer probe is the
-  # only part that writes to a base it did not just query, so it stays off.
+  # text screen is still painted first.  The "active framebuffer probe" this
+  # comment used to describe was never implemented - no source file read its
+  # switch - so PcdSse42HvPanicGfxProbe was removed on 2026-12-12 and no cached
+  # framebuffer base is ever written to.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx|TRUE
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfxProbe|FALSE
 
   #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image

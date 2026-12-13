@@ -146,10 +146,11 @@ final answer, not an open TODO.
   retires a thunk `HLT` so the BIOS polling loop can make progress; if the device
   never responds the guest spins at 100% rather than sitting in a park.  This is
   the deliberate trade for the DUET+CSM hang it fixed.
-* **Multi-vCPU S3 is not a shipped default.**  The committed DSC sets
-  `PcdSse42HvS3TestArm=FALSE`, so S3 is refused on a multi-vCPU platform; the
-  rigs and the hardware profile set it TRUE.  Real-hardware resume is unvalidated
-  either way.
+* **Multi-vCPU S3 is armed, but real-hardware resume is unvalidated.**  There is
+  no S3 build switch any more (both legacy S3 PCDs were deleted on 2026-12-12):
+  S3 is armed whenever the platform can service it, and the resume re-parks every
+  AP, so the arm does not depend on the vCPU count.  The 2-CPU cycle is proved in
+  Bochs only.
 * **The USB boot path with entry-time launch under Bochs** dies inside Bochs's
   SMM/RSM VMX-restore path, not in driver code; the same driver and image pass
   with an ATA boot disk.  That is an A/B on the emulator, not a hardware

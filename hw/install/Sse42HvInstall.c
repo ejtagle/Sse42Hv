@@ -2189,38 +2189,28 @@ BackupBeforeWrite (
   }
 
   //
-  // Every file that will be replaced, taken from the volume this build booted
-  // from: the only copy that exists before the install.
+  // Every file that will be replaced, taken from the TARGET - not from the
+  // volume this build booted from.  The two are only the same file when the
+  // target already carries this project's build, and they differ exactly where
+  // the backup has to be right: on a Windows disk \EFI\BOOT\BOOTX64.EFI is the
+  // Windows Boot Manager, so copying the stick's copy (our menu) into the
+  // backup makes [U] restore this installer's own loader instead of the file it
+  // displaced - an uninstall that is not an undo.  A target that has no such
+  // file gets no backup, which is the pre-existing contract: restore only puts
+  // back files that were there before the install.
   //
   for (Index = 1; Index < ARRAY_SIZE (mFileSpecs); Index++) {
-    EFI_HANDLE                       Source;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SourceFs;
-    EFI_FILE_PROTOCOL                *SourceRoot;
-
     if (EspFileExists (Root, mFileSpecs[Index].BackupName, NULL)) {
-      continue;
+      continue;                        // write-once, whatever is in the backup
     }
 
-    if (EFI_ERROR (FindSourceVolume (Disk, &Source)) || (Source == NULL)) {
-      continue;
+    if (!EspFileExists (Root, mFileSpecs[Index].Name, NULL)) {
+      continue;                        // nothing of the target's to keep
     }
 
-    SourceFs   = NULL;
-    SourceRoot = NULL;
-    if (EFI_ERROR (gBS->HandleProtocol (Source, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SourceFs)) ||
-        (SourceFs == NULL) ||
-        EFI_ERROR (SourceFs->OpenVolume (SourceFs, &SourceRoot)) || (SourceRoot == NULL))
-    {
-      continue;
-    }
-
-    if (EspFileExists (Root, mFileSpecs[Index].Name, NULL) &&
-        !EFI_ERROR (CopyFile (SourceRoot, mFileSpecs[Index].Name, Root, mFileSpecs[Index].BackupName)))
-    {
+    if (!EFI_ERROR (CopyFile (Root, mFileSpecs[Index].Name, Root, mFileSpecs[Index].BackupName))) {
       Result->FilesBackedUp++;
     }
-
-    SourceRoot->Close (SourceRoot);
   }
 
   return EFI_SUCCESS;

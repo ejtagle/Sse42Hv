@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-39 files changed, 4111 insertions(+), 15 deletions(-)
+45 files changed, 5549 insertions(+), 15 deletions(-)
 ```
 
-That is 36 existing files plus 3 new ones.  The first five patches account for
+That is 40 existing files plus 5 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -90,11 +90,15 @@ them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
-and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches; patch 0015 (the ACPI 32-bit PCI window) adds 102/3 in `bios/acpi-dsdt.dsl` and `iodev/acpi_tables.{cc,h}`; patch 0016 (the SVM IOPM timing) adds 60/1 in `cpu/io.cc`, which no earlier patch touches.  The totals above are the series applied to the pinned baseline and measured on 2026-12-09.
+and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches; patch 0015 (the ACPI 32-bit PCI window) adds 102/3 in `bios/acpi-dsdt.dsl` and `iodev/acpi_tables.{cc,h}`; patch 0016 (the SVM IOPM timing) adds 60/1 in `cpu/io.cc`, which no earlier patch touches.  Patch 0017 (the NVMe controller) adds 2 files and
+1438 insertions - `iodev/nvme.{cc,h}` plus four existing files; the totals above
+are the full series applied to the pinned baseline and re-measured on
+2026-12-12.
 
 | file | +/- | what it carries |
 |---|---|---|
-| `iodev/keyboard.cc` | +787 | remote control block: VGA text/RGB dump, key injection, memory dump, `BX_LOADFILE`, guest log ring, guest I/O ports, 20 ms tick, the device-side framebuffer read with its flat-frame self-check |
+| `iodev/keyboard.cc` | +840 | remote control block: VGA text/RGB dump, key injection (text, cursor, `+`/`-` and the delivery-path switch), memory dump, `BX_LOADFILE`, guest log ring, guest I/O ports, 20 ms tick, the device-side framebuffer read with its flat-frame self-check |
+| `iodev/devices.cc` | +13 | one `keyinject-route:` line per injected key while `BX_KEYINJECT` is set, naming the emulator's own routing decision (`usb_handled=1` = the USB keyboard consumed it, `0` = it fell through to the 8042) |
 | `iodev/iodev.h` | +10 | the VGA stub's `get_lfb_base()`/`get_lfb_size()`: where the adapter *currently* serves its linear framebuffer |
 | `iodev/display/vga.h` | +2 | the same two accessors on `bx_vga_c` |
 | `iodev/display/vga.cc` | +19 | their implementation: `vbe.base_address` (kept in step with the PCI BAR) and the adapter's memory size |
@@ -123,7 +127,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all sixteen patches is the 4111/15 above.
+ for all seventeen patches is the 5549/15 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -173,7 +177,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 |---|---|---|---|
 | 1 | `0001-remote-debugger-channel.patch` | `bx_debug/debug.h`, `bx_debug/dbg_main.cc`, `gui/siminterface.cc` | the remote debugger console: Win32 named pipe, POSIX Unix-domain socket |
 | 2 | `0002-acpi-s3-wake-vector.patch` | `gui/siminterface.h`, `iodev/acpi.cc`, `cpu/init.cc` | ACPI S3 firmware waking vector |
-| 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h` | VGA/console inspection, key injection, memory dump, loadfile, log ring |
+| 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h`, `iodev/devices.cc` | VGA/console inspection, key injection (text, cursor, `+`/`-`, USB-vs-8042 route), memory dump, loadfile, log ring |
 | 4 | `0004-fw_cfg-ovmf-s3-system-states.patch` | `iodev/fw_cfg.cc` | declares S3 support to OVMF |
 | 5 | `0005-vmx-vmcs-instrumentation.patch` | `cpu/vmx.cc` | VMCS-access read instrumentation |
 | 6 | `0006-core2-duo-merom-t7700-model.patch` | `cpu/cpudb/intel/core2_duo_merom_t7700.{cc,h,txt}` (new), `cpudb.h`, `cpu/cpudb/Makefile.in`, both `vs2019*` CPUDB projects | a 65 nm Core 2 model with no SSE4.1/SSE4.2/POPCNT/XSAVE, for the Merom arm |
@@ -187,6 +191,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 14 | `0014-usbswap-idle-queue.patch` | `iodev/usb/usb_msd.{cc,h}` | `usbswap` queues the request and leaves the medium unchanged when a bulk transfer is in flight, instead of failing; the caller resumes the guest, waits for the transfer to finish and retries, bounded.  The deferred packet's DMA buffer lives in the SCSI device a swap would destroy |
 | 15 | `0015-acpi-pci32-window-follows-the-aperture.patch` | `bios/acpi-dsdt.dsl`, `iodev/acpi_tables.{cc,h}` | the emulated DSDT's PCI0 `_CRS` 32-bit memory window now follows the aperture the firmware actually used (`acpi_tables.cc` recomputes it from the RAM size) instead of hard-coding the 3 GB case, so the VGA BAR OVMF published stays inside the window when RAM ends elsewhere |
 | 16 | `0016-svm-iopm-all-cpl.patch` | `cpu/io.cc` | `SVM_IO_INTERCEPT()` at the top of all 18 IN/OUT/INS/OUTS handlers, before `allow_io()`: with `BX_SVM_IOPM_ALL_CPL=1` the SVM IOPM is consulted at every CPL, as silicon does, instead of only where the legacy TSS/IOPL path is skipped; the default keeps the pre-patch behaviour |
+| 17 | `0017-simple-nvme-controller.patch` | `iodev/nvme.{cc,h}` (new), `iodev/devices.cc`, `iodev/Makefile.in`, `plugin.h`, `build/win32/vs2019-workspace/vs2019/iodev.vcxproj` | a small NVMe 1.3 controller at 0:04.0 (one 64-bit 16 KiB BAR0, admin + two I/O queue pairs, one 512-byte namespace backed by a raw image, polling only) so the DUET `NvmExpressDxe` can be executed; presence is `BX_NVME=1`, backing file `BX_NVME_IMG` |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -283,6 +288,29 @@ change is needed:
 | `BX_MEMDUMP=<hexaddr>,<len>[,<path>[,<delay>]]` | dumps guest physical memory |
 | `BX_LOADFILE=<hexaddr>,<path>` | preloads a binary into guest RAM at a fixed address |
 | `BX_LOG_RING=<path>` (or `0x<base>,0x<size>[,<path>]`) | drains the guest's in-memory debug-log ring and appends payload bytes |
+
+`BX_KEYINJECT` is a byte stream, one key per byte:
+
+| bytes | keys |
+|---|---|
+| `a`-`z`, `A`-`Z`, `0`-`9`, space, `\n`/`\r`, `\t`, `0x08`, `0x1B` | the original text keys (an upper-case letter implies shift) |
+| `+`, `-` | keypad plus, main minus |
+| `0x11` .. `0x18` | Up, Down, Left, Right, Home, End, PageUp, PageDown |
+| `0x01` | route every following key through the device dispatcher: a registered removable keyboard (the USB HID model) consumes it, and only a key nothing handled reaches the 8042 |
+| `0x02` | route every following key straight to the 8042 (the default) |
+
+The two control bytes are not keys. They exist for two measured reasons: the
+install screen's disk table moves only on a cursor key (Up/Down/PageUp/PageDown
+in `hw/release/bootmenu/Sse42HvBootMenu.c`), so a keyboard-driven write path
+needs one; and a USB keyboard is a different guest driver path (`UsbKbDxe` ->
+`ConSplitter`) that a plain 8042 injection can never exercise. When
+`BX_KEYINJECT` is set and a removable keyboard is attached,
+`bx_devices_c::gen_scancode()` writes one `keyinject-route: key=... usb_handled=N`
+line per key to stderr, so a probe can assert which path took each key instead of
+assuming. `hw/release/probe_menu_features.py` uses all of this: its
+`install-write`/`uninstall`/`verify-only`/`install-badword` scenarios drive the
+operator write path with cursor keys and re-parse the disk offline, and its
+`usb-kbd` scenario drives the same menu through the emulated USB keyboard.
 
 It also adds a guest-triggerable binary load, used to push test payloads into a
 running guest without touching its disk image:
@@ -748,13 +776,13 @@ Future harness devices should default off for the same reason: a few
 microseconds of extra PCI enumeration can move a timing-sensitive boot arm.
 
 > **Correction to the C-side documents (patch 0009).**  Patch 0009 makes rung 1
-> testable in emulation; `docs/ROM_SELF_ANALYSIS.md` §6 and
+> testable in emulation; `docs/ROM_SELF_ANALYSIS.md` Â§6 and
 > `docs/VTX_ROM_ANALYSER.md` predate it and are corrected here until their
 > owner updates them.  The stale statements are:
 >
 > * `docs/ROM_SELF_ANALYSIS.md` line 46 (decision D8: "this path **cannot be
 >   validated in emulation**" / "Bochs has no ICH7 SPI controller and no
->   RCBA") and lines 515-529 (§6 "The honest gap: this cannot be validated in
+>   RCBA") and lines 515-529 (Â§6 "The honest gap: this cannot be validated in
 >   emulation", the "**Bochs has no ICH7 SPI controller.**" paragraph, and the
 >   bullets "rung 1 **cannot be executed at all** under Bochs" and "nothing
 >   about the real flash controller ... can be learned from the emulator").
@@ -941,9 +969,9 @@ harness addition and recorded here so the choice is visible.
 
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
-`git -c core.autocrlf=false apply -p1` and produces **39 files changed,
-4111 insertions(+), 15 deletions(-)** (36 modified + 3 added), recomputed for
-the sixteen-patch series on 2026-12-09.  A local MSVC
+`git -c core.autocrlf=false apply -p1` and produces **45 files changed,
+5549 insertions(+), 15 deletions(-)** (40 modified + 5 added), recomputed for
+the seventeen-patch series on 2026-12-12.  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1112,6 +1140,153 @@ shows one open harness question: the *first* I/O instruction a guest run
 executes is not attributed (no exit, no state), which is recorded in
 `docs/SVM_DESIGN.md` section 15 rather than papered over.
 
+### 0017 - a simple NVMe controller, so the DUET NVMe driver can execute
+
+**Why it exists.**  `docs/FEATURE_COVERAGE.md` listed NVMe as *present in the
+FV, unprovable in the emulator*: the field `tools/fv_block_producers.py`
+asserted the FFS file, and nothing had ever executed it.  The pinned Bochs has
+no NVMe model - `iodev/` has ATA, PCI IDE, USB, VGA and the two SPI bridges,
+`iodev/devices.txt` lists no NVMe device, and no text source mentions one - so
+this is a model, not a wiring job.  Patch 0017 is a harness device in the same
+spirit as 0009's ICH7 SPI controller.
+
+**The PCI function.**  Bus 0, device 4, function 0; vendor `1b36`, device
+`0010` (the QEMU NVMe ID pair), class `010802`, header type 0.  BAR0 is a
+64-bit memory BAR of 16 KiB; the BAR is sized and assigned by the firmware, and
+the model logs the assignment (`NVMe: BAR0 mapped at ...`).  There is no MSI,
+no MSI-X and no PCIe capability: the driver polls, and no interrupt is raised.
+
+**Registers (NVMe 1.3 section 3, figures 39-45).**  `CAP` 0x00, `VS` 0x08
+(`0x00010300`), `INTMS` 0x0C, `INTMC` 0x10 (stored, no effect), `CC` 0x14,
+reserved 0x18, `CSTS` 0x1C, `NSSR` 0x20 (writes ignored - there is no
+subsystem reset), `AQA` 0x24, `ASQ` 0x28, `ACQ` 0x30, and the SQ/CQ doorbells
+at `0x1000 + qid*8` and `0x1004 + qid*8`.  `CAP` advertises `MQES=1023`,
+`CQR=1`, `TO=15`, `DSTRD=0`, `CSS=1` (NVM command set) and 4 KiB pages.
+`CC.EN` 0->1 validates `CSS=0`, `MPS=0`, `IOSQES=6`, `IOCQES=4`, the admin
+queue attributes and the page-aligned `ASQ`/`ACQ`, then sets `CSTS.RDY`.
+`CC.EN` 1->0 clears it and the queues.  `CC.SHN=1/2` sets
+`CSTS.SHST=completed` immediately (shutdown processing is a no-op).
+
+**Admin command set (NVMe 1.3 section 4).**
+
+| opcode | command | model behaviour |
+|---|---|---|
+| `06h` | Identify | CNS `1` = controller, CNS `0` = namespace 1; 4096 bytes through PRP1/PRP2.  Other CNS values are Invalid Field |
+| `05h` / `01h` | Create I/O CQ / SQ | qid 1 and 2, `QSIZE+1` entries, `PC=1`, page-aligned PRP1; an SQ must name a created CQ |
+| `04h` / `00h` | Delete I/O CQ / SQ | qid 1 or 2; clears the queue |
+| `09h` / `0Ah` | Set/Get Features | FID `07h` Number of Queues returns the two pairs; `06h` Volatile Write Cache returns 0; `01h`/`02h` are accepted and have no effect; anything else is Invalid Field |
+
+Async Event Request, Abort, Get Log Page, firmware download, Format NVM,
+namespace management/attachment and Security Send/Receive answer with
+**Invalid Command Opcode** and are not silently accepted.
+
+**NVM command set (NVMe 1.3 section 5).**  Read (`02h`), Write (`01h`) and
+Flush (`00h`) on queue 1 or 2.  `SLBA` is CDW10/11, `NLB` is CDW12 bits 15:0
+(0-based), the data moves through PRP1/PRP2 and a PRP list when the transfer
+spans more than two pages, and `NSZE`/LBA-range checks return the NVMe generic
+status codes (not a silent short transfer).  A Write reaches the backing file
+and `fflush()` before the completion is posted; a Read is served from the file.
+The edk2-stable201808 driver creates **two** I/O queue pairs (`NVME_MAX_QUEUES`
+is 3: qid 1 blocking, qid 2 async), so both are modelled; the rig's I/O runs on
+qid 1.
+
+**The namespace.**  Exactly one, NSID 1.  `NSZE = NCAP = NUSE = image_size /
+512`, `NLBAF=0`, `FLBAS=0`, LBAF0 `LBADS=9` (512-byte blocks), no metadata,
+no end-to-end protection, `ONCS=0`, `VWC=0`.  The image is a raw file opened
+`r+b` (falling back to `rb` for a read-only arm); a size that is not a
+positive multiple of 512 disables the device with an error instead of inventing
+a geometry.  A stable synthetic EUI64 is published.
+
+**Deliberately absent - and therefore untested by this model.**
+
+* MSI/MSI-X and every interrupt source; the driver's interrupt path is not
+  exercised, only its polling path.
+* Controller resets beyond `CC.EN` 0->1, the timeout-recovery reset, `NSSR`,
+  and async event requests.
+* More than one namespace, namespace IDs other than 1, an inactive namespace,
+  or a namespace that appears/disappears.
+* Metadata, end-to-end protection, SGLs, fused commands, compare,
+  write-uncorrectable, write-zeroes, dataset management, reservations,
+  firmware download/commit, Format NVM.
+* Get Log Page, SMART/health and the error log.
+* Volatile write cache (VWC=0), CMB/PMR, boot partitions, SR-IOV, multiple
+  doorbell strides, MMIO wider than 8 bytes.
+* Real-controller timing: `CSTS.RDY` is immediate, a command completes inside
+  the doorbell write, and there is no queue-full/interrupt-coalescing policy.
+
+**Presence is an environment opt-in**, the same style as patch 0009's
+`BX_ICH7_SPI`:
+
+```
+BX_NVME=1  BX_NVME_IMG=<raw image path>
+```
+
+With `BX_NVME` unset the function is not registered, so the same firmware can
+be run with and without the device; that is the must-fail control.  The model
+is compiled unconditionally and has no configure switch (a switch would create
+a way for a rig to lose the device and turn a driver failure into "device not
+present").  It is added to the static object list in `iodev/Makefile.in` and to
+the `vs2019` iodev project; the series' `configure && make` line builds it as
+part of `libiodev.a`.  The plugin-mode (`--enable-plugins`) MSVC workspace is
+not extended, matching the static build the rigs use.
+
+**The rig and the measured result.**  `hw/bochs/nvme/run-nvme.ps1` (and
+`hw/bochs/nvme/README.md`) boots the DUET chain from the shipped `Efildr20`
+on an ATA disk, with the patch-0017 controller backed by a 128 MiB GPT/ESP
+image, and runs the boot menu's test-only `SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`
+build.  On 2026-12-12 the driver bound (`Identify Controller`, `Identify
+Namespace`, `Create I/O CQ/SQ` qid 1 and 2), the namespace enumerated as
+`PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)`, and the installer wrote stage 1 and
+one ESP file through the model:
+
+```
+SSE42HV-INSTALL: autotest scan disk 1: 128 MiB style=GPT esp=1 uefi=yes verdict=stage 1 missing
+SSE42HV-INSTALL: |   Path     : PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,01-56-48-32-34-45-53-53)
+SSE42HV-INSTALL: autotest install verified=1 stage1=1 vbr=0 files=1 detail=... read-back verified
+SSE42HV-INSTALL: autotest after disk 1: ... verdict=healthy
+SSE42HV-INSTALL: autotest done
+```
+
+The model logged 91 writes (LBA 0, the ESP, 64 KiB chunks); the backing image
+SHA256 changed from `02C9F7...` to `F11771...`; the rewritten
+`EFI/BOOT/BOOTX64.EFI` reads back with the source's SHA256 and the installed
+stage 1 is `mkgptdisk.py --verify --require installed`'s `stage1: "ours"`.
+With `BX_NVME` unset the same arm logs `autotest no installable disk` and no
+NVMe marker - the must-fail.
+
+**Two measured caveats, reported rather than hidden.**
+
+1. **SeaBIOS 1.16's NVMe INT13h path conflicts with the DUET NVMe driver.**
+   The shipped `bios.bin-1.16.0` has its own NVMe driver and exposes the
+   namespace as an INT 13h drive.  `Int13BlockIoDxe`'s dedup only compares ATA
+   channels, so the NVMe medium is published by both the native driver and the
+   INT13 driver; both drive the same controller queue pair (the model logged
+   `SQ1 tail 69 out of range (2 entries)` after DUET re-created qid 1 with two
+   entries).  On the real board a native NVMe stack would need the dedup rule
+   to recognise NVMe, or the BIOS's NVMe INT13h path to be absent.  On the rig,
+   SeaBIOS's INT13h NVMe path plus an SMI in flight also walks into Bochs'
+   known SMM/VMX storm (1.1M SMM entries, no guest progress).  The arm
+   therefore uses Bochs' `rombios` (`bios/BIOS-bochs-latest`, 128 KiB), which
+   has no NVMe INT13h handler; DUET's own `NvmExpressDxe` is then the only
+   path.  This is a **firmware/BIOS interaction defect to report**, not a
+   reason to edit `hw/duet/patches/`.
+2. **This is a model, not a controller.**  A green arm proves the boot
+   driver's bind/enumerate/read/write/verify path against this model.  It does
+   not prove MSI, resets, multiple namespaces, real link behaviour or any
+   board result.
+
+**Files.**  New `iodev/nvme.cc` (1293 lines) and `iodev/nvme.h` (128);
+`iodev/Makefile.in` (+9), `iodev/devices.cc` (+4), `plugin.h` (+2) and the
+upstream `vs2019` `iodev.vcxproj` (+2).  The patch changes 6 files, 1438
+insertions and no deletions.  The full 17-patch series is 45 files, 5549/15
+when applied to `8012eb41a`.
+
+**Specification.**  NVMe 1.3: section 3 and figures 39-45 (register model,
+`CAP`/`CC`/`CSTS`/`AQA`/`ASQ`/`ACQ` and doorbells), section 4 (admin command
+set, Identify Controller/Namespace figures, Create/Delete I/O queues, Set/Get
+Features), section 5 (Read/Write/Flush, PRP1/PRP2/PRP list, SQ/CQ entry
+formats and the phase tag).  No register or command layout is invented.
+
 ### 3.7 - CPU models, and what each one provides
 
 `cpu: model=` selects one of these.  "Native" means the instruction executes
@@ -1192,13 +1367,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All sixteen patches were verified to apply, in order, to a fresh **git
+All seventeen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 39 files (36 modified + 3 added) and the same 4111/15 as
+result is the same 45 files (40 modified + 5 added) and the same 5549/15 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same thirty-six modified files result on both platforms. (A *zip
+the same forty modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
@@ -1317,6 +1492,15 @@ false negative the arm exists to remove - and `config.h` would have to grow a
 `BX_SUPPORT_SPI` that the table above would then have to mirror.  The runtime
 gate keeps the emulated machine identical on every other chipset.
 
+The NVMe controller (patch 0017) follows the same rule: it adds **no** configure
+switch and therefore no row to the table above.  It is compiled unconditionally
+(`iodev/nvme.cc` has no external dependency) and instantiated only when
+`BX_NVME=1` is set, with `BX_NVME_IMG` naming the backing file; with the variable
+unset the PCI function is not registered at all.  The series' `configure &&
+make` line builds it into `libiodev.a`; the static `vs2019` iodev project lists
+it, and the plugin-mode workspace is deliberately not extended (the rigs use
+the static build).
+
 The remote debugger channel defaults to the Unix-domain socket
 `/tmp/bochsdbg` on POSIX (named pipe `\\.\pipe\bochsdbg` on Win32);
 `BX_DBG_PIPE=/some/path` overrides it.
@@ -1380,7 +1564,7 @@ variants are now committed.
   Merom and swap arms, every framebuffer capture, the `boot-spi`/`bootmenu-vtx`
   arms and the `[V]` flow use the source-built binary from CI (`rig.yml`'s
   `bochs` job), never this committed file.  A local MSVC x64 Release build of
-  baseline + all sixteen patches (2026-12-09) accepts every addition; an
+  baseline + all seventeen patches (2026-12-09) accepts every addition; an
   earlier fourteen-patch build of the same tree was 2,646,016 bytes, and 0015
   and 0016 add no device model.  It is not
   committed because the executable embeds a timestamp and because the CI build
@@ -1407,7 +1591,7 @@ build inputs on both platforms:
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to sixteen patches: 0006 adds one CPUDB translation unit, 0007 the USB
+  grown to seventeen patches: 0006 adds one CPUDB translation unit, 0007 the USB
   swap command and medium replacement, 0008 the VGA adapter accessors, 0009 the
   ICH7 SPI controller, 0010 the AMD SB and nVidia MCP controllers, 0011 the SVM
   HSAVE/intercept fidelity, 0012 the FEATURE_CONTROL POST model, 0013 the

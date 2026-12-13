@@ -113,7 +113,6 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
     $armVal  = $(if ($Profile -eq "s3test") { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", "`${1}$armVal")
     # v37 levers: the per-exit diagnostics are compiled out of a shipped image.
     # Keep them in the diagnostic profiles, where their evidence is the point.
     $diagPcd = $(if ($Profile -in @("diag", "lindiag", "s3test", "benchdiag")) { "TRUE" } else { "FALSE" })

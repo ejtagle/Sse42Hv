@@ -76,10 +76,11 @@
   # .github/scripts/build-profiles.ps1 and prepare-ovmf.ps1 flatten that
   # directory into this module directory at staging time, exactly as they
   # flatten the repository root.  ONE IMAGE, BOTH BACK-ENDS: SvmBuildFlags.h
-  # defaults SSE42HV_SVM_LAUNCH and SSE42HV_SVM_BACKEND to 1, so every image
-  # carries both back-ends and the CPU gate selects one at runtime from the
-  # CPUID vendor string (Sse42HvBackend.h).  A build that drops either one is
-  # a compile-time error, not a profile.
+  # defaults SSE42HV_SVM_LAUNCH to 1 (SSE42HV_SVM_BACKEND was deleted
+  # 2026-12-12 - it gated nothing), so every image carries both back-ends and
+  # the CPU gate selects one at runtime from the CPUID vendor string
+  # (Sse42HvBackend.h).  A build that drops the AMD-V back-end is a
+  # compile-time error, not a profile.
   #
   Svm.c
   SvmHost.c
@@ -147,8 +148,6 @@
 [FeaturePcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvVerbose
   gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable
-gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
   #
   # Release-profile DEBUG transport switch (serial vs no output) and the
   # hardware-profile ConOut milestones.  Both are FeaturePcds because
@@ -163,7 +162,6 @@ gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfxProbe
   #
   # Launch point: FALSE (default) = ExitBootServices, TRUE = driver entry.
   # The DEC/DSC set FALSE; see Sse42HvDxe.dec / DxeMain.c's launch-point comment.
@@ -172,7 +170,6 @@ gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse
-gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot
 gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain
 gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts
 gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain

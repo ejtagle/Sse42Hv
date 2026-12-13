@@ -90,16 +90,17 @@ $flagsPath = Join-Path $stageDxe 'SvmBuildFlags.h'
 $flags = [IO.File]::ReadAllText($flagsPath)
 #
 # ONE IMAGE, BOTH BACK-ENDS: the committed header already carries
-# SSE42HV_SVM_LAUNCH 1 and SSE42HV_SVM_BACKEND 1.  This evidence build only
-# turns on the M1..M3c cascade, exactly like build-profiles.ps1 -SvmSelftest.
+# SSE42HV_SVM_LAUNCH 1 (SSE42HV_SVM_BACKEND was deleted 2026-12-12).  This
+# evidence build only turns on the M1..M3c cascade, exactly like
+# build-profiles.ps1 -SvmSelftest.
 #
 $flags = $flags.Replace('#define SSE42HV_SVM_SELFTEST 0', '#define SSE42HV_SVM_SELFTEST 1')
 [IO.File]::WriteAllText($flagsPath, $flags)
 if ((Select-String -Path $flagsPath -Pattern '^#define SSE42HV_SVM_LAUNCH   1').Count -ne 1) {
     throw 'staged SvmBuildFlags.h does not read SSE42HV_SVM_LAUNCH 1'
 }
-if ((Select-String -Path $flagsPath -Pattern '^#define SSE42HV_SVM_BACKEND  1').Count -ne 1) {
-    throw 'staged SvmBuildFlags.h does not read SSE42HV_SVM_BACKEND 1'
+if ((Select-String -Path $flagsPath -Pattern '^#define SSE42HV_SVM_BACKEND').Count -ne 0) {
+    throw 'staged SvmBuildFlags.h re-introduced SSE42HV_SVM_BACKEND; it gated nothing and was deleted'
 }
 if ((Select-String -Path $flagsPath -Pattern '^#define SSE42HV_SVM_SELFTEST 1').Count -ne 1) {
     throw 'staged SvmBuildFlags.h does not read SSE42HV_SVM_SELFTEST 1'

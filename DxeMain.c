@@ -533,22 +533,31 @@ Sse42HvArmExitBootServicesHook (
 /**
   AMD-V (SVM) counterpart of ShouldRunHere().
 
-  The scaffold has no installable AMD-V backend yet, so this function always
-  refuses.  It exists to make that refusal *specific*: a K8/K10 machine must
-  be told "AMD-V is present but not implemented yet", "the firmware disabled
-  AMD-V", or "this CPU has no AMD-V", and never be dropped into the Intel
-  path or a crash.  The one exception is the bring-up build
-  (SSE42HV_SVM_LAUNCH), which also runs the minimal VMRUN test and reports
-  the two exit codes it observed before refusing.
+  ONE IMAGE, BOTH BACK-ENDS.  The AMD-V backend is compiled into every profile
+  (hw/svm/SvmBuildFlags.h; a build that drops it is a compile error), so this
+  function returns TRUE - the gate selects SVM - on an AMD part whose hardware
+  is usable: AMD vendor, long mode, CPUID.80000001H:ECX[2]=1, and VM_CR.SVMDIS
+  either already clear or clearable by this driver.  Otherwise it returns FALSE
+  with a *named* reason: "no AMD-V", "firmware disabled and locked it", "no
+  64-bit mode", "the self-enable did not stick".  A refused machine is never
+  dropped into the Intel path or a crash, and every refusal happens here -
+  before any allocation, EFER.SVME write or VMRUN - so it is left exactly as
+  the firmware left it.
 
-  In the shipped build, refusals happen here - before any allocation,
-  EFER.SVME write or VMRUN - so a refused machine is left exactly as the
-  firmware left it.  The bring-up build is the deliberate exception: it
-  allocates its test block, executes VMRUN, restores the saved EFER and frees
-  everything before it returns.  It is never part of a shipped profile.
+  What the gate does NOT do is run SVM on the wrong vendor: on a GenuineIntel
+  CPU ShouldRunHere() takes the VT-x path, and SvmEnable() refuses by name if
+  it is ever entered without this selection.
 
-  @retval TRUE   Never, until SSE42HV_SVM_BACKEND exists.
-  @retval FALSE  Always, with a named reason in the refusal record.
+  The M1..M3c evidence cascade runs before the install only when the evidence
+  build sets SSE42HV_SVM_SELFTEST=1; a shipped profile goes straight to the
+  install.
+
+  PROVED IN BOCHS ONLY: the install, the AP park, the VV cascade and the
+  deferred VMRUN are measured on the K8/K10 models; no K8/K10 board has run
+  this backend and no OS has booted under it.
+
+  @retval TRUE   The AMD-V hardware is usable and SVM is the selected backend.
+  @retval FALSE  A named refusal was recorded; see the refusal record.
 **/
 STATIC
 BOOLEAN
@@ -621,16 +630,20 @@ ShouldRunHereAmd (
   // security boundary.  If LOCK is set, only firmware can change it - that is
   // the one case the boot menu may offer to fix in NVRAM.
   //
-  // The write is allowed only when this build could actually use SVM; the
-  // shipped build has no backend, so it reports the state without changing a
-  // machine it will refuse.
+  // The write is allowed because this image always carries the AMD-V backend
+  // (SvmBuildFlags.h): a build that could not use SVM would only report the
+  // state instead of changing a machine it would refuse.
   //
   {
     SVM_SELF_ENABLE  Self;
     BOOLEAN          AllowWrite;
 
-    AllowWrite = (BOOLEAN)((SSE42HV_SVM_BACKEND != 0) ||
-                           (SSE42HV_SVM_LAUNCH != 0));
+    //
+    // Always TRUE: one image carries the backend, and SvmBuildFlags.h makes a
+    // build that drops it a compile error.  The parameter stays because the
+    // helper is shared with paths that only report the state.
+    //
+    AllowWrite = TRUE;
     Self = SvmSelfEnableVmcr (&Info, AllowWrite);
     switch (Self) {
       case SvmSelfEnableEnabled:
@@ -646,10 +659,15 @@ ShouldRunHereAmd (
                 "VM_CR.SVMDIS=0, EFER.SVME=%u\n", Info.EferSvme ? 1 : 0));
         break;
       case SvmSelfEnableUnlockable:
+        //
+        // Unreachable with the shipped policy (AllowWrite is TRUE), kept so a
+        // build that ever enters the gate without the backend still reports the
+        // state instead of clearing a machine it would refuse.
+        //
         DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] CPU gate: AMD-V is NOT locked: VM_CR=0x%Lx has "
-                "SVMDIS=1 but LOCK=0, so software could clear it; this build "
-                "has no installable AMD-V backend, so it was left alone\n",
+                "SVMDIS=1 but LOCK=0, so software could clear it; this path "
+                "does not write VM_CR, so it was left alone\n",
                 Info.VmCr));
         break;
       case SvmSelfEnableLocked:
@@ -752,8 +770,8 @@ ShouldRunHereAmd (
       } else {
         DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] CPU gate: REFUSE - AMD-V is present and the veto "
-                "is clearable (VM_CR=0x%Lx SVMDIS=1 LOCK=0), but this build "
-                "has no AMD-V backend to use it\n", Info.VmCr));
+                "is clearable (VM_CR=0x%Lx SVMDIS=1 LOCK=0), but it was not "
+                "cleared on this path\n", Info.VmCr));
       }
       Sse42HvLogGateNotInstalled ();
       Sse42HvRefuseEx (
@@ -771,7 +789,7 @@ ShouldRunHereAmd (
         Info.VmCrLocked
           ? "the lock makes it firmware-only: enable Virtualization/SVM in "
             "firmware setup"
-          : "the veto is writable, but this build has no AMD-V backend"
+          : "the veto is writable, but it was not cleared on this path"
         );
       return FALSE;
 
@@ -788,12 +806,11 @@ ShouldRunHereAmd (
   //
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] CPU gate: AMD-V hardware is usable (%a, NPT=%u, "
-          "NRIP=%u, decode-assist=%u); SSE42HV_SVM_BACKEND=%u, "
-          "SSE42HV_SVM_SELFTEST=%u - installing the AMD-V backend (the VT-x "
-          "path is not entered on an AMD CPU)\n",
+          "NRIP=%u, decode-assist=%u); SSE42HV_SVM_SELFTEST=%u - installing "
+          "the AMD-V backend (the VT-x path is not entered on an AMD CPU)\n",
           SvmCpuClassName (&Info), Info.HasNpt ? 1 : 0,
           Info.HasNripSave ? 1 : 0, Info.HasDecodeAssists ? 1 : 0,
-          (UINT32)SSE42HV_SVM_BACKEND, (UINT32)SSE42HV_SVM_SELFTEST));
+          (UINT32)SSE42HV_SVM_SELFTEST));
 
 #if SSE42HV_SVM_SELFTEST
   {
@@ -4386,6 +4403,8 @@ Sse42HvReadyToBootCallback (
     // launch, so at ReadyToBoot "not armed yet" is the normal state of an arm
     // that is about to succeed - and the old wording sent the CI blocker
     // investigation after the wrong PCD.  Name the actual condition instead.
+    // The PCD itself is gone now (2026-12-12): S3 has no build switch at all,
+    // so a missing arm plan can only be the platform's own condition.
     //
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ReadyToBoot: S3 is NOT armed at this point - %a.  The "
@@ -4394,8 +4413,8 @@ Sse42HvReadyToBootCallback (
             "and a sleep request cannot resume on bare metal\n",
             S3ResumePlanEnabled ()
               ? "an arm plan is pending and publishes after the deferred launch"
-              : "no arm plan exists (PcdSse42HvS3Enable/S3TestArm disabled, or "
-                "Prepare/Arm failed)"));
+              : "no arm plan exists (the platform cannot service S3: no FACS, "
+                "no park slot or no resume hook - or Prepare/Arm failed)"));
   } else {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ReadyToBoot: S3 ARMED - suspend is offered and the "
@@ -6672,7 +6691,9 @@ Sse42HvDeferredLaunch (
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: deferred launch FAILED: %r - the OS continues "
-              "natively (no AMD-V backend in this build)\n", Status));
+              "natively, without the emulator; this is a launch failure, not a "
+              "build without the backend (one image always carries it)\n",
+              Status));
       Sse42HvHwConsole (
         L"Sse42Hv: AMD-V launch FAILED (%r) - guest NOT launched\r\n", Status);
       //

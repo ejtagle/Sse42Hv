@@ -142,12 +142,22 @@ def main():
     for media_dir, image_dir in TREES:
         src_dir = find(media, media_dir)
         if src_dir is None:
-            print("  (no %s in the media - skipped)" % media_dir)
-            continue
-        for name in sorted(os.listdir(src_dir)):
-            path = os.path.join(src_dir, name)
-            if os.path.isfile(path):
-                add(media_dir + "/" + name, image_dir + "/" + name)
+            # The Boot Manager cannot draw its menu without the boot fonts and
+            # in that state it never reaches ExitBootServices inside a sane
+            # budget (measured: no EBS in 1800 s without them, EBS at 598 s
+            # with them).  A missing font directory is a media build failure
+            # with a name, never a silent skip that shows up as a 35-minute
+            # timeout much later.
+            raise SystemExit("missing from the copype media: " + media_dir +
+                             " (the boot manager needs it; refusing to build a media that cannot draw its menu)")
+        names = [n for n in sorted(os.listdir(src_dir)) if os.path.isfile(os.path.join(src_dir, n))]
+        if not names:
+            raise SystemExit("the media has an empty " + media_dir)
+        for name in names:
+            add(media_dir + "/" + name, image_dir + "/" + name)
+        print("  %s: %d file(s), %.1f KB" % (
+            image_dir, len(names),
+            sum(os.path.getsize(os.path.join(src_dir, n)) for n in names) / 1024.0))
 
     print("payload: %.1f MB  volume: %d MB" % (total / 1048576.0, args.size_mb))
     if total > (args.size_mb - 16) * 1048576:

@@ -320,7 +320,7 @@ python tools/kat_row_counts.py        # 1048 / 1049 / 17 tables and the document
 `hw/blobs` is unchanged and the DUET FV contains no `Sse42Hv`/`EmulatorKAT`
 strings, so no repin is due (verified with an ASCII scan of
 `hw/blobs/duet/fv/DUETEFIMAINFV.Fv`).  The V62 proof ran without touching
-`hw/bochs/` (still the pinned series 16) or the DUET patches (still 13).
+`hw/bochs/` (still the pinned series 17) or the DUET patches (still 13).
 
 ## 8. Current-state lines another agent needs to update
 

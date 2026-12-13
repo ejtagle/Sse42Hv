@@ -110,7 +110,7 @@ done yet:
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | Intel VT-x backend | **yes** (all five profiles) | KAT `269/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and this round reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
-| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the guest sees one CPU by design (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable); the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery, that a production OS honours `Enabled=0` (inferred, not measured), the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
+| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the guest sees one CPU by design (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable); the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery, that a production OS honours `Enabled=0` (inferred, not measured), the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | **partly**: the KAT ran on the board and caught a bad vector (`XSAVE_LEGACY_FDP`, `V60`); the guest path's use on silicon is not independently captured |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, and the installer has not run on the board; the **menu** has, and the reported screen is analysed in `INT13_BOARD_PROBE.md` (its `[D]` page has not been photographed) |
 | VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
@@ -168,7 +168,8 @@ the host.  There are two containers:
   decoder, the CR intercept policy, the MSR/I/O permission maps, the deferred
   launch and the OS-AP CPU-set pin (`docs/SVM_DESIGN.md` §15.12-§16).  The work
   is merged on `master` and the **one image carries both back-ends**
-  (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`):
+  (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`; `SSE42HV_SVM_BACKEND` was
+  deleted 2026-12-12):
   the CPU gate selects the AMD-V backend on a usable AuthenticAMD part and
   installs it.  The `SSE42HV_SVM_SELFTEST=1` evidence build runs the M1..M3c
   cascade on the Bochs K8/K10 models and reaches the payload marker on 1 CPU
@@ -519,9 +520,11 @@ no IOMMU; the measured result is a `0x5C` bugcheck (`Sse42HvDxe.dec`).
 
 The FADT is parsed at driver entry and the PM1a_CNT port is placed in the I/O
 bitmap, so a sleep write traps.  **S3 is armed whenever the platform can
-service it** - the legacy `PcdSse42HvS3Enable`/`PcdSse42HvS3TestArm` PCDs are
-declared but gate nothing (`S3Resume.c`, 2026-12-11).  When the platform cannot
-service it (no FACS, no park slot, no resume hook) the driver removes `\_S3`
+service it.**  There is no S3 build switch: `PcdSse42HvS3Enable` and
+`PcdSse42HvS3TestArm` were deleted on 2026-12-12 because `S3Resume.c` had come
+to read them only to print them, so a build with either FALSE behaved exactly
+like one with it TRUE.  When the platform cannot service S3 (no FACS, no park
+slot, no resume hook) the driver removes `\_S3`
 from the DSDT/SSDTs and drops the SLP_EN write; when it can, it registers a PI
 S3 boot-script dispatch entry that points at `S3VmxReArm` in the relocated
 image, re-enables VMX and re-launches the boot-script executor before the wake
@@ -783,11 +786,19 @@ launches the guest on an emulator whose KAT failed.
 
 ## 5. Hardware requirements
 
-### Required
+**Read this table as the *Intel VT-x* back-end's list, not as "the driver needs
+Intel".**  Both back-ends are compiled into every profile and the CPU gate picks
+one from the CPUID vendor string at driver entry, so what a machine must have
+depends on what it is: a `GenuineIntel` part must have usable VT-x (below); an
+`AuthenticAMD` part must have usable AMD-V (§6, "AMD-V (SVM) parts"); anything
+else is refused by name.  Neither list is an option that a build flag can turn
+off.
+
+### Required - Intel VT-x back-end
 
 | Requirement | Why |
 |---|---|
-| Intel CPU with VT-x (`CPUID.1H:ECX[5]`) and a usable `IA32_FEATURE_CONTROL` | the driver cannot start otherwise; VT-x must be enabled by firmware |
+| Intel CPU with VT-x (`CPUID.1H:ECX[5]`) and a usable `IA32_FEATURE_CONTROL` | the VT-x back-end cannot start otherwise; VT-x must be enabled by firmware.  A machine without it is refused by name - it is never silently dropped into the AMD-V path |
 | Intel 64 / IA-32e guest support: the VM-entry "IA-32e mode guest" allowed-1 bit, and host address-space size on exit | every guest here is 64-bit; a 32-bit-only VT-x part is refused before any VMXON |
 | External-interrupt exiting, MSR bitmaps, I/O bitmaps, CR3 load/store exiting, settable `CR4.VMXE` | the exit set the design depends on; checked against the capability MSRs |
 | 64-bit DXE firmware | the module is X64-only and cannot be loaded by a 32-bit UEFI |
@@ -804,11 +815,34 @@ HLT/MWAIT exiting and the VMX preemption timer are optional: the driver reads
 their allowed-1 bits and degrades or disables the dependent diagnostic
 (`hw/docs/project/CPU_COMPATIBILITY.md`).
 
-These requirements describe the **shipping Intel VT-x backend**.  One image also
-carries the AMD-V backend: on a K8/K10 part the CPU gate selects it at runtime
-(the CPUID vendor string decides, `Sse42HvBackend.h`) and installs it; on an
-Intel part it never runs.  The AMD-V container and its Bochs bring-up tests are
-described in §6 and [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md).
+**One image, both back-ends, selected at runtime.**  Both back-ends are compiled
+into every shipped profile; nothing is `#if`-gated out, and no build flag can
+drop one - a build that tries is a compile error (`hw/svm/SvmBuildFlags.h`).  At
+driver entry the CPU gate reads the CPUID vendor string and installs exactly one:
+`GenuineIntel` -> VT-x, `AuthenticAMD` -> SVM, anything else -> a named refusal
+(`Sse42HvBackend.h`, `ShouldRunHere()` in `DxeMain.c`).  The requirements above
+are the VT-x list; the AMD-V list is in §6.  The evidence vocabulary is separate
+per back-end and per claim: **shipped** means "in every profile"; **proved in
+Bochs** names the model; **proved on hardware** is the P5G41T-M LX VT-x board
+only, and covers driver entry, the KAT gate and the launch attempt - never a
+completed OS boot; **not tested** is where no board of that kind has run.
+
+The gate refuses by name in both directions, and the refusal is code-enforced
+before any allocation or VMXON/VMRUN:
+
+* **no VT-x** - `CPUID.1H:ECX[5]=0`, or `IA32_FEATURE_CONTROL` locked with the
+  VMXON-outside-SMX bit clear, or a missing required VMX control;
+* **no SVM** - `CPUID.80000001H:ECX[2]=0`, or AMD without long mode;
+* **SVM present but disabled by firmware** - `VM_CR.SVMDIS=1`.  When `LOCK=0`
+  the driver clears `SVMDIS` itself and reads both fields back; when `LOCK=1`
+  only firmware can change it and the gate refuses with that reason.  This path
+  is **code-enforced but not measurable in Bochs**, whose SVM model does not
+  present a locked `VM_CR`: the refusal is proved by reading the code, and the
+  two-model rig (`docs/logs/two-model-*.txt`) proves only that each back-end
+  refuses when it is entered without being the selected one.
+
+The AMD-V container, its Bochs bring-up tests and its design are in §6 and
+[`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md).
 
 ### Chipset, board, RAM and firmware notes
 
@@ -839,12 +873,22 @@ described in §6 and [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md).
 
 ## 6. Supported CPUs
 
-The gate (`CpuGate.h`, `ShouldRunHere()` in `DxeMain.c`) accepts **family 6 with
-model < 0x25** and **family 0xF (NetBurst) with model <= 6** as candidates,
-rejects a CPU that already advertises SSE4.2, and then requires VT-x and the VMX
-controls above **at runtime**.  Family/model is only a candidate filter: the
-deciding evidence is `CPUID.VMX`, `IA32_FEATURE_CONTROL` and the capability
-MSRs read on the actual part.
+The gate splits on the **CPUID vendor string first**, then runs one of two
+candidate filters.  `GenuineIntel` (`CpuGate.h`, `ShouldRunHere()` in
+`DxeMain.c`) accepts **family 6 with model < 0x25** and **family 0xF (NetBurst)
+with model <= 6** as candidates, rejects a CPU that already advertises SSE4.2,
+and then requires VT-x and the VMX controls above **at runtime**;
+`AuthenticAMD` runs the AMD-V list below.  Family/model is only a candidate
+filter: the deciding evidence is `CPUID.VMX` / `CPUID.80000001H:ECX[2]`,
+`IA32_FEATURE_CONTROL` / `VM_CR` and the capability MSRs read on the actual
+part.
+
+**Which CPU is on which side of "proved".**  Nothing in the table below is a
+hardware-support claim for an unlisted part.  The only board is a 45 nm E7500
+(Wolfdale, `6/0x17`): it has run the driver, the KAT gate and the VT-x launch
+attempt - **proved on hardware, partial** (no completed OS boot).  The 65 nm
+Merom model is **proved in Bochs** only.  The AMD-V list is **proved in Bochs**
+only: **not tested** on any K8/K10 board.
 
 | CPU family (family/model) | VT-x | SSE4.1 in hardware | SSE4.2 / POPCNT in hardware | XSAVE in hardware | What the driver replaces |
 |---|---|---|---|---|---|
@@ -860,13 +904,16 @@ Conroe, Kentsfield, Penryn and Wolfdale.  Other Core 2 SKUs in the same
 family/model ranges fall under the same rule but are not individually named or
 tested here.
 
-**AMD-V (SVM) parts.**  The second backend targets K8 rev F (family `0xF`,
+**AMD-V (SVM) parts.**  The second back-end targets K8 rev F (family `0xF`,
 models `0x40`-`0x6F`) and K10 (family `0x10`, models `0x00`-`0x0A`): AMD-V via
-`CPUID.80000001H:ECX[2]`, `VM_CR.SVMDIS` clearable or already clear, and long
-mode.  K8 has no POPCNT and neither K8 nor K10 has SSE4.1/SSE4.2, so the same
-emulator and KAT battery apply.  The backend is **Bochs-only and
-runtime-selected**: one image carries it and the CPU gate installs it on a
-usable AMD-V part; no K8/K10 board has run it.  The Bochs K8/K10
+`CPUID.80000001H:ECX[2]`, long mode, and `VM_CR.SVMDIS` either already clear or
+clearable by this driver.  An AMD part whose firmware set `SVMDIS` **and**
+`LOCK` is refused by name - that refusal is code-enforced and cannot be
+exercised in Bochs, whose SVM model does not present a locked `VM_CR`.  K8 has
+no POPCNT and neither K8 nor K10 has SSE4.1/SSE4.2, so the same emulator and KAT
+battery apply.  The back-end is **Bochs-only and runtime-selected**: one image
+carries it and the CPU gate installs it on a usable AMD-V part; no K8/K10 board
+has run it (**not tested**).  The Bochs K8/K10
 arms use `turion64_tyler` and run the phases documented in
 [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md); the one-image, two-model arm is
 `rig.yml`'s `boot-amd`; no AMD board and no OS boot is claimed.
@@ -1301,12 +1348,13 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   only observability.  This is the deliberate trade for the DUET+CSM hang it
   fixed; real hardware with the same `HLT` would also sit forever, but it would
   not burn power doing so.
-* **Multi-vCPU S3 is armed, but its real-hardware resume is unvalidated.**  The
-  legacy `PcdSse42HvS3Enable`/`PcdSse42HvS3TestArm` PCDs gate nothing any more
-  (`S3Resume.c`, 2026-12-11): every build arms S3 when the platform can service
-  it, and a multi-vCPU resume re-parks every AP.  The 2-CPU cycle is proved in
-  Bochs (`docs/S3_SVM_AP_RESUME.md`); real-hardware resume is unvalidated on
-  either backend.
+* **Multi-vCPU S3 is armed, but its real-hardware resume is unvalidated.**  S3
+  has no build switch - the legacy `PcdSse42HvS3Enable`/`PcdSse42HvS3TestArm`
+  PCDs were deleted on 2026-12-12, and every build arms S3 when the platform
+  can service it.  A multi-vCPU resume re-parks every AP.  The 2-CPU cycle is
+  proved in Bochs on both resume mechanisms (`docs/S3_VTX_AP_RESUME.md`,
+  `docs/S3_SVM_AP_RESUME.md`); real-hardware resume is unvalidated on either
+  backend.
 * **No AVX.**  XSAVE is limited to x87+SSE; `XSETBV` of XCR0 bit 2/3 raises
   `#GP`.  Software that requires AVX will not run.
 * **X64 firmware only.**  A 32-bit UEFI firmware cannot load the module.

@@ -13,8 +13,9 @@
 # asserts is therefore:
 #
 #   * the committed policy is both back-ends compiled in
-#     (`SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_BACKEND 1`, `SSE42HV_SVM_SELFTEST 0`)
-#     and the headers refuse any other combination;
+#     (`SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0`) and the header refuses
+#     any other combination; the redundant `SSE42HV_SVM_BACKEND` was deleted on
+#     2026-12-12 and this arm now fails if it is re-introduced;
 #   * the shipped image compiles warning-free and contains EXACTLY the 8 SVM
 #     instructions the AMD-V backend needs - three `vmrun` plus `vmmcall`,
 #     `vmload`, `vmsave`, `stgi`, `clgi` - and at least one `vmxon`/`vmlaunch`
@@ -153,14 +154,22 @@ jobs:
 
       # The committed policy is the one image: both back-ends in, self-test out.
       # Assert it rather than assuming build-profiles.ps1 picked it up.
+      #
+      # SSE42HV_SVM_BACKEND is deliberately NOT asserted any more: it was
+      # deleted on 2026-12-12 because it was pinned to 1 by the same #error as
+      # SSE42HV_SVM_LAUNCH and its only code use was a term of an OR that the
+      # other term already made TRUE.  The assertion below now fails if the
+      # redundant flag comes back, which is the useful direction: one flag per
+      # invariant.
       - name: The committed policy is both back-ends in one image
         shell: pwsh
         run: |
           $flags = Get-Content hw/svm/SvmBuildFlags.h -Raw
-          foreach ($pair in @(@('SSE42HV_SVM_LAUNCH','1'), @('SSE42HV_SVM_BACKEND','1'), @('SSE42HV_SVM_SELFTEST','0'))) {
+          foreach ($pair in @(@('SSE42HV_SVM_LAUNCH','1'), @('SSE42HV_SVM_SELFTEST','0'))) {
             $pat = '#define\s+' + $pair[0] + '\s+' + $pair[1]
             if ($flags -notmatch $pat) { throw "SvmBuildFlags.h does not default $($pair[0]) to $($pair[1])" }
           }
+          if ($flags -match '#define\s+SSE42HV_SVM_BACKEND') { throw "SvmBuildFlags.h re-introduced SSE42HV_SVM_BACKEND; it gated nothing and was deleted (one flag per invariant)" }
           if ($flags -notmatch '#error') { throw "SvmBuildFlags.h lost its compile-time invariant (#error on a one-backend build)" }
 
       - name: Build the shipped image (one image, both back-ends)

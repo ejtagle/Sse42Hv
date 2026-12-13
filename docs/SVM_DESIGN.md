@@ -18,6 +18,16 @@
 > sections below are the design history and remain accurate as history; the
 > `SSE42HV_SVM_BACKEND=0` statements in them describe the tree as it was when
 > each round was written.
+>
+> **2026-12-12 follow-up: the flag itself is gone.**  `SSE42HV_SVM_BACKEND` was
+> deleted from `SvmBuildFlags.h`.  It was pinned to 1 by the same `#error` as
+> `SSE42HV_SVM_LAUNCH`, and its only uses in the tree were one term of an OR
+> that the other term already made TRUE and one `DEBUG()` field, so no build
+> could behave differently with it 0.  Every phase record below that says
+> "`SSE42HV_SVM_BACKEND=0`", "no installable AMD-V backend" or "0 SVM
+> instructions" is a dated measurement of the round that produced it - not a
+> description of the current tree, which carries both back-ends and selects one
+> at runtime.
 
 Status: **branch started, scaffold landed, and the minimal VMRUN test runs
 in Bochs on both a K8-class (no NPT) and a K10-class model.  Phase 2 is in:
@@ -307,13 +317,18 @@ The verdict names, in order:
 | `SvmSupportNoLongMode` | AMD but no x86-64 | "CPU gate: AMD no 64-bit" |
 | `SvmSupportNoSvmCpuid` | `ECX[2]=0`: no SVM, or firmware hides it | **"CPU gate: AMD no SVM"** |
 | `SvmSupportFirmwareDisabled` | SVM bit set, `VM_CR.SVMDIS=1` | **"CPU gate: AMD-V disabled"** |
-| `SvmSupportUsable` | hardware usable, no backend in this build | **"CPU gate: AMD-V not implemented"** |
+| `SvmSupportUsable` | architecturally usable (gate installs the backend) | (none - the backend installs) |
 
-`SSE42HV_SVM_BACKEND` is 0 in `hw/svm/SvmBuildFlags.h`; until a real backend
-exists the gate therefore refuses on a usable K8/K10 with the named
-"not implemented" record instead of falling through to the Intel path or
-installing nothing silently. `SSE42HV_SVM_LAUNCH` is a separate switch for the
-bring-up build (see §7).
+**Current behaviour (2026-12-12).**  `SvmSupportUsable` now *installs* the
+backend.  One image carries both back-ends (`hw/svm/SvmBuildFlags.h`:
+`SSE42HV_SVM_LAUNCH 1`; `SSE42HV_SVM_BACKEND` deleted), and the gate picked SVM
+from the CPUID vendor string before this classifier ran.
+
+The old fail-closed verdict - "AMD-V hardware is usable, but this build has no
+installable AMD-V backend", refused as `"CPU gate: AMD-V not implemented"` - is
+gone from the code: `git grep` finds no such string.  It happened while the
+backend was compiled out; the enum value survives because it still means
+"usable", and old logs quote the refusal text.
 
 New refusal stages `Sse42HvRefusalStageSvmProbe` and
 `Sse42HvRefusalStageSvmLaunch` were appended to the existing enum so the boot
@@ -428,7 +443,7 @@ M1 VMCB no longer sets the bit - see §11.
 ### 7.1 What the pinned Bochs actually implements
 
 The harness is a locally patched **Bochs 3.1.devel**, upstream commit
-`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the sixteen-patch series
+`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the seventeen-patch series
 in `hw/bochs/patches/`. Its `config.h` (the authoritative build
 configuration) contains:
 
@@ -545,7 +560,7 @@ phase-1 plan so the decisions are legible:**
    dispatcher names an unexpected `EXITCODE` instead, which is the same
    diagnostic for the exits this milestone can produce.*
 
-The sixteen-patch precedent matters: every one of these is the same kind of
+The seventeen-patch precedent matters: every one of these is the same kind of
 change the project already makes to Bochs (remote debugger, S3, Merom model,
 `usbswap`, framebuffer, SPI). The series is the proven way to extend the
 harness; it is not a new risk category.
@@ -1175,9 +1190,11 @@ and is named, instead of resetting the emulated machine.
    (published scalars or a copy in the arena), which phase 2 deferred.
 5. **The register-file KAT canary** (§11.6 item 7): seed the 14 GPRs and 16 XMMs,
    run one emulated instruction, compare - a leaked register is silent.
-6. **The fail-closed gate stays until the backend is complete.**  This round
-   keeps `SSE42HV_SVM_BACKEND=0`, the gate refuses on usable AMD hardware, and
-   the shipping image contains no SVM instruction (§ Appendix A).
+6. **The fail-closed gate stays until the backend is complete.**  At this round
+   the tree kept `SSE42HV_SVM_BACKEND=0`, the gate refused on usable AMD
+   hardware, and the shipping image contained no SVM instruction (§ Appendix A).
+   Since 2026-12-12 the backend is merged and runtime-selected, so this item is
+   history.
 
 ---
 
@@ -1760,9 +1777,9 @@ Phase 5 named its blocker precisely: this Bochs consulted the SVM IOPM only from
 `allow_io()`, so the I/O half of M3c could not be observed, and that was the gate
 before the arming step.  This round fixes the model, proves the I/O exit, and
 reaches a new, smaller blocker one step later.  Nothing here is a behaviour
-change in a shipped image: every line is inside `#if SSE42HV_SVM_LAUNCH`, the
-backend is still `SSE42HV_SVM_BACKEND=0`, and the fail-closed refusal is
-unchanged.
+change in a shipped image: every line was inside `#if SSE42HV_SVM_LAUNCH`, the
+backend was still `SSE42HV_SVM_BACKEND=0` at this round, and the fail-closed
+refusal was unchanged.
 
 ### 15.1 The harness patch: `0016-svm-iopm-all-cpl`
 
@@ -1792,7 +1809,7 @@ The patch moves the check to the instruction path, behind `BX_SUPPORT_SVM`:
   opt-in: a change in *when* a guest's I/O exits must not perturb an arm that was
   measured without it, and no existing arm needs it.
 
-Verified: the series is now **sixteen** patches and applies in order to a fresh
+Verified: the series is now **seventeen** patches and applies in order to a fresh
 `8012eb41a` checkout with `git -c core.autocrlf=false apply -p1`; the result is
 39 files changed (36 modified + 3 added), 4111 insertions, 15 deletions.
 `series`/`SHA256SUMS` carry the new entry, and `verify.yml`, `rig.yml`,
@@ -2464,10 +2481,12 @@ not break the marker line).  The hosted `boot` arm's string check is therefore
 satisfied by a single-CPU arm; a 2-CPU arm needs the AP lifecycle parity named
 in 15.12.3.
 
-The shipped profile still defaults `SSE42HV_SVM_LAUNCH` and
-`SSE42HV_SVM_BACKEND` to 0; `build-profiles.ps1` and the CI `svm-profiles`
-arm remain the authority for the 0-instruction shipped image and the launch
-image's SVM instructions.  Re-measured from this round's tree (both builds
+At this round the shipped profile still defaulted `SSE42HV_SVM_LAUNCH` and
+`SSE42HV_SVM_BACKEND` to 0; `build-profiles.ps1` and the CI `svm-profiles` arm
+were the authority for the 0-instruction shipped image and the launch image's
+SVM instructions.  (Since 2026-12-12 `SSE42HV_SVM_BACKEND` is gone, the launch
+machinery is unconditional, and that arm asserts the shipped image's 8 SVM
+instructions.)  Re-measured from this round's tree (both builds
 warning-free): the shipped image is **631,104 B**, SHA256
 `3F426C0A9BC7EB458A758BA33FBEC8E5D7F48A87AB48C6BD860CE7B452178030`, with
 **0** SVM instructions; the launch image is **697,056 B**, SHA256
@@ -2847,8 +2866,10 @@ unchanged (`total=146`, same marker).
   section 16.3 has the design, its cost, and why it is a separate round.  No OS
   has booted on this backend.
 * **No board result.**  Every SVM number in this document is Bochs/OVMF, not a
-  K8/K10 board.  The backend is still `SSE42HV_SVM_BACKEND=0` and the shipped
-  driver refuses on usable AMD-V hardware; the fail-closed refusal is unchanged.
+  K8/K10 board.  At this round the backend was still `SSE42HV_SVM_BACKEND=0` and
+  the shipped driver refused on usable AMD-V hardware.  That refusal is history:
+  the merged tree installs the backend on a usable AMD part - and still has no
+  board result.
 
 ## 16. The OS-facing AP path: what a K8 permits, the CPU-set pin, and the full design
 
@@ -3181,8 +3202,8 @@ shipped `SSE42HV_SVM_LAUNCH=0` **632,096 B**, SHA256
 `9787D8EC4F774F11C8650731297EE7C7E5962A7BC9A71C213BD9CE0C66EE6F7F`, exactly **8**
 (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The launch
 image is 68,000 B larger than the shipped one; the pin adds no SVM instruction.
-`SSE42HV_SVM_BACKEND` is still 0 in `SvmBuildFlags.h` and the fail-closed
-refusal path is untouched.  The SHA256s embed the build identity
+At this round `SSE42HV_SVM_BACKEND` was still 0 in `SvmBuildFlags.h` and the
+fail-closed refusal path was untouched.  The SHA256s embed the build identity
 (`Sse42HvBuildId.h` carries the commit) and are that build's fingerprints, not a
 reproducibility contract: a rebuild in a different tree reproduces the sizes and
 the instruction counts exactly and can still differ in the hash (the PE carries
@@ -3306,8 +3327,8 @@ that sentence from a caveat into a measured property.
   project wants them back as the pinned fingerprint, bisect the pre-`VMRUN`
   timing (the MADT walk and its log lines) against the baseline; do not drop
   the pin to restore a count.
-* **No board result**, the backend is still `SSE42HV_SVM_BACKEND=0`, and the
-  fail-closed refusal is unchanged.
+* **No board result**, the backend was still `SSE42HV_SVM_BACKEND=0` at this
+  round, and the fail-closed refusal was unchanged.
 
 ---
 
@@ -3384,7 +3405,7 @@ ordinary model fidelity (real-mode address formation if the test page is high
 in physical memory), not a known architectural divergence. Contrast the VMRUN
 intercept bit: Bochs used to reject a VMCB with that bit clear, a check the
 APM does not have, and the SVM harness-fidelity patch removed it (`Svm.c:946-951`;
-the patch is `0011-svm-harness-fidelity.patch` in the current 16-patch series,
+the patch is `0011-svm-harness-fidelity.patch` in the current 17-patch series,
 though its own comment and older sections still call it `0010`). That
 was a model-vs-APM divergence; PG=0 is not.
 
@@ -3557,7 +3578,8 @@ Profile evidence for this tree:
   (SHA256 `C7400C02...04FFFB` on both), so the shipped image is unchanged by
   this round; the 632,096 -> 632,000 difference is the build environment, not
   the test.
-* `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal are untouched.
+* At this round `SSE42HV_SVM_BACKEND=0` and the fail-closed refusal were
+  untouched.
 
 Two findings from the test itself, both relevant to the AP work:
 
@@ -3586,8 +3608,9 @@ virtualization.
 (`SvmLaunchGuestPrepare`); proved in Bochs/OVMF with a CI-launcher payload that
 idles six times and wakes six times.  Full detail, including the alternative
 mechanisms, the exit sequence and the board checklist, is in
-[`SVM_HLT_RESUME.md`](SVM_HLT_RESUME.md).  No board result; the shipped profile
-is still 0 SVM instructions and `SSE42HV_SVM_BACKEND` is still 0.
+[`SVM_HLT_RESUME.md`](SVM_HLT_RESUME.md).  No board result; at this round the
+shipped profile was still 0 SVM instructions and `SSE42HV_SVM_BACKEND` was
+still 0.
 
 **Scope.**  This is the AMD-V (`SVM`) launch path.  `SvmExitDispatch` is
 installed only by the bring-up build (`SSE42HV_SVM_LAUNCH=1`) after
@@ -3774,7 +3797,7 @@ rows; every number is from a run of the image named beside it.
   cross-check: <https://raw.githubusercontent.com/qemu/qemu/master/target/i386/svm.h>.
 * KVM unit test for nested SVM `EFER.SVME` on VMRUN:
   <https://kernel.googlesource.com/pub/scm/virt/kvm/kvm-unit-tests/+/refs/heads/svm%5e%21>.
-* `hw/bochs/README.md` for the pinned Bochs baseline and the sixteen-patch
+* `hw/bochs/README.md` for the pinned Bochs baseline and the seventeen-patch
   series.
 * `docs/ISA_BASELINE.md` for the root-code ISA contract (AMD targets are
   covered in the new AMD section).

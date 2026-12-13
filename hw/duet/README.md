@@ -553,9 +553,13 @@ command, and `build.py` now propagates that non-zero exit instead of returning
 the pre-PostBuild status.  The controlled experiment (DxeCore.efi deleted) is
 in the build section below.
 
-**NVMe is present, not proved.**  Bochs 3.1 has no NVMe model, so the FFS
-entry and the code path are compiled and in the volume, but no NVMe device has
-been exercised.  The BAR0 diagnostic extension - walk every `PciIo` handle,
+**NVMe is present, and the boot driver is proved in Bochs but not on a
+board.**  Upstream Bochs 3.1 has no NVMe model; **patch 0017** adds a small
+NVMe 1.3 controller (presence is `BX_NVME=1`, backing file `BX_NVME_IMG`) and
+`hw/bochs/nvme/run-nvme.ps1` shows the DUET `NvmExpressDxe` bind, enumerate the
+namespace and write/read it back, with a must-fail arm that runs the same
+image without the model (`hw/bochs/nvme/README.md`).  That is a model-backed
+proof of the driver, not a board result.  The BAR0 diagnostic extension - walk every `PciIo` handle,
 print vendor:device/class and every BAR's type/base/length, and compare each
 base with the root bridge's `Configuration()` descriptors - is a **follow-up**;
 until it runs on the board, "NVMe works" is not claimed.
@@ -758,7 +762,8 @@ implements the extended write, so the fallback is compiled and inspected, not
 measured); a genuinely write-protected medium; a board whose BIOS cache returns
 a stale sector after a write (the driver's `AH=0Dh` reset is issued for exactly
 that case, but SeaBIOS is cache-coherent in the test rig); and a real NVMe
-device (Bochs 3.1 has no NVMe model).  Writes **are** measured: the install
+device - the model of patch 0017 is a model, and no physical controller has
+been driven.  Writes **are** measured: the install
 autotest writes the stage-1 MBR and an ESP file through the native path and
 reads them back (`verified=1`), and the configuration save/reload and `NVF`
 arms still write through INT 13h.

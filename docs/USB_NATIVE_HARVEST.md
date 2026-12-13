@@ -1,5 +1,11 @@
 # Native USB on 2008-era boards: what Clover and OpenDuetPkg solved, and what we ported
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Round 2026-12-09.  Branch `feat/usb-native-harvest`, based on
 `volumes/int13-board-probe` (`309e0a8`).
 

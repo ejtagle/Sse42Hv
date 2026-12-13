@@ -1,5 +1,11 @@
 # The VV resolution cascade in the product: scan -> cache -> capture -> pin
 
+> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
+> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
+> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
+> or "0 SVM instructions" are *this round's record*, not the current tree.
+> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
 Date: 2026-12-11.  Base: `origin/master` `4667135` when the runs below were
 made; the branch was then rebased onto `00caa39` (the boot-menu/USB merge
 window) with the `hw/svm` sources byte-identical, and the decoy+capture+cache
@@ -454,7 +460,7 @@ exits:
   no `STGI` was added to the AP park path; GIF/EFER.SVME semantics unchanged.
 * `hw/blobs` is untouched (the DUET volume is unaffected; the cascade is
   `hw/svm` C code and a rig-only launcher block).
-* The Bochs series is still the 16 patches (`G:\ap-bringup\bochs-svm` is the
+* The Bochs series was then the 16 patches (it is 17 since patch 0017, 2026-12-12) (`G:\ap-bringup\bochs-svm` is the
   tree used; no Bochs patch was added).
 
 ---

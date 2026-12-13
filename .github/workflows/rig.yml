@@ -90,13 +90,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the sixteen patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the seventeen patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 16 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 17 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -156,13 +156,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the harness patches (16)
+      - name: Verify and apply the harness patches (17)
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 16 || { echo "expected 16 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 17 || { echo "expected 17 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -221,7 +221,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 16 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 17 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -2019,7 +2019,7 @@ jobs:
   # re-arms VMX from the boot-script dispatch.
   # ---------------------------------------------------------------------------
   boot-linux-s3:
-    name: boot Linux 2-vCPU S3 guest - EXPERIMENTAL, not required (S3 cycle unverified)
+    name: boot Linux 2-vCPU S3 guest - EXPERIMENTAL until the AP half of the PI resume is closed (docs/S3_PI_16BIT_TRANSFER.md section 7)
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -3405,6 +3405,34 @@ jobs:
           path: rig/
           if-no-files-found: warn
           retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # BOOT-MENU FEATURES - NOT PART OF THIS GATE YET (held back 2026-12-12).
+  #
+  # `hw/release/probe_menu_features.py` and the `bootmenu-features` job do
+  # exist on branch `land/all-pending` (and in the PR), but the job is not
+  # landed here: its `usb-kbd` scenario found a real, unfixed firmware state
+  # machine in the [U] path and `vtx` has never run because the job stops at
+  # the first failure.  Adding a never-green job to this workflow would make
+  # it a REQUIRED job (release.yml treats every job without
+  # `continue-on-error: true` as required), so every release would refuse
+  # until it is green.  The findings, with the measured evidence:
+  #
+  #   * the [S]/[D]/[C] scenarios pass (`screens`, `config`, `install`,
+  #     `install-write`, `uninstall`, `verify-only`, `install-badword`);
+  #   * `usb-kbd` fails: with the [U] claim on a machine whose only USB
+  #     device is a keyboard the menu logs
+  #       "USB native result blocks 2->2 new_blocks=0 volumes 1->1 entries=1"
+  #       "USB native FAILED - the native stack published no volume"
+  #     and the keys that follow reach the countdown instead of the screens,
+  #     so [S]/[D]/[C] never open and the timeout boots the entry
+  #     (run 49020024193, job 15078671176).
+  #
+  # To turn it on: fix the [U] no-volume state machine (or give the fixture a
+  # USB mass-storage device so the claim publishes a volume), re-run the job
+  # until every scenario including `usb-kbd` and `vtx` is green, then move it
+  # back here in the same commit that makes it required.
+  # ---------------------------------------------------------------------------
 
   # ---------------------------------------------------------------------------
   # GPT/ESP INSTALL (added 2026-12-07): stage 1 in the protective MBR, the ESP
