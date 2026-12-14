@@ -2491,6 +2491,14 @@ typedef struct {
   UINT32      HltIdles;          ///< 0x78 exits resumed, not stopped
   UINT32      HltIdleLogged;     ///< how many of them were printed
   UINT32      InitExits;         ///< EXITCODE 0x63 on a started AP (re-park)
+
+  //
+  // The SHUTDOWN (0x7F) handler: the guest triple-faulted and this VMM halted
+  // it on the spot.  Counted on its own so a halt is never folded into
+  // OtherExits ("a failure to name") - 0x7F is named, and the run stops by
+  // design, not by a missing handler.
+  //
+  UINT32      ShutdownExits;     ///< EXITCODE 0x7F: guest dead, halted by name
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
@@ -4933,6 +4941,61 @@ SvmExitDispatch (
     Stats->Status = Status;
     SvmWriteBackGuest (Vmcb, Guest);
     return 1;
+  }
+
+  //
+  // SVM_EXIT_SHUTDOWN (0x7F): the guest triple-faulted.  APM Vol. 2 section
+  // 15.16 / §12 of docs/SVM_DESIGN.md: when the SHUTDOWN intercept is armed the
+  // CPU stops and raises #VMEXIT(0x7F) instead of resetting the core, so the
+  // VMM owns the death of a guest that can no longer make progress.  The
+  // architectural answer is to NAME it and halt this vCPU - never a silent
+  // skip (the guest is dead; resuming it would spin) and never a reset (the
+  // machine would reboot under the OS without a record).
+  //
+  // WHY THE HALT HAPPENS HERE, INSIDE THE DISPATCHER, RATHER THAN RETURNING 1:
+  // a non-zero return unwinds to the launch trampoline, which turns it into
+  // SvmHostStopRefuse() and its "STOP-UNWIND REFUSED" stop banner.  That is the
+  // right answer for a dispatcher failure the VMM must survive, but a SHUTDOWN
+  // guest is not a stop the VMM can unwind past: the guest is gone, its stack is
+  // the caller's, and the only honest state left is "this vCPU is halted".  So
+  // the handler records the refusal, restores the NMI gate, masks interrupts and
+  // halts without ever returning.  SvmLaunchNoteExit() above already marked this
+  // CPU's first launch exit, and the halt leaves the identity map installed on
+  // the VMM-owned stack - the same end state the stop refusal reaches, reached
+  // here by name instead of by refusal.
+  //
+  Stats->ShutdownExits++;
+  SvmHostRestoreNmiGate ();
+  Sse42HvRefuseEx (
+    Sse42HvRefusalStageSvmLaunch,
+    "SVM guest shutdown",
+    EFI_DEVICE_ERROR,
+    ExitCode,
+    Guest->OrigRip,
+    (UINT64)Vmcb->Save.Cr3,
+    (UINT64)Vmcb->Save.Cr0,
+    0, 0, 0,
+    //
+    // Kept short on purpose: Detail is CHAR8[160] and the three %lx values
+    // can each expand to 18 characters, so the fixed text has to leave room.
+    // AsciiVSPrint truncates safely, but a cut-off sentence in the refusal
+    // record names nothing.
+    //
+    "guest triple-faulted (#VMEXIT 0x7F): rip=0x%lx cr3=0x%lx cr0=0x%lx; "
+    "guest dead, vCPU halts by name",
+    Guest->OrigRip,
+    (UINT64)Vmcb->Save.Cr3,
+    (UINT64)Vmcb->Save.Cr0
+    );
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SVM: CPU%u guest SHUTDOWN (#VMEXIT 0x7F) at rip=0x%Lx "
+          "cpl=%u cr3=0x%Lx cr0=0x%Lx exits=%u - the guest triple-faulted; "
+          "halting this vCPU by name (recorded in the refusal record)\n",
+          (UINT64)CpuIndex, Guest->OrigRip, (UINT64)Vmcb->Save.Cpl,
+          Vmcb->Save.Cr3, Vmcb->Save.Cr0, Stats->Exits));
+  DisableInterrupts ();
+  for ( ; ; ) {
+    CpuDeadLoop ();
   }
 
   Stats->OtherExits++;
