@@ -624,7 +624,7 @@ typedef Bit32u bx_phy_address;
 #define BX_SUPPORT_MONITOR_MWAIT 1
 #define BX_SUPPORT_PERFMON 0
 #define BX_SUPPORT_MEMTYPE 0
-#define BX_SUPPORT_SVM 0
+#define BX_SUPPORT_SVM 1
 #define BX_SUPPORT_VMX 2
 #define BX_SUPPORT_AVX 0
 #define BX_SUPPORT_EVEX 0

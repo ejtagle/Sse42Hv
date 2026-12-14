@@ -157,7 +157,10 @@ jobs:
           # v2 adds the pinned SeaBIOS: the boot-menu arm boots the release
           # image as a legacy-BIOS disk in this same job, so the emulator
           # artifact must carry the firmware that image was built for.
-          key: bochs-win-${{ env.BOCHS_SHA }}-v2-${{ hashFiles('hw/bochs/patches/**', 'hw/bochs/config-rig.h', 'hw/bochs/bxversion.h') }}
+          # v3 flips BX_SUPPORT_SVM to 1 in config-rig.h: the AMD cell below
+          # boots turion64_tyler in this same Bochs, and the rig's Linux Bochs
+          # already builds with --enable-svm.
+          key: bochs-win-${{ env.BOCHS_SHA }}-v3-${{ hashFiles('hw/bochs/patches/**', 'hw/bochs/config-rig.h', 'hw/bochs/bxversion.h') }}
 
       - name: Fetch the pinned Bochs baseline
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -400,8 +403,18 @@ jobs:
       REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'true' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'true' }}
       # The guest marker's name: unique per run, and the %RANDOM% suffix in
-      # startnet.cmd is only known to the guest.
+      # startnet.cmd is only known to the guest.  Every WinPE cell (the OVMF
+      # console cell, the boot-menu cell and the two 2-CPU EXPERIMENTAL cells)
+      # shares this prefix and the same winpe.img, so the host attributes a
+      # marker to the cell that booted it by comparing against the markers the
+      # previous cell's assertion already accounted for.
       WINPE_MARKER_PREFIX: WINPE-CONSOLE-REACHED-${{ github.run_id }}
+      # The 2-CPU EXPERIMENTAL cells' wall budget, in minutes.  The console
+      # cell measured 598 s to ExitBootServices with FONTS present, so 20 min
+      # is a generous margin; a timeout fails the experimental cell, never
+      # skips it (the cell names carry EXPERIMENTAL and the steps are
+      # continue-on-error, so the release gate still ignores them).
+      WINPE_2CPU_BUDGET_MINUTES: '20'
 
     steps:
       - name: Check out the pushed commit
@@ -593,14 +606,28 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:WINPE_MARKER_PREFIX)) {
             throw "WINPE_MARKER_PREFIX is empty - the marker has no name"
           }
+          # The 2-CPU cells need the guest's own CPU count in two places: the
+          # disk marker (the host reads WINPE-MARK.TXT back out of the image
+          # bytes) and COM2 (this step writes it with echo >COM2; the guest has
+          # a COM1 device, so the COM2 text only appears if something consumes
+          # it - the host's primary evidence is the driver's serial line on
+          # COM2).  The wmic probe is the second, independent source: %NUMBER_OF_PROCESSORS%
+          # is the environment's KeNumberProcessors-derived count, wmic's
+          # NumberOfCores is what the kernel reports for the CPU itself.
           $markerLine = 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>%%d:\WINPE-MARK.TXT 2>nul'
           $startnet = @(
             '@echo off',
             'rem Windows-guest CI arm marker channel (docs/CI.md).',
             ('set "MARK=' + $env:WINPE_MARKER_PREFIX + '-%RANDOM%-%RANDOM%"'),
             $markerLine,
+            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>COM2 2>nul',
+            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>COM1 2>nul',
+            'wmic cpu get NumberOfCores 1>>COM1 2>nul',
             'wpeinit',
             $markerLine,
+            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>COM2 2>nul',
+            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>COM1 2>nul',
+            'wmic cpu get NumberOfCores 1>>COM1 2>nul',
             'cmd.exe'
           ) -join "`r`n"
           [System.IO.File]::WriteAllText((Join-Path $env:WINPE_WORK 'marker.txt'),
@@ -1074,6 +1101,330 @@ jobs:
           exit $rc
 
       # -----------------------------------------------------------------------
+      # 2-CPU EXPERIMENTAL cells (not required; the release gate ignores them -
+      # the names carry EXPERIMENTAL and the steps are continue-on-error, like
+      # the rig's boot-linux-2cpu pattern).  Both cells boot the SAME winpe.img
+      # the OVMF cell used, with a second vCPU and the matching CPU model:
+      #
+      #   * the VT-x cell on core2_penryn_t9600 with 2 CPUs: the board this
+      #     project was built for, 2 vCPUs in Bochs.  The guest must reach the
+      #     console AND report 2 processors online (the driver's "detected 2
+      #     logical CPU(s)" line on COM2 and the guest's own NPROC=2 in its
+      #     disk marker).
+      #   * the AMD cell on turion64_tyler with 2 CPUs: the FIRST EVER WinPE
+      #     boot on the SVM backend.  The emulator must have BX_SUPPORT_SVM 1
+      #     (config-rig.h, cache key v3); if WinPE/Bochs cannot boot SVM the
+      #     cell goes red and that is the finding - the assertion is never
+      #     weakened and the cell is never skipped.
+      #
+      # The cells are EXPERIMENTAL, so a red cell is a measurement, not a gate
+      # failure.  They are deliberately separate guest runs from the OVMF cell
+      # above (a different bochsrc and a different CPU model cannot be changed
+      # inside one Bochs process); the media is built once and reused, and the
+      # OVMF cell's required console is untouched.
+      # -----------------------------------------------------------------------
+      - name: "EXPERIMENTAL, not required: 2-CPU WinPE on core2_penryn_t9600 (VT-x)"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $bochs = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
+          $img   = Join-Path $env:WINPE_WORK 'winpe.img'
+          $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
+          $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
+          if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
+          $com1  = Join-Path $root 'com1_vtx2.out'
+          $com2  = Join-Path $root 'com2_vtx2.out'
+          $log   = Join-Path $root 'bochs_vtx2.log'
+          $rgb   = Join-Path $root 'vga_vtx2.rgb'
+          $rip   = Join-Path $root 'rip_vtx2.txt'
+          $cfgPath = Join-Path $root 'bochsrc_vtx2.txt'
+          $budget = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
+          # A distinct prefix: the OVMF cell's marker (same run id, same disk)
+          # must not be mistaken for this guest's.
+          $markerPrefix = "$($env:WINPE_MARKER_PREFIX)-VTX2"
+          $chs = $env:WINPE_CHS.Split(',')
+          $cfg = @(
+            '# CI-only EXPERIMENTAL: 2-CPU VT-x WinPE arm.  Same media as the',
+            '# OVMF cell, a second vCPU and the Penryn model; the gate must',
+            '# select VT-x, the guest must report 2 CPUs online and reach the',
+            '# console.  Stop at the console (stage 4) or the budget.',
+            'megs: 3072',
+            "romimage: file=`"$fw`", address=0xffc00000",
+            "vgaromimage: file=`"$vga`"",
+            'cpu: count=2, model=core2_penryn_t9600, ips=1000000000',
+            'display_library: nogui',
+            'vga: extension=vbe',
+            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            'fw_cfg: enabled=1',
+            'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
+            "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
+            "com1: enabled=1, mode=file, dev=`"$com1`"",
+            "com2: enabled=1, mode=file, dev=`"$com2`"",
+            "log: `"$log`"",
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText($cfgPath, $cfg + "`r`n")
+          Get-Content $cfgPath
+          # Clear any stale serial logs so the assertion sees only this guest.
+          foreach ($f in @($com1, $com2, $log, $rgb, $rip)) { Remove-Item -Force $f -ErrorAction SilentlyContinue }
+          $env:BX_VGA_RGB  = $rgb
+          $env:BX_VGA_GEOM = '1280x800x32,0xC0000000'
+          Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
+          Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
+          $env:BX_TRACE = $rip
+          function Read-Shared([string]$Path) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $len = [int]$fs.Length
+                $buf = New-Object byte[] $len
+                $n = $fs.Read($buf, 0, $len)
+                return [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+              } finally { $fs.Close() }
+            } catch { return "" }
+          }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
+               -RedirectStandardOutput (Join-Path $root 'bochs_vtx2.stdout') `
+               -RedirectStandardError  (Join-Path $root 'bochs_vtx2.stderr') `
+               -PassThru -WindowStyle Hidden
+          $stopWhy = 'budget'
+          $lastBeat = Get-Date
+          $poll = 0
+          while ($true) {
+            Start-Sleep -Seconds 10
+            $poll++
+            if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
+            $elapsed = [int](Get-Date).Subtract($sw.StartTime).TotalSeconds
+            if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
+            # Stop when the guest writes its marker (startnet ran) or the
+            # driver reports the EBS handoff, whichever comes first; the
+            # console itself is the framebuffer, checked at assert time.
+            $c2 = Read-Shared $com2
+            if ($c2 -match 'exit-summary why=ebs') { $stopWhy = 'ebs'; break }
+            if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
+            if ((($poll % 12) -eq 0)) {
+              Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
+                $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
+            }
+          }
+          $sw.Stop()
+          if (-not $p.HasExited) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 2 }
+          Write-Output ("2-CPU VT-x boot wall: {0:N1} s (stop: {1})" -f $sw.Elapsed.TotalSeconds, $stopWhy)
+          # Render the frame so the console observation is a picture, not just
+          # the marker; a missing frame is reported, never fatal (the marker is
+          # the guest's own proof it ran).
+          if (Test-Path $rgb) {
+            $fsz = (Get-Item $rgb).Length
+            if ($fsz -eq 1280 * 800 * 4) {
+              Copy-Item $rgb (Join-Path $root 'console_vtx2.rgb') -Force
+              python tools/raw2png.py (Join-Path $root 'console_vtx2.rgb') (Join-Path $root 'console_vtx2.png') 1280 800 32
+              if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
+            } else { Write-Output "incomplete frame: $fsz B" }
+          }
+          $panic = $false
+          if (Test-Path $log) { try { $panic = ((Read-Shared $log) -match '>>PANIC<<') } catch { } }
+          $com2Tail = ''
+          try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
+          Write-Output "::notice title=winpe-2cpu-vtx::stop=$stopWhy panic=$panic com2_tail=$com2Tail"
+          foreach ($f in @($com1, $com2, $log, 'rip_vtx2.txt', 'console_vtx2.png')) {
+            $path = Join-Path $root $f
+            if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
+          }
+          "winpe_2cpu_vtx_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_2cpu_vtx_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: "EXPERIMENTAL, not required: 2-CPU WinPE on turion64_tyler (AMD SVM, first ever)"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $bochs = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
+          $img   = Join-Path $env:WINPE_WORK 'winpe.img'
+          $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
+          $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
+          if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
+          $com1  = Join-Path $root 'com1_amd2.out'
+          $com2  = Join-Path $root 'com2_amd2.out'
+          $log   = Join-Path $root 'bochs_amd2.log'
+          $rgb   = Join-Path $root 'vga_amd2.rgb'
+          $rip   = Join-Path $root 'rip_amd2.txt'
+          $cfgPath = Join-Path $root 'bochsrc_amd2.txt'
+          $budget = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
+          $markerPrefix = "$($env:WINPE_MARKER_PREFIX)-AMD2"
+          $chs = $env:WINPE_CHS.Split(',')
+          $cfg = @(
+            '# CI-only EXPERIMENTAL: the FIRST EVER WinPE boot on the SVM',
+            '# backend.  turion64_tyler, 2 vCPUs; the gate must select SVM and',
+            '# the guest must report 2 CPUs online.  If WinPE/Bochs cannot boot',
+            '# SVM this cell goes red and that is the finding - the assertion is',
+            '# never weakened and the cell is never skipped.',
+            'megs: 3072',
+            "romimage: file=`"$fw`", address=0xffc00000",
+            "vgaromimage: file=`"$vga`"",
+            'cpu: count=2, model=turion64_tyler, ips=1000000000',
+            'display_library: nogui',
+            'vga: extension=vbe',
+            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            'fw_cfg: enabled=1',
+            'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
+            "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
+            "com1: enabled=1, mode=file, dev=`"$com1`"",
+            "com2: enabled=1, mode=file, dev=`"$com2`"",
+            "log: `"$log`"",
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText($cfgPath, $cfg + "`r`n")
+          Get-Content $cfgPath
+          foreach ($f in @($com1, $com2, $log, $rgb, $rip)) { Remove-Item -Force $f -ErrorAction SilentlyContinue }
+          $env:BX_VGA_RGB  = $rgb
+          $env:BX_VGA_GEOM = '1280x800x32,0xC0000000'
+          Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
+          Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
+          $env:BX_TRACE = $rip
+          function Read-Shared([string]$Path) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $len = [int]$fs.Length
+                $buf = New-Object byte[] $len
+                $n = $fs.Read($buf, 0, $len)
+                return [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+              } finally { $fs.Close() }
+            } catch { return "" }
+          }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
+               -RedirectStandardOutput (Join-Path $root 'bochs_amd2.stdout') `
+               -RedirectStandardError  (Join-Path $root 'bochs_amd2.stderr') `
+               -PassThru -WindowStyle Hidden
+          $stopWhy = 'budget'
+          $poll = 0
+          while ($true) {
+            Start-Sleep -Seconds 10
+            $poll++
+            if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
+            $elapsed = [int](Get-Date).Subtract($sw.StartTime).TotalSeconds
+            if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
+            $c2 = Read-Shared $com2
+            # The SVM backend's handoff is the launch evidence; the marker is
+            # the guest's own proof it ran.
+            if ($c2 -match 'SVM: ExitBootServices handoff') { $stopWhy = 'svm-handoff'; break }
+            if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
+            if ((($poll % 12) -eq 0)) {
+              Write-Output ("+{0:N0} s: 2-CPU SVM booting, COM2={1} B, stop={2}" -f `
+                $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
+            }
+          }
+          $sw.Stop()
+          if (-not $p.HasExited) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 2 }
+          Write-Output ("2-CPU SVM boot wall: {0:N1} s (stop: {1})" -f $sw.Elapsed.TotalSeconds, $stopWhy)
+          if (Test-Path $rgb) {
+            $fsz = (Get-Item $rgb).Length
+            if ($fsz -eq 1280 * 800 * 4) {
+              Copy-Item $rgb (Join-Path $root 'console_amd2.rgb') -Force
+              python tools/raw2png.py (Join-Path $root 'console_amd2.rgb') (Join-Path $root 'console_amd2.png') 1280 800 32
+              if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
+            } else { Write-Output "incomplete frame: $fsz B" }
+          }
+          $panic = $false
+          if (Test-Path $log) { try { $panic = ((Read-Shared $log) -match '>>PANIC<<') } catch { } }
+          $com2Tail = ''
+          try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
+          Write-Output "::notice title=winpe-2cpu-amd::stop=$stopWhy panic=$panic com2_tail=$com2Tail"
+          foreach ($f in @($com1, $com2, $log, 'rip_amd2.txt', 'console_amd2.png')) {
+            $path = Join-Path $root $f
+            if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
+          }
+          "winpe_2cpu_amd_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_2cpu_amd_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: "EXPERIMENTAL, not required: assert the 2-CPU VT-x cell"
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $assertArgs = @{
+            Com1          = (Join-Path $root 'com1_vtx2.out')
+            Com2          = (Join-Path $root 'com2_vtx2.out')
+            BochsLog      = (Join-Path $root 'bochs_vtx2.log')
+            KatAudit      = (Join-Path $root 'kat-audit.txt')
+            ExpectedCpus  = 2
+            BudgetSeconds = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
+            Framebuffer   = (Join-Path $root 'console_vtx2.rgb')
+            ScreenGeom    = '1280x800x32'
+            Png           = (Join-Path $root 'console_vtx2.png')
+            DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
+            MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-VTX2"
+            RequireLoader = $true
+            RequireConsole = $true
+          }
+          $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $report | ForEach-Object { Write-Output $_ }
+          $report | Set-Content (Join-Path $root 'assertion_vtx2.txt')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
+          $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
+          Write-Output "::notice title=winpe-2cpu-vtx-assert::$verdict"
+          if ($rc -ne 0) {
+            $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*KAT|^\s*CPU COUNT' }) -join ' || '
+            Write-Output "::error title=WINPE 2CPU VTX ASSERT::$why"
+          }
+          exit $rc
+
+      - name: "EXPERIMENTAL, not required: assert the 2-CPU AMD SVM cell"
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $assertArgs = @{
+            Com1          = (Join-Path $root 'com1_amd2.out')
+            Com2          = (Join-Path $root 'com2_amd2.out')
+            BochsLog      = (Join-Path $root 'bochs_amd2.log')
+            ExpectedCpus  = 2
+            BudgetSeconds = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
+            Framebuffer   = (Join-Path $root 'console_amd2.rgb')
+            ScreenGeom    = '1280x800x32'
+            Png           = (Join-Path $root 'console_amd2.png')
+            DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
+            MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-AMD2"
+            RequireLoader = $true
+            RequireConsole = $true
+            SvmMode       = $true
+          }
+          $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $report | ForEach-Object { Write-Output $_ }
+          $report | Set-Content (Join-Path $root 'assertion_amd2.txt')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
+          $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
+          Write-Output "::notice title=winpe-2cpu-amd-assert::$verdict"
+          if ($rc -ne 0) {
+            $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*CPU COUNT' }) -join ' || '
+            Write-Output "::error title=WINPE 2CPU AMD ASSERT::$why"
+          }
+          exit $rc
+
+      # -----------------------------------------------------------------------
       # Boot-menu matrix, WinPE cell (nightly): the *release-candidate* boot
       # image is the BIOS boot disk, and the WinPE media this job just built
       # (and must delete) is the second disk.  The image's own boot manager
@@ -1223,17 +1574,24 @@ jobs:
           }
           Write-Output ("boot-menu frame evidence: {0}" -f $frameVerdict)
           "bootmenu_console_frame_evidence=$frameVerdict" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
-          # Disk markers.  Both cells share winpe.img and the OVMF cell runs
-          # first, so the image already carries the OVMF cell's guest marker:
-          # a bare "marker found" is NOT evidence of this guest.  Scan for all
-          # markers and attribute: anything the OVMF cell's own assertion did
-          # not record is the boot-menu guest's.
-          $pattern = [regex]::Escape($env:WINPE_MARKER_PREFIX) + '-\d{1,5}-\d{1,5}'
-          $ovmfMarker = ''
-          $ovmfAssert = Join-Path $env:WINPE_WORK 'run\assertion.txt'
-          if (Test-Path $ovmfAssert) {
-            $om = [regex]::Match((Get-Content $ovmfAssert -Raw), $pattern)
-            if ($om.Success) { $ovmfMarker = $om.Value }
+          # Disk markers.  Every cell shares winpe.img, so the image already
+          # carries the markers of the cells that ran before this one: a bare
+          # "marker found" is NOT evidence of this guest.  Scan for all markers
+          # and attribute: anything recorded by an earlier cell's assertion is
+          # not the boot-menu guest's.  The earlier cells are the OVMF console
+          # cell and the two 2-CPU EXPERIMENTAL cells (VTX2, AMD2); each writes
+          # "<prefix>-<rand>-<rand>" and its own assertion names the marker it
+          # saw, so this reads every earlier assertion file and excludes what
+          # they account for.
+          $pattern = [regex]::Escape($env:WINPE_MARKER_PREFIX) + '-[A-Z0-9]*-?\d{1,5}-\d{1,5}'
+          $knownMarkers = @()
+          foreach ($assertFile in @('assertion.txt', 'assertion_vtx2.txt', 'assertion_amd2.txt')) {
+            $path = Join-Path $env:WINPE_WORK "run\$assertFile"
+            if (Test-Path $path) {
+              foreach ($om in [regex]::Matches((Get-Content $path -Raw), $pattern)) {
+                if ($knownMarkers -notcontains $om.Value) { $knownMarkers += $om.Value }
+              }
+            }
           }
           $chunk = 4MB; $overlap = 128; $all = @()
           $fs = [System.IO.File]::Open($image, [System.IO.FileMode]::Open,
@@ -1256,11 +1614,11 @@ jobs:
               } else { $carry = $len }
             }
           } finally { $fs.Close() }
-          $menuMarkers = @($all | Where-Object { $_ -ne $ovmfMarker })
+          $menuMarkers = @($all | Where-Object { $knownMarkers -notcontains $_ })
           $markerVerdict = $(if ($menuMarkers.Count -gt 0) {
             "boot-menu guest marker(s): $($menuMarkers -join ', ')"
           } elseif ($all.Count -gt 0) {
-            "only the OVMF cell's marker(s) [$($all -join ', ')] on the shared disk - not attributable to the boot-menu guest"
+            "only the earlier cells' marker(s) [$($all -join ', ')] on the shared disk - not attributable to the boot-menu guest"
           } else {
             'no guest marker anywhere on the disk image'
           })
@@ -1370,6 +1728,20 @@ jobs:
             ${{ github.workspace }}/_winpe/run/RESULT_bootmenu.json
             ${{ github.workspace }}/_winpe/run/bootmenu-assertion.txt
             ${{ github.workspace }}/_winpe/run/bootmenu-console.png
+            # The 2-CPU EXPERIMENTAL cells: same evidence shape as the OVMF
+            # cell (serials, log, bochsrc, assertion, console PNG).
+            ${{ github.workspace }}/_winpe/run/com1_vtx2.out
+            ${{ github.workspace }}/_winpe/run/com2_vtx2.out
+            ${{ github.workspace }}/_winpe/run/bochs_vtx2.log
+            ${{ github.workspace }}/_winpe/run/bochsrc_vtx2.txt
+            ${{ github.workspace }}/_winpe/run/assertion_vtx2.txt
+            ${{ github.workspace }}/_winpe/run/console_vtx2.png
+            ${{ github.workspace }}/_winpe/run/com1_amd2.out
+            ${{ github.workspace }}/_winpe/run/com2_amd2.out
+            ${{ github.workspace }}/_winpe/run/bochs_amd2.log
+            ${{ github.workspace }}/_winpe/run/bochsrc_amd2.txt
+            ${{ github.workspace }}/_winpe/run/assertion_amd2.txt
+            ${{ github.workspace }}/_winpe/run/console_amd2.png
           if-no-files-found: warn
           retention-days: 14
 

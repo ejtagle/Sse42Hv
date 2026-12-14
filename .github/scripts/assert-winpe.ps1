@@ -45,6 +45,14 @@
 #       -Framebuffer out\winpe\console.rgb -Png out\winpe\console.png `
 #       -DiskImage out\winpe\winpe.img -MarkerPrefix WINPE-CONSOLE-REACHED-123 `
 #       -ExpectedCpus 1 -RequireLoader -RequireConsole
+#
+# The AMD (SVM) 2-CPU EXPERIMENTAL cells pass -SvmMode.  The SVM backend has
+# no VMCS, no VMLAUNCH and no KAT battery, so stage 1's VT-x lines are not
+# evidence of a correct AMD boot; the positive proof is the SVM install, the
+# identity-map test, the deferred-launch arm, the ExitBootServices handoff and
+# the AP park markers, mirroring assert-rig.ps1's svm-linux mode.  The CPU
+# count is asserted through the driver's "detected N logical CPU(s)" line and
+# the guest's own NPROC marker line, never through the VT-x-only lines.
 
 param(
     [Parameter(Mandatory = $true)][string]$Com1,
@@ -61,7 +69,11 @@ param(
     [string]$ScreenGeom = "1280x800x32",
     # The guest-written marker: prefix plus cmd's two %RANDOM% suffixes.
     [string]$DiskImage = "",
-    [string]$MarkerPrefix = ""
+    [string]$MarkerPrefix = "",
+    # The AMD-V (SVM) 2-CPU EXPERIMENTAL cells: the backend has no KAT battery
+    # and no VMX lines, so the VT-x stage-1 evidence is replaced by the SVM
+    # install/handoff/AP evidence (see assert-rig.ps1's svm-linux mode).
+    [switch]$SvmMode
 )
 
 $ErrorActionPreference = "Stop"
@@ -111,37 +123,52 @@ $log  = Read-Text $BochsLog
 
 # ---------------------------------------------------------------------------
 # stage 1: the driver.  Same markers the rig asserts, minus the launcher.
+#
+# The KAT battery and the VMX lines are VT-x-only: the SVM backend returns
+# from the CPU gate before the KAT (hw/platform/DxeMain.c, "entry: AMD-V (SVM)
+# backend installed - returning before the VT-x machine model"), so on an AMD
+# boot they are absent by design and the SVM evidence below replaces them.
 # ---------------------------------------------------------------------------
 $katMatch = [regex]::Match($com2, '\[KAT\] === Summary: (\d+) passed, (\d+) failed ===')
 $katTotal = 0
-if (-not $katMatch.Success) {
-    $errors.Add("MISSING: '[KAT] === Summary: <N> passed, 0 failed ===' in COM2 - the KAT battery did not complete")
+if (-not $SvmMode) {
+    if (-not $katMatch.Success) {
+        $errors.Add("MISSING: '[KAT] === Summary: <N> passed, 0 failed ===' in COM2 - the KAT battery did not complete")
+    } else {
+        $katTotal  = [int]$katMatch.Groups[1].Value
+        $katFailed = [int]$katMatch.Groups[2].Value
+        if ($katFailed -ne 0) { $errors.Add("KAT FAILED: $katFailed failure(s) reported") }
+        if ($katTotal -le 0)  { $errors.Add("KAT total is zero") }
+    }
+
+    $floor = 0
+    if ($KatAudit -ne "" -and [System.IO.File]::Exists($KatAudit)) {
+        $m = [regex]::Match([System.IO.File]::ReadAllText($KatAudit), 'KAT_PASS sites in file\s*:\s*(\d+)')
+        if ($m.Success) { $floor = [int]$m.Groups[1].Value }
+    }
+    if ($floor -le 0) {
+        Write-Output "WARNING: KAT floor not read from '$KatAudit'; using 1"
+        $floor = 1
+    }
+    if ($katMatch.Success -and $katTotal -lt $floor) {
+        $errors.Add("KAT SHORT: run reported $katTotal passes, the source has $floor KAT_PASS call sites")
+    }
+    $katOk = $katMatch.Success -and ($katMatch.Groups[2].Value -eq '0') -and ($katTotal -ge $floor)
 } else {
-    $katTotal  = [int]$katMatch.Groups[1].Value
-    $katFailed = [int]$katMatch.Groups[2].Value
-    if ($katFailed -ne 0) { $errors.Add("KAT FAILED: $katFailed failure(s) reported") }
-    if ($katTotal -le 0)  { $errors.Add("KAT total is zero") }
+    # SVM mode: no KAT battery runs, so nothing is asserted about it; the
+    # presence of a KAT summary would mean the VT-x path ran on an AMD part.
+    $katOk  = $true
+    $floor  = 0
 }
 
-$floor = 0
-if ($KatAudit -ne "" -and [System.IO.File]::Exists($KatAudit)) {
-    $m = [regex]::Match([System.IO.File]::ReadAllText($KatAudit), 'KAT_PASS sites in file\s*:\s*(\d+)')
-    if ($m.Success) { $floor = [int]$m.Groups[1].Value }
+Need "driver CPU detection line" $com2 '\[Sse42Hv\] detected \d+ logical CPU\(s\)' | Out-Null
+$bannerOk = $true
+if (-not $SvmMode) {
+    Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ===' | Out-Null
+    $vmxOk      = Need "driver VMX initialisation" $com2 '\[Sse42Hv\] initialising VMX'
+    $selfTestOk = Need "verbose guest self-test"   $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
+    Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 }
-if ($floor -le 0) {
-    Write-Output "WARNING: KAT floor not read from '$KatAudit'; using 1"
-    $floor = 1
-}
-if ($katMatch.Success -and $katTotal -lt $floor) {
-    $errors.Add("KAT SHORT: run reported $katTotal passes, the source has $floor KAT_PASS call sites")
-}
-$katOk = $katMatch.Success -and ($katMatch.Groups[2].Value -eq '0') -and ($katTotal -ge $floor)
-
-Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ===' | Out-Null
-$bannerOk   = Need "driver CPU detection line" $com2 '\[Sse42Hv\] detected \d+ logical CPU\(s\)'
-$vmxOk      = Need "driver VMX initialisation" $com2 '\[Sse42Hv\] initialising VMX'
-$selfTestOk = Need "verbose guest self-test"   $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
-Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
 $cpuMatch = [regex]::Match($com2, '\[Sse42Hv\] detected (\d+) logical CPU\(s\)')
 $detectedCpus = if ($cpuMatch.Success) { [int]$cpuMatch.Groups[1].Value } else { 0 }
@@ -152,11 +179,16 @@ if ($ExpectedCpus -gt 0 -and $cpuMatch.Success -and $detectedCpus -ne $ExpectedC
 }
 
 $driverLines = ([regex]::Matches($com2, '(?m)^\[Sse42Hv\]')).Count
-$truncated = $driverLines -lt 10
+# The SVM backend prints fewer '[Sse42Hv]' lines than the VT-x path (no KAT
+# battery, no VMX machine model), so the truncation floor is lower in SVM
+# mode; it still catches a capture that stopped at the first line.
+$floorLines = if ($SvmMode) { 6 } else { 10 }
+$truncated = $driverLines -lt $floorLines
 if ($truncated) {
     $errors.Add("driver log looks truncated: only $driverLines '[Sse42Hv]' lines")
 }
-$stage1 = $katOk -and $bannerOk -and $vmxOk -and $selfTestOk -and $cpuOk -and (-not $truncated)
+$stage1 = $katOk -and $bannerOk -and $cpuOk -and (-not $truncated)
+if (-not $SvmMode) { $stage1 = $stage1 -and $vmxOk -and $selfTestOk }
 
 # ---------------------------------------------------------------------------
 # stage 2: the firmware started the Windows Boot Manager from the disk this
@@ -172,10 +204,36 @@ if (-not $stage2) {
 
 # ---------------------------------------------------------------------------
 # stage 3: the Windows OS loader called ExitBootServices.
+#
+# In SVM mode the "launch" evidence is the SVM backend's own: the deferred
+# launch ARMED line (driver entry), the identity-map test, the ExitBootServices
+# handoff line, the launch invariant and the first #VMEXIT - the same positive
+# proof assert-rig.ps1's svm-linux mode uses.  The VT-x lines ("launching BSP
+# guest (VMLAUNCH, deferred)", "exit-summary why=ebs" - the exit dispatcher is
+# VmxExit.c) are absent on an AMD boot by design.
 # ---------------------------------------------------------------------------
 $ebsLine  = $com2 -match '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
 $ebsWhy   = $com2 -match 'exit-summary why=ebs'
 $launchOk = $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
+if ($SvmMode) {
+    Need "AMD: the gate selected SVM"      $com2 '\[Sse42Hv\] backend: gate SELECTED=SVM' | Out-Null
+    Need "AMD: no VMX entry"               $com2 'VMX-entry-calls=0' | Out-Null
+    Need "AMD: the backend installed"      $com2 'the SVM backend is INSTALLED' | Out-Null
+    Need "AMD: identity map proved"        $com2 'SVM identity map: PASS' | Out-Null
+    Need "AMD: deferred launch armed"      $com2 'SVM: deferred launch ARMED' | Out-Null
+    Need "AMD: ExitBootServices handoff"   $com2 'SVM: ExitBootServices handoff' | Out-Null
+    Need "AMD: guest CPU pin line"         $com2 'SVM: guest CPU pin - MADT enabled=' | Out-Null
+    Need "AMD: launch invariant holds"     $com2 'SVM AP invariant: launch allowed' | Out-Null
+    Need "AMD: VMRUN entered the guest"    $com2 "SVM: launch guest's first #VMEXIT code=0x[0-9A-Fa-f]+" | Out-Null
+    Need "AMD: the AP was parked"          $com2 '\[AP-PARKED\]' | Out-Null
+    Need "AMD: the AP started"             $com2 '\[AP-START\]' | Out-Null
+    Forbid "AMD: no VMX initialisation"    $com2 'initialising VMX'
+    Forbid "AMD: no VMLAUNCH"              $com2 'VMLAUNCH'
+    Forbid "AMD: no VmxInitialize"         $com2 'VmxInitialize'
+    Forbid "AMD: guest sees one CPU"       $com2 'the guest will see 1 CPU'
+    $launchOk = $com2 -match "SVM: launch guest's first #VMEXIT code=0x[0-9A-Fa-f]+"
+    $ebsWhy   = $com2 -match 'SVM: ExitBootServices handoff'
+}
 $stage3 = $stage1 -and $stage2 -and $ebsLine -and $ebsWhy -and $launchOk
 
 # ---------------------------------------------------------------------------
@@ -301,7 +359,7 @@ if ($Framebuffer -ne "") {
 # ---------------------------------------------------------------------------
 function Find-DiskMarker {
     param([string]$Path, [string]$Prefix)
-    $res = [pscustomobject]@{ Found = $false; Marker = ""; Bytes = 0; Why = "" }
+    $res = [pscustomobject]@{ Found = $false; Marker = ""; Bytes = 0; Why = ""; DiskText = "" }
     if ($Prefix -eq "") { $res.Why = "no -MarkerPrefix given"; return $res }
     if (-not [System.IO.File]::Exists($Path)) { $res.Why = "no disk image at '$Path'"; return $res }
     $pattern = [regex]::Escape($Prefix) + '-\d{1,5}-\d{1,5}'
@@ -323,6 +381,11 @@ function Find-DiskMarker {
             if ($m.Success) {
                 $res.Found = $true
                 $res.Marker = $m.Value
+                # The 2-CPU cells read the guest's NPROC out of the same bytes;
+                # the marker line carries it ("NPROC=<n>").  The chunk that
+                # matched, plus a little after it, is the text to search.
+                $tail = [Math]::Min($len, $m.Index + 256)
+                $res.DiskText = $text.Substring($m.Index, $tail - $m.Index)
                 return $res
             }
             # Keep the tail in case the marker straddles a chunk boundary.
@@ -345,6 +408,21 @@ if ($DiskImage -ne "" -or $MarkerPrefix -ne "") {
     $marker = Find-DiskMarker -Path $DiskImage -Prefix $MarkerPrefix
     Write-Output ("stage 4 marker    : {0}  ({1})" -f $(if ($marker.Found) { "PASS" } else { "FAIL" }),
         $(if ($marker.Found) { $marker.Marker } else { $marker.Why }))
+    # The 2-CPU cells assert the guest's own CPU count: startnet.cmd writes
+    # "<marker> NPROC=<n>" to WINPE-MARK.TXT, so the count sits in the same
+    # bytes the marker scan reads.  A 1-CPU guest on a 2-CPU arm fails here.
+    if ($ExpectedCpus -gt 0 -and $marker.Found) {
+        $nprocPattern = [regex]::Escape($marker.Marker) + ' NPROC=(\d+)'
+        $nprocMatch = [regex]::Match($marker.DiskText, $nprocPattern)
+        if (-not $nprocMatch.Success) {
+            $errors.Add("CPU COUNT: the guest marker carries no 'NPROC=<n>' - the guest did not report its processor count")
+        } elseif ([int]$nprocMatch.Groups[1].Value -ne $ExpectedCpus) {
+            $errors.Add("CPU COUNT: the guest reported NPROC=$($nprocMatch.Groups[1].Value), the arm configures $ExpectedCpus")
+        } else {
+            Write-Output ("stage 4 nproc     : PASS  (the guest reported NPROC={0}, matching the arm's {1} vCPU(s))" -f `
+                $nprocMatch.Groups[1].Value, $ExpectedCpus)
+        }
+    }
 } else {
     Write-Output "stage 4 marker    : not measured (no -DiskImage/-MarkerPrefix)"
 }
@@ -389,10 +467,17 @@ $boots = ([regex]::Matches($log, 'Booting from')).Count
 # ---------------------------------------------------------------------------
 $gateFailed = ($errors.Count -gt 0) -or ($forbidden.Count -gt 0)
 if ($RequireLoader -and -not $stage3) {
-    $why = if (-not $ebsLine) { "no '[Sse42Hv] ExitBootServices: host state is in reserved memory'" }
-           elseif (-not $ebsWhy) { "no 'exit-summary why=ebs'" }
-           elseif (-not $launchOk) { "no deferred-launch line" }
-           else { "stage 1 or 2 failed" }
+    $why = if ($SvmMode) {
+        if (-not $ebsLine) { "no '[Sse42Hv] ExitBootServices: host state is in reserved memory'" }
+        elseif (-not $ebsWhy) { "no 'SVM: ExitBootServices handoff'" }
+        elseif (-not $launchOk) { "no SVM first-#VMEXIT line" }
+        else { "stage 1 or 2 failed" }
+    } else {
+        if (-not $ebsLine) { "no '[Sse42Hv] ExitBootServices: host state is in reserved memory'" }
+        elseif (-not $ebsWhy) { "no 'exit-summary why=ebs'" }
+        elseif (-not $launchOk) { "no deferred-launch line" }
+        else { "stage 1 or 2 failed" }
+    }
     $errors.Add("MISSING: stage 3 (Windows loader ExitBootServices) - -RequireLoader was passed, $why")
     $gateFailed = $true
 }
@@ -411,8 +496,13 @@ $bootMgrText = if ($stage2) { $bootMgrMatch.Groups[1].Value.Trim() } else { '-' 
 
 Write-Output ""
 Write-Output "=== Windows guest stage report ==="
-Write-Output ("stage 1 driver    : {0}  (KAT {1}/{2}, floor {3}, {4} driver lines, {5})" -f `
-    $(if ($stage1) { "PASS" } else { "FAIL" }), $katTotal, 0, $floor, $driverLines, $cpuText)
+$stage1Text = if ($SvmMode) {
+    "SVM backend; no KAT battery (VT-x only); $driverLines driver lines"
+} else {
+    "KAT $katTotal/$floor floor, $driverLines driver lines"
+}
+Write-Output ("stage 1 driver    : {0}  ({1}, {2})" -f `
+    $(if ($stage1) { "PASS" } else { "FAIL" }), $stage1Text, $cpuText)
 Write-Output ("stage 2 bootmgr   : {0}  ({1})" -f `
     $(if ($stage2) { "PASS" } else { "FAIL" }), `
     $(if ($stage2) { "BDS started '$bootMgrText' from the WinPE disk" } else { "BDS started no boot option" }))
@@ -438,7 +528,9 @@ if ($gateFailed) {
 
 Write-Output ""
 $deepest = if ($stage4) { "the WinPE console is on the corrected framebuffer and the guest wrote its disk marker" }
-           elseif ($stage3) { "the Windows OS loader reached ExitBootServices (why=ebs); the console stage is out of the boot budget" }
+           elseif ($stage3) { "the Windows OS loader reached ExitBootServices; the console stage is out of the boot budget" }
            else { "the Windows Boot Manager was started from the WinPE disk; the loader/console stages are out of the boot budget" }
-Write-Output "WINPE ASSERTION: PASS - KAT $katTotal/0 and driver entry path; $deepest; no crash, panic or reset marker"
+$kathText = if ($SvmMode) { "SVM backend installed and the guest launched via VMRUN" }
+            else { "KAT $katTotal/0 and driver entry path" }
+Write-Output "WINPE ASSERTION: PASS - $kathText; $deepest; no crash, panic or reset marker"
 exit 0
