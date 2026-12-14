@@ -1,7 +1,7 @@
 # The enable-virtualization flow: three branches, one verified NVRAM bit
 
 **Status:** implemented, host-tested, and exercised end to end in Bochs.  The
-full seventeen-patch Bochs build carries the ICH7 SPI controller, the
+full eighteen-patch Bochs build carries the ICH7 SPI controller, the
 `IA32_FEATURE_CONTROL` POST model, the NVRAM persistence model and the
 `usbswap` idle-queue fix; the ICH7
 controller + the unmodified `VtxReadRom()` agree byte-for-byte in the raw and

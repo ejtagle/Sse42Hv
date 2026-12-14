@@ -85,7 +85,7 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a **seventeen-patch series** against
+3.1.devel**.  The source edits are carried as an **eighteen-patch series** against
 a pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone

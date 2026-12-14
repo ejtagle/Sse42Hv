@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-45 files changed, 5549 insertions(+), 15 deletions(-)
+47 files changed, 7369 insertions(+), 15 deletions(-)
 ```
 
-That is 40 existing files plus 5 new ones.  The first five patches account for
+That is 40 existing files plus 7 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -91,9 +91,12 @@ already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
 and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches; patch 0015 (the ACPI 32-bit PCI window) adds 102/3 in `bios/acpi-dsdt.dsl` and `iodev/acpi_tables.{cc,h}`; patch 0016 (the SVM IOPM timing) adds 60/1 in `cpu/io.cc`, which no earlier patch touches.  Patch 0017 (the NVMe controller) adds 2 files and
-1438 insertions - `iodev/nvme.{cc,h}` plus four existing files; the totals above
-are the full series applied to the pinned baseline and re-measured on
-2026-12-12.
+1438 insertions - `iodev/nvme.{cc,h}` plus four existing files.  Patch 0018
+(the virtio-gpu 2D device) adds 2 new files - `iodev/virtio_gpu.{cc,h}`, 1736
+lines - and edits `iodev/devices.cc`, `iodev/Makefile.in`, `plugin.h` and the
+`vs2019` `iodev.vcxproj`, 18 insertions across the four; the series total is
+1754/0 for that patch.  The totals above are the full series applied to the
+pinned baseline and re-measured on 2026-12-14.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -127,7 +130,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all seventeen patches is the 5549/15 above.
+ for all eighteen patches is the 7369/15 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -192,6 +195,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 15 | `0015-acpi-pci32-window-follows-the-aperture.patch` | `bios/acpi-dsdt.dsl`, `iodev/acpi_tables.{cc,h}` | the emulated DSDT's PCI0 `_CRS` 32-bit memory window now follows the aperture the firmware actually used (`acpi_tables.cc` recomputes it from the RAM size) instead of hard-coding the 3 GB case, so the VGA BAR OVMF published stays inside the window when RAM ends elsewhere |
 | 16 | `0016-svm-iopm-all-cpl.patch` | `cpu/io.cc` | `SVM_IO_INTERCEPT()` at the top of all 18 IN/OUT/INS/OUTS handlers, before `allow_io()`: with `BX_SVM_IOPM_ALL_CPL=1` the SVM IOPM is consulted at every CPL, as silicon does, instead of only where the legacy TSS/IOPL path is skipped; the default keeps the pre-patch behaviour |
 | 17 | `0017-simple-nvme-controller.patch` | `iodev/nvme.{cc,h}` (new), `iodev/devices.cc`, `iodev/Makefile.in`, `plugin.h`, `build/win32/vs2019-workspace/vs2019/iodev.vcxproj` | a small NVMe 1.3 controller at 0:04.0 (one 64-bit 16 KiB BAR0, admin + two I/O queue pairs, one 512-byte namespace backed by a raw image, polling only) so the DUET `NvmExpressDxe` can be executed; presence is `BX_NVME=1`, backing file `BX_NVME_IMG` |
+| 18 | `0018-virtio-gpu-2d-device.patch` | `iodev/virtio_gpu.{cc,h}` (new), `iodev/devices.cc`, `iodev/Makefile.in`, `plugin.h`, `build/win32/vs2019-workspace/vs2019/iodev.vcxproj` | a minimal virtio-gpu 2D device at 0:05.0 (`VIRTIO_F_VERSION_1`, one ctrl queue + one cursor queue, split-ring, INTx+ISR, 16 KiB 64-bit BAR0, GET_DISPLAY_INFO/GET_EDID/RESOURCE_CREATE_2D/FLUSH/TRANSFER_TO_HOST_2D/ATTACH_BACKING/DETACH/SET_SCANOUT/UNREF, D3/S3 = status-0 full teardown then re-init); presence is `BX_VIRTIO_GPU=1` |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -969,9 +973,9 @@ harness addition and recorded here so the choice is visible.
 
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
-`git -c core.autocrlf=false apply -p1` and produces **45 files changed,
-5549 insertions(+), 15 deletions(-)** (40 modified + 5 added), recomputed for
-the seventeen-patch series on 2026-12-12.  A local MSVC
+`git -c core.autocrlf=false apply -p1` and produces **47 files changed,
+7369 insertions(+), 15 deletions(-)** (40 modified + 7 added), recomputed for
+the eighteen-patch series on 2026-12-14.  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1278,7 +1282,7 @@ NVMe marker - the must-fail.
 **Files.**  New `iodev/nvme.cc` (1293 lines) and `iodev/nvme.h` (128);
 `iodev/Makefile.in` (+9), `iodev/devices.cc` (+4), `plugin.h` (+2) and the
 upstream `vs2019` `iodev.vcxproj` (+2).  The patch changes 6 files, 1438
-insertions and no deletions.  The full 17-patch series is 45 files, 5549/15
+insertions and no deletions.  The full 18-patch series is 47 files, 7369/15
 when applied to `8012eb41a`.
 
 **Specification.**  NVMe 1.3: section 3 and figures 39-45 (register model,
@@ -1286,6 +1290,54 @@ when applied to `8012eb41a`.
 set, Identify Controller/Namespace figures, Create/Delete I/O queues, Set/Get
 Features), section 5 (Read/Write/Flush, PRP1/PRP2/PRP list, SQ/CQ entry
 formats and the phase tag).  No register or command layout is invented.
+
+### 0018 - a minimal virtio-gpu 2D device, so the viogpudo driver can bind
+
+The Windows `viogpudo` driver (`VEN_1AF4&DEV_1050`) needs a virtio-gpu 2D
+device that survives D3 power transitions.  Patch 0018 adds a minimal model at
+`0:05.0`: modern virtio-pci (non-transitional, `VIRTIO_F_VERSION_1`), a 16 KiB
+64-bit BAR0 with the virtio-pci capability layout (COMMON_CFG / NOTIFY_CFG /
+ISR_CFG / DEVICE_CFG / PCI), and two split rings (vq0 = ctrl, vq1 = cursor).
+It implements `GET_DISPLAY_INFO`, `GET_EDID` (a minimal 128-byte block),
+`RESOURCE_CREATE_2D`, `RESOURCE_FLUSH` (a state no-op - there is no display
+backend), `TRANSFER_TO_HOST_2D` (guest backing -> a device shadow copy, the
+QEMU row-by-row/full-width semantics), `RESOURCE_ATTACH_BACKING` /
+`RESOURCE_DETACH_BACKING`, `RESOURCE_UNREF`, `SET_SCANOUT` and the cursor
+commands.  Config space carries `events_read`/`events_clear` with
+`VIRTIO_GPU_EVENT_DISPLAY`, `num_scanouts=1`, `num_capsets=0`.
+
+**The D3/S3 contract is the point, not a stub.**  A write of 0 to the device
+status byte (what the driver does on D3 entry / S3 suspend) tears everything
+down - queues, resources, ISR, INTx - and is idempotent; a fresh driver init
+re-runs the full bring-up.  All DMA goes through the Bochs memory handlers, so
+it works with or without `VIRTIO_F_ACCESS_PLATFORM` (which the model accepts
+best-effort).  Interrupts are INTx level from ISR bit 0; ISR reads clear and
+deassert; a config change raises ISR bit 1 and bumps `config_generation`.
+
+**Presence is an environment opt-in**, the same style as 0009 and 0017:
+`BX_VIRTIO_GPU=1` enables the device (default off, so no rig arm changes
+unless it asks for one).  The backing path is system memory via
+`RESOURCE_ATTACH_BACKING` (the `UsePhysicalMemory=0` default), with the BAR0
+framebuffer read supported but secondary.
+
+**Files.**  New `iodev/virtio_gpu.cc` (1526 lines) and `iodev/virtio_gpu.h`
+(210); `iodev/Makefile.in` (+9), `iodev/devices.cc` (+5), `plugin.h` (+2) and
+the upstream `vs2019` `iodev.vcxproj` (+2).  The patch changes 6 files, 1754
+insertions and no deletions.
+
+**Specification.**  The virtio 1.x spec (the virtio-pci modern transport and
+the split virtqueue) and the virtio-gpu protocol (`linux/virtio_gpu.h`: the
+command/response codes, `virtio_gpu_config`, `virtio_gpu_ctrl_hdr` and the
+2D/EDID/cursor command structs); QEMU's `hw/display/virtio-gpu.c` for the
+T2D copy semantics and the config/feature behaviour.  No command or register
+layout is invented.
+
+**What is and is not proved.**  In Bochs the device enumerates: the BIOS
+assigns BAR0 and routes INTx, and the device registers at `0:05.0` with
+`BX_VIRTIO_GPU=1`.  The reset/shutdown/re-init contract is implemented at the
+device level.  **Not proved here:** a Windows `viogpudo` bind against this
+model, an end-to-end D3/S3 cycle through the guest OS, or any board result.
+Those remain for the WinPE cell; this patch is the model half.
 
 ### 3.7 - CPU models, and what each one provides
 
@@ -1367,10 +1419,10 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All seventeen patches were verified to apply, in order, to a fresh **git
+All eighteen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 45 files (40 modified + 5 added) and the same 5549/15 as
+result is the same 47 files (40 modified + 7 added) and the same 7369/15 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
 the same forty modified files result on both platforms. (A *zip

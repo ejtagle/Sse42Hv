@@ -194,7 +194,7 @@ required.
 The full run costs about 4-5 minutes (menu build ~83 s, two image builds,
 ~60-90 s of Bochs).  It is **not wired into `.github/workflows/rig.yml` in
 this branch**: that file is another task's area.  A `boot-nvme` job would need
-the same 17-patch Bochs build, the autotest menu build, `mk_bootusb.py`,
+the same 18-patch Bochs build, the autotest menu build, `mk_bootusb.py`,
 `mkgptdisk.py`/`patch_espfile.py`, the 128 KiB rombios from the Bochs tree, and
 this script with `-Negative` as the second step.  The manual rig is the
 documented evidence until that job exists.

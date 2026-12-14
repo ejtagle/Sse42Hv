@@ -443,7 +443,7 @@ M1 VMCB no longer sets the bit - see §11.
 ### 7.1 What the pinned Bochs actually implements
 
 The harness is a locally patched **Bochs 3.1.devel**, upstream commit
-`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the seventeen-patch series
+`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the eighteen-patch series
 in `hw/bochs/patches/`. Its `config.h` (the authoritative build
 configuration) contains:
 
@@ -560,9 +560,9 @@ phase-1 plan so the decisions are legible:**
    dispatcher names an unexpected `EXITCODE` instead, which is the same
    diagnostic for the exits this milestone can produce.*
 
-The seventeen-patch precedent matters: every one of these is the same kind of
+The eighteen-patch precedent matters: every one of these is the same kind of
 change the project already makes to Bochs (remote debugger, S3, Merom model,
-`usbswap`, framebuffer, SPI). The series is the proven way to extend the
+`usbswap`, framebuffer, SPI, NVMe, virtio-gpu). The series is the proven way to extend the
 harness; it is not a new risk category.
 
 ### 7.5 What we actually built and ran in this round
@@ -3405,7 +3405,7 @@ ordinary model fidelity (real-mode address formation if the test page is high
 in physical memory), not a known architectural divergence. Contrast the VMRUN
 intercept bit: Bochs used to reject a VMCB with that bit clear, a check the
 APM does not have, and the SVM harness-fidelity patch removed it (`Svm.c:946-951`;
-the patch is `0011-svm-harness-fidelity.patch` in the current 17-patch series,
+the patch is `0011-svm-harness-fidelity.patch` in the current 18-patch series,
 though its own comment and older sections still call it `0010`). That
 was a model-vs-APM divergence; PG=0 is not.
 
@@ -3797,7 +3797,7 @@ rows; every number is from a run of the image named beside it.
   cross-check: <https://raw.githubusercontent.com/qemu/qemu/master/target/i386/svm.h>.
 * KVM unit test for nested SVM `EFER.SVME` on VMRUN:
   <https://kernel.googlesource.com/pub/scm/virt/kvm/kvm-unit-tests/+/refs/heads/svm%5e%21>.
-* `hw/bochs/README.md` for the pinned Bochs baseline and the seventeen-patch
+* `hw/bochs/README.md` for the pinned Bochs baseline and the eighteen-patch
   series.
 * `docs/ISA_BASELINE.md` for the root-code ISA contract (AMD targets are
   covered in the new AMD section).

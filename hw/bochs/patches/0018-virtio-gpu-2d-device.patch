@@ -1,0 +1,1840 @@
+diff --git a/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj b/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj
+index 5665ad1..8482529 100644
+--- a/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj
++++ b/bochs/build/win32/vs2019-workspace/vs2019/iodev.vcxproj
+@@ -236,6 +236,7 @@
+     <ClCompile Include="..\iodev\pci2isa.cc" />
+     <ClCompile Include="..\iodev\pci_ide.cc" />
+     <ClCompile Include="..\iodev\nvme.cc" />
++    <ClCompile Include="..\iodev\virtio_gpu.cc" />
+     <ClCompile Include="..\iodev\pic.cc" />
+     <ClCompile Include="..\iodev\pit.cc" />
+     <ClCompile Include="..\iodev\pit82c54.cc" />
+@@ -270,6 +271,7 @@
+     <ClInclude Include="..\iodev\pci2isa.h" />
+     <ClInclude Include="..\iodev\pci_ide.h" />
+     <ClInclude Include="..\iodev\nvme.h" />
++    <ClInclude Include="..\iodev\virtio_gpu.h" />
+     <ClInclude Include="..\iodev\pic.h" />
+     <ClInclude Include="..\iodev\pit.h" />
+     <ClInclude Include="..\iodev\pit82c54.h" />
+diff --git a/bochs/iodev/Makefile.in b/bochs/iodev/Makefile.in
+index c258e78..b29aaeb 100644
+--- a/bochs/iodev/Makefile.in
++++ b/bochs/iodev/Makefile.in
+@@ -89,6 +89,7 @@ OBJS_THAT_CAN_BE_PLUGINS = \
+   @BUSM_OBJS@ \
+   @PCI_OBJS@ \
+   nvme.o \
++  virtio_gpu.o \
+   @GAME_OBJS@ \
+   @IODEBUG_OBJS@
+ 
+@@ -289,6 +290,10 @@ nvme.o: nvme.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
+  ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+  ../gui/gui.h ../pc_system.h pci.h nvme.h
++virtio_gpu.o: virtio_gpu.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
++ ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
++ ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
++ ../gui/gui.h ../pc_system.h pci.h virtio_gpu.h
+ pic.o: pic.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h ../logio.h \
+  ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+@@ -434,6 +439,10 @@ nvme.lo: nvme.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
+  ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+  ../gui/gui.h ../pc_system.h pci.h nvme.h
++virtio_gpu.lo: virtio_gpu.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h \
++ ../logio.h ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
++ ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
++ ../gui/gui.h ../pc_system.h pci.h virtio_gpu.h
+ pic.lo: pic.@CPP_SUFFIX@ iodev.h ../bochs.h ../config.h ../osdep.h ../logio.h \
+  ../misc/bswap.h ../plugin.h ../extplugin.h ../param_names.h \
+  ../memory/memory-bochs.h ../gui/siminterface.h ../gui/paramtree.h \
+diff --git a/bochs/iodev/devices.cc b/bochs/iodev/devices.cc
+index 1d24bbe..8335227 100644
+--- a/bochs/iodev/devices.cc
++++ b/bochs/iodev/devices.cc
+@@ -291,6 +291,11 @@ void bx_devices_c::init(BX_MEM_C *newmem)
+     // unconditionally and registered only when BX_NVME=1 at run time, so an
+     // arm without the device is the machine it was before.
+     PLUG_load_plugin(nvme, PLUGTYPE_STANDARD);
++    // Sse42Hv harness virtio-gpu 2D device (patch 0018).  Same opt-in style
++    // as the NVMe controller: compiled in unconditionally, registered only
++    // when BX_VIRTIO_GPU=1 at run time, so an arm without the device is the
++    // machine it was before.
++    PLUG_load_plugin(virtio_gpu, PLUGTYPE_STANDARD);
+   }
+ #endif
+   if (is_harddrv_enabled()) {
+diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
+new file mode 100644
+index 0000000..b855307
+--- /dev/null
++++ b/bochs/iodev/virtio_gpu.cc
+@@ -0,0 +1,1526 @@
++/////////////////////////////////////////////////////////////////////////
++// $Id$
++/////////////////////////////////////////////////////////////////////////
++//
++//  Sse42Hv harness virtio-gpu 2D device model (patch 0018)
++//
++//  Why this exists
++//  ---------------
++//  The Windows WinPE image carries the viogpudo driver (VEN_1AF4&DEV_1050),
++//  but Bochs 3.1 ships no virtio device at all, so that driver had never
++//  executed anywhere.  This device is a minimal virtio-gpu 2D function that
++//  is just large enough for the driver to bind, enumerate, negotiate
++//  features, create 2D resources, attach backing memory, set scanout,
++//  transfer to host, flush, and survive D3 power transitions.  It is a
++//  harness capability, in the same spirit as patch 0017's NVMe controller -
++//  not an upstream Bochs feature and not a claim about real virtio-gpu
++//  silicon.
++//
++//  It is deliberately NOT a general virtio-gpu model.  Everything it
++//  implements is in the tables below; everything else answers with a
++//  virtio-gpu error status code instead of pretending to work.
++//
++//  What it implements (virtio 1.x spec, section 4.2):
++//
++//    PCI      one function, vendor 1AF4:1050, class 0x030200, BAR0 64-bit
++//             memory, 16 KiB.  No MSI-X, no PCIe capability, no PM cap.
++//    Cap list vendor-specific caps at 0x40: COMMON(0x00) NOTIFY(0x3000,
++//             mult 4) ISR(0x1000) DEVICE(0x2000).  Cap ptr 0x34 = 0x40.
++//    Features VIRTIO_F_VERSION_1 only.  VIRTIO_F_ACCESS_PLATFORM is NOT
++//             offered (the device does DMA through the Bochs memory
++//             handlers, which work with or without it).
++//    Queues   two split rings: ctrl (queue 0) and cursor (queue 1).
++//    Cmds     GET_DISPLAY_INFO, GET_EDID (minimal 128-byte EDID),
++//             RESOURCE_CREATE_2D, RESOURCE_UNREF, SET_SCANOUT,
++//             RESOURCE_FLUSH (no-op), TRANSFER_TO_HOST_2D (guest backing
++//             -> device shadow copy), RESOURCE_ATTACH_BACKING,
++//             RESOURCE_DETACH_BACKING.  Blob/3D commands -> ERR_UNSPEC.
++//    Power    status-write-0 tears everything down (queues, resources,
++//             ISR, INTx) and is idempotent; repeated DRIVER_OK cycles work.
++//    Ints     ISR bit0 = used-ring push, bit1 = config change.  INTx is
++//             level-triggered from ISR bit0; ISR read clears it.
++//
++//  Deliberately absent (and therefore untested by this model)
++//  ----------------------------------------------------------
++//    * MSI/MSI-X interrupts.  The driver must use INTx.
++//    * Display output.  The device is a command processor only; the
++//      framebuffer is not rendered to the Bochs GUI.
++//    * Cursor image updates (resource_id in UPDATE_CURSOR is ignored).
++//    * Blob resources (num_capsets=0; the driver's blob path is unused).
++//    * Multiple scanouts (num_scanouts=1).
++//    * VIRTIO_F_ANY_LAYOUT, VIRTIO_F_NOTIFICATION_DATA, VIRTIO_F_RING_RESET.
++//    * TRANSFER_FROM_HOST_2D, blob commands, 3D commands.
++//    * PCI power management capability (D3 is driven by the virtio status
++//      register, not by a PCI PM cap).
++//
++//  This library is free software; you can redistribute it and/or
++//  modify it under the terms of the GNU Lesser General Public
++//  License as published by the Free Software Foundation; either
++//  version 2 of the License, or (at your option) any later version.
++//
++//  This library is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++//  Lesser General Public License for more details.
++//
++//  You should have received a copy of the GNU Lesser General Public
++//  License along with this library; if not, write to the Free Software
++//  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301 USA
++/////////////////////////////////////////////////////////////////////////
++
++#ifdef HAVE_CONFIG_H
++#include <config.h>
++#endif
++
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++
++#include "iodev.h"
++#include "virtio_gpu.h"
++#include "memory/memory-bochs.h"
++
++#if BX_SUPPORT_PCI
++
++#define LOG_THIS theVirtioGpu->
++
++bx_virtio_gpu_c *theVirtioGpu = NULL;
++
++// ---------------------------------------------------------------------------
++// Little-endian helpers (the split ring and virtio are all LE; x86 is LE,
++// but be explicit so the code is portable and reviewable)
++// ---------------------------------------------------------------------------
++
++static inline Bit16u vg_rd16(const Bit8u *p)
++{
++  return (Bit16u)p[0] | ((Bit16u)p[1] << 8);
++}
++
++static inline Bit32u vg_rd32(const Bit8u *p)
++{
++  return (Bit32u)p[0] | ((Bit32u)p[1] << 8) | ((Bit32u)p[2] << 16) |
++         ((Bit32u)p[3] << 24);
++}
++
++static inline Bit64u vg_rd64(const Bit8u *p)
++{
++  return (Bit64u)vg_rd32(p) | ((Bit64u)vg_rd32(p + 4) << 32);
++}
++
++static inline void vg_wr16(Bit8u *p, Bit16u v)
++{
++  p[0] = (Bit8u)(v & 0xff);
++  p[1] = (Bit8u)((v >> 8) & 0xff);
++}
++
++static inline void vg_wr32(Bit8u *p, Bit32u v)
++{
++  p[0] = (Bit8u)(v & 0xff);
++  p[1] = (Bit8u)((v >> 8) & 0xff);
++  p[2] = (Bit8u)((v >> 16) & 0xff);
++  p[3] = (Bit8u)((v >> 24) & 0xff);
++}
++
++static inline void vg_wr64(Bit8u *p, Bit64u v)
++{
++  vg_wr32(p, (Bit32u)(v & 0xffffffff));
++  vg_wr32(p + 4, (Bit32u)(v >> 32));
++}
++
++// ---------------------------------------------------------------------------
++// Plugin entry
++// ---------------------------------------------------------------------------
++
++PLUGIN_ENTRY_FOR_MODULE(virtio_gpu)
++{
++  if (mode == PLUGIN_INIT) {
++    theVirtioGpu = new bx_virtio_gpu_c();
++    BX_REGISTER_DEVICE_DEVMODEL(plugin, type, theVirtioGpu, BX_PLUGIN_VIRTIO_GPU);
++  } else if (mode == PLUGIN_FINI) {
++    delete theVirtioGpu;
++    theVirtioGpu = NULL;
++  } else if (mode == PLUGIN_PROBE) {
++    return (int)PLUGTYPE_STANDARD;
++  } else if (mode == PLUGIN_FLAGS) {
++    return PLUGFLAG_PCI;
++  }
++  return 0;
++}
++
++// ---------------------------------------------------------------------------
++// Device object
++// ---------------------------------------------------------------------------
++
++bx_virtio_gpu_c::bx_virtio_gpu_c()
++{
++  put("virtio_gpu", "VIRTIO_GPU");
++  enabled = false;
++  state_registered = false;
++  my_devfunc = 0;
++  status = 0;
++  isr = 0;
++  config_generation = 0;
++  events = 0;
++  memset(config, 0, sizeof(config));
++  memset(q, 0, sizeof(q));
++  queue_select = 0;
++  memset(resources, 0, sizeof(resources));
++  num_resources = 0;
++  memset(resp, 0, sizeof(resp));
++  resp_len = 0;
++  guest_feature_select = 0;
++  guest_feature = 0;
++  scanout_resource_id = 0;
++}
++
++bx_virtio_gpu_c::~bx_virtio_gpu_c()
++{
++  if (state_registered) {
++    SIM->get_bochs_root()->remove("virtio_gpu");
++  }
++  for (unsigned i = 0; i < BX_VIRTIO_GPU_MAX_RESOURCES; i++) {
++    if (resources[i] != NULL) {
++      if (resources[i]->image != NULL) {
++        delete[] resources[i]->image;
++      }
++      delete resources[i];
++      resources[i] = NULL;
++    }
++  }
++  BX_DEBUG(("Exit"));
++}
++
++void bx_virtio_gpu_c::init(void)
++{
++  const char *env = getenv("BX_VIRTIO_GPU");
++  Bit8u devfunc;
++
++  if ((env == NULL) || (strcmp(env, "1") != 0)) {
++    BX_INFO(("virtio-gpu: disabled (set BX_VIRTIO_GPU=1 to add the device)"));
++    return;
++  }
++
++  enabled = true;
++
++  // Device 5, function 0 on bus 0.  The i440FX slot map in devices.cc puts
++  // physical slot 5 at device 5; nothing else in the harness uses that slot.
++  // (NVMe uses 4:0, pci2isa 7:0, pci_ide 7:1, usb 7:2, acpi 7:3.)
++  devfunc = BX_PCI_DEVICE(5, 0);
++  my_devfunc = devfunc;
++  DEV_register_pci_handlers(this, &devfunc, BX_PLUGIN_VIRTIO_GPU,
++                            "Sse42Hv virtio-gpu 2D");
++
++  // PCI identity: vendor 0x1AF4, device 0x1050 (modern virtio-pci,
++  // non-transitional).  Class 0x030200 (3D controller).  INTx on INTA.
++  init_pci_conf(0x1AF4, 0x1050, 0x01, 0x030200, 0x00, BX_PCI_INTA);
++
++  // BAR0: 64-bit memory, 16 KiB, prefetchable.  The low nibble must read
++  // 0x4 before the bus sizes it (same pattern as the xHCI/NVMe models).
++  pci_conf[0x10] = 0x04;
++  pci_conf[0x14] = 0x00;
++  init_bar_mem(0, BX_VIRTIO_GPU_BAR_SIZE, read_handler, write_handler, true);
++
++  // Capability list at 0x40 (cap ptr at 0x34).  Chain:
++  //   COMMON(0x40) -> NOTIFY(0x50) -> ISR(0x6c) -> DEVICE(0x7c) -> NULL
++  // Offsets mirror QEMU's virtio-pci layout: common@0x0, isr@0x1000,
++  // device@0x2000, notify@0x3000 (mult 4).
++  pci_conf[0x34] = BX_VIRTIO_GPU_CAP_START;
++
++  // COMMON CFG at 0x40, len 16, offset 0x0000
++  pci_conf[0x40] = 0x09;                       // cap_vndr
++  pci_conf[0x41] = 0x50;                       // cap_next -> NOTIFY
++  pci_conf[0x42] = BX_VIRTIO_GPU_CAP_LEN;      // cap_len
++  pci_conf[0x43] = VIRTIO_PCI_CAP_COMMON_CFG;  // cfg_type
++  pci_conf[0x44] = 0x00;                       // bar
++  pci_conf[0x45] = 0x00;                       // id
++  pci_conf[0x46] = 0x00; pci_conf[0x47] = 0x00;
++  vg_wr32(&pci_conf[0x48], 0x0000);            // offset
++  vg_wr32(&pci_conf[0x4c], 56);                // length (0x38)
++
++  // NOTIFY CFG at 0x50, len 20 (16 + multiplier), offset 0x3000
++  pci_conf[0x50] = 0x09;
++  pci_conf[0x51] = 0x6c;                       // cap_next -> ISR
++  pci_conf[0x52] = 20;                         // cap_len
++  pci_conf[0x53] = VIRTIO_PCI_CAP_NOTIFY_CFG;
++  pci_conf[0x54] = 0x00;
++  pci_conf[0x55] = 0x00;
++  pci_conf[0x56] = 0x00; pci_conf[0x57] = 0x00;
++  vg_wr32(&pci_conf[0x58], BX_VIRTIO_GPU_NOTIFY_OFF);  // offset 0x3000
++  vg_wr32(&pci_conf[0x5c], 8);                  // length (2 queues * 4 bytes)
++  vg_wr32(&pci_conf[0x60], BX_VIRTIO_GPU_NOTIFY_MULT);  // multiplier 4
++
++  // ISR CFG at 0x6c, len 16, offset 0x1000
++  pci_conf[0x6c] = 0x09;
++  pci_conf[0x6d] = 0x7c;                       // cap_next -> DEVICE
++  pci_conf[0x6e] = BX_VIRTIO_GPU_CAP_LEN;
++  pci_conf[0x6f] = VIRTIO_PCI_CAP_ISR_CFG;
++  pci_conf[0x70] = 0x00;
++  pci_conf[0x71] = 0x00;
++  pci_conf[0x72] = 0x00; pci_conf[0x73] = 0x00;
++  vg_wr32(&pci_conf[0x74], BX_VIRTIO_GPU_ISR_OFF);   // offset 0x1000
++  vg_wr32(&pci_conf[0x78], 1);                 // length
++
++  // DEVICE CFG at 0x7c, len 16, offset 0x2000
++  pci_conf[0x7c] = 0x09;
++  pci_conf[0x7d] = 0x00;                       // cap_next = NULL
++  pci_conf[0x7e] = BX_VIRTIO_GPU_CAP_LEN;
++  pci_conf[0x7f] = VIRTIO_PCI_CAP_DEVICE_CFG;
++  pci_conf[0x80] = 0x00;
++  pci_conf[0x81] = 0x00;
++  pci_conf[0x82] = 0x00; pci_conf[0x83] = 0x00;
++  vg_wr32(&pci_conf[0x84], BX_VIRTIO_GPU_DEVICE_OFF);  // offset 0x2000
++  vg_wr32(&pci_conf[0x88], 20);                // length (virtio_gpu_config)
++
++  build_config();
++
++  BX_INFO(("virtio-gpu: device at 0:05.0, 16 KiB BAR0, 2 split rings (ctrl+cursor)"));
++}
++
++void bx_virtio_gpu_c::reset(unsigned type)
++{
++  if (!enabled) {
++    return;
++}
++  full_reset();
++  // The PCI command register is reset by the core; keep BAR0's 64-bit type
++  // bits and leave the address for the firmware to assign again.
++  pci_conf[0x04] = 0x00;
++  pci_conf[0x10] = (pci_conf[0x10] & 0xf0) | 0x04;
++  pci_conf[0x14] = 0x00;
++}
++
++void bx_virtio_gpu_c::register_state(void)
++{
++  bx_list_c *list = new bx_list_c(SIM->get_bochs_root(), "virtio_gpu",
++                                  "virtio-gpu 2D State");
++  register_pci_state(list);
++  state_registered = true;
++}
++
++void bx_virtio_gpu_c::pci_bar_change_notify(void)
++{
++  if (enabled && (pci_bar[0].addr != 0)) {
++    BX_INFO(("virtio-gpu: BAR0 mapped at 0x%08x (16 KiB)",
++             (unsigned)pci_bar[0].addr));
++  }
++}
++
++void bx_virtio_gpu_c::pci_write_handler(Bit8u address, Bit32u value, unsigned io_len)
++{
++  if (address == 0x04) {
++    // PCI command register: the base class detects the memory-enable edge
++    // from pci_conf[0x04] after this call, so the value must be stored here.
++    pci_conf[0x04] = (Bit8u)(value & 0xff);
++    pci_conf[0x05] = (Bit8u)((value >> 8) & 0xff);
++  }
++  // Writes to the cap pointer (0x34) and the capability list (>= 0x40) are
++  // ignored; the device's config space is read-only from the guest's view.
++}
++
++// ---------------------------------------------------------------------------
++// BAR0 memory handlers
++// ---------------------------------------------------------------------------
++
++bool bx_virtio_gpu_c::read_handler(bx_phy_address addr, unsigned len,
++                                   void *data, void *param)
++{
++  bx_virtio_gpu_c *class_ptr = (bx_virtio_gpu_c *)param;
++  return class_ptr->mem_read(addr, len, data);
++}
++
++bool bx_virtio_gpu_c::write_handler(bx_phy_address addr, unsigned len,
++                                    void *data, void *param)
++{
++  bx_virtio_gpu_c *class_ptr = (bx_virtio_gpu_c *)param;
++  return class_ptr->mem_write(addr, len, data);
++}
++
++bool bx_virtio_gpu_c::mem_read(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset;
++  Bit8u *dst = (Bit8u *)data;
++
++  if (!enabled) {
++    memset(dst, 0xff, len);
++    return true;
++  }
++  offset = (Bit32u)(addr - pci_bar[0].addr);
++
++  // COMMON CFG (0x0000 - 0x0037)
++  if (offset < 56) {
++    Bit8u common[56];
++    memset(common, 0, sizeof(common));
++
++    // device_feature (RO): word 0 bit 0 = VIRTIO_F_VERSION_1.  The driver
++    // reads this after setting device_feature_select; we only support one
++    // feature word, so select values other than 0 read zero.
++    if (guest_feature_select == 0) {
++      // device_feature is read via the same select as guest_feature_select
++      // in the simplified model; the driver sets select then reads.
++    }
++    vg_wr32(&common[VC_DEVICE_FEATURE], 0x00000001);  // VIRTIO_F_VERSION_1
++
++    // guest_feature (RW): what the driver wrote.
++    vg_wr32(&common[VC_GUEST_FEATURE], guest_feature);
++
++    // msix_config (RO): 0xffff = no MSI-X vectors.
++    vg_wr16(&common[VC_MSIX_CONFIG], 0xffff);
++
++    // num_queues (RO): 2.
++    vg_wr16(&common[VC_NUM_QUEUES], 2);
++
++    // device_status (RW).
++    common[VC_DEVICE_STATUS] = status;
++
++    // config_generation (RO).
++    common[VC_CONFIG_GENERATION] = config_generation;
++
++    // queue_size (RW): the configured size of the selected queue.
++    if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++      vg_wr16(&common[VC_QUEUE_SIZE], q[queue_select].size);
++    }
++
++    // queue_msix_vector (RW): 0xffff = no vector.
++    vg_wr16(&common[VC_QUEUE_MSIX_VECTOR], 0xffff);
++
++    // queue_enable (RW).
++    if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++      vg_wr16(&common[VC_QUEUE_ENABLE], q[queue_select].enabled ? 1 : 0);
++    }
++
++    // queue_notify_off (RO): queue index (0 = ctrl, 1 = cursor).
++    vg_wr16(&common[VC_QUEUE_NOTIFY_OFF], queue_select);
++
++    // queue_desc/avail/used lo/hi (RW): the stored addresses.
++    if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++      vg_wr32(&common[VC_QUEUE_DESC_LO], (Bit32u)(q[queue_select].desc_addr & 0xffffffff));
++      vg_wr32(&common[VC_QUEUE_DESC_HI], (Bit32u)(q[queue_select].desc_addr >> 32));
++      vg_wr32(&common[VC_QUEUE_AVAIL_LO], (Bit32u)(q[queue_select].avail_addr & 0xffffffff));
++      vg_wr32(&common[VC_QUEUE_AVAIL_HI], (Bit32u)(q[queue_select].avail_addr >> 32));
++      vg_wr32(&common[VC_QUEUE_USED_LO], (Bit32u)(q[queue_select].used_addr & 0xffffffff));
++      vg_wr32(&common[VC_QUEUE_USED_HI], (Bit32u)(q[queue_select].used_addr >> 32));
++    }
++
++    if (offset + len > 56) {
++      len = 56 - offset;
++    }
++    memcpy(dst, common + offset, len);
++    return true;
++  }
++
++  // ISR (0x1000): read-and-clear.
++  if (offset == BX_VIRTIO_GPU_ISR_OFF) {
++    dst[0] = isr;
++    isr = 0;
++    update_irq();
++    return true;
++  }
++
++  // DEVICE CFG (0x2000 - 0x2013): virtio_gpu_config.
++  if (offset >= BX_VIRTIO_GPU_DEVICE_OFF &&
++      offset < BX_VIRTIO_GPU_DEVICE_OFF + 20) {
++    if (offset + len > BX_VIRTIO_GPU_DEVICE_OFF + 20) {
++      len = BX_VIRTIO_GPU_DEVICE_OFF + 20 - offset;
++    }
++    memcpy(dst, config + (offset - BX_VIRTIO_GPU_DEVICE_OFF), len);
++    return true;
++  }
++
++  // NOTIFY (0x3000+): write-only; reads return 0.
++  memset(dst, 0, len);
++  return true;
++}
++
++bool bx_virtio_gpu_c::mem_write(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset;
++  const Bit8u *src = (const Bit8u *)data;
++
++  if (!enabled) {
++    return true;
++}
++  offset = (Bit32u)(addr - pci_bar[0].addr);
++
++  // COMMON CFG (0x0000 - 0x0037)
++  if (offset < 56) {
++    // Handle each writable field.  The driver does aligned dword/word/byte
++    // accesses; we handle the full range but only act on the fields we care
++    // about.  For a partial write that overlaps a field, we merge with the
++    // existing value (the common cfg is little-endian, x86 is LE).
++    for (unsigned i = 0; i < len; i++) {
++      Bit32u o = offset + i;
++      Bit8u v = src[i];
++      switch (o) {
++        case VC_DEVICE_FEATURE_SELECT:
++          // The driver sets this to 0 to read device_feature word 0.
++          // We only offer one word, so any value is fine.
++          break;
++        case VC_GUEST_FEATURE_SELECT:
++          guest_feature_select = (guest_feature_select & ~0xff) | v;
++          break;
++        case VC_GUEST_FEATURE_SELECT + 1:
++          guest_feature_select = (guest_feature_select & ~0xff00) | ((Bit32u)v << 8);
++          break;
++        case VC_GUEST_FEATURE_SELECT + 2:
++          guest_feature_select = (guest_feature_select & ~0xff0000) | ((Bit32u)v << 16);
++          break;
++        case VC_GUEST_FEATURE_SELECT + 3:
++          guest_feature_select = (guest_feature_select & ~0xff000000) | ((Bit32u)v << 24);
++          break;
++        case VC_GUEST_FEATURE:
++          guest_feature = (guest_feature & ~0xff) | v;
++          break;
++        case VC_GUEST_FEATURE + 1:
++          guest_feature = (guest_feature & ~0xff00) | ((Bit32u)v << 8);
++          break;
++        case VC_GUEST_FEATURE + 2:
++          guest_feature = (guest_feature & ~0xff0000) | ((Bit32u)v << 16);
++          break;
++        case VC_GUEST_FEATURE + 3:
++          guest_feature = (guest_feature & ~0xff000000) | ((Bit32u)v << 24);
++          break;
++        case VC_DEVICE_STATUS:
++          write_device_status(v);
++          break;
++        case VC_QUEUE_SELECT:
++          queue_select = (queue_select & ~0xff) | v;
++          break;
++        case VC_QUEUE_SELECT + 1:
++          queue_select = (queue_select & ~0xff00) | ((Bit16u)v << 8);
++          break;
++        case VC_QUEUE_SIZE:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].size = (q[queue_select].size & ~0xff) | v;
++          }
++          break;
++        case VC_QUEUE_SIZE + 1:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].size = (q[queue_select].size & ~0xff00) | ((Bit16u)v << 8);
++          }
++          break;
++        case VC_QUEUE_ENABLE:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].enabled = (v != 0);
++            if (v) {
++              q[queue_select].last_avail = 0;
++              q[queue_select].next_used = 0;
++              BX_INFO(("virtio-gpu: queue %u enabled (size=%u)",
++                       queue_select, q[queue_select].size));
++            }
++          }
++          break;
++        case VC_QUEUE_DESC_LO:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0xffffffff00000000ULL) | v;
++          }
++          break;
++        case VC_QUEUE_DESC_LO + 1:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0xffffff00ffffffffULL) | ((Bit64u)v << 8);
++          }
++          break;
++        case VC_QUEUE_DESC_LO + 2:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0xffff00ff00000000ULL) | ((Bit64u)v << 16);
++          }
++          break;
++        case VC_QUEUE_DESC_LO + 3:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 24);
++          }
++          break;
++        case VC_QUEUE_DESC_HI:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 32);
++          }
++          break;
++        case VC_QUEUE_AVAIL_LO:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0xffffffff00000000ULL) | v;
++          }
++          break;
++        case VC_QUEUE_AVAIL_LO + 1:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0xffffff00ffffffffULL) | ((Bit64u)v << 8);
++          }
++          break;
++        case VC_QUEUE_AVAIL_LO + 2:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0xffff00ff00000000ULL) | ((Bit64u)v << 16);
++          }
++          break;
++        case VC_QUEUE_AVAIL_LO + 3:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 24);
++          }
++          break;
++        case VC_QUEUE_AVAIL_HI:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 32);
++          }
++          break;
++        case VC_QUEUE_USED_LO:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].used_addr = (q[queue_select].used_addr & 0xffffffff00000000ULL) | v;
++          }
++          break;
++        case VC_QUEUE_USED_LO + 1:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].used_addr = (q[queue_select].used_addr & 0xffffff00ffffffffULL) | ((Bit64u)v << 8);
++          }
++          break;
++        case VC_QUEUE_USED_LO + 2:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].used_addr = (q[queue_select].used_addr & 0xffff00ff00000000ULL) | ((Bit64u)v << 16);
++          }
++          break;
++        case VC_QUEUE_USED_LO + 3:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].used_addr = (q[queue_select].used_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 24);
++          }
++          break;
++        case VC_QUEUE_USED_HI:
++          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
++            q[queue_select].used_addr = (q[queue_select].used_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 32);
++          }
++          break;
++        default:
++          // msix_config, num_queues, config_generation, queue_msix_vector,
++          // queue_notify_off are read-only; ignore writes.
++          break;
++      }
++    }
++    return true;
++  }
++
++  // ISR (0x1000): writes are ignored (reads clear).
++  if (offset == BX_VIRTIO_GPU_ISR_OFF) {
++    return true;
++  }
++
++  // DEVICE CFG (0x2000 - 0x2013): only events_clear (0x04) is writable.
++  if (offset >= BX_VIRTIO_GPU_DEVICE_OFF &&
++      offset < BX_VIRTIO_GPU_DEVICE_OFF + 20) {
++    for (unsigned i = 0; i < len; i++) {
++      Bit32u o = offset + i;
++      if (o >= BX_VIRTIO_GPU_DEVICE_OFF + 4 && o < BX_VIRTIO_GPU_DEVICE_OFF + 8) {
++        // events_clear: the driver clears bits by writing them.
++        Bit32u bit = 1u << ((o - (BX_VIRTIO_GPU_DEVICE_OFF + 4)) * 8);
++        events &= ~bit;
++      }
++    }
++    return true;
++  }
++
++  // NOTIFY (0x3000+): any write is a queue kick.
++  if (offset >= BX_VIRTIO_GPU_NOTIFY_OFF &&
++      offset < BX_VIRTIO_GPU_NOTIFY_OFF + 8) {
++    Bit16u qidx = (Bit16u)((offset - BX_VIRTIO_GPU_NOTIFY_OFF) / BX_VIRTIO_GPU_NOTIFY_MULT);
++    if (qidx < BX_VIRTIO_GPU_MAX_QUEUES) {
++      process_queue(qidx);
++    }
++    return true;
++  }
++
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Device-status FSM (the D3/S3 path)
++// ---------------------------------------------------------------------------
++
++void bx_virtio_gpu_c::write_device_status(Bit8u value)
++{
++  // The driver writes 0 to reset (D3 entry / S3).  Tear everything down and
++  // be ready for a fresh init.  This is idempotent.
++  if (value == 0) {
++    full_reset();
++    BX_INFO(("virtio-gpu: status=0, full reset (D3/S3 entry)"));
++    return;
++  }
++
++  // The driver sets bits incrementally; OR them in.
++  status |= value;
++
++  if ((status & VIRTIO_CONFIG_S_DRIVER_OK) &&
++      (status & VIRTIO_CONFIG_S_FEATURES_OK)) {
++    BX_INFO(("virtio-gpu: DRIVER_OK, status=0x%02x", status));
++  }
++
++  if (status & VIRTIO_CONFIG_S_FAILED) {
++    BX_INFO(("virtio-gpu: FAILED, tearing down"));
++    full_reset();
++    status = VIRTIO_CONFIG_S_FAILED;
++  }
++}
++
++void bx_virtio_gpu_c::full_reset(void)
++{
++  // Clear all queues, resources, ISR, and INTx.  Idempotent: safe to call
++  // repeatedly (the driver may write status=0 several times).
++  status = 0;
++  isr = 0;
++  config_generation = 0;
++  events = 0;
++  memset(config, 0, sizeof(config));
++  for (unsigned i = 0; i < BX_VIRTIO_GPU_MAX_QUEUES; i++) {
++    memset(&q[i], 0, sizeof(q[i]));
++  }
++  queue_select = 0;
++  guest_feature_select = 0;
++  guest_feature = 0;
++  scanout_resource_id = 0;
++  for (unsigned i = 0; i < BX_VIRTIO_GPU_MAX_RESOURCES; i++) {
++    if (resources[i] != NULL) {
++      if (resources[i]->image != NULL) {
++        delete[] resources[i]->image;
++      }
++      delete resources[i];
++      resources[i] = NULL;
++    }
++  }
++  num_resources = 0;
++  resp_len = 0;
++  update_irq();
++}
++
++void bx_virtio_gpu_c::update_irq(void)
++{
++  // INTx is level-triggered from ISR bit0.  Deassert when the ISR is clear.
++  bool level = (isr & 0x01) ? true : false;
++  DEV_pci_set_irq(my_devfunc, pci_conf[0x3d], level);
++}
++
++void bx_virtio_gpu_c::notify_config_change(void)
++{
++  // Config change: set ISR bit1, bump config_generation, raise INTx.
++  isr |= 0x02;
++  config_generation++;
++  update_irq();
++}
++
++// ---------------------------------------------------------------------------
++// Split-ring queue access
++//
++// The split ring has three regions, each at a guest physical address:
++//   desc:  array of virtq_desc (16 bytes each): addr, len, flags, next
++//   avail: virtq_avail { flags u16, idx u16, ring[num] u16, used_event u16 }
++//   used:  virtq_used  { flags u16, idx u16, ring[num] used_elem (8 bytes),
++//                        used_event u16 }
++// All fields are little-endian.  We read/write through the Bochs memory
++// handlers (DEV_MEM_*_PHYSICAL), which work with or without
++// VIRTIO_F_ACCESS_PLATFORM.
++// ---------------------------------------------------------------------------
++
++bool bx_virtio_gpu_c::queue_active(Bit16u qidx)
++{
++  if (qidx >= BX_VIRTIO_GPU_MAX_QUEUES) {
++    return false;
++  }
++  return q[qidx].enabled && (q[qidx].size != 0);
++}
++
++// Pop one descriptor chain from the available ring.  On success, returns
++// true, stores the chain length in *out_count, and fills head_idx.  For
++// each descriptor in the chain fills out_addr[i], out_len[i], out_dir[i]
++// (1 = device writes to guest = "in" descriptor, 0 = device reads from
++// guest = "out" descriptor).  Returns false if no new descriptor is
++// available.
++bool bx_virtio_gpu_c::ring_pop(Bit16u qidx, Bit16u *head_idx, unsigned *out_count,
++                               Bit64u *out_addr, unsigned max_descs,
++                               Bit64u *out_len, Bit8u *out_dir)
++{
++  queue_t *qq = &q[qidx];
++  if (!queue_active(qidx)) {
++    return false;
++  }
++
++  // Read avail->idx (offset 2 in the avail ring, after the flags u16).
++  Bit8u avail_idx_buf[2];
++  DEV_MEM_READ_PHYSICAL(qq->avail_addr + 2, 2, avail_idx_buf);
++  Bit16u avail_idx = vg_rd16(avail_idx_buf);
++
++  if (avail_idx == qq->last_avail) {
++    return false;  // no new descriptors
++  }
++
++  // Read ring[last_avail % num] to get the descriptor head index.
++  Bit64u ring_off = 4 + (Bit64u)(qq->last_avail % qq->size) * 2;
++  Bit8u head_buf[2];
++  DEV_MEM_READ_PHYSICAL(qq->avail_addr + ring_off, 2, head_buf);
++  Bit16u head = vg_rd16(head_buf);
++
++  // Walk the descriptor chain.
++  unsigned count = 0;
++  Bit16u desc_idx = head;
++  while (count < max_descs) {
++    if (desc_idx >= qq->size) {
++      break;  // malformed descriptor index; stop the chain
++    }
++    Bit64u desc_addr = qq->desc_addr + (Bit64u)desc_idx * 16;
++    Bit8u desc_buf[16];
++    DEV_MEM_READ_PHYSICAL(desc_addr, 16, desc_buf);
++
++    out_addr[count] = vg_rd64(desc_buf);          // desc.addr
++    out_len[count] = vg_rd32(desc_buf + 8);       // desc.len
++    out_dir[count] = (vg_rd16(desc_buf + 10) & VIRTQ_DESC_F_WRITE) ? 1 : 0;
++    count++;
++
++    Bit16u flags = vg_rd16(desc_buf + 10);
++    if (!(flags & VIRTQ_DESC_F_NEXT)) {
++      break;
++    }
++    desc_idx = vg_rd16(desc_buf + 12);            // desc.next
++  }
++
++  qq->last_avail = avail_idx;
++  *head_idx = head;
++  *out_count = count;
++  return true;
++}
++
++// Push one used entry to the used ring.
++bool bx_virtio_gpu_c::ring_push_used(Bit16u qidx, Bit16u head_idx, Bit16u len)
++{
++  queue_t *qq = &q[qidx];
++  if (!queue_active(qidx)) {
++    return false;
++  }
++
++  // Write used->ring[next_used % num] = {head_idx, len}.
++  Bit64u elem_off = 4 + (Bit64u)(qq->next_used % qq->size) * 8;
++  Bit8u elem_buf[8];
++  vg_wr32(elem_buf, head_idx);
++  vg_wr32(elem_buf + 4, len);
++  DEV_MEM_WRITE_PHYSICAL(qq->used_addr + elem_off, 8, elem_buf);
++
++  qq->next_used++;
++
++  // Write used->idx = next_used (offset 2 in the used ring).
++  Bit8u idx_buf[2];
++  vg_wr16(idx_buf, qq->next_used);
++  DEV_MEM_WRITE_PHYSICAL(qq->used_addr + 2, 2, idx_buf);
++
++  // Raise the interrupt (ISR bit0, level INTx).
++  isr |= 0x01;
++  update_irq();
++
++  return true;
++}
++
++void bx_virtio_gpu_c::process_queue(Bit16u qidx)
++{
++  if (!queue_active(qidx)) {
++    return;
++  }
++  BX_DEBUG(("virtio-gpu: queue %u kick", qidx));
++  if (qidx == 0) {
++    process_ctrl_queue();
++  } else {
++    process_cursor_queue();
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Control queue processing
++// ---------------------------------------------------------------------------
++
++void bx_virtio_gpu_c::process_ctrl_queue(void)
++{
++  // Process all available descriptors in the ctrl queue.
++  while (true) {
++    Bit16u head_idx;
++    unsigned count;
++    Bit64u out_addr[BX_VIRTIO_GPU_MAX_DESCS];
++    Bit64u out_len[BX_VIRTIO_GPU_MAX_DESCS];
++    Bit8u out_dir[BX_VIRTIO_GPU_MAX_DESCS];
++
++    if (!ring_pop(0, &head_idx, &count, out_addr, BX_VIRTIO_GPU_MAX_DESCS,
++                  out_len, out_dir)) {
++      break;  // no more descriptors
++    }
++
++    // The command is carried by the "out" descriptors (WRITE flag clear);
++    // the response is carried by the "in" descriptors (WRITE flag set).
++    // Read all out-descriptors into cmd_buf, QEMU's iov_to_buf semantics.
++    unsigned total_len = 0;
++    for (unsigned i = 0; i < count; i++) {
++      if (out_dir[i]) {
++        continue;  // response buffer, not part of the command
++      }
++      if (total_len + out_len[i] > BX_VIRTIO_GPU_MAX_CMD_BYTES) {
++        out_len[i] = BX_VIRTIO_GPU_MAX_CMD_BYTES - total_len;  // clamp
++      }
++      total_len += (unsigned)out_len[i];
++    }
++
++    unsigned copied = 0;
++    for (unsigned i = 0; i < count && copied < total_len; i++) {
++      if (out_dir[i] || out_len[i] == 0) {
++        continue;
++      }
++      unsigned chunk = (unsigned)out_len[i];
++      if (copied + chunk > total_len) {
++        chunk = total_len - copied;
++      }
++      DEV_MEM_READ_PHYSICAL(out_addr[i], chunk, cmd_buf + copied);
++      copied += chunk;
++    }
++
++    if (copied < 24) {
++      // Too short to be a valid control header; push a zero-length used
++      // entry (the driver sees an empty response) and continue.
++      ring_push_used(0, head_idx, 0);
++      continue;
++    }
++
++    // Dispatch the command, write the response back into the writable
++    // descriptors, then push the used entry and raise the interrupt
++    // (ring_push_used sets ISR bit0 + INTx level).
++    ctrl_dispatch(cmd_buf, copied);
++    write_response(out_addr, out_len, out_dir, count);
++    ring_push_used(0, head_idx, (Bit16u)resp_len);
++  }
++}
++
++// Write the response buffer resp[0..resp_len) into the writable (device ->
++// guest) descriptors of the chain, in order.  A virtio-gpu command's first
++// writable descriptor is the hdr+payload response buffer.
++void bx_virtio_gpu_c::write_response(Bit64u *out_addr, Bit64u *out_len,
++                                     Bit8u *out_dir, unsigned count)
++{
++  unsigned left = resp_len;
++  for (unsigned i = 0; i < count && left > 0; i++) {
++    if (!out_dir[i]) {
++      continue;  // read-only (guest -> device) descriptor
++    }
++    unsigned chunk = (unsigned)out_len[i];
++    if (chunk > left) {
++      chunk = left;
++    }
++    if (chunk > 0) {
++      DEV_MEM_WRITE_PHYSICAL(out_addr[i], chunk, resp + (resp_len - left));
++      left -= chunk;
++    }
++  }
++}
++
++void bx_virtio_gpu_c::process_cursor_queue(void)
++{
++  // Process all available descriptors in the cursor queue.
++  while (true) {
++    Bit16u head_idx;
++    unsigned count;
++    Bit64u out_addr[BX_VIRTIO_GPU_MAX_DESCS];
++    Bit64u out_len[BX_VIRTIO_GPU_MAX_DESCS];
++    Bit8u out_dir[BX_VIRTIO_GPU_MAX_DESCS];
++
++    if (!ring_pop(1, &head_idx, &count, out_addr, BX_VIRTIO_GPU_MAX_DESCS,
++                  out_len, out_dir)) {
++      break;
++    }
++
++    // Read the cursor command bytes (header + payload).  We accept the
++    // command but have no display output, so no response payload is
++    // produced.
++    unsigned total_len = 0;
++    for (unsigned i = 0; i < count; i++) {
++      if (out_dir[i]) {
++        continue;
++      }
++      total_len += (unsigned)out_len[i];
++      if (total_len > BX_VIRTIO_GPU_MAX_CMD_BYTES) {
++        total_len = BX_VIRTIO_GPU_MAX_CMD_BYTES;
++        break;
++      }
++    }
++
++    unsigned copied = 0;
++    for (unsigned i = 0; i < count && copied < total_len; i++) {
++      if (out_dir[i] || out_len[i] == 0) {
++        continue;
++      }
++      unsigned chunk = (unsigned)out_len[i];
++      if (copied + chunk > total_len) {
++        chunk = total_len - copied;
++      }
++      DEV_MEM_READ_PHYSICAL(out_addr[i], chunk, cmd_buf + copied);
++      copied += chunk;
++    }
++
++    // Push a zero-length used entry; cursor commands are accepted but have
++    // no visible effect (no display output).
++    ring_push_used(1, head_idx, 0);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Control command dispatch
++// ---------------------------------------------------------------------------
++
++void bx_virtio_gpu_c::ctrl_dispatch(const Bit8u *hdr, unsigned hdr_len)
++{
++  Bit32u type = vg_rd32(hdr);
++  Bit32u flags = vg_rd32(hdr + 4);
++  Bit64u fence_id = vg_rd64(hdr + 8);
++
++  resp_len = 0;
++  memset(resp, 0, sizeof(resp));
++
++  // Build the response header.  If the FENCE flag is set, the response
++  // carries the fence_id and the FENCE flag.
++  Bit32u resp_type = VIRTIO_GPU_RESP_OK_NODATA;
++
++  switch (type) {
++    case VIRTIO_GPU_CMD_GET_DISPLAY_INFO:
++      cmd_get_display_info(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
++      cmd_resource_create_2d(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_RESOURCE_UNREF:
++      cmd_resource_unref(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_SET_SCANOUT:
++      cmd_set_scanout(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
++      cmd_resource_flush(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D:
++      cmd_transfer_to_host_2d(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING:
++      cmd_resource_attach_backing(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING:
++      cmd_resource_detach_backing(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_GET_EDID:
++      cmd_get_edid(hdr, hdr_len);
++      break;
++    case VIRTIO_GPU_CMD_GET_CAPSET_INFO:
++    case VIRTIO_GPU_CMD_GET_CAPSET:
++    case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
++    case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
++      // Blob/3D commands are not supported (num_capsets=0).
++      resp_type = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++      break;
++    default:
++      resp_type = VIRTIO_GPU_RESP_ERR_UNSPEC;
++      break;
++  }
++
++  // If the command handler didn't set a response, use the default.
++  if (resp_len == 0) {
++    // Build a minimal OK_NODATA or error response.
++    vg_wr32(resp + resp_len, resp_type);
++    resp_len += 4;
++    if (flags & 0x01) {
++      // FENCE flag: set the FENCE flag in the response and copy fence_id.
++      vg_wr32(resp + resp_len, 0x01);
++      resp_len += 4;
++      vg_wr64(resp + resp_len, fence_id);
++      resp_len += 8;
++      vg_wr32(resp + resp_len, vg_rd32(hdr + 16));  // ctx_id
++      resp_len += 4;
++      resp[resp_len++] = 0;  // ring_idx
++      resp[resp_len++] = 0;
++      resp[resp_len++] = 0;
++      resp[resp_len++] = 0;
++    } else {
++      vg_wr32(resp + resp_len, 0);  // flags
++      resp_len += 4;
++      vg_wr64(resp + resp_len, 0);  // fence_id
++      resp_len += 8;
++      vg_wr32(resp + resp_len, vg_rd32(hdr + 16));  // ctx_id
++      resp_len += 4;
++      resp[resp_len++] = 0;
++      resp[resp_len++] = 0;
++      resp[resp_len++] = 0;
++      resp[resp_len++] = 0;
++    }
++  }
++
++  // Echo the request's flags and fence_id into the response header the way
++  // QEMU's virtio_gpu_resp() does, so drivers that use the fence protocol
++  // see a consistent header.  ctx_id is already echoed by the handlers.
++  if (resp_len >= 24) {
++    vg_wr32(resp + 4, flags);
++    vg_wr64(resp + 8, fence_id);
++    vg_wr32(resp + 16, vg_rd32(hdr + 16));
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Individual control commands (QEMU virtio-gpu.c semantics)
++// ---------------------------------------------------------------------------
++
++void bx_virtio_gpu_c::cmd_get_display_info(const Bit8u *cmd, unsigned cmd_len)
++{
++  // Response: hdr(24) + pmodes[16](16*20=320) = 344 bytes.
++  // We report one scanout with the current scanout resource.
++  resp_len = 0;
++  vg_wr32(resp + resp_len, VIRTIO_GPU_RESP_OK_DISPLAY_INFO); resp_len += 4;
++  vg_wr32(resp + resp_len, 0); resp_len += 4;  // flags
++  vg_wr64(resp + resp_len, 0); resp_len += 8;  // fence_id
++  vg_wr32(resp + resp_len, vg_rd32(cmd + 16)); resp_len += 4;  // ctx_id
++  resp[resp_len++] = 0; resp[resp_len++] = 0;  // ring_idx + pad
++  resp[resp_len++] = 0; resp[resp_len++] = 0;
++
++  // pmodes[0]: the current scanout.
++  if (scanout_resource_id != 0) {
++    bx_virtio_gpu_resource_c *res = find_resource(scanout_resource_id);
++    if (res != NULL) {
++      vg_wr32(resp + resp_len, 0); resp_len += 4;  // x
++      vg_wr32(resp + resp_len, 0); resp_len += 4;  // y
++      vg_wr32(resp + resp_len, res->width); resp_len += 4;
++      vg_wr32(resp + resp_len, res->height); resp_len += 4;
++      vg_wr32(resp + resp_len, 1); resp_len += 4;  // enabled
++      vg_wr32(resp + resp_len, 0); resp_len += 4;  // flags
++    }
++  }
++  // pmodes[1..15]: all disabled.
++  for (int i = 1; i < 16; i++) {
++    memset(resp + resp_len, 0, 20);
++    resp_len += 20;
++  }
++}
++
++void bx_virtio_gpu_c::cmd_resource_create_2d(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + resource_id(4) + format(4) + width(4) + height(4) = 40 bytes.
++  if (cmd_len < 40) {
++    resp_len = 0;  // will get ERR_UNSPEC
++    return;
++  }
++  Bit32u resource_id = vg_rd32(cmd + 24);
++  Bit32u format = vg_rd32(cmd + 28);
++  Bit32u width = vg_rd32(cmd + 32);
++  Bit32u height = vg_rd32(cmd + 36);
++
++  if (resource_id == 0) {
++    // QEMU: id==0 -> ERR_INVALID_RESOURCE_ID
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  if (find_resource(resource_id) != NULL) {
++    // Duplicate -> ERR_INVALID_RESOURCE_ID
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  if (!is_supported_format(format)) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++    resp_len = 24;
++    return;
++  }
++  if (num_resources >= BX_VIRTIO_GPU_MAX_RESOURCES) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
++    resp_len = 24;
++    return;
++  }
++
++  // Create the resource.
++  bx_virtio_gpu_resource_c *res = new bx_virtio_gpu_resource_c();
++  res->id = resource_id;
++  res->format = format;
++  res->width = width;
++  res->height = height;
++  res->stride = ((width * VG_FMT_BPP(format) + 0x1f) >> 5) * 4;
++  res->backing_attached = false;
++  res->nr_entries = 0;
++  res->has_image = false;
++  res->image = NULL;
++  res->image_size = 0;
++
++  resources[num_resources++] = res;
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_resource_unref(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + resource_id(4) + padding(4) = 32 bytes.
++  if (cmd_len < 32) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u resource_id = vg_rd32(cmd + 24);
++  bx_virtio_gpu_resource_c *res = find_resource(resource_id);
++  if (res == NULL) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  resource_destroy(res);
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_set_scanout(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + rect(16) + scanout_id(4) + resource_id(4) = 48 bytes.
++  if (cmd_len < 48) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u scanout_id = vg_rd32(cmd + 40);
++  Bit32u resource_id = vg_rd32(cmd + 44);
++
++  if (scanout_id >= 1) {
++    // We only support one scanout.
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID);
++    resp_len = 24;
++    return;
++  }
++  if (resource_id == 0) {
++    // Disable the scanout.
++    scanout_resource_id = 0;
++    vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++    resp_len = 24;
++    return;
++  }
++  bx_virtio_gpu_resource_c *res = find_resource(resource_id);
++  if (res == NULL) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  scanout_resource_id = resource_id;
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_resource_flush(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + rect(16) + resource_id(4) + padding(4) = 48 bytes.
++  if (cmd_len < 48) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u resource_id = vg_rd32(cmd + 40);
++  bx_virtio_gpu_resource_c *res = find_resource(resource_id);
++  if (res == NULL) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  // Non-blob resource: FLUSH is a no-op (no display backend).
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_transfer_to_host_2d(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + rect(16) + offset(8) + resource_id(4) + padding(4) = 56 bytes.
++  if (cmd_len < 56) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u r_x = vg_rd32(cmd + 24);
++  Bit32u r_y = vg_rd32(cmd + 28);
++  Bit32u r_w = vg_rd32(cmd + 32);
++  Bit32u r_h = vg_rd32(cmd + 36);
++  Bit64u offset = vg_rd64(cmd + 40);
++  Bit32u resource_id = vg_rd32(cmd + 48);
++
++  bx_virtio_gpu_resource_c *res = find_resource(resource_id);
++  if (res == NULL) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  if (!res->has_image) {
++    // No image (blob or not yet backed).
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  if (!res->backing_attached) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  // Bounds check.
++  if (r_x + r_w > res->width || r_y + r_h > res->height) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++    resp_len = 24;
++    return;
++  }
++
++  // Copy guest backing -> device shadow.  For simplicity, we only handle
++  // the full-width fast path (QEMU does this too when the rect covers the
++  // full width).  For partial rects, we copy row by row.
++  Bit32u bpp = VG_FMT_BPP(res->format);
++  if (r_x == 0 && r_w == res->width) {
++    // Full-width fast path.
++    Bit64u src_offset = offset + (Bit64u)r_y * res->stride;
++    Bit64u dst_offset = (Bit64u)r_y * res->stride;
++    Bit64u len = (Bit64u)res->stride * r_h;
++    // Read from guest, write to shadow.
++    Bit8u *tmp = new Bit8u[len];
++    DEV_MEM_READ_PHYSICAL(src_offset, len, tmp);
++    memcpy(res->image + dst_offset, tmp, len);
++    delete[] tmp;
++  } else {
++    // Row by row.
++    for (Bit32u h = 0; h < r_h; h++) {
++      Bit64u src_offset = offset + (Bit64u)r_y * res->stride +
++                           (Bit64u)r_x * bpp + (Bit64u)h * res->stride;
++      Bit64u dst_offset = (Bit64u)(r_y + h) * res->stride + (Bit64u)r_x * bpp;
++      Bit64u len = (Bit64u)r_w * bpp;
++      Bit8u *tmp = new Bit8u[len];
++      DEV_MEM_READ_PHYSICAL(src_offset, len, tmp);
++      memcpy(res->image + dst_offset, tmp, len);
++      delete[] tmp;
++    }
++  }
++
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_resource_attach_backing(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + resource_id(4) + nr_entries(4) + mem_entry[nr](16 each).
++  if (cmd_len < 32) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u resource_id = vg_rd32(cmd + 24);
++  Bit32u nr_entries = vg_rd32(cmd + 28);
++
++  bx_virtio_gpu_resource_c *res = find_resource(resource_id);
++  if (res == NULL) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  if (res->backing_attached) {
++    // Already attached -> ERR_UNSPEC (QEMU behavior).
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_UNSPEC);
++    resp_len = 24;
++    return;
++  }
++  if (nr_entries > BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++    resp_len = 24;
++    return;
++  }
++
++  // Read the mem_entry array.
++  Bit64u total_size = 0;
++  for (Bit32u i = 0; i < nr_entries; i++) {
++    Bit32u entry_off = 32 + i * 16;
++    if (cmd_len < entry_off + 16) {
++      vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++      resp_len = 24;
++      return;
++    }
++    res->addrs[i] = vg_rd64(cmd + entry_off);
++    res->lengths[i] = vg_rd32(cmd + entry_off + 8);
++    total_size += res->lengths[i];
++  }
++  res->nr_entries = nr_entries;
++
++  // Check that the total backing is at least the image size.
++  Bit64u image_size = (Bit64u)res->height * res->stride;
++  if (total_size < image_size) {
++    // Not enough backing -> ERR_INVALID_PARAMETER.
++    res->nr_entries = 0;
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++    resp_len = 24;
++    return;
++  }
++
++  res->backing_attached = true;
++
++  // Allocate the device shadow image.
++  if (image_size > 0) {
++    res->image = new Bit8u[image_size];
++    res->image_size = image_size;
++    res->has_image = true;
++    memset(res->image, 0, image_size);
++  }
++
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_resource_detach_backing(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + resource_id(4) + padding(4) = 32 bytes.
++  if (cmd_len < 32) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u resource_id = vg_rd32(cmd + 24);
++  bx_virtio_gpu_resource_c *res = find_resource(resource_id);
++  if (res == NULL) {
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++    resp_len = 24;
++    return;
++  }
++  res->backing_attached = false;
++  res->nr_entries = 0;
++  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
++  resp_len = 24;
++}
++
++void bx_virtio_gpu_c::cmd_get_edid(const Bit8u *cmd, unsigned cmd_len)
++{
++  // hdr(24) + scanout(4) + padding(4) = 32 bytes.
++  if (cmd_len < 32) {
++    resp_len = 0;
++    return;
++  }
++  Bit32u scanout = vg_rd32(cmd + 24);
++  if (scanout >= 1) {
++    // We only support one scanout.
++    vg_wr32(resp, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++    resp_len = 24;
++    return;
++  }
++
++  // Build a minimal 128-byte EDID with correct checksum.
++  Bit8u edid[128];
++  memset(edid, 0, sizeof(edid));
++
++  // Header
++  edid[0] = 0x00; edid[1] = 0xff; edid[2] = 0xff; edid[3] = 0xff;
++  edid[4] = 0xff; edid[5] = 0xff; edid[6] = 0xff; edid[7] = 0x00;
++
++  // Vendor/product (dummy EISA ID "BXV" = 0x18 0x4b 0x56, packed)
++  // EISA ID: 3 letters, each 5 bits, packed into 2 bytes.
++  // "BXV" = B(0x42) X(0x58) V(0x56) -> (0x42-0x40)<<10 | (0x58-0x40)<<5 | (0x56-0x40)
++  // = 0x02<<10 | 0x18<<5 | 0x16 = 0x0800 | 0x0300 | 0x16 = 0x0b16
++  // Wait, that's not right.  Let me just use a simple vendor ID.
++  // Actually, for a minimal EDID, the vendor/product can be anything.
++  // Let me use 0x00 0x00 0x00 0x00 for simplicity.
++  edid[8] = 0x00; edid[9] = 0x00; edid[10] = 0x00; edid[11] = 0x00;
++  edid[12] = 0x00; edid[13] = 0x00; edid[14] = 0x00; edid[15] = 0x00;
++
++  // Version 1.4
++  edid[16] = 0x01; edid[17] = 0x04;
++
++  // Basic display params: digital, 8bpp, etc.
++  edid[18] = 0xa5;  // digital, 8bpp
++  edid[19] = 0x34;  // max h size
++  edid[20] = 0x20;  // max v size
++  edid[21] = 0x78;  // gamma
++  edid[22] = 0x23;  // features
++
++  // Color characteristics (standard sRGB)
++  edid[23] = 0xfc; edid[24] = 0x81; edid[25] = 0xa4; edid[26] = 0x55;
++  edid[27] = 0x4d; edid[28] = 0x9d; edid[29] = 0x25; edid[30] = 0x12;
++  edid[31] = 0x50; edid[32] = 0x54;
++
++  // Established timings: 640x480@60, 800x600@60
++  edid[33] = 0x21; edid[34] = 0x08; edid[35] = 0x00;
++
++  // Standard timings: 8 entries, all disabled (0x01 0x01)
++  for (int i = 0; i < 8; i++) {
++    edid[36 + i * 2] = 0x01;
++    edid[37 + i * 2] = 0x01;
++  }
++
++  // Descriptors: 4 x 18 bytes.  Put a dummy descriptor.
++  edid[54] = 0x00; edid[55] = 0x00; edid[56] = 0x00;
++
++  // Extension count
++  edid[126] = 0x00;
++
++  // Checksum: sum of all 128 bytes mod 256 == 0.
++  Bit8u sum = 0;
++  for (int i = 0; i < 127; i++) {
++    sum += edid[i];
++  }
++  edid[127] = (Bit8u)(0 - sum);
++
++  // Response: hdr(24) + size(4) + padding(4) + edid[128] = 160 bytes.
++  resp_len = 0;
++  vg_wr32(resp + resp_len, VIRTIO_GPU_RESP_OK_EDID); resp_len += 4;
++  vg_wr32(resp + resp_len, 0); resp_len += 4;  // flags
++  vg_wr64(resp + resp_len, 0); resp_len += 8;  // fence_id
++  vg_wr32(resp + resp_len, vg_rd32(cmd + 16)); resp_len += 4;  // ctx_id
++  resp[resp_len++] = 0; resp[resp_len++] = 0;  // ring_idx + pad
++  resp[resp_len++] = 0; resp[resp_len++] = 0;
++
++  vg_wr32(resp + resp_len, 128); resp_len += 4;  // size
++  vg_wr32(resp + resp_len, 0); resp_len += 4;    // padding
++  memcpy(resp + resp_len, edid, 128); resp_len += 128;
++}
++
++void bx_virtio_gpu_c::cmd_unknown(const Bit8u *cmd)
++{
++  vg_wr32(resp, VIRTIO_GPU_RESP_ERR_UNSPEC);
++  resp_len = 24;
++}
++
++// ---------------------------------------------------------------------------
++// Resource management
++// ---------------------------------------------------------------------------
++
++bx_virtio_gpu_resource_c *bx_virtio_gpu_c::find_resource(Bit32u id)
++{
++  for (unsigned i = 0; i < num_resources; i++) {
++    if ((resources[i] != NULL) && (resources[i]->id == id)) {
++      return resources[i];
++    }
++  }
++  return NULL;
++}
++
++void bx_virtio_gpu_c::resource_destroy(bx_virtio_gpu_resource_c *res)
++{
++  if (res == NULL) {
++    return;
++  }
++  // Disable any scanout using this resource.
++  if (scanout_resource_id == res->id) {
++    scanout_resource_id = 0;
++  }
++  if (res->image != NULL) {
++    delete[] res->image;
++    res->image = NULL;
++  }
++  for (unsigned i = 0; i < num_resources; i++) {
++    if (resources[i] == res) {
++      for (unsigned j = i; j < num_resources - 1; j++) {
++        resources[j] = resources[j + 1];
++      }
++      resources[num_resources - 1] = NULL;
++      num_resources--;
++      break;
++    }
++  }
++  delete res;
++}
++
++void bx_virtio_gpu_c::build_config(void)
++{
++  // virtio_gpu_config is 20 bytes:
++  //   events_read (u32), events_clear (u32), num_scanouts (u32),
++  //   num_capsets (u32), blob_alignment (u32)
++  memset(config, 0, sizeof(config));
++  vg_wr32(config + 0, events);           // events_read
++  vg_wr32(config + 4, 0);                // events_clear (written by driver)
++  vg_wr32(config + 8, 1);                // num_scanouts = 1
++  vg_wr32(config + 12, 0);               // num_capsets = 0
++  vg_wr32(config + 16, 0);               // blob_alignment = 0
++}
++
++bool bx_virtio_gpu_c::is_supported_format(Bit32u fmt)
++{
++  switch (fmt) {
++    case 1: case 2: case 3: case 4:
++    case 67: case 68: case 121: case 134:
++      return true;
++    default:
++      return false;
++  }
++}
++
++#endif // BX_SUPPORT_PCI
+\ No newline at end of file
+diff --git a/bochs/iodev/virtio_gpu.h b/bochs/iodev/virtio_gpu.h
+new file mode 100644
+index 0000000..5295894
+--- /dev/null
++++ b/bochs/iodev/virtio_gpu.h
+@@ -0,0 +1,210 @@
++#ifndef BX_IODEV_VIRTIO_GPU_H
++#define BX_IODEV_VIRTIO_GPU_H
++
++#include "iodev.h"
++#include "pci.h"
++
++#define BX_VIRTIO_GPU_MAX_QUEUES   2      // 0 = ctrl (modern), 1 = cursor
++#define BX_VIRTIO_GPU_QUEUE_MAX   128    // max split-ring entries
++#define BX_VIRTIO_GPU_BAR_SIZE    0x4000 // 16 KiB, pow2ceil(0x3000) like QEMU
++#define BX_VIRTIO_GPU_COMMON_OFF  0x0000
++#define BX_VIRTIO_GPU_ISR_OFF     0x1000
++#define BX_VIRTIO_GPU_DEVICE_OFF  0x2000
++#define BX_VIRTIO_GPU_NOTIFY_OFF  0x3000
++#define BX_VIRTIO_GPU_NOTIFY_MULT 4      // queue_notify_off * 4
++#define BX_VIRTIO_GPU_CAP_START   0x40   // vendor capability list at 0x40
++#define BX_VIRTIO_GPU_CAP_NEXT    0x5c   // 0x40 + 16*2 + 20
++#define BX_VIRTIO_GPU_CAP_LEN     16     // virtio_pci_cap without the multiplier
++#define BX_VIRTIO_GPU_MAX_RESOURCES 64
++#define BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES 16
++#define BX_VIRTIO_GPU_MAX_CMD_BYTES 4096
++#define BX_VIRTIO_GPU_MAX_DESCS 8      // max descriptors per chain we follow
++
++// virtio-pci modern transport, struct virtio_pci_cap (linux/virtio_pci.h)
++#define VIRTIO_PCI_CAP_COMMON_CFG    1
++#define VIRTIO_PCI_CAP_NOTIFY_CFG    2
++#define VIRTIO_PCI_CAP_ISR_CFG       3
++#define VIRTIO_PCI_CAP_DEVICE_CFG    4
++#define VIRTIO_PCI_CAP_PCI_CFG       5
++
++// common cfg offsets (linux/virtio_pci.h)
++#define VC_DEVICE_FEATURE_SELECT     0
++#define VC_DEVICE_FEATURE            4
++#define VC_GUEST_FEATURE_SELECT      8
++#define VC_GUEST_FEATURE             12
++#define VC_MSIX_CONFIG               16
++#define VC_NUM_QUEUES                18
++#define VC_DEVICE_STATUS             20
++#define VC_CONFIG_GENERATION         21
++#define VC_QUEUE_SELECT              22
++#define VC_QUEUE_SIZE                24
++#define VC_QUEUE_MSIX_VECTOR         26
++#define VC_QUEUE_ENABLE              28
++#define VC_QUEUE_NOTIFY_OFF          30
++#define VC_QUEUE_DESC_LO             32
++#define VC_QUEUE_DESC_HI             36
++#define VC_QUEUE_AVAIL_LO            40
++#define VC_QUEUE_AVAIL_HI            44
++#define VC_QUEUE_USED_LO             48
++#define VC_QUEUE_USED_HI             52
++
++// device status bits (virtio_config.h)
++#define VIRTIO_CONFIG_S_ACKNOWLEDGE  0x01
++#define VIRTIO_CONFIG_S_DRIVER       0x02
++#define VIRTIO_CONFIG_S_DRIVER_OK    0x04
++#define VIRTIO_CONFIG_S_FEATURES_OK  0x08
++#define VIRTIO_CONFIG_S_FAILED       0x80
++
++// virtio-gpu protocol (virtio_gpu.h): control commands
++#define VIRTIO_GPU_CMD_GET_DISPLAY_INFO      0x0100
++#define VIRTIO_GPU_CMD_RESOURCE_CREATE_2D    0x0101
++#define VIRTIO_GPU_CMD_RESOURCE_UNREF        0x0102
++#define VIRTIO_GPU_CMD_SET_SCANOUT           0x0103
++#define VIRTIO_GPU_CMD_RESOURCE_FLUSH        0x0104
++#define VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D   0x0105
++#define VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING 0x0106
++#define VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING 0x0107
++#define VIRTIO_GPU_CMD_GET_CAPSET_INFO       0x0108
++#define VIRTIO_GPU_CMD_GET_CAPSET            0x0109
++#define VIRTIO_GPU_CMD_GET_EDID              0x010A
++#define VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID  0x010B
++#define VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB  0x010C
++#define VIRTIO_GPU_CMD_SET_SCANOUT_BLOB      0x010D
++#define VIRTIO_GPU_CMD_UPDATE_CURSOR         0x0300
++#define VIRTIO_GPU_CMD_MOVE_CURSOR           0x0301
++
++// virtio-gpu protocol: responses
++#define VIRTIO_GPU_RESP_OK_NODATA            0x1100
++#define VIRTIO_GPU_RESP_OK_DISPLAY_INFO      0x1101
++#define VIRTIO_GPU_RESP_OK_CAPSET_INFO       0x1102
++#define VIRTIO_GPU_RESP_OK_CAPSET            0x1103
++#define VIRTIO_GPU_RESP_OK_EDID              0x1104
++#define VIRTIO_GPU_RESP_OK_RESOURCE_UUID     0x1105
++#define VIRTIO_GPU_RESP_ERR_UNSPEC           0x1200
++#define VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY    0x1201
++#define VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID 0x1202
++#define VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID 0x1203
++#define VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID  0x1204
++#define VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER    0x1205
++
++// split-ring feature flags (virtio_ring.h)
++#define VIRTQ_DESC_F_NEXT   1
++#define VIRTQ_DESC_F_WRITE  2
++#define VIRTQ_AVAIL_F_NO_INTERRUPT 1
++
++// device-side resource model
++#define VG_FMT_BPP(fmt)  (((fmt) == 67 || (fmt) == 68 || (fmt) == 121 || (fmt) == 134) ? 4 : 3)
++
++class bx_virtio_gpu_resource_c {
++public:
++  Bit32u id;
++  Bit32u format;
++  Bit32u width;
++  Bit32u height;
++  Bit32u stride;       // row stride in bytes, ((width*bpp+31)>>5)*4 like QEMU
++  bool   backing_attached;
++  Bit32u nr_entries;
++  Bit64u addrs[BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES];
++  Bit32u lengths[BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES];
++  bool   has_image;    // image is only created once backing is attached
++  Bit8u *image;        // device-side shadow (TRANSFER_TO_HOST_2D destination)
++  Bit64u image_size;
++};
++
++class bx_virtio_gpu_c : public bx_pci_device_c {
++public:
++  bx_virtio_gpu_c();
++  virtual ~bx_virtio_gpu_c();
++
++  virtual void init(void);
++  virtual void reset(unsigned type);
++  virtual void register_state(void);
++  virtual void pci_bar_change_notify(void);
++  virtual void pci_write_handler(Bit8u address, Bit32u value, unsigned io_len);
++
++  static bool read_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool write_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++
++private:
++  bool mem_read(bx_phy_address addr, unsigned len, void *data);
++  bool mem_write(bx_phy_address addr, unsigned len, void *data);
++
++  // device-status FSM; 0 (reset) tears everything down and is idempotent
++  void write_device_status(Bit8u value);
++  void full_reset(void);
++
++  // split-ring queue access, all DMA through the Bochs memory handlers
++  bool queue_active(Bit16u qidx);
++  bool ring_pop(Bit16u qidx, Bit16u *head_idx, unsigned *out_count,
++                Bit64u *out_addr, unsigned max_descs,
++                Bit64u *out_len, Bit8u *out_dir);
++  bool ring_push_used(Bit16u qidx, Bit16u head_idx, Bit16u len);
++
++  // notifications: used ring -> ISR bit 0 -> level INTx; config -> ISR bit 1
++  void update_irq(void);
++  void notify_config_change(void);
++
++  // virtqueue processing
++  void process_queue(Bit16u qidx);
++  void process_ctrl_queue(void);
++  void process_cursor_queue(void);
++  // Builds the response in resp[]; the caller pushes it to the used ring.
++  void ctrl_dispatch(const Bit8u *hdr, unsigned hdr_len);
++  void write_response(Bit64u *out_addr, Bit64u *out_len, Bit8u *out_dir,
++                      unsigned count);
++
++  // individual control commands (QEMU virtio-gpu.c semantics)
++  void cmd_get_display_info(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_resource_create_2d(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_resource_unref(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_set_scanout(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_resource_flush(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_transfer_to_host_2d(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_resource_attach_backing(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_resource_detach_backing(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_get_edid(const Bit8u *cmd, unsigned cmd_len);
++  void cmd_unknown(const Bit8u *cmd);
++
++  bx_virtio_gpu_resource_c *find_resource(Bit32u id);
++  void resource_destroy(bx_virtio_gpu_resource_c *res);
++
++  // config space (virtio_gpu_config): events + scanout/capset counts
++  void build_config(void);
++  bool is_supported_format(Bit32u fmt);
++
++  bool enabled;
++  bool state_registered;
++
++  Bit8u  my_devfunc;        // PCI devfunc this device was registered at
++  Bit8u  status;
++  Bit8u  isr;
++  Bit8u  config_generation;
++  Bit8u  config[20];        // virtio_gpu_config (device cfg region)
++  Bit32u events;            // events_read contents
++  Bit16u queue_select;      // common-cfg queue_select mirror
++  Bit32u guest_feature_select;
++  Bit32u guest_feature;
++  Bit32u scanout_resource_id; // resource attached to scanout 0 (0 = none)
++
++  struct queue_t {
++    bool     configured;   // queue_size/addr written
++    bool     enabled;      // queue_enable != 0
++    Bit16u   size;         // entries
++    Bit16u   last_avail;   // last avail index seen by the device
++    Bit16u   next_used;    // device-side used index
++    Bit64u   desc_addr;
++    Bit64u   avail_addr;
++    Bit64u   used_addr;
++  } q[BX_VIRTIO_GPU_MAX_QUEUES];
++
++  bx_virtio_gpu_resource_c *resources[BX_VIRTIO_GPU_MAX_RESOURCES];
++  Bit32u num_resources;
++
++  // command scratch: response buffer + the raw command bytes
++  Bit8u  resp[BX_VIRTIO_GPU_MAX_CMD_BYTES];
++  Bit8u  cmd_buf[BX_VIRTIO_GPU_MAX_CMD_BYTES];
++  Bit16u resp_len;
++  bool   resp_pending;
++};
++
++#endif // BX_IODEV_VIRTIO_GPU_H
+\ No newline at end of file
+diff --git a/bochs/plugin.h b/bochs/plugin.h
+index 2d4df82..50b48a3 100644
+--- a/bochs/plugin.h
++++ b/bochs/plugin.h
+@@ -60,6 +60,7 @@ extern "C" {
+ #define BX_PLUGIN_PCI2ISA   "pci2isa"
+ #define BX_PLUGIN_PCI_IDE   "pci_ide"
+ #define BX_PLUGIN_NVME      "nvme"
++#define BX_PLUGIN_VIRTIO_GPU "virtio_gpu"
+ #define BX_PLUGIN_SB16      "sb16"
+ #define BX_PLUGIN_ES1370    "es1370"
+ #define BX_PLUGIN_NE2K      "ne2k"
+@@ -436,6 +437,7 @@ PLUGIN_ENTRY_FOR_MODULE(pci);
+ PLUGIN_ENTRY_FOR_MODULE(pci2isa);
+ PLUGIN_ENTRY_FOR_MODULE(pci_ide);
+ PLUGIN_ENTRY_FOR_MODULE(nvme);
++PLUGIN_ENTRY_FOR_MODULE(virtio_gpu);
+ PLUGIN_ENTRY_FOR_MODULE(pcidev);
+ PLUGIN_ENTRY_FOR_MODULE(usb_uhci);
+ PLUGIN_ENTRY_FOR_MODULE(usb_ohci);
