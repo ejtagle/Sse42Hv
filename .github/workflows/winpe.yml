@@ -134,6 +134,10 @@ env:
   WINPE_IMAGE_MB: "512"
   WINPE_CHS: "1044,16,63"
   WINPE_CPUS: "1"
+  # Post-EBS grace for the 2-CPU EXPERIMENTAL cells: the guest's own marker
+  # (COM2 echo or disk scan) is the primary stop evidence; this is the ceiling
+  # the disk scan is trusted after, and the per-cell budget still caps the run.
+  WINPE_2CPU_GRACE_SEC: "60"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -616,20 +620,56 @@ jobs:
           # COM2).  The wmic probe is the second, independent source: %NUMBER_OF_PROCESSORS%
           # is the environment's KeNumberProcessors-derived count, wmic's
           # NumberOfCores is what the kernel reports for the CPU itself.
+          #
+          # Attribution on the shared winpe.img.  A single injected startnet.cmd
+          # cannot bake a different literal prefix per cell - every cell boots
+          # the same WIM - so the guest picks the suffix from its own CPUID
+          # leaf 0 vendor string AND its processor count: a 2-vCPU AMD guest ->
+          # AMD2, a 2-vCPU Intel guest -> VTX2, every other guest keeps the bare
+          # marker shape.  Leaf 0 passes through the driver's overlay untouched
+          # (the overlay rewrites the hypervisor feature leaves, not the vendor
+          # string; the guest sees the host vendor - measured: the turion64_tyler
+          # cell's own gate log names AuthenticAMD), so the probe is the guest's
+          # own evidence of the CPU family it runs on.  The count half of the
+          # test is what protects the required 1-CPU OVMF cell: its guest keeps
+          # the bare "<prefix>-<n>-<n>" shape its own assertion scans for, and
+          # its marker can never be mistaken for the VTX2 cell's.  (A
+          # vendor-only pick would suffix the OVMF guest too - it is Intel - and
+          # both break the OVMF scan and collide on the shared image; a
+          # count-only pick, the shape this file tried first, mislabels any
+          # guest whose CPU count does not match its cell.)  The suffix is
+          # appended BEFORE the %RANDOM% digits, so the marker shape stays
+          # "<prefix>[-suffix]-<n>-<n>" for every cell.  Measured on the first
+          # 2-CPU run (49235504966): the VTX2 guest's startnet wrote a bare
+          # "<prefix>-<n>-<n>" marker - no suffix - so the per-cell assertions
+          # could not find it and the cell read as a guest failure when the
+          # console was on screen (console_vtx2.png).
           $markerLine = 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>%%d:\WINPE-MARK.TXT 2>nul'
           $startnet = @(
             '@echo off',
             'rem Windows-guest CI arm marker channel (docs/CI.md).',
-            ('set "MARK=' + $env:WINPE_MARKER_PREFIX + '-%RANDOM%-%RANDOM%"'),
+            'rem Per-cell marker suffix: the 2-CPU EXPERIMENTAL cells assert',
+            'rem -AMD2 (the turion64_tyler/SVM cell) / -VTX2 (the core2_penryn/',
+            'rem VT-x cell) so their markers are attributable on the shared',
+            'rem winpe.img.  Pick from the CPUID vendor string the guest itself',
+            'rem reads (leaf 0, passed through the driver overlay) AND its',
+            'rem processor count; any other guest keeps the bare marker shape.',
+            'set "SUFFIX="',
+            'wmic cpu get Manufacturer /Value > "%WINDIR%\TEMP\winpe-cpu.txt" 2>nul',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" (findstr /i /c:"AuthenticAMD" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=AMD2")',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" (findstr /i /c:"GenuineIntel" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=VTX2")',
+            ('set "MARK=' + $env:WINPE_MARKER_PREFIX + '"'),
+            'if defined SUFFIX set "MARK=%MARK%-%SUFFIX%"',
+            'set "MARK=%MARK%-%RANDOM%-%RANDOM%"',
             $markerLine,
-            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>COM2 2>nul',
-            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>COM1 2>nul',
-            'wmic cpu get NumberOfCores 1>>COM1 2>nul',
+            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>>COM2 2>nul',
+            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>>COM1 2>nul',
+            'wmic cpu get NumberOfCores,Manufacturer /Value 1>>COM1 2>nul',
             'wpeinit',
             $markerLine,
-            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>COM2 2>nul',
-            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>COM1 2>nul',
-            'wmic cpu get NumberOfCores 1>>COM1 2>nul',
+            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>>COM2 2>nul',
+            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>>COM1 2>nul',
+            'wmic cpu get NumberOfCores,Manufacturer /Value 1>>COM1 2>nul',
             'cmd.exe'
           ) -join "`r`n"
           [System.IO.File]::WriteAllText((Join-Path $env:WINPE_WORK 'marker.txt'),
@@ -1144,9 +1184,21 @@ jobs:
           $rip   = Join-Path $root 'rip_vtx2.txt'
           $cfgPath = Join-Path $root 'bochsrc_vtx2.txt'
           $budget = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
-          # A distinct prefix: the OVMF cell's marker (same run id, same disk)
-          # must not be mistaken for this guest's.
+          # The per-cell suffix (-VTX2) is picked by the guest from its own
+          # CPUID vendor string AND processor count (see the startnet.cmd
+          # injection): the OVMF cell's bare marker (1 CPU) and any AMD cell's
+          # -AMD2 marker must not be mistaken for this guest's.
           $markerPrefix = "$($env:WINPE_MARKER_PREFIX)-VTX2"
+          # The guest's own evidence channel: startnet.cmd writes
+          # "<prefix>-VTX2-<n>-<n> NPROC=<n>" to WINPE-MARK.TXT on every
+          # volume with a drive letter.  The COM2 serial echo is best-effort
+          # (this media has no reliable COM2 device the guest writes to -
+          # measured: the guest reached the console and the marker sat on the
+          # disk while COM2 stayed empty), so the disk marker is the primary
+          # stop evidence here, exactly as in the OVMF cell's belt-and-braces
+          # scan.  $bootGracSec is the post-EBS grace before the marker scan
+          # is believed; the budget still caps the cell.
+          $bootGracSec = [int]$env:WINPE_2CPU_GRACE_SEC
           $chs = $env:WINPE_CHS.Split(',')
           $cfg = @(
             '# CI-only EXPERIMENTAL: 2-CPU VT-x WinPE arm.  Same media as the',
@@ -1193,6 +1245,38 @@ jobs:
               } finally { $fs.Close() }
             } catch { return "" }
           }
+          # The guest's marker, read back out of the disk image bytes: a device
+          # the guest really has (the ATA volume this firmware booted from),
+          # unlike COM2, which this WinPE media has no device for.  Same
+          # shape as the OVMF cell's scan; only this cell's -VTX2 suffix is
+          # searched, so a bare or -AMD2 marker on the shared image is never
+          # attributed to this guest.
+          function Find-DiskMarker([string]$Path, [string]$Prefix) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            $pattern = [regex]::Escape($Prefix) + '-\d{1,5}-\d{1,5}'
+            $chunk = 4MB; $overlap = 128
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $buf = New-Object byte[] ($chunk + $overlap)
+                $carry = 0
+                while ($true) {
+                  $n = $fs.Read($buf, $carry, $chunk)
+                  if ($n -le 0) { break }
+                  $len = $carry + $n
+                  $m = [regex]::Match([System.Text.Encoding]::ASCII.GetString($buf, 0, $len), $pattern)
+                  if ($m.Success) { return $m.Value }
+                  if ($len -gt $overlap) {
+                    [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                    $carry = $overlap
+                  } else { $carry = $len }
+                }
+              } finally { $fs.Close() }
+            } catch { return "" }
+            return ""
+          }
           $sw = [Diagnostics.Stopwatch]::StartNew()
           $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
                -RedirectStandardOutput (Join-Path $root 'bochs_vtx2.stdout') `
@@ -1205,8 +1289,13 @@ jobs:
           # condition: on these 2-CPU arms the console stage is required, and
           # the guest keeps running for minutes after EBS (the 1-CPU arm needed
           # ~250 s from EBS to the console marker).  Stop at the guest's own
-          # marker (startnet ran - the primary evidence), or after a generous
-          # post-handoff grace / the budget, whichever comes first.
+          # evidence: its marker in COM2, its marker on the disk (the primary
+          # channel - COM2 is best-effort on this media), a definitive boot
+          # death, the post-EBS grace, or the budget, whichever comes first.
+          # Measured on run 49235504966: the guest reached the console and
+          # wrote its marker, but the COM2 echo never arrived and the old loop
+          # stopped only on COM2, so the cell burned its whole budget and read
+          # as a guest failure.
           $ebsAt   = $null
           $ebsWhy  = $null
           while ($true) {
@@ -1222,11 +1311,20 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
-            # Measured on run 49222134255: the 1-CPU OVMF cell wrote its disk
-            # marker ~315 s after EBS, but the 2-CPU VT-x guest was still in
-            # kernel MP-init at the old 420 s boundary (console on screen, no
-            # marker yet).  900 s of post-EBS grace gives startnet room; the
-            # 30 min budget still caps the cell.
+            if (($null -eq $ebsAt) -or (($sw.Elapsed.TotalSeconds - $ebsAt) -ge $bootGracSec)) {
+              if ((Find-DiskMarker $img $markerPrefix) -ne '') {
+                $stopWhy = 'disk-marker'
+                Write-Output ("+{0:N0} s: 2-CPU VT-x disk marker found - stopping" -f $sw.Elapsed.TotalSeconds)
+                break
+              }
+            }
+            # A definitive boot death is evidence, not a reason to wait: if the
+            # driver refuses or the kernel dies under the hypervisor the guest
+            # cannot reach startnet, so stop where the evidence is recorded.
+            if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
+            # 900 s of post-EBS grace gives startnet room; the budget still
+            # caps the cell.  The disk scan above is what normally ends the
+            # run sooner (the marker is written before the console settles).
             if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 900)) { $stopWhy = "ebs+900s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
@@ -1279,6 +1377,18 @@ jobs:
           $cfgPath = Join-Path $root 'bochsrc_amd2.txt'
           $budget = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
           $markerPrefix = "$($env:WINPE_MARKER_PREFIX)-AMD2"
+          # The guest's own evidence channel: startnet.cmd writes
+          # "<prefix>-AMD2-<n>-<n> NPROC=<n>" to WINPE-MARK.TXT on every
+          # volume with a drive letter (the suffix comes from the guest's own
+          # CPUID vendor probe - see the startnet.cmd injection).  The COM2
+          # serial echo is best-effort on this media (measured: the VT-x
+          # guest reached the console and COM2 stayed empty), so the disk
+          # marker is the primary stop evidence here too; this cell's failed
+          # run (49235504966) died at #VMEXIT 0x7F inside the kernel and never
+          # reached startnet, which the svm-shutdown-halt stop below records.
+          # $bootGracSec is the post-handoff grace before the marker scan is
+          # believed; the budget still caps the cell.
+          $bootGracSec = [int]$env:WINPE_2CPU_GRACE_SEC
           $chs = $env:WINPE_CHS.Split(',')
           $cfg = @(
             '# CI-only EXPERIMENTAL: the FIRST EVER WinPE boot on the SVM',
@@ -1325,6 +1435,36 @@ jobs:
               } finally { $fs.Close() }
             } catch { return "" }
           }
+          # The guest's marker, read back out of the disk image bytes: same
+          # shape as the VT-x arm's scan; only this cell's -AMD2 suffix is
+          # searched, so a bare or -VTX2 marker on the shared image is never
+          # attributed to this guest.
+          function Find-DiskMarker([string]$Path, [string]$Prefix) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            $pattern = [regex]::Escape($Prefix) + '-\d{1,5}-\d{1,5}'
+            $chunk = 4MB; $overlap = 128
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $buf = New-Object byte[] ($chunk + $overlap)
+                $carry = 0
+                while ($true) {
+                  $n = $fs.Read($buf, $carry, $chunk)
+                  if ($n -le 0) { break }
+                  $len = $carry + $n
+                  $m = [regex]::Match([System.Text.Encoding]::ASCII.GetString($buf, 0, $len), $pattern)
+                  if ($m.Success) { return $m.Value }
+                  if ($len -gt $overlap) {
+                    [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                    $carry = $overlap
+                  } else { $carry = $len }
+                }
+              } finally { $fs.Close() }
+            } catch { return "" }
+            return ""
+          }
           $sw = [Diagnostics.Stopwatch]::StartNew()
           $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
                -RedirectStandardOutput (Join-Path $root 'bochs_amd2.stdout') `
@@ -1350,6 +1490,18 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU SVM handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
+            # The disk marker is the primary channel (COM2 is best-effort on
+            # this media): scan the shared image for this cell's -AMD2 marker
+            # once the post-handoff grace has passed, exactly as the VT-x arm
+            # does.  Only -AMD2 matches, so neither the OVMF cell's bare marker
+            # nor the VT-x cell's -VTX2 marker is ever attributed here.
+            if ((($null -eq $handoffAt) -or (($sw.Elapsed.TotalSeconds - $handoffAt) -ge $bootGracSec))) {
+              if ((Find-DiskMarker $img $markerPrefix) -ne '') {
+                $stopWhy = 'disk-marker'
+                Write-Output ("+{0:N0} s: 2-CPU SVM disk marker found - stopping" -f $sw.Elapsed.TotalSeconds)
+                break
+              }
+            }
             # A definitive SVM death is evidence, not a reason to wait: the
             # guest can SHUTDOWN-exit (0x7F) and the VMM halts on its own stack
             # ("STOP-UNWIND REFUSED ... the machine halts"), measured on the
