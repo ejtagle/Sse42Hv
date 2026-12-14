@@ -1222,7 +1222,12 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 420)) { $stopWhy = "ebs+420s"; break }
+            # Measured on run 49222134255: the 1-CPU OVMF cell wrote its disk
+            # marker ~315 s after EBS, but the 2-CPU VT-x guest was still in
+            # kernel MP-init at the old 420 s boundary (console on screen, no
+            # marker yet).  900 s of post-EBS grace gives startnet room; the
+            # 30 min budget still caps the cell.
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 900)) { $stopWhy = "ebs+900s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
@@ -1345,7 +1350,15 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU SVM handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
-            if (($null -ne $handoffAt) -and (($sw.Elapsed.TotalSeconds - $handoffAt) -ge 420)) { $stopWhy = "handoff+420s"; break }
+            # A definitive SVM death is evidence, not a reason to wait: the
+            # guest can SHUTDOWN-exit (0x7F) and the VMM halts on its own stack
+            # ("STOP-UNWIND REFUSED ... the machine halts"), measured on the
+            # first 2-CPU SVM run.  Stop there so the capture records the halt;
+            # the assertion still runs and still fails - nothing is weakened.
+            if ($c2 -match 'STOP-UNWIND REFUSED') { $stopWhy = 'svm-shutdown-halt'; break }
+            # 900 s of post-handoff grace (same reasoning as the VT-x arm);
+            # the 30 min budget still caps it.
+            if (($null -ne $handoffAt) -and (($sw.Elapsed.TotalSeconds - $handoffAt) -ge 900)) { $stopWhy = "handoff+900s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU SVM booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
