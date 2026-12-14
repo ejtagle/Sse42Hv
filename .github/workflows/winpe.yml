@@ -409,12 +409,14 @@ jobs:
       # marker to the cell that booted it by comparing against the markers the
       # previous cell's assertion already accounted for.
       WINPE_MARKER_PREFIX: WINPE-CONSOLE-REACHED-${{ github.run_id }}
-      # The 2-CPU EXPERIMENTAL cells' wall budget, in minutes.  The console
-      # cell measured 598 s to ExitBootServices with FONTS present, so 20 min
-      # is a generous margin; a timeout fails the experimental cell, never
+      # The 2-CPU EXPERIMENTAL cells' wall budget, in minutes.  The 1-CPU console
+      # cell measured 816 s wall to the console marker (598 s of it to EBS), so
+      # the 2-CPU arms need the same plus margin for the second vCPU; 30 min
+      # covers boot + the post-EBS console grace, and the job's 120-minute
+      # timeout is the hard cap.  A timeout fails the experimental cell, never
       # skips it (the cell names carry EXPERIMENTAL and the steps are
       # continue-on-error, so the release gate still ignores them).
-      WINPE_2CPU_BUDGET_MINUTES: '20'
+      WINPE_2CPU_BUDGET_MINUTES: '30'
 
     steps:
       - name: Check out the pushed commit
@@ -1199,18 +1201,28 @@ jobs:
           $stopWhy = 'budget'
           $lastBeat = Get-Date
           $poll = 0
+          # The driver's EBS/handoff line is launch evidence, NOT a stop
+          # condition: on these 2-CPU arms the console stage is required, and
+          # the guest keeps running for minutes after EBS (the 1-CPU arm needed
+          # ~250 s from EBS to the console marker).  Stop at the guest's own
+          # marker (startnet ran - the primary evidence), or after a generous
+          # post-handoff grace / the budget, whichever comes first.
+          $ebsAt   = $null
+          $ebsWhy  = $null
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
             if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
             $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
-            # Stop when the guest writes its marker (startnet ran) or the
-            # driver reports the EBS handoff, whichever comes first; the
-            # console itself is the framebuffer, checked at assert time.
             $c2 = Read-Shared $com2
-            if ($c2 -match 'exit-summary why=ebs') { $stopWhy = 'ebs'; break }
+            if ($null -eq $ebsAt -and $c2 -match 'exit-summary why=ebs') {
+              $ebsAt  = $sw.Elapsed.TotalSeconds
+              $ebsWhy = 'ebs'
+              Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
+            }
             if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 420)) { $stopWhy = "ebs+420s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
@@ -1315,6 +1327,12 @@ jobs:
                -PassThru -WindowStyle Hidden
           $stopWhy = 'budget'
           $poll = 0
+          # Same as the VT-x arm: the SVM handoff is launch evidence, NOT a
+          # stop condition - the guest keeps running after it (the first-ever
+          # AMD run reached the kernel and its I/O under SVM before the
+          # handoff-stop fired).  Stop at the guest's own marker, or after a
+          # generous post-handoff grace / the budget.
+          $handoffAt = $null
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -1322,10 +1340,12 @@ jobs:
             $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
             $c2 = Read-Shared $com2
-            # The SVM backend's handoff is the launch evidence; the marker is
-            # the guest's own proof it ran.
-            if ($c2 -match 'SVM: ExitBootServices handoff') { $stopWhy = 'svm-handoff'; break }
+            if ($null -eq $handoffAt -and $c2 -match 'SVM: ExitBootServices handoff') {
+              $handoffAt = $sw.Elapsed.TotalSeconds
+              Write-Output ("+{0:N0} s: 2-CPU SVM handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
+            }
             if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
+            if (($null -ne $handoffAt) -and (($sw.Elapsed.TotalSeconds - $handoffAt) -ge 420)) { $stopWhy = "handoff+420s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU SVM booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
