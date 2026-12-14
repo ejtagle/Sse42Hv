@@ -1,0 +1,54 @@
+WinPE 10.0.26100.1 + Sse42HvDxe: the winpe-minint probe, 2026-12-14 (task/winpe-minint-probe).
+
+Verdict: (c) NO CHANGE. The pristine image has NO MiniNT key (see the findings doc);
+the winlogon->winpeshl swap is boot-fatal (0xc000021a). With the swap reverted the
+guest boots to the console and its powercfg /a is byte-for-byte the 2026-12-13 baseline refusal.
+
+Fixture: Bochs 3.1.devel (edkenv copy) + OVMF-s3-winpe.fd sha256 5B273B99...,
+core2_penryn_t9600, 2 vCPU, 3072 MB, ips=400000000, nogui, LFB base 0xC0000000,
+volatile journal disk. Media: pristine BOOT.WIM (FBCBDB1C...) edited offline with
+wimlib 1.14.5, boot index preserved. COM1 = firmware console, COM2 = driver.
+
+Run minint-v2: original winlogon.exe (DF933A2F...) restored + startnet.cmd v2
+(writes to every volume with a drive letter). The markers and powercfg text below
+were read back out of the run's journal - the guest's OWN disk writes, not host copies.
+
+--- guest startnet.cmd ladder (verbatim) ---
+S3-PROBE-PRE
+S3-PROBE-AFTER-WPEINIT NPROC=2
+S3-PROBE-BEFORE-SLEEP1
+S3-PROBE-AFTER-SLEEP1 rc=0
+S3-PROBE-DONE
+
+--- guest powercfg /a (verbatim, from the journal) ---
+The following sleep states are not available on this system:
+    Standby (S1)
+The system firmware does not support this standby state.
+Windows Preinstallation Environment does not support this standby state.
+An internal system component has disabled this standby state.
+Graphics
+    Standby (S2)
+The system firmware does not support this standby state.
+Windows Preinstallation Environment does not support this standby state.
+An internal system component has disabled this standby state.
+Graphics
+    Standby (S3)
+Windows Preinstallation Environment does not support this standby state.
+An internal system component has disabled this standby state.
+Graphics
+    Hibernate
+Windows does not support Hibernate during the upgrade process.
+Windows Preinstallation Environment does not support Hibernate.
+    Standby (S0 Low Power Idle)
+The system firmware does 
+
+--- driver PM1a trace (verbatim, COM2) ---
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x0 (size 2) SLP_TYP=0 S3=0 S5=0 armed=1 chain=1 slptyp=1/1 class=0 facs=0xBFBFB000 
+page=0x9F000
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x1 (size 2) SLP_TYP=0 S3=0 S5=0 armed=1 chain=1 slptyp=1/1 class=0 facs=0xBFBFB000 
+page=0x9F000
+
+The two writes are SLP_TYP=0 with SLP_EN clear - the OS boot-time accesses, not a
+sleep request. SetSuspendState returned rc=0 and the machine did not sleep; the
+refusal is guest-side, identical to the baseline.
+
