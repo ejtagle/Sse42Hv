@@ -48,6 +48,15 @@
 #include <Library/BaseLib.h>
 
 //
+// The refusal record API: the SHUTDOWN (0x7F) handler records its halt as a
+// named refusal, and SvmDisarmDeferredLaunch() (SvmHost.c) disarms the launch
+// from the CPU gate's refusal paths.  Svm.c and SvmHost.c both include this
+// header, so it must be reachable here too.  The module is flat at build time,
+// so the include resolves to the staged Sse42HvRefusal.h next to this file.
+//
+#include "Sse42HvRefusal.h"
+
+//
 // Build policy (SSE42HV_SVM_LAUNCH) lives in one small header so the bring-up
 // scripts can rewrite the staged copy instead of
 // passing a global -D that would warn in every translation unit that does not
@@ -1823,6 +1832,23 @@ SvmArmDeferredLaunch (
 **/
 BOOLEAN
 SvmDeferredLaunchArmed (
+  VOID
+  );
+
+/**
+  Disarm a previously armed deferred launch.  The CPU gate's AMD branch arms at
+  driver entry (SvmArmDeferredLaunch), then runs its own gates - the host
+  identity-map self-test among them - which can still REFUSE the install.  A
+  refusal that leaves the launch armed is a fail-closed violation: SvmDeferredLaunch
+  and Sse42HvDeferredLaunch both check SvmDeferredLaunchArmed() and would fire the
+  launch at ExitBootServices even though the driver refused the machine.  Call
+  this from every refusal path that runs after the arming, so the armed flag and
+  the refusal decision can never disagree.  The launch itself is allocation-free
+  and refuses with EFI_NOT_READY when unarmed; disarming only flips the flag the
+  launch already checks.
+**/
+VOID
+SvmDisarmDeferredLaunch (
   VOID
   );
 

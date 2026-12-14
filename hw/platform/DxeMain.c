@@ -1539,6 +1539,13 @@ ShouldRunHereAmd (
         "(%r); refusing rather than half-installing the backend",
         HookStatus
         );
+      //
+      // Fail closed: the launch is armed but its only trigger is gone, so disarm
+      // it.  SvmDeferredLaunch()/Sse42HvDeferredLaunch() both gate on
+      // SvmDeferredLaunchArmed(); leaving it set would fire the launch at
+      // ExitBootServices with no trigger to hand the guest off.
+      //
+      SvmDisarmDeferredLaunch ();
       return FALSE;
     }
 
@@ -1584,6 +1591,14 @@ ShouldRunHereAmd (
         (UINT64)Idmap.CpuidExits, (UINT64)Idmap.HltExits,
         (UINT64)Idmap.OtherExits
         );
+      //
+      // Fail closed: the identity-map gate refused the install AFTER the launch
+      // was armed.  Disarm it, or SvmDeferredLaunch()/Sse42HvDeferredLaunch()
+      // would still fire the guest at ExitBootServices on a machine this driver
+      // just refused.  The refusal record is already published; this only makes
+      // the armed flag agree with it.
+      //
+      SvmDisarmDeferredLaunch ();
       return FALSE;
     }
   }
@@ -1637,6 +1652,12 @@ ShouldRunHereAmd (
         "machine must not be reported as virtualized",
         ProtoStatus
         );
+      //
+      // Fail closed: the install is refused but the launch is still armed, so
+      // disarm it.  A refused machine must not be virtualized at
+      // ExitBootServices.
+      //
+      SvmDisarmDeferredLaunch ();
       return FALSE;
     }
   }

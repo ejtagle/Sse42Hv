@@ -829,6 +829,30 @@ SvmDeferredLaunchArmed (
 }
 
 /**
+  Disarm a previously armed deferred launch (see the header).  Every CPU-gate
+  refusal that runs after SvmArmDeferredLaunch() - the host identity-map
+  self-test, the protocol install - must call this, or the armed flag outlives
+  the refusal and SvmDeferredLaunch()/Sse42HvDeferredLaunch() fire the launch
+  at ExitBootServices anyway.  The flag is also a published scalar (the exit
+  path reads the copy's BSS), so the disarmed value is synced into it; the
+  launch itself refuses with EFI_NOT_READY when unarmed.
+**/
+VOID
+SvmDisarmDeferredLaunch (
+  VOID
+  )
+{
+  if (!mSvmDeferredArmed) {
+    return;
+  }
+  mSvmDeferredArmed = FALSE;
+  SvmHostSyncScalar (&mSvmDeferredArmed, sizeof (mSvmDeferredArmed));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: deferred launch DISARMED - a post-arm refusal stands; "
+          "ExitBootServices must not launch (the machine continues natively)\n"));
+}
+
+/**
   Fill the BSP's guest VMCB from the LIVE firmware state.
 
   This is the heart of the capture-and-launch design: the guest the VMM creates
@@ -1753,6 +1777,9 @@ SvmArmDeferredLaunch (IN EFI_HANDLE ImageHandle)
 
 BOOLEAN
 SvmDeferredLaunchArmed (VOID) { return FALSE; }
+
+VOID
+SvmDisarmDeferredLaunch (VOID) { }
 
 VOID
 SvmLaunchQuiesceTimer (IN BOOLEAN BootServicesIntact)
