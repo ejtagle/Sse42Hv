@@ -1203,7 +1203,7 @@ jobs:
             Start-Sleep -Seconds 10
             $poll++
             if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
-            $elapsed = [int](Get-Date).Subtract($sw.StartTime).TotalSeconds
+            $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
             # Stop when the guest writes its marker (startnet ran) or the
             # driver reports the EBS handoff, whichever comes first; the
@@ -1319,7 +1319,7 @@ jobs:
             Start-Sleep -Seconds 10
             $poll++
             if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
-            $elapsed = [int](Get-Date).Subtract($sw.StartTime).TotalSeconds
+            $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
             $c2 = Read-Shared $com2
             # The SVM backend's handoff is the launch evidence; the marker is

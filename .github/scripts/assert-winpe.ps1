@@ -230,7 +230,7 @@ if ($SvmMode) {
     Forbid "AMD: no VMX initialisation"    $com2 'initialising VMX'
     Forbid "AMD: no VMLAUNCH"              $com2 'VMLAUNCH'
     Forbid "AMD: no VmxInitialize"         $com2 'VmxInitialize'
-    Forbid "AMD: guest sees one CPU"       $com2 'the guest will see 1 CPU'
+    Forbid "AMD: no AP-invariant failure"  $com2 'AP invariant FAILED'
     $launchOk = $com2 -match "SVM: launch guest's first #VMEXIT code=0x[0-9A-Fa-f]+"
     $ebsWhy   = $com2 -match 'SVM: ExitBootServices handoff'
 }
