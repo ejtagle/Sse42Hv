@@ -1152,10 +1152,31 @@ jobs:
   # sha256 against the one the `ovmf` job published.
   # ---------------------------------------------------------------------------
   boot-amd:
-    name: one image on two CPU models - VMX on Penryn, SVM on Turion (Linux)
+    name: one image on two CPU models - VMX on Penryn, SVM on Turion (Linux) - ${{ matrix.arm }}
     needs: [bochs, ovmf]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Split into a matrix 2026-12-13: the three CPU models used to run
+    # sequentially in ONE job (~18 min).  Each entry boots its own model on its
+    # own runner and asserts its own markers; every Need/Forbid from the
+    # original single job is preserved below, unweakened, in the matching entry.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: intel
+            name: intel - core2_penryn_t9600, 1 vCPU (VMX)
+            model: core2_penryn_t9600
+            cpu: "1"
+          - arm: amd
+            name: amd - turion64_tyler, 3 vCPUs (SVM)
+            model: turion64_tyler
+            cpu: "3"
+          # The third model is the fail-closed case: x86-64, no VT-x, no SVM.
+          - arm: neither
+            name: neither - p4_prescott_celeron_336, 1 vCPU (refusal)
+            model: p4_prescott_celeron_336
+            cpu: "1"
 
     steps:
       - name: Check out the pushed commit
@@ -1173,29 +1194,23 @@ jobs:
           name: ovmf-ci-firmware
           path: rig/ovmf
 
-      - name: Run the SAME firmware on three CPU models
+      - name: Run the SAME firmware on ${{ matrix.model }}
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
           sha256sum rig/ovmf/OVMF-ci-amd.fd
-          run_one() {
-            model="$1"; cpu="$2"; out="$3"
-            cp rig/ovmf/OVMF-ci-amd.fd rig/ovmf/OVMF.fd
-            bash .github/scripts/run-rig.sh --cpu "$cpu" --mode launcher \
-              --cpu-model "$model" \
-              --marker "CI-LAUNCHER: guest workload done" --timeout 420 \
-              2>&1 | tee "rig/run-$out.log"
-            mkdir -p "rig/$out"
-            for f in com1.out com2.out bochs.log; do
-              if [ -f "rig/$f" ]; then cp "rig/$f" "rig/$out/$f"; fi
-            done
-          }
-          run_one core2_penryn_t9600 1 intel
-          run_one turion64_tyler 3 amd
-          # The third model is the fail-closed case: x86-64, no VT-x, no SVM.
-          run_one p4_prescott_celeron_336 1 neither
+          cp rig/ovmf/OVMF-ci-amd.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu "${{ matrix.cpu }}" --mode launcher \
+            --cpu-model "${{ matrix.model }}" \
+            --marker "CI-LAUNCHER: guest workload done" --timeout 420 \
+            2>&1 | tee "rig/run-${{ matrix.arm }}.log"
+          mkdir -p "rig/${{ matrix.arm }}"
+          for f in com1.out com2.out bochs.log; do
+            if [ -f "rig/$f" ]; then cp "rig/$f" "rig/${{ matrix.arm }}/$f"; fi
+          done
 
-      - name: Assert one image, three outcomes
+      - name: Assert one image, three outcomes - intel (VMX)
+        if: matrix.arm == 'intel'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1221,6 +1236,27 @@ jobs:
           Forbid $i2 'Intel: no SVM path line'           '\[Sse42Hv\] SVM'
           Forbid $i2 'Intel: no SVM S3 publisher'        'S3-SVM'
           Forbid $i2 'Intel: no launch failure'          'deferred launch FAILED'
+
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Output ("::error title=TWO-MODEL ASSERTION (intel)::" + $_) }
+            Write-Output ("TWO-MODEL intel: FAILED (" + $errors.Count + " assertion(s))")
+            exit 1
+          }
+          Write-Output '::notice title=TWO-MODEL intel::Intel=VMX (SVM-entry-calls=0); one firmware'
+
+      - name: Assert one image, three outcomes - amd (SVM)
+        if: matrix.arm == 'amd'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors = @()
+          function Get-Log([string]$p) { if ([IO.File]::Exists($p)) { return [IO.File]::ReadAllText($p) } else { return '' } }
+          function Need($text, $what, $pattern) {
+            if ($text -notmatch $pattern) { $script:errors += "MISSING: $what (pattern: $pattern)" }
+          }
+          function Forbid($text, $what, $pattern) {
+            if ($text -match $pattern) { $script:errors += "FORBIDDEN: $what (pattern: $pattern)" }
+          }
 
           $a2 = Get-Log 'rig/amd/com2.out'
           $a1 = Get-Log 'rig/amd/com1.out'
@@ -1254,6 +1290,27 @@ jobs:
           Forbid $a2 'AMD: no SVM refusal'               'SVM: REFUSE'
           Forbid $a2 'AMD: no launch failure'            'deferred launch FAILED'
 
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Output ("::error title=TWO-MODEL ASSERTION (amd)::" + $_) }
+            Write-Output ("TWO-MODEL amd: FAILED (" + $errors.Count + " assertion(s))")
+            exit 1
+          }
+          Write-Output '::notice title=TWO-MODEL amd::AMD=SVM (VMX-entry-calls=0); one firmware'
+
+      - name: Assert one image, three outcomes - neither (Prescott refusal)
+        if: matrix.arm == 'neither'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors = @()
+          function Get-Log([string]$p) { if ([IO.File]::Exists($p)) { return [IO.File]::ReadAllText($p) } else { return '' } }
+          function Need($text, $what, $pattern) {
+            if ($text -notmatch $pattern) { $script:errors += "MISSING: $what (pattern: $pattern)" }
+          }
+          function Forbid($text, $what, $pattern) {
+            if ($text -match $pattern) { $script:errors += "FORBIDDEN: $what (pattern: $pattern)" }
+          }
+
           $n2 = Get-Log 'rig/neither/com2.out'
           $n1 = Get-Log 'rig/neither/com1.out'
           Need $n2 'neither: named no-VT-x refusal'     'CPU gate: REFUSE - CPUID.1H:ECX.VMX=0'
@@ -1264,28 +1321,26 @@ jobs:
           if ($n1 -match 'guest workload done') { $errors += 'FORBIDDEN: neither: the guest workload ran on a CPU with no backend' }
 
           if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Output ("::error title=TWO-MODEL ASSERTION::" + $_) }
-            Write-Output ("TWO-MODEL: FAILED (" + $errors.Count + " assertion(s))")
+            $errors | ForEach-Object { Write-Output ("::error title=TWO-MODEL ASSERTION (neither)::" + $_) }
+            Write-Output ("TWO-MODEL neither: FAILED (" + $errors.Count + " assertion(s))")
             exit 1
           }
-          Write-Output '::notice title=TWO-MODEL::Intel=VMX (SVM-entry-calls=0), AMD=SVM (VMX-entry-calls=0), Prescott=refused; one firmware'
+          Write-Output '::notice title=TWO-MODEL neither::Prescott=refused (named, fail-closed); one firmware'
 
       - name: Publish the evidence
         if: always()
         shell: bash
         run: |
-          for d in intel amd neither; do
-            echo "::notice title=TWO-MODEL $d::com2 $(wc -c < rig/$d/com2.out 2>/dev/null || echo 0) B, com1 $(wc -c < rig/$d/com1.out 2>/dev/null || echo 0) B"
-          done
-          if [ -f rig/intel/com2.out ]; then
-            echo "::notice title=TWO-MODEL backend lines::$(grep -a 'backend:' rig/intel/com2.out rig/amd/com2.out 2>/dev/null | tr '\n' ' ' | cut -c1-1900)"
+          echo "::notice title=TWO-MODEL ${{ matrix.arm }}::com2 $(wc -c < rig/${{ matrix.arm }}/com2.out 2>/dev/null || echo 0) B, com1 $(wc -c < rig/${{ matrix.arm }}/com1.out 2>/dev/null || echo 0) B"
+          if [ -f rig/${{ matrix.arm }}/com2.out ]; then
+            echo "::notice title=TWO-MODEL backend lines (${{ matrix.arm }})::$(grep -a 'backend:' rig/${{ matrix.arm }}/com2.out 2>/dev/null | tr '\n' ' ' | cut -c1-1900)"
           fi
 
-      - name: Upload the two-model evidence
+      - name: Upload the two-model evidence - ${{ matrix.arm }}
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rig-output-two-model
+          name: rig-output-two-model-${{ matrix.arm }}
           path: rig/
           if-no-files-found: warn
           retention-days: 14
@@ -1689,10 +1744,32 @@ jobs:
   # and PcdSse42HvS3ForceWakeChain=TRUE, the branch the AMD backend owns.
   # ---------------------------------------------------------------------------
   boot-linux-amd:
-    name: boot Linux on AMD-V (turion64_tyler) + the same firmware/guest on Penryn
+    name: boot Linux on AMD-V (turion64_tyler) + the same firmware/guest on Penryn - ${{ matrix.arm }}
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Split into a matrix 2026-12-13: the Penryn control and the Turion AMD arm
+    # used to run sequentially in ONE job.  Each entry boots and asserts its own
+    # arm on its own runner; the firmware, guest and KAT-audit setup is identical
+    # in both entries.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: intel
+            name: control - core2_penryn_t9600, 2 vCPUs (VT-x)
+            model: core2_penryn_t9600
+            pci_vga: --pci-vga
+            timeout_s: "900"
+            mode: linux-2cpu
+            assert_desc: "the Penryn control is the same 2-CPU Linux boot"
+          - arm: amd
+            name: amd - turion64_tyler, 2 vCPUs (SVM)
+            model: turion64_tyler
+            pci_vga: ""
+            timeout_s: "1200"
+            mode: svm-linux
+            assert_desc: "KAT, SVM install/identity map/VMRUN, Linux boot, 2 CPUs online with the OS-started AP, no crash"
 
     steps:
       - name: Check out the pushed commit
@@ -1722,54 +1799,29 @@ jobs:
           mkdir -p rig
           python3 tools/kat_registration.py | tee rig/kat-audit.txt
 
-      - name: "Control: the same firmware and guest on Penryn (VT-x, 2 CPUs)"
+      - name: "Boot: the same firmware and guest on ${{ matrix.model }}"
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
           cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
-          bash .github/scripts/run-rig.sh --cpu 2 --mode linux --pci-vga \
-            --cpu-model core2_penryn_t9600 \
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux ${{ matrix.pci_vga }} \
+            --cpu-model ${{ matrix.model }} \
             --guest rig/guest/guest-normal.bin \
-            --marker "GUEST: DONE" --timeout 900 2>&1 | tee rig/run-intel.log
-          mkdir -p rig/intel
+            --marker "GUEST: DONE" --timeout ${{ matrix.timeout_s }} 2>&1 | tee rig/run-${{ matrix.arm }}.log
+          mkdir -p rig/${{ matrix.arm }}
           for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt vga.rgb vga-before.rgb vga-geom.txt; do
-            [ -f "rig/$f" ] && mv "rig/$f" "rig/intel/$f"
+            [ -f "rig/$f" ] && mv "rig/$f" "rig/${{ matrix.arm }}/$f"
           done
-          cat rig/intel/run-status.txt
+          cat rig/${{ matrix.arm }}/run-status.txt
 
-      - name: "Assert: the Penryn control is the same 2-CPU Linux boot"
+      - name: "Assert: ${{ matrix.assert_desc }}"
         if: always()
         shell: pwsh
         run: |
           ./.github/scripts/assert-rig.ps1 `
-            -Com1 rig/intel/com1.out -Com2 rig/intel/com2.out `
-            -BochsLog rig/intel/bochs.log -KatAudit rig/kat-audit.txt `
-            -Mode linux-2cpu
-          exit $LASTEXITCODE
-
-      - name: "AMD: the same firmware and guest on turion64_tyler (SVM)"
-        if: always()
-        run: |
-          set -euo pipefail
-          cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
-          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
-            --cpu-model turion64_tyler \
-            --guest rig/guest/guest-normal.bin \
-            --marker "GUEST: DONE" --timeout 1200 2>&1 | tee rig/run-amd.log
-          mkdir -p rig/amd
-          for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
-            [ -f "rig/$f" ] && mv "rig/$f" "rig/amd/$f"
-          done
-          cat rig/amd/run-status.txt
-
-      - name: "Assert: KAT, SVM install/identity map/VMRUN, Linux boot, 2 CPUs online with the OS-started AP, no crash"
-        if: always()
-        shell: pwsh
-        run: |
-          ./.github/scripts/assert-rig.ps1 `
-            -Com1 rig/amd/com1.out -Com2 rig/amd/com2.out `
-            -BochsLog rig/amd/bochs.log -KatAudit rig/kat-audit.txt `
-            -Mode svm-linux
+            -Com1 rig/${{ matrix.arm }}/com1.out -Com2 rig/${{ matrix.arm }}/com2.out `
+            -BochsLog rig/${{ matrix.arm }}/bochs.log -KatAudit rig/kat-audit.txt `
+            -Mode ${{ matrix.mode }}
           exit $LASTEXITCODE
 
       - name: Publish the assertion result and the evidence
@@ -1777,33 +1829,30 @@ jobs:
         shell: bash
         run: |
           failed=0
-          for arm in intel amd; do
-            if [ -s "rig/$arm/assertion-errors.txt" ]; then
-              while IFS= read -r line; do
-                if [ -n "$line" ]; then echo "::error title=RIG ASSERTION ($arm)::$line"; failed=1; fi
-              done < "rig/$arm/assertion-errors.txt"
-            elif [ -f "rig/$arm/assertion-errors.txt" ]; then
-              echo "::notice title=RIG ASSERTION ($arm)::clean (no missing or forbidden marker)"
-            else
-              echo "::error title=RIG ASSERTION ($arm)::assert-rig.ps1 wrote no result"
-              failed=1
-            fi
-            if [ -s "rig/$arm/assertion-evidence.txt" ]; then
-              echo "::notice title=RIG EVIDENCE ($arm)::$(tr '\n' ' ' < "rig/$arm/assertion-evidence.txt" | cut -c1-1900)"
-            fi
-          done
-          for arm in intel amd; do
-            if [ -f "rig/$arm/com2.out" ]; then
-              echo "::notice title=AMD ARM ($arm) backend::$(grep -a 'backend: ' rig/$arm/com2.out | tail -2 | tr '\n' ' ' | cut -c1-900)"
-            fi
-          done
+          arm='${{ matrix.arm }}'
+          if [ -s "rig/$arm/assertion-errors.txt" ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=RIG ASSERTION ($arm)::$line"; failed=1; fi
+            done < "rig/$arm/assertion-errors.txt"
+          elif [ -f "rig/$arm/assertion-errors.txt" ]; then
+            echo "::notice title=RIG ASSERTION ($arm)::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=RIG ASSERTION ($arm)::assert-rig.ps1 wrote no result"
+            failed=1
+          fi
+          if [ -s "rig/$arm/assertion-evidence.txt" ]; then
+            echo "::notice title=RIG EVIDENCE ($arm)::$(tr '\n' ' ' < "rig/$arm/assertion-evidence.txt" | cut -c1-1900)"
+          fi
+          if [ -f "rig/$arm/com2.out" ]; then
+            echo "::notice title=AMD ARM ($arm) backend::$(grep -a 'backend: ' rig/$arm/com2.out | tail -2 | tr '\n' ' ' | cut -c1-900)"
+          fi
           exit $failed
 
-      - name: Upload the AMD real-OS evidence
+      - name: Upload the AMD real-OS evidence - ${{ matrix.arm }}
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rig-output-linux-amd
+          name: rig-output-linux-amd-${{ matrix.arm }}
           path: rig/
           if-no-files-found: warn
           retention-days: 14
