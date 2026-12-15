@@ -1029,33 +1029,59 @@ jobs:
             Start-Sleep -Seconds 10
           }
           if ($unRc -ne 0) {
-            # Verify-and-recover.  Measured three ways now: the first unmount
-            # fails with 0xc1420117 (open handle), a retry can land on
-            # 0xc142011d (partial unmount), and ONE Cleanup-Mountpoints pass
-            # is not enough to clear the stuck mount point - run 49600439752
-            # died on 0xc1420127 "already mounted for read/write access"
-            # right after a cleanup pass.  DISM's own 0xc142011d advice is
-            # the right order: the commit may already have landed, so
-            # (1) finish the unmount WITHOUT commit - that is what finalizes
-            # a partial unmount whose commit succeeded; (2) if the mount
-            # point is still stuck, cycle cleanup + remount with a bounded
-            # retry; (3) then prove the data - "probably" is not evidence.
-            $plainOut = & dism.exe /Unmount-Image /MountDir:"$mount" 2>&1 | Out-String
-            $plainRc = $LASTEXITCODE
-            $plainOut | Write-Output
-            Write-Output "recovery: plain unmount (no commit) rc=$plainRc"
+            # Verify-and-recover.  Measured three ways now: the first
+            # /Commit fails with 0xc1420117 (an open handle - run
+            # 49575987483), a retry lands on 0xc142011d "partial unmount,
+            # the commit probably succeeded" (run 49581652775), and on this
+            # DISM build (10.0.26100) the stuck mount registration SURVIVES
+            # /Cleanup-Mountpoints - the remount still dies on 0xc1420127
+            # "already mounted for read/write access" after three cleanup
+            # passes (runs 49600439752, 49605565309).  DISM's own 0xc142011d
+            # advice ("unmount without commit") is rejected by this build
+            # with rc=87, so the only lever left is the registration itself:
+            # it lives under HKLM\SOFTWARE\Microsoft\WIMMount\Mounted
+            # Images, one subkey per mount carrying a mount-path value (the
+            # documented fix for a stuck mount).  Clear the stale subkey
+            # for THIS mount dir, then remount and PROVE the data -
+            # "probably" is not evidence.
+            & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+            $normMount = $mount.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+            $skip = @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','PSIsContainer')
+            $cleared = 0
+            foreach ($root in @('HKLM:\SOFTWARE\Microsoft\WIMMount\Mounted Images',
+                                'HKLM:\SOFTWARE\WIMMount\MountedImages')) {
+              if (-not (Test-Path $root)) { continue }
+              foreach ($sub in @(Get-ChildItem -Path $root -ErrorAction SilentlyContinue)) {
+                $item = Get-ItemProperty -Path $sub.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $item) { continue }
+                $hit = $false
+                foreach ($prop in $item.PSObject.Properties) {
+                  if ($skip -notcontains $prop.Name) {
+                    $v = $prop.Value
+                    if ($null -ne $v) {
+                      $vn = ([string]$v).Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+                      if ($vn.Contains($normMount)) { $hit = $true; break }
+                    }
+                  }
+                }
+                if ($hit) {
+                  Remove-Item -Path $sub.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                  $cleared++
+                  Write-Output "recovery: cleared stale WIMMount registration '$($sub.PSChildName)'"
+                }
+              }
+            }
+            Write-Output "recovery: cleared $cleared stale WIMMount registration(s) for $mount"
             $remounted = $false
             $rmOut = ''
             for ($k = 1; $k -le 3; $k++) {
-              if ($plainRc -ne 0) {
-                & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
-                Start-Sleep -Seconds 5
-              }
               $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount" 2>&1 | Out-String
               if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
-              Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE"
+              Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE - cleanup + 5 s"
+              & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+              Start-Sleep -Seconds 5
             }
-            if (-not $remounted) { throw "recovery: could not remount $wim after the plain unmount (rc=$plainRc) and 3 cleanup/remount cycles - the wim state is unknown - $rmOut" }
+            if (-not $remounted) { throw "recovery: could not remount $wim after clearing the WIMMount registration and 3 cleanup/remount cycles - the wim state is unknown - $rmOut" }
             $rmTarget = Join-Path $mount 'Windows\System32\startnet.cmd'
             $rmContent = if (Test-Path $rmTarget) { Get-Content $rmTarget -Raw } else { '' }
             if ($rmContent -match 'vgpu-s3-journal') {
@@ -1223,25 +1249,53 @@ jobs:
                 Start-Sleep -Seconds 10
               }
               if (-not $unmountOk) {
-                # Verify-and-recover, same pattern as the startnet step -
-                # including the plain unmount first and the bounded
-                # cleanup/remount cycle (measured on run 49600439752: one
-                # cleanup pass left 0xc1420127 "already mounted for read/
-                # write access" and the remount died on it).
-                $plainOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" 2>&1 | Out-String
-                $plainRc = $LASTEXITCODE
-                $plainOut | Write-Output
-                Write-Output "recovery: plain unmount (no commit) rc=$plainRc"
+                # Verify-and-recover, same pattern as the startnet step and
+                # the same measured facts: this DISM build (10.0.26100)
+                # rejects a bare unmount with rc=87, and /Cleanup-
+                # Mountpoints leaves the 0xc1420127 "already mounted"
+                # registration stuck after three passes (runs 49600439752,
+                # 49605565309).  The registration lives under HKLM\...\
+                # WIMMount\Mounted Images; clear the stale subkey for this
+                # mount dir, then remount and PROVE the injection landed -
+                # "probably" is not evidence.  This step stays non-fatal in
+                # shape: every outcome is reported, only the final flag
+                # decides.
+                & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+                $normMount = $mountWim.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+                $skip = @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','PSIsContainer')
+                $cleared = 0
+                foreach ($root in @('HKLM:\SOFTWARE\Microsoft\WIMMount\Mounted Images',
+                                    'HKLM:\SOFTWARE\WIMMount\MountedImages')) {
+                  if (-not (Test-Path $root)) { continue }
+                  foreach ($sub in @(Get-ChildItem -Path $root -ErrorAction SilentlyContinue)) {
+                    $item = Get-ItemProperty -Path $sub.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $item) { continue }
+                    $hit = $false
+                    foreach ($prop in $item.PSObject.Properties) {
+                      if ($skip -notcontains $prop.Name) {
+                        $v = $prop.Value
+                        if ($null -ne $v) {
+                          $vn = ([string]$v).Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+                          if ($vn.Contains($normMount)) { $hit = $true; break }
+                        }
+                      }
+                    }
+                    if ($hit) {
+                      Remove-Item -Path $sub.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                      $cleared++
+                      Write-Output "recovery: cleared stale WIMMount registration '$($sub.PSChildName)'"
+                    }
+                  }
+                }
+                Write-Output "recovery: cleared $cleared stale WIMMount registration(s) for $mountWim"
                 $rmOut = ''
                 $remounted = $false
                 for ($k = 1; $k -le 3; $k++) {
-                  if ($plainRc -ne 0) {
-                    & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
-                    Start-Sleep -Seconds 5
-                  }
                   $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mountWim" 2>&1 | Out-String
                   if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
-                  Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE"
+                  Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE - cleanup + 5 s"
+                  & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+                  Start-Sleep -Seconds 5
                 }
                 if (-not $remounted) { Write-Output "::warning title=vgpu-driver::recovery remount failed after 3 cycles - $rmOut" }
                 else {
@@ -2799,6 +2853,44 @@ jobs:
             ${{ github.workspace }}/_winpe/run/bootmenu-console.png
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Force-unmount any leftover DISM mount points
+        if: always()
+        # Safety net for the post-job cleanup (actions/checkout / the runner's
+        # workspace teardown): a WIM left mounted makes the tree undeletable -
+        # Remove-Item hits access-denied on the mount point and the cleanup
+        # fails.  Both inject steps keep their mounts under WINPE_WORK; if one
+        # ever throws between mount and unmount (or is cancelled mid-flight),
+        # this step clears the registration first - DISM's own advice for a
+        # stuck mount, measured on the 0xc1420127 shape - then unmounts and
+        # discards.  Evidence-only in shape: never fails the job, and the
+        # media-deletion step below is the licence gate, which stays fatal.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $info = & dism.exe /Get-MountedImageInfo 2>&1 | Out-String
+          if ($info -notmatch 'Mount Directory|Mounting Directory') {
+            Write-Output "no DISM mount registrations left"
+            exit 0
+          }
+          Write-Output "leftover mount registrations detected - unmounting"
+          Write-Output $info
+          $work = $env:WINPE_WORK
+          if (Test-Path $work) {
+            & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+            foreach ($m in @((Join-Path $work 'mount'), (Join-Path $work 'vgpu-mount'))) {
+              $out = & dism.exe /Unmount-Image /MountDir:"$m" /Discard 2>&1 | Out-String
+              Write-Output "force-unmount $m rc=$LASTEXITCODE"
+              Write-Output $out
+              $out2 = & dism.exe /Unmount-Image /MountDir:"$m" /Commit 2>&1 | Out-String
+              Write-Output "  commit fallback rc=$LASTEXITCODE"
+              Write-Output $out2
+            }
+          }
+          & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+          Write-Output "final mount state:"
+          & dism.exe /Get-MountedImageInfo 2>&1 | Out-String | Write-Output
 
       - name: Delete the WinPE media and the disk image
         if: always()
