@@ -997,8 +997,23 @@ jobs:
           [System.IO.File]::WriteAllText($target, $startnetWithLadder + "`r`n", [System.Text.Encoding]::ASCII)
           Write-Output "spliced the virtio-gpu S3 ladder into startnet.cmd ($($startnetWithLadder.Length) bytes)"
 
-          & dism.exe /Unmount-Image /MountDir:"$mount" /Commit
-          if ($LASTEXITCODE -ne 0) { throw "dism unmount/commit failed: $LASTEXITCODE" }
+          # Unmount with retries.  Windows can leave a transient handle inside
+          # the mount directory (Defender / the indexer scanning the files this
+          # step just wrote), and the first commit then fails with 0xc1420117
+          # "The directory could not be completely unmounted" - observed in run
+          # 49575987483, after the identical step passed in run 49572451810.
+          # The handle clears within seconds, so a short sleep + retry is the
+          # fix; the step only fails when the retries are exhausted.
+          $unRc = -1
+          for ($i = 1; $i -le 6; $i++) {
+            $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Commit 2>&1 | Out-String
+            $unRc = $LASTEXITCODE
+            $unOut | Write-Output
+            if ($unRc -eq 0) { break }
+            Write-Output "unmount attempt $i/6 failed rc=$unRc - retrying in 5 s"
+            Start-Sleep -Seconds 5
+          }
+          if ($unRc -ne 0) { throw "dism unmount/commit failed rc=$unRc after 6 attempts - boot.wim may be left mounted" }
           $sw.Stop()
           Write-Output ("dism inject wall {0:N1} s, boot.wim now {1:N1} MB" -f $sw.Elapsed.TotalSeconds, ((Get-Item $wim).Length/1MB))
           "dism_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -1101,6 +1116,7 @@ jobs:
             $mountRc = $LASTEXITCODE
             $mountOut | Write-Output
             if ($mountRc -ne 0) { throw "dism /Mount-Image failed rc=$mountRc" }
+            $unmountOk = $false
             try {
               $dismOut = & dism.exe /Image:"$mountWim" /Add-Driver /Driver:"$drvLocal" /Recurse 2>&1 | Out-String
               $rc = $LASTEXITCODE
@@ -1118,12 +1134,23 @@ jobs:
               if ($list -match 'viogpudo') { Write-Output "viogpudo.inf listed in boot.wim drivers" }
               else { throw "viogpudo.inf not listed in boot.wim after /Add-Driver - the injection did not take" }
             } finally {
-              # Commit and unmount; never leave the image mounted.
-              $unOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" /Commit 2>&1 | Out-String
-              $unRc = $LASTEXITCODE
-              $unOut | Write-Output
-              if ($unRc -ne 0) { throw "dism /Unmount-Image /Commit failed rc=$unRc - boot.wim may be left mounted" }
+              # Commit and unmount, with retries: a transient handle inside the
+              # mount directory (Defender / indexer scanning the files just
+              # written) fails the first commit with 0xc1420117 (run
+              # 49575987483).  The flag is checked after this block so an
+              # unmount failure never masks the real failure from the try.
+              $unRc = -1
+              for ($i = 1; $i -le 6; $i++) {
+                $unOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" /Commit 2>&1 | Out-String
+                $unRc = $LASTEXITCODE
+                $unOut | Write-Output
+                if ($unRc -eq 0) { $unmountOk = $true; break }
+                Write-Output "unmount attempt $i/6 failed rc=$unRc - retrying in 5 s"
+                Start-Sleep -Seconds 5
+              }
+              if (-not $unmountOk) { Write-Output "::warning title=vgpu-driver::boot.wim unmount failed rc=$unRc after 6 attempts" }
             }
+            if (-not $unmountOk) { throw "boot.wim could not be unmounted after 6 attempts - the image is left mounted and later steps would fail on it" }
           } finally {
             # Dismount the ISO; nothing is committed to git.  Always runs, even
             # when the inject above threw, so the volume is never left locked.
