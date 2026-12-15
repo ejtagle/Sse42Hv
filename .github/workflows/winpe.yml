@@ -421,6 +421,19 @@ jobs:
       # skips it (the cell names carry EXPERIMENTAL and the steps are
       # continue-on-error, so the release gate still ignores them).
       WINPE_2CPU_BUDGET_MINUTES: '30'
+      # The virtio-gpu S3 EXPERIMENTAL arm (patch 0018 + the viogpudo vendor
+      # driver).  The ISO is the kubevirt-pinned virtio-win 0.1.266 build on the
+      # GCS mirror; the sha256 is the mirror's own digest and the in-job step
+      # verifies it before mounting.  Only this arm downloads and injects it.
+      VIRTIO_WIN_ISO_URL: https://storage.googleapis.com/builddeps/57b0f6dc8dc92dc2ae8621f8b1bfbd8a873de9bedc788c4c4b305ea28acc77cd
+      VIRTIO_WIN_ISO_SHA256: 57B0F6DC8DC92DC2AE8621F8B1BFBD8A873DE9BEDC788C4C4B305EA28ACC77CD
+      VIRTIO_WIN_ISO_MB: '691'
+      # The arm's wall budget, in minutes.  The guest reaches the console on
+      # this 1-CPU arm in ~816 s measured, and the ladder (powercfg /a + a real
+      # SetSuspendState) needs minutes more; 20 min is the ceiling, the guest's
+      # own markers are the stop evidence.  The cell is continue-on-error, so a
+      # timeout fails only the arm, never the job's required cells.
+      WINPE_VGPU_BUDGET_MINUTES: '20'
 
     steps:
       - name: Check out the pushed commit
@@ -644,9 +657,59 @@ jobs:
           # "<prefix>-<n>-<n>" marker - no suffix - so the per-cell assertions
           # could not find it and the cell read as a guest failure when the
           # console was on screen (console_vtx2.png).
+          #
+          # The vendor probe is a plain `reg query` on the CPU's Enum key -
+          # cmd-native, no wmic, no findstr.  Measured 2026-12-15 (run
+          # 49482459735, console_vgpu.png): this minimal WinPE has neither
+          # wmic nor findstr, and a batch line whose PIPELINE member is not
+          # found KILLS the whole batch even with >nul 2>nul on both members
+          # (host-measured: the old `wmic | findstr`-shaped lines and the old
+          # gate died at the first one; the three "The system cannot find the
+          # file specified." lines on screen are the unsuppressed 2>nul
+          # failures of the wmic lines, whose COM1 echo that follows never
+          # ran - com1_vgpu.out carries no guest text at all).  A single
+          # missing command WITHOUT a pipe only sets rc=9009 and the batch
+          # continues, so every probe below is pipe-free by construction.
           $markerLine = 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>%%d:\WINPE-MARK.TXT 2>nul'
+          # The screen is the one guest-visible channel this media always has:
+          # COM1/COM2 carry no guest text (measured on master's passing run:
+          # com1.out/com2.out hold only the driver's own serial lines) and the
+          # disk marker is read back out of the image after the run.  Echo the
+          # marker and the per-step progress to the console so the framebuffer
+          # screenshot attributes a missing marker (run 49463323165: the guest
+          # reached the final cmd.exe but no marker landed on any volume).
+          # Tool-environment probe: the screen records exactly which of the
+          # tools this media has, so a future "command not found" is
+          # attributable without re-reading the framebuffer.  Every probe is
+          # `where` (internal), never a pipe: a missing piped member kills
+          # the batch (measured above).
+          $toolProbe = @(
+            'echo [tools]',
+            'where findstr >nul 2>nul && echo [tools] findstr PRESENT || echo [tools] findstr ABSENT',
+            'where find >nul 2>nul && echo [tools] find PRESENT || echo [tools] find ABSENT',
+            'where wmic >nul 2>nul && echo [tools] wmic PRESENT || echo [tools] wmic ABSENT',
+            'where powercfg >nul 2>nul && echo [tools] powercfg PRESENT || echo [tools] powercfg ABSENT',
+            'where pnputil >nul 2>nul && echo [tools] pnputil PRESENT || echo [tools] pnputil ABSENT',
+            'if exist "%WINDIR%\System32\rundll32.exe" (echo [tools] rundll32 PRESENT) else (echo [tools] rundll32 ABSENT)'
+          )
+          # The suffix vendor probe: reg query dumps the CPU Identifier into a
+          # temp file and the two candidate matchers (findstr, else find) scan
+          # it.  Both are probed first; if neither exists the suffix stays
+          # unset and the marker keeps the bare shape - which is safe, because
+          # the 2-CPU cells' per-cell assertions match the bare shape too
+          # (the suffix only ADDS attribution; its absence never breaks the
+          # required 1-CPU cell's scan).
+          $suffixProbe = @(
+            'set "SUFFIX="',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0" /v Identifier 1>"%WINDIR%\TEMP\winpe-cpu.txt" 2>nul',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" if exist "%WINDIR%\TEMP\winpe-cpu.txt" where findstr >nul 2>nul && findstr /i /c:"AuthenticAMD" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=AMD2"',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX if exist "%WINDIR%\TEMP\winpe-cpu.txt" where find >nul 2>nul && find /i "AuthenticAMD" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=AMD2"',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX if exist "%WINDIR%\TEMP\winpe-cpu.txt" where findstr >nul 2>nul && findstr /i /c:"GenuineIntel" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=VTX2"',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX if exist "%WINDIR%\TEMP\winpe-cpu.txt" where find >nul 2>nul && find /i "GenuineIntel" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=VTX2"'
+          )
           $startnet = @(
             '@echo off',
+            'echo [startnet] enter',
             'rem Windows-guest CI arm marker channel (docs/CI.md).',
             'rem Per-cell marker suffix: the 2-CPU EXPERIMENTAL cells assert',
             'rem -AMD2 (the turion64_tyler/SVM cell) / -VTX2 (the core2_penryn/',
@@ -654,35 +717,254 @@ jobs:
             'rem winpe.img.  Pick from the CPUID vendor string the guest itself',
             'rem reads (leaf 0, passed through the driver overlay) AND its',
             'rem processor count; any other guest keeps the bare marker shape.',
-            'set "SUFFIX="',
-            'wmic cpu get Manufacturer /Value > "%WINDIR%\TEMP\winpe-cpu.txt" 2>nul',
-            'if "%NUMBER_OF_PROCESSORS%"=="2" (findstr /i /c:"AuthenticAMD" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=AMD2")',
-            'if "%NUMBER_OF_PROCESSORS%"=="2" (findstr /i /c:"GenuineIntel" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=VTX2")',
+            'rem The vendor probe is cmd-native on purpose: this WinPE has no',
+            'rem wmic and no findstr (measured, run 49482459735), and a batch',
+            'rem line whose pipeline member is missing kills the whole batch -',
+            'rem so every probe here is probed with `where` first and never',
+            'rem runs a pipe whose member might be absent.',
+            # PARENTHESIZED on purpose: an unparenthesized `$x -join "`r`n",`
+            # in an array literal parses as `$x -join ("`r`n", <next elements>)`
+            # - the comma binds into the -join right operand, the rest of the
+            # array collapses into the separator string and the literal text
+            # "System.Object[]".  Measured locally: that corruption is what
+            # broke the ladder splice in run 49516270305 ($startnet ended with
+            # 'cmd.exeSystem.Object[]', the 'cmd.exe' anchor line vanished).
+            ($toolProbe -join "`r`n"),
+            ($suffixProbe -join "`r`n"),
             ('set "MARK=' + $env:WINPE_MARKER_PREFIX + '"'),
             'if defined SUFFIX set "MARK=%MARK%-%SUFFIX%"',
             'set "MARK=%MARK%-%RANDOM%-%RANDOM%"',
+            'echo [startnet] MARK=%MARK% NPROC=%NUMBER_OF_PROCESSORS%',
             $markerLine,
-            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>>COM2 2>nul',
-            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>>COM1 2>nul',
-            'wmic cpu get NumberOfCores,Manufacturer /Value 1>>COM1 2>nul',
+            'echo [startnet] marker-write done, running wpeinit',
             'wpeinit',
+            'echo [startnet] wpeinit done',
             $markerLine,
-            'echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>>COM2 2>nul',
-            'echo %MARK% CPUINFO=%NUMBER_OF_PROCESSORS% 1>>COM1 2>nul',
-            'wmic cpu get NumberOfCores,Manufacturer /Value 1>>COM1 2>nul',
+            'echo [startnet] marker-write 2 done, dropping to cmd.exe',
             'cmd.exe'
           ) -join "`r`n"
           [System.IO.File]::WriteAllText((Join-Path $env:WINPE_WORK 'marker.txt'),
             "$($env:WINPE_MARKER_PREFIX)`r`n", [System.Text.Encoding]::ASCII)
           $target = Join-Path $mount 'Windows\System32\startnet.cmd'
           if (-not (Test-Path (Split-Path $target))) { throw "boot.wim has no Windows\System32" }
+          # The virtio-gpu ladder is spliced in BELOW (after $vgpuLadder is
+          # built); the startnet.cmd written here is the plain marker-only
+          # version and is overwritten by the spliced one.  A regex splice
+          # ('(?m)^cmd\.exe\s*$') failed in CI run 49516270305 while the same
+          # block passed locally, so the splice is now a deterministic
+          # array-index operation - see the "splice" block after $vgpuLadder.
           [System.IO.File]::WriteAllText($target, $startnet + "`r`n", [System.Text.Encoding]::ASCII)
           Write-Output "wrote $target ($($startnet.Length) bytes)"
+
+          # --- virtio-gpu S3 EXPERIMENTAL ladder (gated, guest-owned) --------
+          # The virtio-gpu arm boots the SAME boot.wim but its Bochs has the
+          # patch-0018 device (BX_VIRTIO_GPU=1), so its guest alone sees a
+          # PCI\VEN_1AF4 device.  This ladder is therefore gated on the device
+          # being present: every other cell's guest takes the original
+          # marker -> wpeinit -> cmd path untouched, and only the virtio-gpu
+          # guest runs the S3 probe.  The guest writes its FULL evidence to a
+          # journal on the disk (the host reads it back out of winpe.img) AND
+          # echoes it to COM2; the disk journal is the primary channel because
+          # COM2 is best-effort on this media (docs/WINPE_S3.md, run 49235504966).
+          # Verdict source = the guest's OWN output (powercfg /a + the S3
+          # ladder), never the Bochs log alone.
+          $vgpuLadder = @(
+            'rem ---- virtio-gpu S3 EXPERIMENTAL ladder (gated on the device) ----',
+            'rem Gate: only the virtio-gpu cell boots a Bochs with the patch-0018',
+            'rem device (BX_VIRTIO_GPU=1), so only that guest sees a VEN_1AF4 PCI',
+            'rem device.  The gate is a plain `reg query /s /f` - NO pipe and NO',
+            'rem findstr: this WinPE has neither (measured, run 49482459735) and',
+            'rem a batch line whose pipeline member is missing kills the whole',
+            'rem batch.  `reg query <key> /s /f <pat> /d` returns rc=0 when the',
+            'rem pattern matches some subkey name or value data under the key,',
+            'rem rc=1 otherwise - the same semantics the findstr gate needed,',
+            'rem in one command.  The instance key is VEN_1AF4&DEV_1050&..., so',
+            'rem the substring VEN_1AF4 matches it; /d also covers value data.',
+            'set "VG=0"',
+            'set "VGTRY=0"',
+            ':vgpu-gate-loop',
+            'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\PCI" /s /f "VEN_1AF4" /d >nul 2>nul && set "VG=1"',
+            'if "%VG%"=="1" goto vgpu-gate-end',
+            'set /a VGTRY+=1',
+            'rem wpeinit may not have finished enumerating PnP yet; the old gate',
+            'rem paced itself with "ping -n 4" per try (the ping.exe this media',
+            'rem has was never verified).  This gate is a fast reg query, so the',
+            'rem retry budget is a plain counted loop instead: 12 tries.',
+            'if %VGTRY% LSS 12 goto vgpu-gate-loop',
+            ':vgpu-gate-end',
+            'echo [vgpu-ladder] gate VG=%VG% after %VGTRY% tries',
+            'if "%VG%"=="1" echo %MARK% VGPU-DEVICE-FOUND 1>>COM2 2>nul',
+            'if not "%VG%"=="1" goto vgpu-ladder-end',
+            'rem the device is present: run the S3 probe and journal everything',
+            'set "JOURNAL=%WINDIR%\TEMP\vgpu-s3-journal.txt"',
+            'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-LADDER-START 1>>COM2 2>nul',
+            'rem The tool probe ran at [startnet] enter; its [tools] lines are',
+            'rem on the screen.  The journal records the same facts so the',
+            'rem disk channel carries them too, and every optional tool is',
+            'rem guarded: an ABSENT tool is journaled as evidence, never run.',
+            'echo === tool availability (where-probe results echoed at [tools]) === >> "%JOURNAL%" 2>&1',
+            'where powercfg >nul 2>nul && (echo powercfg PRESENT >> "%JOURNAL%" 2>&1) || (echo powercfg ABSENT >> "%JOURNAL%" 2>&1)',
+            'where pnputil >nul 2>nul && (echo pnputil PRESENT >> "%JOURNAL%" 2>&1) || (echo pnputil ABSENT >> "%JOURNAL%" 2>&1)',
+            'if exist "%WINDIR%\System32\rundll32.exe" (echo rundll32 PRESENT >> "%JOURNAL%" 2>&1) else (echo rundll32 ABSENT >> "%JOURNAL%" 2>&1)',
+            'rem Guarded runs: the tool presence is latched into a variable first,',
+            'rem then the if/else pairs with the LATCH, not with the tool''s own',
+            'rem exit code - a tool that exists but errors must not read as ABSENT.',
+            'set "HASPCFG=0"',
+            'where powercfg >nul 2>nul && set "HASPCFG=1"',
+            'echo === powercfg /a === >> "%JOURNAL%" 2>&1',
+            'if "%HASPCFG%"=="1" (echo powercfg PRESENT >> "%JOURNAL%" 2>&1 & powercfg /a >> "%JOURNAL%" 2>&1) else (echo powercfg ABSENT - cannot run /a >> "%JOURNAL%" 2>&1)',
+            'set "HASPNP=0"',
+            'where pnputil >nul 2>nul && set "HASPNP=1"',
+            'echo === pnputil /enum-devices /class Display === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (echo pnputil PRESENT >> "%JOURNAL%" 2>&1 & pnputil /enum-devices /class Display >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot enumerate Display >> "%JOURNAL%" 2>&1)',
+            'echo === pnputil /enum-devices /problem === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enum-devices /problem >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot enumerate problems >> "%JOURNAL%" 2>&1)',
+            'rem Display adapter state from the registry itself - cmd-native and',
+            'rem present even when pnputil is ABSENT: the Display class key lists',
+            'rem every bound instance with its Service/Driver values, so a',
+            'rem viogpudo hit there is the guest''s own evidence that the driver',
+            'rem bound to the device after wpeinit (the driver-load state).',
+            'echo === display class registry state (after wpeinit) === >> "%JOURNAL%" 2>&1',
+            'reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}" /s /f "viogpudo" 2>nul >> "%JOURNAL%" 2>&1 || (echo no viogpudo binding under the Display class >> "%JOURNAL%" 2>&1)',
+            'echo %MARK% VGPU-POWERCFG-DONE >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-POWERCFG-DONE 1>>COM2 2>nul',
+            'echo === viogpudo driver presence === >> "%JOURNAL%" 2>&1',
+            'if exist "%WINDIR%\System32\drivers\viogpudo.sys" (echo viogpudo.sys PRESENT >> "%JOURNAL%" 2>&1) else (echo viogpudo.sys ABSENT >> "%JOURNAL%" 2>&1)',
+            'rem The driver-load state, from the registry the guest itself wrote:',
+            'rem the viogpudo service key exists only if the injection landed and',
+            'rem PnP started it; its Start value (0=BOOT 1=SYSTEM 2=AUTO 3=DEMAND 4=DISABLED)',
+            'rem and the Enum key under it show what the guest did with the device.',
+            'echo === viogpudo service registry state === >> "%JOURNAL%" 2>&1',
+            'reg query "HKLM\SYSTEM\CurrentControlSet\Services\viogpudo" 2>nul >> "%JOURNAL%" 2>&1 || (echo viogpudo service key ABSENT >> "%JOURNAL%" 2>&1)',
+            'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\PCI" /s /f "VEN_1AF4" /k >> "%JOURNAL%" 2>&1',
+            'rem Land the powercfg/pnputil evidence on disk BEFORE the sleep',
+            'rem attempt: if SetSuspendState hangs (a real possibility in an S3',
+            'rem test) the end-of-ladder copy never runs, and the host reads the',
+            'rem journal back out of winpe.img bytes, so it must already be there.',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
+            'echo %MARK% VGPU-BEFORE-SLEEP >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-BEFORE-SLEEP 1>>COM2 2>nul',
+            'rem The sleep attempt itself: guarded on rundll32 (probed above).',
+            'if exist "%WINDIR%\System32\rundll32.exe" (rundll32 powrprof.dll,SetSuspendState 0,1,0) else (echo rundll32 ABSENT - sleep not attempted >> "%JOURNAL%" 2>&1)',
+            'echo %MARK% VGPU-AFTER-SLEEP rc=%ERRORLEVEL% >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-AFTER-SLEEP rc=%ERRORLEVEL% 1>>COM2 2>nul',
+            'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-LADDER-DONE 1>>COM2 2>nul',
+            'rem copy the journal to every volume so the host can read it back',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
+            ':vgpu-ladder-end'
+          )
+          # Insert the ladder AFTER wpeinit (the device and the driver stack must
+          # be up) and BEFORE the interactive cmd.  The original startnet ends
+          # with a bare 'cmd.exe' line; splice the ladder in ahead of it.
+          # Deterministic on purpose: run 49516270305's regex splice
+          # ('(?m)^cmd\.exe\s*$' under the runner's pwsh) failed to match while
+          # the same block matched under Windows PowerShell 5.1 locally, and a
+          # silent miss would ship a ladder-less startnet.cmd.  Split into
+          # lines, take the LAST line, require it to be exactly 'cmd.exe', and
+          # rebuild - no regex, no anchor guessing.
+          $netLines = @($startnet -split "`r`n")
+          $netLast = $netLines.Count - 1
+          if ($netLines[$netLast] -cne 'cmd.exe') {
+            throw "the virtio-gpu ladder splice anchor moved: last startnet line is not 'cmd.exe' (got: [$($netLines[$netLast])])"
+          }
+          $splicedLines = @($netLines[0..($netLast - 1)]) + @($vgpuLadder) + @($netLines[$netLast])
+          $startnetWithLadder = $splicedLines -join "`r`n"
+          if ($startnetWithLadder -notmatch 'vgpu-s3-journal') {
+            throw "the virtio-gpu ladder did not splice into startnet.cmd - the spliced text lost the journal marker"
+          }
+          [System.IO.File]::WriteAllText($target, $startnetWithLadder + "`r`n", [System.Text.Encoding]::ASCII)
+          Write-Output "spliced the virtio-gpu S3 ladder into startnet.cmd ($($startnetWithLadder.Length) bytes)"
+
           & dism.exe /Unmount-Image /MountDir:"$mount" /Commit
           if ($LASTEXITCODE -ne 0) { throw "dism unmount/commit failed: $LASTEXITCODE" }
           $sw.Stop()
           Write-Output ("dism inject wall {0:N1} s, boot.wim now {1:N1} MB" -f $sw.Elapsed.TotalSeconds, ((Get-Item $wim).Length/1MB))
           "dism_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      # ---- virtio-gpu S3 EXPERIMENTAL arm (patch 0018 + the viogpudo driver) ----
+      # These two steps are the only ones in this job that touch the virtio-win
+      # ISO.  They are continue-on-error: a download/inject failure is recorded
+      # as arm evidence, never a job failure.  Nothing from the ISO is committed
+      # or uploaded (the licence-boundary step below rejects *.iso/*.wim/*.img in
+      # the artifact dir); the ISO and the injected WIM live under WINPE_WORK and
+      # are deleted by the "Delete the WinPE media" step.
+      - name: "EXPERIMENTAL: download and verify the virtio-win ISO (in-job only)"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iso = Join-Path $env:WINPE_WORK 'virtio-win-0.1.266.iso'
+          $url = $env:VIRTIO_WIN_ISO_URL
+          Write-Output "downloading $url"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # Invoke-WebRequest to a file; the GCS mirror is fast and stable here.
+          curl.exe -sSL --retry 3 --fail -o $iso $url
+          if ($LASTEXITCODE -ne 0) { throw "ISO download failed rc=$LASTEXITCODE" }
+          $sw.Stop()
+          $size = (Get-Item $iso).Length
+          $hash = (Get-FileHash $iso -Algorithm SHA256).Hash
+          Write-Output ("ISO {0:N1} MB sha256={1} wall {2:N1} s" -f ($size/1MB), $hash, $sw.Elapsed.TotalSeconds)
+          if ($hash -ne $env:VIRTIO_WIN_ISO_SHA256) { throw "virtio-win ISO sha256 $hash != expected $($env:VIRTIO_WIN_ISO_SHA256)" }
+          "virtio_win_iso_sha256=$hash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "virtio_win_iso_mb=$([math]::Round($size/1MB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: "EXPERIMENTAL: inject the viogpudo driver into boot.wim (verbatim)"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Mount the ISO read-only, then dism /Add-Driver the w10\amd64 folder
+          # VERBATIM - the INF is NOT edited, so the catalog (.cat) signature
+          # stays intact and the driver loads.  Editing the INF would break the
+          # signature and Windows would refuse the driver.
+          $iso = Join-Path $env:WINPE_WORK 'virtio-win-0.1.266.iso'
+          if (-not (Test-Path $iso)) { Write-Output "::warning title=vgpu-driver::ISO missing - the download step failed; the arm will boot without viogpudo"; exit 0 }
+          $mountIso = Join-Path $env:WINPE_WORK 'iso-mount'
+          $mountWim = Join-Path $env:WINPE_WORK 'vgpu-mount'
+          New-Item -ItemType Directory -Force -Path $mountIso, $mountWim | Out-Null
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # Mount the ISO with the built-in Mount-DiskImage (no third-party tool).
+          Mount-DiskImage -ImagePath $iso -StorageType ISO -Access ReadOnly | Out-Null
+          if (-not (Get-DiskImage -ImagePath $iso | Where-Object { $_.Attached })) { throw "Mount-DiskImage did not attach $iso" }
+          $isoDrive = (Get-DiskImage -ImagePath $iso | Get-Volume).DriveLetter
+          if (-not $isoDrive) { throw "the mounted ISO has no drive letter" }
+          Write-Output "virtio-win ISO mounted at ${isoDrive}:"
+          # try/finally around the inject: a failure here (run 49451832092 died
+          # on a Join-Path bug before the dismount) must still release the ISO,
+          # or the locked volume makes the "Delete the WinPE media" step fail on
+          # "the directory is not empty".  The finally dismounts unconditionally.
+          try {
+            # Plain string interpolation, NOT Join-Path: Join-Path needs two
+            # arguments (-Path -ChildPath) and a single "${isoDrive}:\..." string
+            # binds as -Path alone and dies on "missing mandatory parameter:
+            # ChildPath" (run 49451832092 step 11 - the driver never injected).
+            $drv = "${isoDrive}:\viogpudo\w10\amd64"
+            if (-not (Test-Path $drv)) { throw "the ISO has no $drv - wrong layout" }
+            Get-ChildItem $drv -File | ForEach-Object { Write-Output ("  {0}  {1} B" -f $_.Name, $_.Length) }
+            # Inject into the already-built boot.wim.  /Add-Driver recurses into the
+            # folder and installs every signed package it finds; the catalog is
+            # untouched, so the signature verifies.
+            $wim = Join-Path $env:WINPE_WORK 'media-root\media\sources\boot.wim'
+            & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drv" /Recurse
+            $rc = $LASTEXITCODE
+            if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
+            Write-Output "viogpudo injected into boot.wim"
+            # Prove the injection took: read the driver list back out.
+            $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:Table 2>&1 | Out-String
+            $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
+            if ($list -match 'viogpudo') { Write-Output "viogpudo listed in boot.wim drivers" }
+            else { Write-Output "::warning title=vgpu-driver::viogpudo not listed in boot.wim after /Add-Driver" }
+          } finally {
+            # Dismount the ISO; nothing is committed to git.  Always runs, even
+            # when the inject above threw, so the volume is never left locked.
+            try { Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue }
+            catch { Write-Output "::warning title=vgpu-driver::ISO dismount failed: $($_.Exception.Message)" }
+          }
+          $sw.Stop()
+          Write-Output ("viogpudo inject wall {0:N1} s" -f $sw.Elapsed.TotalSeconds)
+          "vgpu_driver_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
       - name: Build the FAT32 boot disk from the media
         shell: pwsh
@@ -1610,6 +1892,192 @@ jobs:
           exit $rc
 
       # -----------------------------------------------------------------------
+      # virtio-gpu S3 EXPERIMENTAL cell (patch 0018 + viogpudo).  This cell is
+      # the answer to "does a D3-capable virtio-gpu display clear the 'Graphics'
+      # S3 blocker?"  It boots the SAME winpe.img (the one the driver-inject step
+      # above just added viogpudo to) in a Bochs built WITH patch 0018 and the
+      # BX_VIRTIO_GPU=1 environment gate, so the guest sees a
+      # PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4 device.  The guest's own startnet
+      # ladder (gated on that device) runs `powercfg /a`, enumerates the display
+      # class, and attempts a real SetSuspendState; its FULL journal goes to the
+      # disk and COM2.  The verdict is classified from the guest's OWN output,
+      # not the Bochs log.  continue-on-error: this arm never blocks the job.
+      # -----------------------------------------------------------------------
+      - name: "EXPERIMENTAL, not required: virtio-gpu S3 arm - boot and run the ladder"
+        # if: always() - the arm is the experiment; it must run even if the
+        # required OVMF-cell assertion above went red (run 49451832092 skipped
+        # this step because step 16 failed and the default skip cascaded).  The
+        # arm boots the same winpe.img built in step 12, which is independent of
+        # the assertion outcome.
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $bochs = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
+          $img   = Join-Path $env:WINPE_WORK 'winpe.img'
+          $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
+          $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
+          if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
+          $com1  = Join-Path $root 'com1_vgpu.out'
+          $com2  = Join-Path $root 'com2_vgpu.out'
+          $log   = Join-Path $root 'bochs_vgpu.log'
+          $rgb   = Join-Path $root 'vga_vgpu.rgb'
+          $cfgPath = Join-Path $root 'bochsrc_vgpu.txt'
+          $budget = [int]$env:WINPE_VGPU_BUDGET_MINUTES * 60
+          # The guest's own evidence channel: the ladder writes
+          # "<prefix>-<n>-<n> VGPU-*" markers to COM2 and the full journal to the
+          # disk.  The -VTX2/-AMD2 suffixes belong to the 2-CPU cells; this 1-CPU
+          # Intel guest keeps the bare marker shape, but to attribute safely the
+          # host searches for the VGPU- ladder strings, not the bare marker.
+          $chs = $env:WINPE_CHS.Split(',')
+          $cfg = @(
+            '# CI-only EXPERIMENTAL: virtio-gpu S3 arm.  Same media/firmware as',
+            '# the OVMF cell; BX_VIRTIO_GPU=1 (set below) adds the patch-0018',
+            '# virtio-gpu 2D device at 0:05.0 so the viogpudo vendor driver binds',
+            '# and the own ladder of the guest can attempt a real S3.',
+            'megs: 3072',
+            "romimage: file=`"$fw`", address=0xffc00000",
+            "vgaromimage: file=`"$vga`"",
+            "cpu: count=$env:WINPE_CPUS, model=core2_penryn_t9600, ips=1000000000",
+            'display_library: nogui',
+            'vga: extension=vbe',
+            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            'fw_cfg: enabled=1',
+            'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
+            "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
+            "com1: enabled=1, mode=file, dev=`"$com1`"",
+            "com2: enabled=1, mode=file, dev=`"$com2`"",
+            "log: `"$log`"",
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText($cfgPath, $cfg + "`r`n")
+          Get-Content $cfgPath
+          foreach ($f in @($com1, $com2, $log, $rgb)) { Remove-Item -Force $f -ErrorAction SilentlyContinue }
+          $env:BX_VGA_RGB  = $rgb
+          $env:BX_VGA_GEOM = '1280x800x32,0xC0000000'
+          Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
+          Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
+          Remove-Item Env:BX_TRACE     -ErrorAction SilentlyContinue
+          # The device gate: patch 0018 registers the virtio-gpu 2D function only
+          # when BX_VIRTIO_GPU=1 at run time (virtio_gpu.cc init()).
+          $env:BX_VIRTIO_GPU = '1'
+          function Read-Shared([string]$Path) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $len = [int]$fs.Length
+                $buf = New-Object byte[] $len
+                $n = $fs.Read($buf, 0, $len)
+                return [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+              } finally { $fs.Close() }
+            } catch { return "" }
+          }
+          # Read the guest's S3 journal back out of the disk image bytes: the
+          # ladder copies vgpu-s3-journal.txt to every lettered volume, so the
+          # host scans winpe.img for its contents.  This is the guest's OWN output
+          # (powercfg /a, pnputil, the SetSuspendState rc) - the verdict source.
+          function Find-DiskJournal([string]$Path) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            $chunk = 4MB; $overlap = 256
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $buf = New-Object byte[] ($chunk + $overlap)
+                $carry = 0
+                $found = $false; $startIdx = -1
+                while ($true) {
+                  $n = $fs.Read($buf, $carry, $chunk)
+                  if ($n -le 0) { break }
+                  $len = $carry + $n
+                  $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
+                  if (-not $found) {
+                    $m = [regex]::Match($text, '=== powercfg /a ===')
+                    if ($m.Success) { $found = $true; $startIdx = $m.Index }
+                  }
+                  if ($len -gt $overlap) {
+                    [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                    $carry = $overlap
+                  } else { $carry = $len }
+                }
+                if ($found) {
+                  # Re-read from the journal start for a generous window.
+                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $out = New-Object byte[] (65536)
+                  $got = $fs.Read($out, 0, 65536)
+                  return [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                }
+              } finally { $fs.Close() }
+            } catch { return "" }
+            return ""
+          }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
+               -RedirectStandardOutput (Join-Path $root 'bochs_vgpu.stdout') `
+               -RedirectStandardError  (Join-Path $root 'bochs_vgpu.stderr') `
+               -PassThru -WindowStyle Hidden
+          $stopWhy = 'budget'
+          $poll = 0
+          while ($true) {
+            Start-Sleep -Seconds 10
+            $poll++
+            if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
+            $elapsed = [int]$sw.Elapsed.TotalSeconds
+            if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
+            $c2 = Read-Shared $com2
+            # The ladder's own progress markers are the stop evidence.
+            if ($c2 -match 'VGPU-LADDER-DONE') { $stopWhy = 'ladder-done'; break }
+            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            if ($c2 -match 'VGPU-DEVICE-FOUND') {
+              Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
+            }
+            # A definitive boot death is evidence, not a reason to wait.
+            if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
+            if ((($poll % 12) -eq 0)) {
+              Write-Output ("+{0:N0} s: virtio-gpu arm booting, COM2={1} B, stop={2}" -f `
+                $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
+            }
+          }
+          $sw.Stop()
+          if (-not $p.HasExited) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 2 }
+          Write-Output ("virtio-gpu arm wall: {0:N1} s (stop: {1})" -f $sw.Elapsed.TotalSeconds, $stopWhy)
+          # Render the frame so the console observation is a picture, not just a
+          # marker; a missing frame is reported, never fatal.
+          if (Test-Path $rgb) {
+            $fsz = (Get-Item $rgb).Length
+            if ($fsz -eq 1280 * 800 * 4) {
+              Copy-Item $rgb (Join-Path $root 'console_vgpu.rgb') -Force
+              python tools/raw2png.py (Join-Path $root 'console_vgpu.rgb') (Join-Path $root 'console_vgpu.png') 1280 800 32
+              if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
+            } else { Write-Output "incomplete frame: $fsz B" }
+          }
+          # The guest's OWN evidence: the S3 journal read back out of the disk.
+          $journal = Find-DiskJournal $img
+          $journal | Set-Content (Join-Path $root 'vgpu-s3-journal.txt')
+          $panic = $false
+          if (Test-Path $log) { try { $panic = ((Read-Shared $log) -match '>>PANIC<<') } catch { } }
+          $com2Tail = ''
+          try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 800) { $c2t = $c2t.Substring($c2t.Length - 800) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
+          Write-Output "::notice title=winpe-vgpu::stop=$stopWhy panic=$panic"
+          Write-Output "::notice title=winpe-vgpu::com2_tail=$com2Tail"
+          foreach ($f in @($com1, $com2, $log, 'console_vgpu.png', 'vgpu-s3-journal.txt')) {
+            $path = Join-Path $root $f
+            if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
+          }
+          "winpe_vgpu_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_vgpu_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      # -----------------------------------------------------------------------
       # Boot-menu matrix, WinPE cell (nightly): the *release-candidate* boot
       # image is the BIOS boot disk, and the WinPE media this job just built
       # (and must delete) is the second disk.  The image's own boot manager
@@ -1927,6 +2395,16 @@ jobs:
             ${{ github.workspace }}/_winpe/run/bochsrc_amd2.txt
             ${{ github.workspace }}/_winpe/run/assertion_amd2.txt
             ${{ github.workspace }}/_winpe/run/console_amd2.png
+            # The virtio-gpu S3 EXPERIMENTAL arm: serials, log, bochsrc, the
+            # guest's own S3 journal (text) and the console PNG.  The ISO, the
+            # injected WIM and the disk image are deliberately absent.
+            ${{ github.workspace }}/_winpe/run/com1_vgpu.out
+            ${{ github.workspace }}/_winpe/run/com2_vgpu.out
+            ${{ github.workspace }}/_winpe/run/bochs_vgpu.log
+            ${{ github.workspace }}/_winpe/run/bochsrc_vgpu.txt
+            ${{ github.workspace }}/_winpe/run/vgpu-s3-journal.txt
+            ${{ github.workspace }}/_winpe/run/vgpu-driver-list.txt
+            ${{ github.workspace }}/_winpe/run/console_vgpu.png
           if-no-files-found: warn
           retention-days: 14
 
