@@ -1029,11 +1029,33 @@ jobs:
             Start-Sleep -Seconds 10
           }
           if ($unRc -ne 0) {
-            # Verify-and-recover.  The stuck mount point must be cleared before
-            # anything else can touch the wim.
-            & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
-            $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount" 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "recovery: remount of $wim failed rc=$LASTEXITCODE - $rmOut" }
+            # Verify-and-recover.  Measured three ways now: the first unmount
+            # fails with 0xc1420117 (open handle), a retry can land on
+            # 0xc142011d (partial unmount), and ONE Cleanup-Mountpoints pass
+            # is not enough to clear the stuck mount point - run 49600439752
+            # died on 0xc1420127 "already mounted for read/write access"
+            # right after a cleanup pass.  DISM's own 0xc142011d advice is
+            # the right order: the commit may already have landed, so
+            # (1) finish the unmount WITHOUT commit - that is what finalizes
+            # a partial unmount whose commit succeeded; (2) if the mount
+            # point is still stuck, cycle cleanup + remount with a bounded
+            # retry; (3) then prove the data - "probably" is not evidence.
+            $plainOut = & dism.exe /Unmount-Image /MountDir:"$mount" 2>&1 | Out-String
+            $plainRc = $LASTEXITCODE
+            $plainOut | Write-Output
+            Write-Output "recovery: plain unmount (no commit) rc=$plainRc"
+            $remounted = $false
+            $rmOut = ''
+            for ($k = 1; $k -le 3; $k++) {
+              if ($plainRc -ne 0) {
+                & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+                Start-Sleep -Seconds 5
+              }
+              $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount" 2>&1 | Out-String
+              if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
+              Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE"
+            }
+            if (-not $remounted) { throw "recovery: could not remount $wim after the plain unmount (rc=$plainRc) and 3 cleanup/remount cycles - the wim state is unknown - $rmOut" }
             $rmTarget = Join-Path $mount 'Windows\System32\startnet.cmd'
             $rmContent = if (Test-Path $rmTarget) { Get-Content $rmTarget -Raw } else { '' }
             if ($rmContent -match 'vgpu-s3-journal') {
@@ -1201,13 +1223,27 @@ jobs:
                 Start-Sleep -Seconds 10
               }
               if (-not $unmountOk) {
-                # Verify-and-recover, same pattern as the startnet step: a
-                # failed /Commit does not by itself mean the injection was lost,
-                # but it must be proven, not assumed.  Clear the stuck mount,
-                # remount, and check the driver list names viogpudo.
-                & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
-                $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mountWim" 2>&1 | Out-String
-                if ($LASTEXITCODE -ne 0) { Write-Output "::warning title=vgpu-driver::recovery remount failed rc=$LASTEXITCODE - $rmOut" }
+                # Verify-and-recover, same pattern as the startnet step -
+                # including the plain unmount first and the bounded
+                # cleanup/remount cycle (measured on run 49600439752: one
+                # cleanup pass left 0xc1420127 "already mounted for read/
+                # write access" and the remount died on it).
+                $plainOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" 2>&1 | Out-String
+                $plainRc = $LASTEXITCODE
+                $plainOut | Write-Output
+                Write-Output "recovery: plain unmount (no commit) rc=$plainRc"
+                $rmOut = ''
+                $remounted = $false
+                for ($k = 1; $k -le 3; $k++) {
+                  if ($plainRc -ne 0) {
+                    & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+                    Start-Sleep -Seconds 5
+                  }
+                  $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mountWim" 2>&1 | Out-String
+                  if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
+                  Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE"
+                }
+                if (-not $remounted) { Write-Output "::warning title=vgpu-driver::recovery remount failed after 3 cycles - $rmOut" }
                 else {
                   $rmList = & dism.exe /Image:"$mountWim" /Get-Drivers /Format:List 2>&1 | Out-String
                   if ($rmList -match 'viogpudo') {
