@@ -629,12 +629,13 @@ jobs:
           # runner is a full Windows machine with these tools in its system32,
           # so we copy them in.  This does not modify the driver/INF (signature
           # contract); it adds the missing binaries to the boot environment.
-          # WinPE protects System32 with TrustedInstaller ownership, so we take
-          # ownership and grant Administrators full control before copying.
+          # WinPE protects System32 with TrustedInstaller ownership and icacls
+          # alone is not enough; we use takeown + icacls, then copy.
           $hostSys32 = Join-Path $env:SystemRoot 'System32'
           $guestSys32 = Join-Path $mount 'Windows\System32'
-          # Take ownership of the guest System32 directory (WinPE protects it).
+          # Take ownership of the guest System32 directory and files (WinPE protects them).
           Write-Output "taking ownership of guest System32..."
+          & takeown /f $guestSys32 /r /y 2>&1 | Out-Null
           & icacls $guestSys32 /grant "Administrators:F" /t /c /q 2>&1 | Out-Null
           # Inject the tools.
           $tools = @('powercfg.exe', 'pnputil.exe', 'wmic.exe')
