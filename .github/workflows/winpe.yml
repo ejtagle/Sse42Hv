@@ -713,14 +713,19 @@ jobs:
             'rem instance key is VEN_1AF4&DEV_1050&..., not exactly VEN_1AF4).',
             'set "VG=0"',
             'set "VGTRY=0"',
+            'rem Gate: retry the Enum\PCI scan up to 12 times (~48 s) in case',
+            'rem wpeinit has not finished enumerating PnP yet.  Substring match,',
+            'rem no /e (the instance key is VEN_1AF4&DEV_1050&..., not exactly',
+            'rem VEN_1AF4).  Counted loop with a single backward goto (measured:',
+            'rem cmd binds a forward goto to a label defined later in the file,',
+            'rem so the original gate parsed fine; this form is just simpler and',
+            'rem avoids a second label).',
             ':vgpu-gate-loop',
             'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\PCI" 2>nul | findstr /i "VEN_1AF4" >nul && set "VG=1"',
-            'if "%VG%"=="1" goto vgpu-gate-done',
+            'if "%VG%"=="1" goto vgpu-gate-end',
             'set /a VGTRY+=1',
-            'if %VGTRY% GEQ 12 goto vgpu-gate-done',
-            'ping -n 4 127.0.0.1 >nul',
-            'goto vgpu-gate-loop',
-            ':vgpu-gate-done',
+            'if %VGTRY% LSS 12 goto vgpu-gate-loop',
+            ':vgpu-gate-end',
             'if "%VG%"=="1" echo %MARK% VGPU-DEVICE-FOUND 1>>COM2 2>nul',
             'if not "%VG%"=="1" goto vgpu-ladder-end',
             'rem the device is present: run the S3 probe and journal everything',
@@ -817,24 +822,37 @@ jobs:
           $isoDrive = (Get-DiskImage -ImagePath $iso | Get-Volume).DriveLetter
           if (-not $isoDrive) { throw "the mounted ISO has no drive letter" }
           Write-Output "virtio-win ISO mounted at ${isoDrive}:"
-          $drv = Join-Path "${isoDrive}:\viogpudo\w10\amd64"
-          if (-not (Test-Path $drv)) { throw "the ISO has no $drv - wrong layout" }
-          Get-ChildItem $drv -File | ForEach-Object { Write-Output ("  {0}  {1} B" -f $_.Name, $_.Length) }
-          # Inject into the already-built boot.wim.  /Add-Driver recurses into the
-          # folder and installs every signed package it finds; the catalog is
-          # untouched, so the signature verifies.
-          $wim = Join-Path $env:WINPE_WORK 'media-root\media\sources\boot.wim'
-          & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drv" /Recurse
-          $rc = $LASTEXITCODE
-          if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
-          Write-Output "viogpudo injected into boot.wim"
-          # Prove the injection took: read the driver list back out.
-          $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:Table 2>&1 | Out-String
-          $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
-          if ($list -match 'viogpudo') { Write-Output "viogpudo listed in boot.wim drivers" }
-          else { Write-Output "::warning title=vgpu-driver::viogpudo not listed in boot.wim after /Add-Driver" }
-          # Dismount the WIM and the ISO; nothing is committed to git.
-          Dismount-DiskImage -ImagePath $iso | Out-Null
+          # try/finally around the inject: a failure here (run 49451832092 died
+          # on a Join-Path bug before the dismount) must still release the ISO,
+          # or the locked volume makes the "Delete the WinPE media" step fail on
+          # "the directory is not empty".  The finally dismounts unconditionally.
+          try {
+            # Plain string interpolation, NOT Join-Path: Join-Path needs two
+            # arguments (-Path -ChildPath) and a single "${isoDrive}:\..." string
+            # binds as -Path alone and dies on "missing mandatory parameter:
+            # ChildPath" (run 49451832092 step 11 - the driver never injected).
+            $drv = "${isoDrive}:\viogpudo\w10\amd64"
+            if (-not (Test-Path $drv)) { throw "the ISO has no $drv - wrong layout" }
+            Get-ChildItem $drv -File | ForEach-Object { Write-Output ("  {0}  {1} B" -f $_.Name, $_.Length) }
+            # Inject into the already-built boot.wim.  /Add-Driver recurses into the
+            # folder and installs every signed package it finds; the catalog is
+            # untouched, so the signature verifies.
+            $wim = Join-Path $env:WINPE_WORK 'media-root\media\sources\boot.wim'
+            & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drv" /Recurse
+            $rc = $LASTEXITCODE
+            if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
+            Write-Output "viogpudo injected into boot.wim"
+            # Prove the injection took: read the driver list back out.
+            $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:Table 2>&1 | Out-String
+            $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
+            if ($list -match 'viogpudo') { Write-Output "viogpudo listed in boot.wim drivers" }
+            else { Write-Output "::warning title=vgpu-driver::viogpudo not listed in boot.wim after /Add-Driver" }
+          } finally {
+            # Dismount the ISO; nothing is committed to git.  Always runs, even
+            # when the inject above threw, so the volume is never left locked.
+            try { Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue }
+            catch { Write-Output "::warning title=vgpu-driver::ISO dismount failed: $($_.Exception.Message)" }
+          }
           $sw.Stop()
           Write-Output ("viogpudo inject wall {0:N1} s" -f $sw.Elapsed.TotalSeconds)
           "vgpu_driver_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -1777,6 +1795,12 @@ jobs:
       # not the Bochs log.  continue-on-error: this arm never blocks the job.
       # -----------------------------------------------------------------------
       - name: "EXPERIMENTAL, not required: virtio-gpu S3 arm - boot and run the ladder"
+        # if: always() - the arm is the experiment; it must run even if the
+        # required OVMF-cell assertion above went red (run 49451832092 skipped
+        # this step because step 16 failed and the default skip cascaded).  The
+        # arm boots the same winpe.img built in step 12, which is independent of
+        # the assertion outcome.
+        if: always()
         continue-on-error: true
         shell: pwsh
         run: |
