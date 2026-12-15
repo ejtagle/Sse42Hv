@@ -1063,18 +1063,46 @@ jobs:
             $drv = "${isoDrive}:\viogpudo\w10\amd64"
             if (-not (Test-Path $drv)) { throw "the ISO has no $drv - wrong layout" }
             Get-ChildItem $drv -File | ForEach-Object { Write-Output ("  {0}  {1} B" -f $_.Name, $_.Length) }
+            # Copy the driver folder from the ISO to a local scratch directory
+            # FIRST.  Pointing DISM /Add-Driver straight at a mounted read-only
+            # ISO (UDF) path failed with rc=267 (ERROR_DIRECTORY) in run
+            # 49562729505 - a known DISM provider limitation with ISO mounts;
+            # the continue-on-error on this step had masked it in earlier runs,
+            # so viogpudo was likely NEVER injected (consistent with "whether
+            # viogpudo binds is unproven").  A local NTFS copy is the
+            # best-trodden path for DISM and removes the ISO-mount variable.
+            $drvLocal = Join-Path $env:WINPE_WORK 'vgpu-driver-src'
+            if (Test-Path $drvLocal) { Remove-Item $drvLocal -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $drvLocal | Out-Null
+            Copy-Item "$drv\*" $drvLocal -Recurse -Force
+            $drvCount = (Get-ChildItem $drvLocal -Recurse -File | Measure-Object).Count
+            Write-Output "copied $drvCount file(s) from the ISO to $drvLocal"
+            if ($drvCount -eq 0) { throw "the local driver copy is empty" }
             # Inject into the already-built boot.wim.  /Add-Driver recurses into the
             # folder and installs every signed package it finds; the catalog is
-            # untouched, so the signature verifies.
+            # untouched, so the signature verifies.  DISM's own output is
+            # captured and echoed so a failure shows its error text, not just rc.
             $wim = Join-Path $env:WINPE_WORK 'media-root\media\sources\boot.wim'
-            & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drv" /Recurse
+            # Sentinel: the vGPU S3 arm reads this to decide whether to boot the
+            # emulator at all.  Without viogpudo the guest falls back to
+            # BasicDisplay, the ladder never sees the device, and the arm would
+            # burn its whole 20-minute budget producing nothing (the 1.5 h
+            # delay-to-failure the user flagged).  'ok' is written only after
+            # DISM confirms the driver is listed; any failure leaves it absent.
+            $sentinel = Join-Path $env:WINPE_WORK 'vgpu-inject-ok.txt'
+            Remove-Item $sentinel -Force -ErrorAction SilentlyContinue
+            $dismOut = & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drvLocal" /Recurse 2>&1 | Out-String
             $rc = $LASTEXITCODE
+            $dismOut | Write-Output
             if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
             Write-Output "viogpudo injected into boot.wim"
             # Prove the injection took: read the driver list back out.
             $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:Table 2>&1 | Out-String
             $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
-            if ($list -match 'viogpudo') { Write-Output "viogpudo listed in boot.wim drivers" }
+            if ($list -match 'viogpudo') {
+              Write-Output "viogpudo listed in boot.wim drivers"
+              Set-Content -Path $sentinel -Value 'ok' -Encoding ascii
+            }
             else { Write-Output "::warning title=vgpu-driver::viogpudo not listed in boot.wim after /Add-Driver" }
           } finally {
             # Dismount the ISO; nothing is committed to git.  Always runs, even
@@ -2040,6 +2068,23 @@ jobs:
           $img   = Join-Path $env:WINPE_WORK 'winpe.img'
           $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
           $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          # FAIL-FAST GATE (the 1.5 h delay-to-failure fix).  This arm boots a
+          # 20-minute emulator whose ONLY verdict source is the guest journal,
+          # and that journal is written by the viogpudo ladder.  If the driver
+          # was never injected (the inject step's sentinel is absent - DISM
+          # rc=267 in run 49562729505, or the ISO download failed), the guest
+          # falls back to BasicDisplay, the ladder never runs, and the arm
+          # would burn its whole budget to learn nothing.  So: no sentinel, no
+          # boot - stop here in seconds instead of hours.  This does NOT mask
+          # the inject failure: the inject step itself is the record (its log
+          # and the ::warning:: lines), and this gate makes that failure
+          # visible immediately instead of after 1.5 h of emulator.
+          $sentinel = Join-Path $env:WINPE_WORK 'vgpu-inject-ok.txt'
+          if (-not (Test-Path $sentinel)) {
+            Write-Output "::error title=vgpu-s3-arm::viogpudo was not injected - skipping the 20-minute emulator boot to avoid a delayed failure.  See the 'inject the viogpudo driver' step for the cause."
+            Write-Output "vgpu-inject-ok.txt absent; the driver injection failed or was skipped."
+            exit 1
+          }
           if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
           if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
           $com1  = Join-Path $root 'com1_vgpu.out'
