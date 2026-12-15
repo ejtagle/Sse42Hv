@@ -629,32 +629,43 @@ jobs:
           # runner is a full Windows machine with these tools in its system32,
           # so we copy them in.  This does not modify the driver/INF (signature
           # contract); it adds the missing binaries to the boot environment.
-          # WinPE protects System32 with TrustedInstaller ownership and icacls
-          # alone is not enough; we use takeown + icacls, then copy.
+          # WinPE protects System32 with TrustedInstaller; we copy to a temp
+          # directory first, then move into System32 with the right permissions.
           $hostSys32 = Join-Path $env:SystemRoot 'System32'
           $guestSys32 = Join-Path $mount 'Windows\System32'
-          # Take ownership of the guest System32 directory and files (WinPE protects them).
-          Write-Output "taking ownership of guest System32..."
-          & takeown /f $guestSys32 /r /y 2>&1 | Out-Null
-          & icacls $guestSys32 /grant "Administrators:F" /t /c /q 2>&1 | Out-Null
-          # Inject the tools.
+          $tempDir = Join-Path $env:WINPE_WORK 'tools-temp'
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+          # Copy the tools to a temp directory first (host has full access).
           $tools = @('powercfg.exe', 'pnputil.exe', 'wmic.exe')
           $copied = @()
           foreach ($tool in $tools) {
             $src = Join-Path $hostSys32 $tool
-            $dst = Join-Path $guestSys32 $tool
+            $dst = Join-Path $tempDir $tool
             if (Test-Path $src) {
               Copy-Item $src $dst -Force
               $copied += $tool
-              Write-Output "injected $tool from host"
+              Write-Output "staged $tool from host to temp"
             } else {
               Write-Output "warning: $tool not found on host, skipping"
             }
           }
-          if ($copied.Count -gt 0) {
-            Write-Output "injected $($copied.Count) tool(s) into WinPE: $($copied -join ', ')"
+          if ($copied.Count -eq 0) {
+            Write-Output "warning: no tools staged; the S3 ladder may not run"
           } else {
-            Write-Output "warning: no tools injected; the S3 ladder may not run"
+            # Now move them into the protected System32 directory.
+            # Use move with /y to overwrite, which should work even with ACLs.
+            Write-Output "moving staged tools into guest System32..."
+            foreach ($tool in $copied) {
+              $src = Join-Path $tempDir $tool
+              $dst = Join-Path $guestSys32 $tool
+              & move /y $src $dst 2>&1 | Out-Null
+              if (Test-Path $dst) {
+                Write-Output "injected $tool into guest System32"
+              } else {
+                Write-Output "error: failed to move $tool into guest System32"
+              }
+            }
+            Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
           }
           # WinPE's default shell is winpeshl.exe -> startnet.cmd.  The marker
           # channel is the boot disk itself: this media has no COM2 device, so
