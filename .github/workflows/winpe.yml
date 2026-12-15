@@ -638,7 +638,25 @@ jobs:
           # - Use "*S-1-5-32-544:F" (Administrators SID) instead of name
           $hostSys32 = Join-Path $env:SystemRoot 'System32'
           $guestSys32 = Join-Path $mount 'Windows\System32'
-          
+
+          # The failure mode measured in runs 49552918227/49560551254: the
+          # tools are NEW files (WinPE lacks them), so a per-file takeown
+          # never fires and the System32 DIRECTORY itself denies write to the
+          # runner ("Access to the path ... powercfg.exe is denied" is a
+          # directory-write denial, not a file denial).  Fix the directory
+          # FIRST: takeown the directory (correct flag is /d y, not /y - the
+          # old recursive /y invocation errored silently into Out-Null) and
+          # grant the Administrators SID inheritable full control so new
+          # files inherit write access.  No /r recursion: System32 has
+          # reparse points and recursion is slow; the directory grant is
+          # enough because every injected file lands directly in it or in
+          # en-US (created below with the same grant).
+          Write-Output "=== Preparing guest System32 for injection ==="
+          $ownOut = & takeown /f $guestSys32 /a /d y 2>&1
+          Write-Output ("takeown dir rc={0}: {1}" -f $LASTEXITCODE, (($ownOut | Select-Object -Last 1)))
+          $aclOut = & icacls $guestSys32 /grant "*S-1-5-32-544:(OI)(CI)F" /q 2>&1
+          Write-Output ("icacls dir rc={0}: {1}" -f $LASTEXITCODE, (($aclOut | Select-Object -Last 1)))
+
           # Helper to take ownership, strip attributes, and copy
           function Inject-SystemFile {
             param([string]$RelativePath)
@@ -655,18 +673,25 @@ jobs:
             $dstDir = Split-Path $dst -Parent
             if (-not (Test-Path $dstDir)) {
               New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+              # The new subdirectory (e.g. en-US) does not inherit from the
+              # parent grant until we grant it too.
+              & icacls $dstDir /grant "*S-1-5-32-544:(OI)(CI)F" /q 2>&1 | Out-Null
             }
             
-            # If destination exists, take ownership and strip attributes
+            # If destination exists, take ownership, strip attributes, grant.
             if (Test-Path $dst) {
-              Write-Output "  taking ownership of existing $RelativePath..."
               & takeown /f $dst /a /d y 2>&1 | Out-Null
               & icacls $dst /grant "*S-1-5-32-544:F" /q 2>&1 | Out-Null
               & attrib -R -S -H $dst 2>&1 | Out-Null
             }
             
-            # Copy the file
-            Copy-Item $src $dst -Force
+            # Copy the file; surface the error instead of dying silently.
+            try {
+              Copy-Item $src $dst -Force -ErrorAction Stop
+            } catch {
+              Write-Output "ERROR copying $RelativePath : $($_.Exception.Message)"
+              return $false
+            }
             Write-Output "injected $RelativePath"
             return $true
           }
