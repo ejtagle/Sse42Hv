@@ -997,23 +997,67 @@ jobs:
           [System.IO.File]::WriteAllText($target, $startnetWithLadder + "`r`n", [System.Text.Encoding]::ASCII)
           Write-Output "spliced the virtio-gpu S3 ladder into startnet.cmd ($($startnetWithLadder.Length) bytes)"
 
-          # Unmount with retries.  Windows can leave a transient handle inside
-          # the mount directory (Defender / the indexer scanning the files this
-          # step just wrote), and the first commit then fails with 0xc1420117
-          # "The directory could not be completely unmounted" - observed in run
-          # 49575987483, after the identical step passed in run 49572451810.
-          # The handle clears within seconds, so a short sleep + retry is the
-          # fix; the step only fails when the retries are exhausted.
+          # Unmount strategy - two flakes measured on the runners:
+          #   * 0xc1420117 "the directory could not be completely unmounted":
+          #     an open handle (Defender / the indexer scanning the files this
+          #     step just wrote); run 49575987483.  The handle clears in
+          #     seconds, so a quiesce + bounded retry fixes it.
+          #   * 0xc142011d "cannot be committed back ... partial unmount": a
+          #     retry that lands on a half-finished unmount can NEVER succeed
+          #     - run 49581652775 burned all six plain retries on it.  On this
+          #     error the retry loop must stop and switch to verify-and-recover.
+          # The save phase completes before the directory removal, so a failed
+          # unmount does not by itself mean lost data - but "probably" is not
+          # evidence.  Recovery: cleanup the stuck mount point, remount, and
+          # check the spliced ladder is really in startnet.cmd.  If it is, the
+          # earlier commit landed and a clean unmount finishes the job.  If it
+          # is not, the edit is re-applied and committed again (one bounded
+          # cycle).  The step fails only when the data is verifiably not in
+          # the image after that full cycle.
+          Start-Sleep -Seconds 10
           $unRc = -1
-          for ($i = 1; $i -le 6; $i++) {
+          for ($i = 1; $i -le 4; $i++) {
             $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Commit 2>&1 | Out-String
             $unRc = $LASTEXITCODE
             $unOut | Write-Output
             if ($unRc -eq 0) { break }
-            Write-Output "unmount attempt $i/6 failed rc=$unRc - retrying in 5 s"
-            Start-Sleep -Seconds 5
+            if ($unOut -match '0xc142011d') {
+              Write-Output "partial unmount detected - /Commit retries cannot recover this; verifying the image instead"
+              break
+            }
+            Write-Output "unmount attempt $i/4 failed rc=$unRc - retrying in 10 s"
+            Start-Sleep -Seconds 10
           }
-          if ($unRc -ne 0) { throw "dism unmount/commit failed rc=$unRc after 6 attempts - boot.wim may be left mounted" }
+          if ($unRc -ne 0) {
+            # Verify-and-recover.  The stuck mount point must be cleared before
+            # anything else can touch the wim.
+            & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+            $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount" 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "recovery: remount of $wim failed rc=$LASTEXITCODE - $rmOut" }
+            $rmTarget = Join-Path $mount 'Windows\System32\startnet.cmd'
+            $rmContent = if (Test-Path $rmTarget) { Get-Content $rmTarget -Raw } else { '' }
+            if ($rmContent -match 'vgpu-s3-journal') {
+              Write-Output "recovery: the spliced ladder IS in startnet.cmd - the earlier commit landed before the flake; nothing to re-apply"
+              $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Discard 2>&1 | Out-String
+              $unRc = $LASTEXITCODE
+              $unOut | Write-Output
+              if ($unRc -ne 0) { throw "recovery: content verified but the clean unmount failed rc=$unRc - the image data is correct; only the mount registration is stuck" }
+            } else {
+              Write-Output "recovery: the spliced ladder is NOT in startnet.cmd - re-applying the edit and committing again"
+              [System.IO.File]::WriteAllText($rmTarget, $startnetWithLadder + "`r`n", [System.Text.Encoding]::ASCII)
+              Start-Sleep -Seconds 10
+              $unRc = -1
+              for ($i = 1; $i -le 4; $i++) {
+                $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Commit 2>&1 | Out-String
+                $unRc = $LASTEXITCODE
+                $unOut | Write-Output
+                if ($unRc -eq 0) { break }
+                Write-Output "recovery commit attempt $i/4 failed rc=$unRc - retrying in 10 s"
+                Start-Sleep -Seconds 10
+              }
+              if ($unRc -ne 0) { throw "boot.wim could not be committed after a full recovery cycle (last rc=$unRc) - the startnet edit is verifiably not in the image" }
+            }
+          }
           $sw.Stop()
           Write-Output ("dism inject wall {0:N1} s, boot.wim now {1:N1} MB" -f $sw.Elapsed.TotalSeconds, ((Get-Item $wim).Length/1MB))
           "dism_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -1144,17 +1188,54 @@ jobs:
               # 49575987483).  The flag is checked after this block so an
               # unmount failure never masks the real failure from the try.
               $unRc = -1
-              for ($i = 1; $i -le 6; $i++) {
+              for ($i = 1; $i -le 4; $i++) {
                 $unOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" /Commit 2>&1 | Out-String
                 $unRc = $LASTEXITCODE
                 $unOut | Write-Output
                 if ($unRc -eq 0) { $unmountOk = $true; break }
-                Write-Output "unmount attempt $i/6 failed rc=$unRc - retrying in 5 s"
-                Start-Sleep -Seconds 5
+                if ($unOut -match '0xc142011d') {
+                  Write-Output "partial unmount detected - retries cannot recover this; verifying the injection instead"
+                  break
+                }
+                Write-Output "unmount attempt $i/4 failed rc=$unRc - retrying in 10 s"
+                Start-Sleep -Seconds 10
               }
-              if (-not $unmountOk) { Write-Output "::warning title=vgpu-driver::boot.wim unmount failed rc=$unRc after 6 attempts" }
+              if (-not $unmountOk) {
+                # Verify-and-recover, same pattern as the startnet step: a
+                # failed /Commit does not by itself mean the injection was lost,
+                # but it must be proven, not assumed.  Clear the stuck mount,
+                # remount, and check the driver list names viogpudo.
+                & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+                $rmOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mountWim" 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) { Write-Output "::warning title=vgpu-driver::recovery remount failed rc=$LASTEXITCODE - $rmOut" }
+                else {
+                  $rmList = & dism.exe /Image:"$mountWim" /Get-Drivers /Format:List 2>&1 | Out-String
+                  if ($rmList -match 'viogpudo') {
+                    Write-Output "recovery: viogpudo IS in boot.wim - the earlier commit landed before the flake"
+                    $unOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" /Discard 2>&1 | Out-String
+                    $unRc = $LASTEXITCODE
+                    $unOut | Write-Output
+                    if ($unRc -eq 0) { $unmountOk = $true }
+                    else { Write-Output "::warning title=vgpu-driver::injection verified but clean unmount failed rc=$unRc" }
+                  } else {
+                    Write-Output "recovery: viogpudo is NOT in boot.wim - re-applying the injection"
+                    $reOut = & dism.exe /Image:"$mountWim" /Add-Driver /Driver:"$drvLocal" /Recurse 2>&1 | Out-String
+                    $reRc = $LASTEXITCODE
+                    $reOut | Write-Output
+                    if ($reRc -ne 0) { Write-Output "::warning title=vgpu-driver::recovery re-injection failed rc=$reRc" }
+                    else {
+                      $unOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" /Commit 2>&1 | Out-String
+                      $unRc = $LASTEXITCODE
+                      $unOut | Write-Output
+                      if ($unRc -eq 0) { $unmountOk = $true }
+                      else { Write-Output "::warning title=vgpu-driver::recovery commit failed rc=$unRc" }
+                    }
+                  }
+                }
+              }
+              if (-not $unmountOk) { Write-Output "::warning title=vgpu-driver::boot.wim unmount failed rc=$unRc" }
             }
-            if (-not $unmountOk) { throw "boot.wim could not be unmounted after 6 attempts - the image is left mounted and later steps would fail on it" }
+            if (-not $unmountOk) { throw "boot.wim could not be committed/unmounted after the retries and the recovery cycle - the image is left mounted and later steps would fail on it" }
           } finally {
             # Dismount the ISO; nothing is committed to git.  Always runs, even
             # when the inject above threw, so the volume is never left locked.
