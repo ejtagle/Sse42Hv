@@ -1003,15 +1003,19 @@ jobs:
           Write-Output ("dism inject wall {0:N1} s, boot.wim now {1:N1} MB" -f $sw.Elapsed.TotalSeconds, ((Get-Item $wim).Length/1MB))
           "dism_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
-      # ---- virtio-gpu S3 EXPERIMENTAL arm (patch 0018 + the viogpudo driver) ----
-      # These two steps are the only ones in this job that touch the virtio-win
-      # ISO.  They are continue-on-error: a download/inject failure is recorded
-      # as arm evidence, never a job failure.  Nothing from the ISO is committed
-      # or uploaded (the licence-boundary step below rejects *.iso/*.wim/*.img in
-      # the artifact dir); the ISO and the injected WIM live under WINPE_WORK and
-      # are deleted by the "Delete the WinPE media" step.
-      - name: "EXPERIMENTAL: download and verify the virtio-win ISO (in-job only)"
-        continue-on-error: true
+      # ---- virtio-gpu S3 arm (patch 0018 + the viogpudo driver) ----
+      # ONE IMAGE, BUILT ONCE (2026-12-15 policy): this job builds a single
+      # WinPE image with every patch and driver it needs - the startnet marker,
+      # the viogpudo display driver - and every cell below boots that same
+      # image.  The two steps here are therefore REQUIRED image-pipeline steps,
+      # not optional experiments: a failure of any of them (ISO download,
+      # sha256, dism /Add-Driver) aborts the job, exactly as it would if a
+      # modification to an unmodified Win11 image failed.  Nothing from the ISO
+      # is committed or uploaded (the licence-boundary step below rejects
+      # *.iso/*.wim/*.img in the artifact dir); the ISO and the injected WIM
+      # live under WINPE_WORK and are deleted by the "Delete the WinPE media"
+      # step.
+      - name: "Download and verify the virtio-win ISO (in-job only)"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1030,8 +1034,7 @@ jobs:
           "virtio_win_iso_sha256=$hash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "virtio_win_iso_mb=$([math]::Round($size/1MB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
-      - name: "EXPERIMENTAL: inject the viogpudo driver into boot.wim (verbatim)"
-        continue-on-error: true
+      - name: "Inject the viogpudo driver into boot.wim (verbatim)"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1039,8 +1042,11 @@ jobs:
           # VERBATIM - the INF is NOT edited, so the catalog (.cat) signature
           # stays intact and the driver loads.  Editing the INF would break the
           # signature and Windows would refuse the driver.
+          # REQUIRED step (one-image policy): a missing ISO here means the
+          # download step failed, and the job aborts - the image is never
+          # allowed to ship without the driver every cell depends on.
           $iso = Join-Path $env:WINPE_WORK 'virtio-win-0.1.266.iso'
-          if (-not (Test-Path $iso)) { Write-Output "::warning title=vgpu-driver::ISO missing - the download step failed; the arm will boot without viogpudo"; exit 0 }
+          if (-not (Test-Path $iso)) { throw "the virtio-win ISO is missing - the download step failed; the image cannot be built without it" }
           $mountIso = Join-Path $env:WINPE_WORK 'iso-mount'
           $mountWim = Join-Path $env:WINPE_WORK 'vgpu-mount'
           New-Item -ItemType Directory -Force -Path $mountIso, $mountWim | Out-Null
@@ -1083,27 +1089,21 @@ jobs:
             # untouched, so the signature verifies.  DISM's own output is
             # captured and echoed so a failure shows its error text, not just rc.
             $wim = Join-Path $env:WINPE_WORK 'media-root\media\sources\boot.wim'
-            # Sentinel: the vGPU S3 arm reads this to decide whether to boot the
-            # emulator at all.  Without viogpudo the guest falls back to
-            # BasicDisplay, the ladder never sees the device, and the arm would
-            # burn its whole 20-minute budget producing nothing (the 1.5 h
-            # delay-to-failure the user flagged).  'ok' is written only after
-            # DISM confirms the driver is listed; any failure leaves it absent.
-            $sentinel = Join-Path $env:WINPE_WORK 'vgpu-inject-ok.txt'
-            Remove-Item $sentinel -Force -ErrorAction SilentlyContinue
             $dismOut = & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drvLocal" /Recurse 2>&1 | Out-String
             $rc = $LASTEXITCODE
             $dismOut | Write-Output
             if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
             Write-Output "viogpudo injected into boot.wim"
-            # Prove the injection took: read the driver list back out.
-            $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:Table 2>&1 | Out-String
+            # Prove the injection took: read the driver list back out in the
+            # List format, which names each package's Original File Name (the
+            # INF filename - viogpudo.inf; the Table format shows only the
+            # provider name, which is not a guaranteed string).  A missing
+            # viogpudo.inf entry is fatal - the image ships without a driver
+            # every cell depends on, so the job aborts here instead of later.
+            $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:List 2>&1 | Out-String
             $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
-            if ($list -match 'viogpudo') {
-              Write-Output "viogpudo listed in boot.wim drivers"
-              Set-Content -Path $sentinel -Value 'ok' -Encoding ascii
-            }
-            else { Write-Output "::warning title=vgpu-driver::viogpudo not listed in boot.wim after /Add-Driver" }
+            if ($list -match 'viogpudo') { Write-Output "viogpudo.inf listed in boot.wim drivers" }
+            else { throw "viogpudo.inf not listed in boot.wim after /Add-Driver - the injection did not take" }
           } finally {
             # Dismount the ISO; nothing is committed to git.  Always runs, even
             # when the inject above threw, so the volume is never left locked.
@@ -1566,19 +1566,11 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
           $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
           Write-Output "::notice title=winpe-stages::$verdict"
-          # Fail-fast sentinel: the downstream EXPERIMENTAL cells (the two 2-CPU
-          # cells, the virtio-gpu S3 arm, the boot-menu cell) each boot a
-          # multi-minute emulator.  They are gated on this sentinel so that when
-          # the REQUIRED OVMF-cell assertion below has already failed, they are
-          # skipped in seconds instead of burning their full budgets on a guest
-          # that already did not reach the console (the user flagged this
-          # "job continues after a failed assert" delay).  The sentinel is
-          # written ONLY on rc=0; a failure leaves it absent and every gated
-          # cell reports why it skipped.  Upload/cleanup are NOT gated: they
-          # must still run to publish evidence and satisfy the licence boundary.
-          $okSentinel = Join-Path $env:WINPE_WORK 'winpe-assert-ok.txt'
-          Remove-Item $okSentinel -Force -ErrorAction SilentlyContinue
-          if ($rc -eq 0) { Set-Content -Path $okSentinel -Value 'ok' -Encoding ascii }
+          # This step is the hypervisor gate: a KAT/EBS/console failure here
+          # aborts the job.  Every cell after it boots the same image in the
+          # same firmware, so a failure here means none of them can pass;
+          # their default skip-cascade (no if: always()) stops them in
+          # seconds.  Hypervisor failures must always be fixed.
           if ($rc -ne 0) {
             $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*KAT' }) -join ' || '
             Write-Output "::error title=winpe-assert::$verdict :: $why"
@@ -1983,7 +1975,6 @@ jobs:
           "winpe_2cpu_amd_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
       - name: "EXPERIMENTAL, not required: assert the 2-CPU VT-x cell"
-        if: always()
         continue-on-error: true
         shell: pwsh
         run: |
@@ -2018,7 +2009,6 @@ jobs:
           exit $rc
 
       - name: "EXPERIMENTAL, not required: assert the 2-CPU AMD SVM cell"
-        if: always()
         continue-on-error: true
         shell: pwsh
         run: |
@@ -2053,24 +2043,22 @@ jobs:
           exit $rc
 
       # -----------------------------------------------------------------------
-      # virtio-gpu S3 EXPERIMENTAL cell (patch 0018 + viogpudo).  This cell is
-      # the answer to "does a D3-capable virtio-gpu display clear the 'Graphics'
-      # S3 blocker?"  It boots the SAME winpe.img (the one the driver-inject step
-      # above just added viogpudo to) in a Bochs built WITH patch 0018 and the
+      # virtio-gpu S3 cell (patch 0018 + viogpudo).  This cell is the answer to
+      # "does a D3-capable virtio-gpu display clear the 'Graphics' S3 blocker?"
+      # It boots the SAME winpe.img (the one the driver-inject step above just
+      # added viogpudo to) in a Bochs built WITH patch 0018 and the
       # BX_VIRTIO_GPU=1 environment gate, so the guest sees a
       # PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4 device.  The guest's own startnet
       # ladder (gated on that device) runs `powercfg /a`, enumerates the display
       # class, and attempts a real SetSuspendState; its FULL journal goes to the
       # disk and COM2.  The verdict is classified from the guest's OWN output,
-      # not the Bochs log.  continue-on-error: this arm never blocks the job.
+      # not the Bochs log.  continue-on-error: the S3 verdict itself never
+      # blocks the job, but it runs ONLY when the image and the hypervisor gate
+      # are green (no if: always() - a failed KAT assert aborts the job and
+      # this cell is skipped with it; the image and driver are now required, so
+      # there is no "boot without viogpudo" fallback path).
       # -----------------------------------------------------------------------
-      - name: "EXPERIMENTAL, not required: virtio-gpu S3 arm - boot and run the ladder"
-        # if: always() - the arm is the experiment; it must run even if the
-        # required OVMF-cell assertion above went red (run 49451832092 skipped
-        # this step because step 16 failed and the default skip cascaded).  The
-        # arm boots the same winpe.img built in step 12, which is independent of
-        # the assertion outcome.
-        if: always()
+      - name: "virtio-gpu S3 arm - boot and run the ladder"
         continue-on-error: true
         shell: pwsh
         run: |
@@ -2081,32 +2069,11 @@ jobs:
           $img   = Join-Path $env:WINPE_WORK 'winpe.img'
           $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
           $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
-          # FAIL-FAST GATES (the 1.5 h delay-to-failure fix).  This arm boots a
-          # 20-minute emulator whose ONLY verdict source is the guest journal,
-          # and that journal is written by the viogpudo ladder.  Two
-          # prerequisites, both checked here so the arm stops in seconds
-          # instead of burning its budget on a doomed guest:
-          #   1. viogpudo must have been injected (vgpu-inject-ok.txt).  Without
-          #      it the guest falls back to BasicDisplay, the ladder never runs,
-          #      and the journal never appears (DISM rc=267 in run 49562729505,
-          #      masked by continue-on-error in earlier runs).
-          #   2. the required OVMF cell must have reached its console
-          #      (winpe-assert-ok.txt).  This arm boots the SAME firmware and
-          #      the SAME winpe.img; if that cell's guest never booted, this
-          #      guest cannot either.
-          # Neither gate masks a failure: the originating step is the record
-          # (its log and ::error:: lines), and these skips are explicit.
-          $sentinel = Join-Path $env:WINPE_WORK 'vgpu-inject-ok.txt'
-          if (-not (Test-Path $sentinel)) {
-            Write-Output "::error title=vgpu-s3-arm::viogpudo was not injected - skipping the 20-minute emulator boot to avoid a delayed failure.  See the 'inject the viogpudo driver' step for the cause."
-            Write-Output "vgpu-inject-ok.txt absent; the driver injection failed or was skipped."
-            exit 1
-          }
-          $okSentinel = Join-Path $env:WINPE_WORK 'winpe-assert-ok.txt'
-          if (-not (Test-Path $okSentinel)) {
-            Write-Output "::error title=vgpu-s3-arm::the required OVMF-cell assertion failed - skipping the 20-minute emulator boot on the same media.  See the 'Assert: driver KAT...' step for the cause."
-            exit 1
-          }
+          # No sentinel gates: the image and the driver injection are REQUIRED
+          # steps of this job (a failure aborts before this step), and the KAT
+          # assert above gates this cell through the default skip-cascade.  If
+          # this step runs at all, the image carries viogpudo and the hypervisor
+          # gate is green.
           if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
           if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
           $com1  = Join-Path $root 'com1_vgpu.out'
@@ -2272,24 +2239,17 @@ jobs:
       # Windows Boot Manager.  Nothing else can call ExitBootServices in that
       # chain, so the driver's exit summary is Windows' own handoff.
       # -----------------------------------------------------------------------
+      # No if: always() (2026-12-15 one-image policy): this cell boots the SAME
+      # winpe.img in the SAME firmware the OVMF cell just proved.  When the KAT
+      # assert above failed, the hypervisor gate is broken and this cell cannot
+      # pass either; the default skip-cascade stops it in seconds instead of
+      # burning a full emulator budget on the same failure.
       - name: Boot the release-candidate image with the WinPE disk as second disk
-        if: always()
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:WINPE_WORK 'run'
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-          # FAIL-FAST GATE: this cell boots a multi-minute emulator on the SAME
-          # winpe.img the required OVMF cell just booted.  When that cell's
-          # assertion failed (sentinel absent), the guest chain is broken at the
-          # media/firmware level and this cell cannot reach the console either;
-          # skipping in seconds replaces a full budget of the same failure
-          # (the user flagged the job continuing after a failed assert).
-          $okSentinel = Join-Path $env:WINPE_WORK 'winpe-assert-ok.txt'
-          if (-not (Test-Path $okSentinel)) {
-            Write-Output "::error title=BOOTMENU WINPE::skipped - the required OVMF-cell assertion failed first; see the 'Assert: driver KAT...' step for the cause"
-            exit 1
-          }
           $image = Join-Path $env:WINPE_WORK 'winpe.img'
           if (-not (Test-Path $image)) {
             Write-Output "::error title=BOOTMENU WINPE::the WinPE disk was not built - nothing to boot"
@@ -2476,19 +2436,13 @@ jobs:
           Write-Output ("boot-menu disk evidence: {0}" -f $markerVerdict)
           "bootmenu_console_disk_evidence=$markerVerdict" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
+      # No if: always(): if the boot-menu cell above was skipped or failed,
+      # this assert is skipped with it (default cascade) instead of scoring
+      # missing files as a guest failure.
       - name: "Assert: boot-menu -> WinPE payload -> Windows ExitBootServices"
-        if: always()
         shell: pwsh
         run: |
           $root = Join-Path $env:WINPE_WORK 'run'
-          # FAIL-FAST GATE: if the boot-menu cell above was skipped (its guest
-          # never ran), there is nothing to assert; fail in seconds with the
-          # reason instead of scoring missing files as a guest failure.
-          $okSentinel = Join-Path $env:WINPE_WORK 'winpe-assert-ok.txt'
-          if (-not (Test-Path $okSentinel)) {
-            Write-Output "::error title=BOOTMENU WINPE ASSERT::skipped - the boot-menu cell did not run (the required OVMF-cell assertion failed first)"
-            exit 1
-          }
           # Named splatting only: an array of '-Name', value pairs is positional
           # splatting, which binds "-Com1" itself as the -Com1 value and fails on
           # -Mode (measured in run 47867737029).
