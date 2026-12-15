@@ -606,6 +606,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Defender exclusion for the whole work tree (best-effort):
+          # real-time scanning locks files inside mounted-WIM directories on
+          # these runners and was measured as the trigger of the 0xc1420117
+          # open-handle flake (run 49575987483).  Silently skipped when the
+          # platform refuses it - the recovery ladder below is what actually
+          # carries the flake.
+          try {
+            Add-MpPreference -ExclusionPath $env:WINPE_WORK -ErrorAction Stop
+            Write-Output "Defender exclusion set for $env:WINPE_WORK"
+          } catch {
+            Write-Output "Defender exclusion not applied (best-effort): $($_.Exception.Message)"
+          }
           $media = Join-Path $env:WINPE_WORK 'media-root\media'
           $wim   = Join-Path $media 'sources\boot.wim'
           $mount = Join-Path $env:WINPE_WORK 'mount'
@@ -1072,16 +1084,17 @@ jobs:
               }
             }
             Write-Output "recovery: cleared $cleared stale WIMMount registration(s) for $mount"
-            # The partial unmount can leave files in the mount directory even
-            # after the registry entry is gone - DISM refuses to remount into a
-            # non-empty directory (0xc1420114, measured on run 49612307689).
-            # Clear it before retrying.
-            if (Test-Path $mount) {
-              Write-Output "recovery: clearing mount directory $mount"
-              Remove-Item -Path "$mount\*" -Recurse -Force -ErrorAction SilentlyContinue
-            } else {
-              New-Item -ItemType Directory -Path $mount -Force | Out-Null
-            }
+            # Run 49617510531 measured the last layer: the partial unmount
+            # leaves orphaned WIM reparse points (IO_REPARSE_TAG_WIM) inside
+            # the mount directory that survive Remove-Item, and DISM then
+            # refuses ANY directory that "already contained a mounted image"
+            # (0xc1420113) - clearing the contents or the registry entry
+            # cannot help while the filter holds them.  Do not fight the
+            # poisoned directory: the runner is ephemeral, so remount into a
+            # FRESH unique directory instead.  The old one is left to the
+            # if-always force-unmount step and the media-deletion step.
+            $mount = Join-Path $env:WINPE_WORK ('mount_rec_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            New-Item -ItemType Directory -Path $mount -Force | Out-Null
             $remounted = $false
             $rmOut = ''
             for ($k = 1; $k -le 3; $k++) {
@@ -1089,10 +1102,11 @@ jobs:
               if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
               Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE - cleanup + 5 s"
               & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
-              if (Test-Path $mount) { Remove-Item -Path "$mount\*" -Recurse -Force -ErrorAction SilentlyContinue }
+              $mount = Join-Path $env:WINPE_WORK ('mount_rec_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+              New-Item -ItemType Directory -Path $mount -Force | Out-Null
               Start-Sleep -Seconds 5
             }
-            if (-not $remounted) { throw "recovery: could not remount $wim after clearing the WIMMount registration and 3 cleanup/remount cycles - the wim state is unknown - $rmOut" }
+            if (-not $remounted) { throw "recovery: could not remount $wim into a fresh directory after the WIMMount registration clear - the wim state is unknown - $rmOut" }
             $rmTarget = Join-Path $mount 'Windows\System32\startnet.cmd'
             $rmContent = if (Test-Path $rmTarget) { Get-Content $rmTarget -Raw } else { '' }
             if ($rmContent -match 'vgpu-s3-journal') {
@@ -1156,6 +1170,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Same Defender exclusion as the startnet step: best-effort, the
+          # recovery ladder is what actually carries the flake.
+          try {
+            Add-MpPreference -ExclusionPath $env:WINPE_WORK -ErrorAction Stop
+            Write-Output "Defender exclusion set for $env:WINPE_WORK"
+          } catch {
+            Write-Output "Defender exclusion not applied (best-effort): $($_.Exception.Message)"
+          }
           # Mount the ISO read-only, then dism /Add-Driver the w10\amd64 folder
           # VERBATIM - the INF is NOT edited, so the catalog (.cat) signature
           # stays intact and the driver loads.  Editing the INF would break the
@@ -1299,16 +1321,15 @@ jobs:
                   }
                 }
                 Write-Output "recovery: cleared $cleared stale WIMMount registration(s) for $mountWim"
-                # The partial unmount can leave files in the mount directory even
-                # after the registry entry is gone - DISM refuses to remount into
-                # a non-empty directory (0xc1420114, measured on run
-                # 49612307689).  Clear it before retrying.
-                if (Test-Path $mountWim) {
-                  Write-Output "recovery: clearing mount directory $mountWim"
-                  Remove-Item -Path "$mountWim\*" -Recurse -Force -ErrorAction SilentlyContinue
-                } else {
-                  New-Item -ItemType Directory -Path $mountWim -Force | Out-Null
-                }
+                # Same last layer as the startnet step (run 49617510531):
+                # orphaned WIM reparse points survive Remove-Item and DISM
+                # refuses any directory that "already contained a mounted
+                # image" (0xc1420113).  Remount into a FRESH unique
+                # directory instead of fighting the poisoned one; the old
+                # directory is left to the if-always force-unmount step and
+                # the media-deletion step.
+                $mountWim = Join-Path $env:WINPE_WORK ('mount_rec_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                New-Item -ItemType Directory -Path $mountWim -Force | Out-Null
                 $rmOut = ''
                 $remounted = $false
                 for ($k = 1; $k -le 3; $k++) {
@@ -1316,10 +1337,11 @@ jobs:
                   if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
                   Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE - cleanup + 5 s"
                   & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
-                  if (Test-Path $mountWim) { Remove-Item -Path "$mountWim\*" -Recurse -Force -ErrorAction SilentlyContinue }
+                  $mountWim = Join-Path $env:WINPE_WORK ('mount_rec_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                  New-Item -ItemType Directory -Path $mountWim -Force | Out-Null
                   Start-Sleep -Seconds 5
                 }
-                if (-not $remounted) { Write-Output "::warning title=vgpu-driver::recovery remount failed after 3 cycles - $rmOut" }
+                if (-not $remounted) { Write-Output "::warning title=vgpu-driver::recovery remount into a fresh directory failed after 3 attempts - $rmOut" }
                 else {
                   $rmList = & dism.exe /Image:"$mountWim" /Get-Drivers /Format:List 2>&1 | Out-String
                   if ($rmList -match 'viogpudo') {
@@ -2908,6 +2930,16 @@ jobs:
               $out2 = & dism.exe /Unmount-Image /MountDir:"$m" /Commit 2>&1 | Out-String
               Write-Output "  commit fallback rc=$LASTEXITCODE"
               Write-Output $out2
+            }
+            # The recovery remounts into fresh mount_rec_* directories; a
+            # poisoned old one can hold orphaned WIM reparse points that
+            # Remove-Item cannot strip.  Try the fsutil reparsepoint delete
+            # route per directory (best-effort; the deletion step re-scans
+            # and stays the licence gate).
+            foreach ($m in @(Get-ChildItem $work -Directory -Filter 'mount_rec_*' -ErrorAction SilentlyContinue)) {
+              & cmd.exe /c "fsutil reparsepoint delete `"$($m.FullName)`"" 2>&1 | Out-String | Write-Output
+              & cmd.exe /c "rmdir /s /q `"$($m.FullName)`"" 2>&1 | Out-String | Write-Output
+              Write-Output "force-clear leftover recovery mount dir $($m.FullName) done"
             }
           }
           & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
