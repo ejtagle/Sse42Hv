@@ -1130,6 +1130,10 @@ jobs:
               # viogpudo.inf entry is fatal - the image ships without a driver
               # every cell depends on, so the job aborts here instead of later.
               $list = & dism.exe /Image:"$mountWim" /Get-Drivers /Format:List 2>&1 | Out-String
+              # The run\ directory is created later (by the bochsrc step); this
+              # step runs before it, so create it here or the evidence write
+              # below dies with "could not find a part of the path".
+              New-Item -ItemType Directory -Force -Path (Join-Path $env:WINPE_WORK 'run') | Out-Null
               $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
               if ($list -match 'viogpudo') { Write-Output "viogpudo.inf listed in boot.wim drivers" }
               else { throw "viogpudo.inf not listed in boot.wim after /Add-Driver - the injection did not take" }
