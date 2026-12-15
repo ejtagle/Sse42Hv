@@ -625,48 +625,89 @@ jobs:
           }
           # Inject the S3/power-policy tools from the host into the mounted WIM.
           # This minimal WinPE (512 MB, ADK 10.1.26100.9457) lacks powercfg,
-          # pnputil, and wmic - the core tools for the S3 experiment.  The CI
-          # runner is a full Windows machine with these tools in its system32,
-          # so we copy them in.  This does not modify the driver/INF (signature
-          # contract); it adds the missing binaries to the boot environment.
-          # WinPE protects System32 with TrustedInstaller; we copy to a temp
-          # directory first, then move into System32 with the right permissions.
+          # pnputil, and their dependencies - the core tools for the S3
+          # experiment.  The CI runner is a full Windows Server 2025 machine
+          # with these tools in its system32, so we copy them in.
+          #
+          # Key points from the injection analysis:
+          # - takeown /f <file> /a /d y (not /y - that's invalid for takeown)
+          # - Strip Read-Only attribute before copying (powercfg.exe has +R)
+          # - Inject DLL dependencies (powrprof, umpo, umpdc, etc.)
+          # - Inject MUI language resources (en-US\*.mui) for console output
+          # - Skip wmic.exe (removed in Windows Server 2025)
+          # - Use "*S-1-5-32-544:F" (Administrators SID) instead of name
           $hostSys32 = Join-Path $env:SystemRoot 'System32'
           $guestSys32 = Join-Path $mount 'Windows\System32'
-          $tempDir = Join-Path $env:WINPE_WORK 'tools-temp'
-          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
-          # Copy the tools to a temp directory first (host has full access).
-          $tools = @('powercfg.exe', 'pnputil.exe', 'wmic.exe')
-          $copied = @()
-          foreach ($tool in $tools) {
-            $src = Join-Path $hostSys32 $tool
-            $dst = Join-Path $tempDir $tool
-            if (Test-Path $src) {
-              Copy-Item $src $dst -Force
-              $copied += $tool
-              Write-Output "staged $tool from host to temp"
-            } else {
-              Write-Output "warning: $tool not found on host, skipping"
+          
+          # Helper to take ownership, strip attributes, and copy
+          function Inject-SystemFile {
+            param([string]$RelativePath)
+            
+            $src = Join-Path $hostSys32 $RelativePath
+            $dst = Join-Path $guestSys32 $RelativePath
+            
+            if (-not (Test-Path $src)) {
+              Write-Output "warning: $RelativePath not found on host, skipping"
+              return $false
             }
-          }
-          if ($copied.Count -eq 0) {
-            Write-Output "warning: no tools staged; the S3 ladder may not run"
-          } else {
-            # Now move them into the protected System32 directory.
-            # Use move with /y to overwrite, which should work even with ACLs.
-            Write-Output "moving staged tools into guest System32..."
-            foreach ($tool in $copied) {
-              $src = Join-Path $tempDir $tool
-              $dst = Join-Path $guestSys32 $tool
-              & move /y $src $dst 2>&1 | Out-Null
-              if (Test-Path $dst) {
-                Write-Output "injected $tool into guest System32"
-              } else {
-                Write-Output "error: failed to move $tool into guest System32"
-              }
+            
+            # Ensure destination directory exists
+            $dstDir = Split-Path $dst -Parent
+            if (-not (Test-Path $dstDir)) {
+              New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
             }
-            Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            
+            # If destination exists, take ownership and strip attributes
+            if (Test-Path $dst) {
+              Write-Output "  taking ownership of existing $RelativePath..."
+              & takeown /f $dst /a /d y 2>&1 | Out-Null
+              & icacls $dst /grant "*S-1-5-32-544:F" /q 2>&1 | Out-Null
+              & attrib -R -S -H $dst 2>&1 | Out-Null
+            }
+            
+            # Copy the file
+            Copy-Item $src $dst -Force
+            Write-Output "injected $RelativePath"
+            return $true
           }
+          
+          Write-Output "=== Injecting WinPE tools ==="
+          
+          $injected = @()
+          
+          # 1. Core executables (skip wmic.exe - removed in Server 2025)
+          $exes = @('powercfg.exe', 'pnputil.exe')
+          foreach ($exe in $exes) {
+            if (Inject-SystemFile -RelativePath $exe) { $injected += $exe }
+          }
+          
+          # 2. Required DLL dependencies for powercfg and pnputil
+          $dlls = @(
+            'powrprof.dll',    # Core power management API
+            'umpo.dll',        # User-mode Power Service client
+            'umpdc.dll',       # User-mode Power Dependency Coordinator
+            'energy.dll',      # Power efficiency diagnostics
+            'pnputil.dll',     # PnPUtil backend library
+            'drvstore.dll',    # Driver Store API
+            'newdev.dll',      # Device installation library
+            'difxapi.dll'      # Driver Install Frameworks API
+          )
+          foreach ($dll in $dlls) {
+            if (Inject-SystemFile -RelativePath $dll) { $injected += $dll }
+          }
+          
+          # 3. MUI language resources (required for console output)
+          $muis = @(
+            'en-US\powercfg.exe.mui',
+            'en-US\pnputil.exe.mui',
+            'en-US\powrprof.dll.mui',
+            'en-US\drvstore.dll.mui'
+          )
+          foreach ($mui in $muis) {
+            if (Inject-SystemFile -RelativePath $mui) { $injected += $mui }
+          }
+          
+          Write-Output "=== Injection complete: $($injected.Count) files ==="
           # WinPE's default shell is winpeshl.exe -> startnet.cmd.  The marker
           # channel is the boot disk itself: this media has no COM2 device, so
           # "echo >COM2" wrote nothing and the absence of a COM2 marker was
