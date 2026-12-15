@@ -73,7 +73,7 @@ new file mode 100644
 index 0000000..b855307
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1526 @@
+@@ -0,0 +1,1540 @@
 +/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -289,6 +289,20 @@ index 0000000..b855307
 +  // PCI identity: vendor 0x1AF4, device 0x1050 (modern virtio-pci,
 +  // non-transitional).  Class 0x030200 (3D controller).  INTx on INTA.
 +  init_pci_conf(0x1AF4, 0x1050, 0x01, 0x030200, 0x00, BX_PCI_INTA);
++
++  // Subsystem identity.  init_pci_conf() memsets config space to 0 and only
++  // fills vid/did/rev/class/header/irq, so without these writes the device
++  // reads as SUBSYS_00000000 - and the vendor viogpudo.inf matches exactly
++  // PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01 (no bare VID/DID fallback),
++  // so nothing would bind.  QEMU reserves subsystem 0x1100 / vendor 0x1AF4
++  // for its emulated virtio devices (docs/specs/pci-ids.rst: "The 1100
++  // device ID is used as PCI Subsystem ID for existing hardware devices
++  // emulated by qemu"), and a real Windows host enumerates virtio-gpu as
++  // SUBSYS_11001AF4.  Mirror that here so the unmodified vendor driver binds.
++  pci_conf[0x2C] = 0x00;                       // subsystem ID 0x1100 (lo)
++  pci_conf[0x2D] = 0x11;                       // subsystem ID 0x1100 (hi)
++  pci_conf[0x2E] = 0xF4;                       // subsystem vendor 0x1AF4 (lo)
++  pci_conf[0x2F] = 0x1A;                       // subsystem vendor 0x1AF4 (hi)
 +
 +  // BAR0: 64-bit memory, 16 KiB, prefetchable.  The low nibble must read
 +  // 0x4 before the bus sizes it (same pattern as the xHCI/NVMe models).
