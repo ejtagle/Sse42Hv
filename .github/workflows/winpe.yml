@@ -722,7 +722,14 @@ jobs:
             'rem line whose pipeline member is missing kills the whole batch -',
             'rem so every probe here is probed with `where` first and never',
             'rem runs a pipe whose member might be absent.',
-            $toolProbe -join "`r`n",
+            # PARENTHESIZED on purpose: an unparenthesized `$x -join "`r`n",`
+            # in an array literal parses as `$x -join ("`r`n", <next elements>)`
+            # - the comma binds into the -join right operand, the rest of the
+            # array collapses into the separator string and the literal text
+            # "System.Object[]".  Measured locally: that corruption is what
+            # broke the ladder splice in run 49516270305 ($startnet ended with
+            # 'cmd.exeSystem.Object[]', the 'cmd.exe' anchor line vanished).
+            ($toolProbe -join "`r`n"),
             ($suffixProbe -join "`r`n"),
             ('set "MARK=' + $env:WINPE_MARKER_PREFIX + '"'),
             'if defined SUFFIX set "MARK=%MARK%-%SUFFIX%"',
@@ -740,6 +747,12 @@ jobs:
             "$($env:WINPE_MARKER_PREFIX)`r`n", [System.Text.Encoding]::ASCII)
           $target = Join-Path $mount 'Windows\System32\startnet.cmd'
           if (-not (Test-Path (Split-Path $target))) { throw "boot.wim has no Windows\System32" }
+          # The virtio-gpu ladder is spliced in BELOW (after $vgpuLadder is
+          # built); the startnet.cmd written here is the plain marker-only
+          # version and is overwritten by the spliced one.  A regex splice
+          # ('(?m)^cmd\.exe\s*$') failed in CI run 49516270305 while the same
+          # block passed locally, so the splice is now a deterministic
+          # array-index operation - see the "splice" block after $vgpuLadder.
           [System.IO.File]::WriteAllText($target, $startnet + "`r`n", [System.Text.Encoding]::ASCII)
           Write-Output "wrote $target ($($startnet.Length) bytes)"
 
@@ -844,10 +857,22 @@ jobs:
           )
           # Insert the ladder AFTER wpeinit (the device and the driver stack must
           # be up) and BEFORE the interactive cmd.  The original startnet ends
-          # with a bare 'cmd.exe'; splice the ladder in ahead of it.
-          $startnetWithLadder = ($startnet -replace '(?m)^cmd\.exe\s*$', ("$($vgpuLadder -join "`r`n")`r`ncmd.exe"))
+          # with a bare 'cmd.exe' line; splice the ladder in ahead of it.
+          # Deterministic on purpose: run 49516270305's regex splice
+          # ('(?m)^cmd\.exe\s*$' under the runner's pwsh) failed to match while
+          # the same block matched under Windows PowerShell 5.1 locally, and a
+          # silent miss would ship a ladder-less startnet.cmd.  Split into
+          # lines, take the LAST line, require it to be exactly 'cmd.exe', and
+          # rebuild - no regex, no anchor guessing.
+          $netLines = @($startnet -split "`r`n")
+          $netLast = $netLines.Count - 1
+          if ($netLines[$netLast] -cne 'cmd.exe') {
+            throw "the virtio-gpu ladder splice anchor moved: last startnet line is not 'cmd.exe' (got: [$($netLines[$netLast])])"
+          }
+          $splicedLines = @($netLines[0..($netLast - 1)]) + @($vgpuLadder) + @($netLines[$netLast])
+          $startnetWithLadder = $splicedLines -join "`r`n"
           if ($startnetWithLadder -notmatch 'vgpu-s3-journal') {
-            throw "the virtio-gpu ladder did not splice into startnet.cmd - the anchor 'cmd.exe' moved"
+            throw "the virtio-gpu ladder did not splice into startnet.cmd - the spliced text lost the journal marker"
           }
           [System.IO.File]::WriteAllText($target, $startnetWithLadder + "`r`n", [System.Text.Encoding]::ASCII)
           Write-Output "spliced the virtio-gpu S3 ladder into startnet.cmd ($($startnetWithLadder.Length) bytes)"
