@@ -613,6 +613,32 @@ jobs:
           $sw = [Diagnostics.Stopwatch]::StartNew()
           & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount"
           if ($LASTEXITCODE -ne 0) { throw "dism mount failed: $LASTEXITCODE" }
+          # Inject the S3/power-policy tools from the host into the mounted WIM.
+          # This minimal WinPE (512 MB, ADK 10.1.26100.9457) lacks powercfg,
+          # pnputil, and wmic - the core tools for the S3 experiment.  The CI
+          # runner is a full Windows machine with these tools in its system32,
+          # so we copy them in.  This does not modify the driver/INF (signature
+          # contract); it adds the missing binaries to the boot environment.
+          $hostSys32 = Join-Path $env:SystemRoot 'System32'
+          $guestSys32 = Join-Path $mount 'Windows\System32'
+          $tools = @('powercfg.exe', 'pnputil.exe', 'wmic.exe')
+          $copied = @()
+          foreach ($tool in $tools) {
+            $src = Join-Path $hostSys32 $tool
+            $dst = Join-Path $guestSys32 $tool
+            if (Test-Path $src) {
+              Copy-Item $src $dst -Force
+              $copied += $tool
+              Write-Output "injected $tool from host"
+            } else {
+              Write-Output "warning: $tool not found on host, skipping"
+            }
+          }
+          if ($copied.Count -gt 0) {
+            Write-Output "injected $($copied.Count) tool(s) into WinPE: $($copied -join ', ')"
+          } else {
+            Write-Output "warning: no tools injected; the S3 ladder may not run"
+          }
           # WinPE's default shell is winpeshl.exe -> startnet.cmd.  The marker
           # channel is the boot disk itself: this media has no COM2 device, so
           # "echo >COM2" wrote nothing and the absence of a COM2 marker was
