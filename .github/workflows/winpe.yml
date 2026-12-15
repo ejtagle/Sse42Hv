@@ -1072,6 +1072,16 @@ jobs:
               }
             }
             Write-Output "recovery: cleared $cleared stale WIMMount registration(s) for $mount"
+            # The partial unmount can leave files in the mount directory even
+            # after the registry entry is gone - DISM refuses to remount into a
+            # non-empty directory (0xc1420114, measured on run 49612307689).
+            # Clear it before retrying.
+            if (Test-Path $mount) {
+              Write-Output "recovery: clearing mount directory $mount"
+              Remove-Item -Path "$mount\*" -Recurse -Force -ErrorAction SilentlyContinue
+            } else {
+              New-Item -ItemType Directory -Path $mount -Force | Out-Null
+            }
             $remounted = $false
             $rmOut = ''
             for ($k = 1; $k -le 3; $k++) {
@@ -1079,6 +1089,7 @@ jobs:
               if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
               Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE - cleanup + 5 s"
               & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+              if (Test-Path $mount) { Remove-Item -Path "$mount\*" -Recurse -Force -ErrorAction SilentlyContinue }
               Start-Sleep -Seconds 5
             }
             if (-not $remounted) { throw "recovery: could not remount $wim after clearing the WIMMount registration and 3 cleanup/remount cycles - the wim state is unknown - $rmOut" }
@@ -1288,6 +1299,16 @@ jobs:
                   }
                 }
                 Write-Output "recovery: cleared $cleared stale WIMMount registration(s) for $mountWim"
+                # The partial unmount can leave files in the mount directory even
+                # after the registry entry is gone - DISM refuses to remount into
+                # a non-empty directory (0xc1420114, measured on run
+                # 49612307689).  Clear it before retrying.
+                if (Test-Path $mountWim) {
+                  Write-Output "recovery: clearing mount directory $mountWim"
+                  Remove-Item -Path "$mountWim\*" -Recurse -Force -ErrorAction SilentlyContinue
+                } else {
+                  New-Item -ItemType Directory -Path $mountWim -Force | Out-Null
+                }
                 $rmOut = ''
                 $remounted = $false
                 for ($k = 1; $k -le 3; $k++) {
@@ -1295,6 +1316,7 @@ jobs:
                   if ($LASTEXITCODE -eq 0) { $remounted = $true; break }
                   Write-Output "recovery: remount attempt $k/3 failed rc=$LASTEXITCODE - cleanup + 5 s"
                   & dism.exe /Cleanup-Mountpoints 2>&1 | Out-String | Write-Output
+                  if (Test-Path $mountWim) { Remove-Item -Path "$mountWim\*" -Recurse -Force -ErrorAction SilentlyContinue }
                   Start-Sleep -Seconds 5
                 }
                 if (-not $remounted) { Write-Output "::warning title=vgpu-driver::recovery remount failed after 3 cycles - $rmOut" }
