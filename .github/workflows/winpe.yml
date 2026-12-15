@@ -1084,26 +1084,46 @@ jobs:
             $drvCount = (Get-ChildItem $drvLocal -Recurse -File | Measure-Object).Count
             Write-Output "copied $drvCount file(s) from the ISO to $drvLocal"
             if ($drvCount -eq 0) { throw "the local driver copy is empty" }
-            # Inject into the already-built boot.wim.  /Add-Driver recurses into the
-            # folder and installs every signed package it finds; the catalog is
-            # untouched, so the signature verifies.  DISM's own output is
-            # captured and echoed so a failure shows its error text, not just rc.
+            # Inject into boot.wim.  Mount it first and /Add-Driver the MOUNT
+            # DIR, not the .wim file: direct /Image:<wim> access for /Add-Driver
+            # failed with rc=267 "Unable to access the image" in run 49572451810
+            # (the earlier rc=267 on the ISO path was a different failure - the
+            # local copy fixed that one, and the driver files copied fine here).
+            # Mount-then-operate is the pattern this job already proves (the
+            # startnet injection step above mounts the same wim the same way),
+            # so it removes the last DISM access variable.  /Add-Driver recurses
+            # into the folder and installs every signed package it finds; the
+            # catalog is untouched, so the signature verifies.  DISM's own output
+            # is captured and echoed so a failure shows its error text.
             $wim = Join-Path $env:WINPE_WORK 'media-root\media\sources\boot.wim'
-            $dismOut = & dism.exe /Image:"$wim" /Add-Driver /Driver:"$drvLocal" /Recurse 2>&1 | Out-String
-            $rc = $LASTEXITCODE
-            $dismOut | Write-Output
-            if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
-            Write-Output "viogpudo injected into boot.wim"
-            # Prove the injection took: read the driver list back out in the
-            # List format, which names each package's Original File Name (the
-            # INF filename - viogpudo.inf; the Table format shows only the
-            # provider name, which is not a guaranteed string).  A missing
-            # viogpudo.inf entry is fatal - the image ships without a driver
-            # every cell depends on, so the job aborts here instead of later.
-            $list = & dism.exe /Image:"$wim" /Get-Drivers /Format:List 2>&1 | Out-String
-            $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
-            if ($list -match 'viogpudo') { Write-Output "viogpudo.inf listed in boot.wim drivers" }
-            else { throw "viogpudo.inf not listed in boot.wim after /Add-Driver - the injection did not take" }
+            if (-not (Test-Path $wim)) { throw "boot.wim is missing at $wim - the copype/media build failed" }
+            $mountOut = & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mountWim" 2>&1 | Out-String
+            $mountRc = $LASTEXITCODE
+            $mountOut | Write-Output
+            if ($mountRc -ne 0) { throw "dism /Mount-Image failed rc=$mountRc" }
+            try {
+              $dismOut = & dism.exe /Image:"$mountWim" /Add-Driver /Driver:"$drvLocal" /Recurse 2>&1 | Out-String
+              $rc = $LASTEXITCODE
+              $dismOut | Write-Output
+              if ($rc -ne 0) { throw "dism /Add-Driver failed rc=$rc" }
+              Write-Output "viogpudo injected into the mounted boot.wim image"
+              # Prove the injection took: read the driver list back out in the
+              # List format, which names each package's Original File Name (the
+              # INF filename - viogpudo.inf; the Table format shows only the
+              # provider name, which is not a guaranteed string).  A missing
+              # viogpudo.inf entry is fatal - the image ships without a driver
+              # every cell depends on, so the job aborts here instead of later.
+              $list = & dism.exe /Image:"$mountWim" /Get-Drivers /Format:List 2>&1 | Out-String
+              $list | Set-Content (Join-Path $env:WINPE_WORK 'run\vgpu-driver-list.txt')
+              if ($list -match 'viogpudo') { Write-Output "viogpudo.inf listed in boot.wim drivers" }
+              else { throw "viogpudo.inf not listed in boot.wim after /Add-Driver - the injection did not take" }
+            } finally {
+              # Commit and unmount; never leave the image mounted.
+              $unOut = & dism.exe /Unmount-Image /MountDir:"$mountWim" /Commit 2>&1 | Out-String
+              $unRc = $LASTEXITCODE
+              $unOut | Write-Output
+              if ($unRc -ne 0) { throw "dism /Unmount-Image /Commit failed rc=$unRc - boot.wim may be left mounted" }
+            }
           } finally {
             # Dismount the ISO; nothing is committed to git.  Always runs, even
             # when the inject above threw, so the volume is never left locked.
