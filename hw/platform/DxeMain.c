@@ -5238,8 +5238,16 @@ Sse42HvDxeEntry (
   // the panic path never allocates.  A failure only disables the graphics
   // layer: the VGA text screen remains the primary channel.
   //
+  //
+  // Diagnostic (the sub-1-MiB OOM hunt): snapshot the sub-1-MiB window before
+  // and after the Gfx thunk reservation.  The Gfx thunk is the driver's first
+  // sub-1-MiB consumer, so the before/after pair shows exactly what it takes
+  // and what the boot chain (the boot menu on the legacy path) already left.
+  //
+  (VOID)Sse42HvDumpSub1MMap ("pre-gfx");
   Sse42HvGfxInit ();
   (VOID)Sse42HvGfxSelfTest ();
+  (VOID)Sse42HvDumpSub1MMap ("post-gfx");
 
   //
   // v42 (audit C): lap-crossing unit test of the debug-ring producer, run on

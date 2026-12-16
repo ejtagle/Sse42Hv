@@ -47,7 +47,15 @@
 //   +0x0900                 16-bit stub: int 10h ; retf
 //   +0x0A00                 VBE mode-info buffer (512 bytes)
 //
-#define SSE42HV_GFX_THUNK_PAGES      3u
+// The sub-1-MiB window on the legacy-BIOS/boot-menu path holds exactly THREE
+// free conventional pages (measured: 0x86000..0x89000).  The S3 wake page needs
+// one of them and the INT 10h thunk needs this many, so the two together must
+// fit in three.  The thunk only consumes ALIGN(m16Size,16)+0xC00 bytes; with
+// m16Size = 0x130 (measured from the built Thunk16.obj) that is 0xD30 bytes, so
+// TWO pages carry it with room to spare.  Three would leave zero for the wake
+// page and S3 stayed REFUSED ("no free page below 1 MiB"); two leaves one.
+//
+#define SSE42HV_GFX_THUNK_PAGES      2u
 #define SSE42HV_GFX_PAGE_SIZE        0x1000u
 #define SSE42HV_GFX_VBE_BUFFER_SIZE  512u
 

@@ -2158,6 +2158,22 @@ S3WakePdptUsable (
   );
 
 /**
+  Diagnostic (the sub-1-MiB OOM hunt): walk the live UEFI memory map with
+  GetMemoryMap() and print every descriptor that lies below 1 MiB - type,
+  start, page count - plus a free-conventional-page count for that window.
+  Emits at DEBUG_ERROR so it survives the shipped PcdDebugPrintErrorLevel
+  (0x80080000 = ERROR|EVENT); the sub-1-MiB window is the only place the
+  S3 wake page can live, so its exhaustion is a first-order fact, not noise.
+  @param[in]  Tag  short label identifying the call site (<= 24 chars).
+  @retval     EFI_SUCCESS  the map was read and printed; EFI_NOT_FOUND when
+            the map buffer could not be allocated (the dump is skipped).
+**/
+EFI_STATUS
+Sse42HvDumpSub1MMap (
+  IN CONST CHAR8  *Tag
+  );
+
+/**
   v53 (audit F-13) / v56 (audit H-1): the architectural validity check of
   XGETBV.  XGETBV has NO CPL requirement - the SDM's #GP list is only "invalid
   XCR in ECX" - so this validates the selector alone (ECX = 0 is the only XCR

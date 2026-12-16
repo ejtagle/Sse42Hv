@@ -55,6 +55,7 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/SerialPortLib.h>
@@ -116,6 +117,129 @@ UINT8 *
 S3FindFadt (
   VOID
   );
+
+/**
+  Diagnostic (the sub-1-MiB OOM hunt): walk the live UEFI memory map and print
+  every descriptor below 1 MiB plus a free-conventional-page count for that
+  window.  DEBUG_ERROR so it survives the shipped PcdDebugPrintErrorLevel
+  (0x80080000 = ERROR|EVENT).  See the declaration in Internal.h.
+**/
+EFI_STATUS
+Sse42HvDumpSub1MMap (
+  IN CONST CHAR8  *Tag
+  )
+{
+  EFI_STATUS                 Status;
+  UINT32                     DescriptorVersion;
+  UINTN                      MapSize;
+  UINTN                      MapKey;
+  UINTN                      DescriptorSize;
+  UINTN                      DescriptorCount;
+  VOID                       *Map;
+  UINTN                      Index;
+  CONST EFI_MEMORY_DESCRIPTOR *Descriptor;
+  UINTN                      FreePagesBelow1M;
+  CHAR8                      TypeChar;
+
+  //
+  // GetMemoryMap has no descriptor-count output (this EDK2's signature is
+  // size/map/key/DescriptorSize/DescriptorVersion).  Passing a count pointer
+  // lands it in DescriptorVersion, so the count is derived the standard way:
+  // MapSize / DescriptorSize.  The core ZeroMem()s the buffer, so any trailing
+  // padding descriptor is all-zero and is skipped below.
+  //
+  MapSize           = 0;
+  DescriptorVersion = 0;
+  Status = gBS->GetMemoryMap (
+                  &MapSize,
+                  NULL,
+                  &MapKey,
+                  &DescriptorSize,
+                  &DescriptorVersion
+                  );
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    //
+    // A map that fits in zero bytes is not a thing; any other status means the
+    // map cannot be read right now, so the dump is simply skipped.
+    //
+    return EFI_NOT_FOUND;
+  }
+  Map = AllocatePool (MapSize);
+  if (Map == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  Status = gBS->GetMemoryMap (
+                  &MapSize,
+                  Map,
+                  &MapKey,
+                  &DescriptorSize,
+                  &DescriptorVersion
+                  );
+  if (EFI_ERROR (Status)) {
+    FreePool (Map);
+    return Status;
+  }
+  if (DescriptorSize == 0) {
+    FreePool (Map);
+    return EFI_DEVICE_ERROR;
+  }
+  DescriptorCount = MapSize / DescriptorSize;
+
+  FreePagesBelow1M = 0;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv][MEM] %a: sub-1-MiB memory map (%u descriptors total, map key 0x%lx)\n",
+          Tag, (UINT32)DescriptorCount, (UINT64)MapKey));
+  for (Index = 0; Index < DescriptorCount; Index++) {
+    Descriptor = (CONST EFI_MEMORY_DESCRIPTOR *)
+                 ((CONST UINT8 *)Map + Index * DescriptorSize);
+    //
+    // Trailing padding is all-zero (Type 0 / start 0 / 0 pages); no real
+    // descriptor occupies zero pages at physical 0, so this is padding only.
+    //
+    if ((Descriptor->Type == 0) && (Descriptor->PhysicalStart == 0) &&
+        (Descriptor->NumberOfPages == 0)) {
+      continue;
+    }
+    if (Descriptor->PhysicalStart >= 0x100000ULL) {
+      continue;
+    }
+    switch (Descriptor->Type) {
+      case EfiConventionalMemory:  TypeChar = 'C'; break;  // free
+      case EfiReservedMemoryType:  TypeChar = 'R'; break;
+      case EfiLoaderCode:          TypeChar = 'L'; break;
+      case EfiLoaderData:          TypeChar = 'l'; break;
+      case EfiBootServicesCode:    TypeChar = 'B'; break;
+      case EfiBootServicesData:    TypeChar = 'b'; break;
+      case EfiRuntimeServicesCode: TypeChar = 'r'; break;
+      case EfiRuntimeServicesData: TypeChar = 'd'; break;
+      case EfiACPIReclaimMemory:   TypeChar = 'A'; break;
+      case EfiACPIMemoryNVS:        TypeChar = 'N'; break;
+      case EfiPersistentMemory:    TypeChar = 'P'; break;
+      case EfiUnacceptedMemoryType:TypeChar = 'U'; break;
+// (EfiSoftReserved does not exist in this EDK2 tree - removed)
+      case EfiMemoryMappedIO:      TypeChar = 'M'; break;
+      case EfiMemoryMappedIOPortSpace: TypeChar = 'P'; break;
+      case EfiPalCode:             TypeChar = 'C'; break;
+      default:                     TypeChar = '?'; break;
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv][MEM] %a:   %c 0x%08lx..0x%08lx (%lu page(s)) type=%u\n",
+            Tag, TypeChar,
+            (UINT64)Descriptor->PhysicalStart,
+            (UINT64)(Descriptor->PhysicalStart +
+                     EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages) - 1),
+            (UINT64)Descriptor->NumberOfPages, (UINT32)Descriptor->Type));
+    if (Descriptor->Type == EfiConventionalMemory) {
+      FreePagesBelow1M += Descriptor->NumberOfPages;
+    }
+  }
+  FreePool (Map);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv][MEM] %a: free conventional pages below 1 MiB: %lu\n",
+          Tag, (UINT64)FreePagesBelow1M));
+  return EFI_SUCCESS;
+}
+
 
 //
 // ---------------------------------------------------------------------------
@@ -1669,6 +1793,9 @@ S3WakeChainAllocate (
           (UINT64)Page, (UINT64)Page,
           (UINT64)(Page + S3_WAKE_BLOCK_OFF), (UINT64)(Page + S3_WAKE_GDT_OFF),
           gVmxHostBlock.Pml4Phys, (UINT64)mS3WakePdpt32));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] S3 wake: page 0x%lx ALLOCATED (sub-1-MiB window ok, identity mapped) - the Gfx thunk shrink to 2 pages left room for it\n",
+          (UINT64)Page));
   return EFI_SUCCESS;
 }
 
