@@ -413,6 +413,16 @@ jobs:
       # marker to the cell that booted it by comparing against the markers the
       # previous cell's assertion already accounted for.
       WINPE_MARKER_PREFIX: WINPE-CONSOLE-REACHED-${{ github.run_id }}
+      # The per-cell marker token (VTX2 / AMD2) is derived IN THE GUEST:
+      # startnet.cmd reads the CPUID vendor string (a `reg query` on the CPU's
+      # VendorIdentifier value, parsed with the `for /f` builtin) plus the CPU
+      # count, so every cell that shares winpe.img keeps an attributable
+      # marker: a 2-vCPU Intel guest -> VTX2, a 2-vCPU AMD guest -> AMD2, every
+      # other guest -> the bare shape.  The probe is cmd-native (no findstr /
+      # find, both ABSENT on this media - measured run 49482459735 and again
+      # on run 49626846293's console_vtx2.png), which is why the old
+      # findstr-based suffix probe left the VT-x guest writing a BARE marker
+      # while its assert scanned for -VTX2.
       # The 2-CPU EXPERIMENTAL cells' wall budget, in minutes.  The 1-CPU console
       # cell measured 816 s wall to the console marker (598 s of it to EBS), so
       # the 2-CPU arms need the same plus margin for the second vCPU; 30 min
@@ -664,8 +674,17 @@ jobs:
           # enough because every injected file lands directly in it or in
           # en-US (created below with the same grant).
           Write-Output "=== Preparing guest System32 for injection ==="
-          $ownOut = & takeown /f $guestSys32 /a /d y 2>&1
-          Write-Output ("takeown dir rc={0}: {1}" -f $LASTEXITCODE, (($ownOut | Select-Object -Last 1)))
+          # Directory prep is BEST-EFFORT and must never fail the step.  Run
+          # 49626846293 measured `takeown /f <dir> /a /d y` -> rc=1
+          # ("ERROR: /D should be specified only with /R") and the icacls
+          # grant -> rc=5, yet all 14 per-file copies succeeded anyway: the
+          # runner's own privileges carry the injection, and the per-file
+          # takeown/icacls inside Inject-SystemFile cover any file that
+          # already exists at the destination.  The old takeown line was
+          # therefore invalid syntax for a directory (no /r) AND unnecessary
+          # (a recursive takeown over a whole System32 would add minutes per
+          # run); it is gone.  Only the grant remains, logged but never
+          # fatal.
           $aclOut = & icacls $guestSys32 /grant "*S-1-5-32-544:(OI)(CI)F" /q 2>&1
           Write-Output ("icacls dir rc={0}: {1}" -f $LASTEXITCODE, (($aclOut | Select-Object -Last 1)))
 
@@ -676,8 +695,14 @@ jobs:
             $src = Join-Path $hostSys32 $RelativePath
             $dst = Join-Path $guestSys32 $RelativePath
             
+            # Write-Host, NOT Write-Output: the call sites are
+            # `if (Inject-SystemFile ...)`, and a function's Write-Output
+            # stream becomes the if-condition's value - run 49626846293
+            # copied all 14 files yet logged ZERO "injected X" lines because
+            # every log line was swallowed into the condition.  Write-Host
+            # reaches the GHA step log without entering the output stream.
             if (-not (Test-Path $src)) {
-              Write-Output "warning: $RelativePath not found on host, skipping"
+              Write-Host "warning: $RelativePath not found on host, skipping"
               return $false
             }
             
@@ -691,8 +716,11 @@ jobs:
             }
             
             # If destination exists, take ownership, strip attributes, grant.
+            # No /d y here: it is only valid with /r (measured run
+            # 49626846293: "/D should be specified only with /R"), and a
+            # FILE takeown never prompts anyway - only directory takeown does.
             if (Test-Path $dst) {
-              & takeown /f $dst /a /d y 2>&1 | Out-Null
+              & takeown /f $dst /a 2>&1 | Out-Null
               & icacls $dst /grant "*S-1-5-32-544:F" /q 2>&1 | Out-Null
               & attrib -R -S -H $dst 2>&1 | Out-Null
             }
@@ -701,10 +729,10 @@ jobs:
             try {
               Copy-Item $src $dst -Force -ErrorAction Stop
             } catch {
-              Write-Output "ERROR copying $RelativePath : $($_.Exception.Message)"
+              Write-Host "ERROR copying $RelativePath : $($_.Exception.Message)"
               return $false
             }
-            Write-Output "injected $RelativePath"
+            Write-Host "injected $RelativePath"
             return $true
           }
           
@@ -766,42 +794,46 @@ jobs:
           # is the environment's KeNumberProcessors-derived count, wmic's
           # NumberOfCores is what the kernel reports for the CPU itself.
           #
-          # Attribution on the shared winpe.img.  A single injected startnet.cmd
-          # cannot bake a different literal prefix per cell - every cell boots
-          # the same WIM - so the guest picks the suffix from its own CPUID
-          # leaf 0 vendor string AND its processor count: a 2-vCPU AMD guest ->
-          # AMD2, a 2-vCPU Intel guest -> VTX2, every other guest keeps the bare
-          # marker shape.  Leaf 0 passes through the driver's overlay untouched
+          # Attribution on the shared winpe.img.  Every cell boots the SAME
+          # WIM, so a single startnet.cmd cannot bake a different literal
+          # prefix per cell.  The guest therefore picks the suffix from its OWN
+          # CPUID leaf 0 vendor string AND its processor count: a 2-vCPU AMD
+          # guest -> AMD2, a 2-vCPU Intel guest -> VTX2, every other guest keeps
+          # the bare "<prefix>-<n>-<n>" shape.  The count half is what protects
+          # the 1-CPU boot-menu cell: its guest keeps the bare shape its own
+          # evidence scans for, and its marker can never be mistaken for a
+          # 2-CPU cell's.  Leaf 0 passes through the driver's overlay untouched
           # (the overlay rewrites the hypervisor feature leaves, not the vendor
-          # string; the guest sees the host vendor - measured: the turion64_tyler
-          # cell's own gate log names AuthenticAMD), so the probe is the guest's
-          # own evidence of the CPU family it runs on.  The count half of the
-          # test is what protects the 1-CPU boot-menu cell: its guest keeps the
-          # bare "<prefix>-<n>-<n>" shape its own assertion scans for, and its
-          # marker can never be mistaken for the VTX2 cell's.  (A vendor-only
-          # pick would suffix the boot-menu guest too - it is Intel - and both
-          # would collide on the shared image; a count-only pick, the shape
-          # this file tried first, mislabels any guest whose CPU count does not
-          # match its cell.)  The suffix is
-          # appended BEFORE the %RANDOM% digits, so the marker shape stays
-          # "<prefix>[-suffix]-<n>-<n>" for every cell.  Measured on the first
-          # 2-CPU run (49235504966): the VTX2 guest's startnet wrote a bare
-          # "<prefix>-<n>-<n>" marker - no suffix - so the per-cell assertions
-          # could not find it and the cell read as a guest failure when the
-          # console was on screen (console_vtx2.png).
+          # string; the guest sees the host vendor - measured: the
+          # turion64_tyler cell's own gate log names AuthenticAMD), so the
+          # probe is the guest's own evidence of the CPU family it runs on.
           #
-          # The vendor probe is a plain `reg query` on the CPU's Enum key -
-          # cmd-native, no wmic, no findstr.  Measured 2026-12-15 (run
-          # 49482459735, console_vgpu.png): this minimal WinPE has neither
-          # wmic nor findstr, and a batch line whose PIPELINE member is not
-          # found KILLS the whole batch even with >nul 2>nul on both members
-          # (host-measured: the old `wmic | findstr`-shaped lines and the old
-          # gate died at the first one; the three "The system cannot find the
-          # file specified." lines on screen are the unsuppressed 2>nul
-          # failures of the wmic lines, whose COM1 echo that follows never
-          # ran - com1_vgpu.out carries no guest text at all).  A single
-          # missing command WITHOUT a pipe only sets rc=9009 and the batch
-          # continues, so every probe below is pipe-free by construction.
+          # The vendor probe is a plain `reg query` on the CPU's
+          # VendorIdentifier value, parsed with the `for /f` builtin -
+          # cmd-native, no wmic, no findstr, no find.  This is the fix for run
+          # 49626846293: the OLD suffix probe scanned the reg dump with
+          # findstr/find, and this media has NEITHER (measured run 49482459735,
+          # and again on run 49626846293's console_vtx2.png: "[tools] findstr
+          # ABSENT", "[tools] find ABSENT").  So SUFFIX never got set and the
+          # 2-CPU VT-x guest wrote a BARE "<prefix>-<n>-<n>" marker while its
+          # assert scanned for "<prefix>-VTX2-<n>-<n>" - stage 4 could never
+          # pass.  The value name matters: VendorIdentifier carries the CPUID
+          # vendor string (GenuineIntel/AuthenticAMD), while Identifier carries
+          # a friendly name ("Intel64 Family 6 Model 60 Stepping 3" - measured
+          # on the CI-adjacent host 2026-12-15); the probe reads
+          # VendorIdentifier and compares token 3 of the reg-query line, the
+          # same line shape `for /f` sees.  Verified end-to-end with the exact
+          # generated batch lines on that host: SUFFIX=VTX2, the letter scan
+          # and `vol` echo fine.  A missing command WITHOUT a pipe only sets
+          # rc=9009 and the batch continues, so every probe below is pipe-free
+          # by construction.
+          # Measured 2026-12-15 (run 49482459735, console_vgpu.png): a batch
+          # line whose PIPELINE member is not found KILLS the whole batch even
+          # with >nul 2>nul on both members (the old `wmic | findstr`-shaped
+          # lines and the old gate died at the first one; the three "The system
+          # cannot find the file specified." lines on screen are the
+          # unsuppressed 2>nul failures of the wmic lines, whose COM1 echo that
+          # follows never ran - com1_vgpu.out carries no guest text at all).
           $markerLine = 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>%%d:\WINPE-MARK.TXT 2>nul'
           # The screen is the one guest-visible channel this media always has:
           # COM1/COM2 carry no guest text (measured on master's passing run:
@@ -834,10 +866,8 @@ jobs:
           $suffixProbe = @(
             'set "SUFFIX="',
             'if "%NUMBER_OF_PROCESSORS%"=="2" reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0" /v Identifier 1>"%WINDIR%\TEMP\winpe-cpu.txt" 2>nul',
-            'if "%NUMBER_OF_PROCESSORS%"=="2" if exist "%WINDIR%\TEMP\winpe-cpu.txt" where findstr >nul 2>nul && findstr /i /c:"AuthenticAMD" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=AMD2"',
-            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX if exist "%WINDIR%\TEMP\winpe-cpu.txt" where find >nul 2>nul && find /i "AuthenticAMD" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=AMD2"',
-            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX if exist "%WINDIR%\TEMP\winpe-cpu.txt" where findstr >nul 2>nul && findstr /i /c:"GenuineIntel" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=VTX2"',
-            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX if exist "%WINDIR%\TEMP\winpe-cpu.txt" where find >nul 2>nul && find /i "GenuineIntel" "%WINDIR%\TEMP\winpe-cpu.txt" >nul 2>nul && set "SUFFIX=VTX2"'
+            'if "%NUMBER_OF_PROCESSORS%"=="2" for /f "tokens=3" %%v in (''reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0" /v VendorIdentifier 2^>nul'') do if /i "%%v"=="AuthenticAMD" set "SUFFIX=AMD2"',
+            'if "%NUMBER_OF_PROCESSORS%"=="2" if not defined SUFFIX for /f "tokens=3" %%v in (''reg query "HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0" /v VendorIdentifier 2^>nul'') do if /i "%%v"=="GenuineIntel" set "SUFFIX=VTX2"'
           )
           $startnet = @(
             '@echo off',
@@ -850,10 +880,11 @@ jobs:
             'rem reads (leaf 0, passed through the driver overlay) AND its',
             'rem processor count; any other guest keeps the bare marker shape.',
             'rem The vendor probe is cmd-native on purpose: this WinPE has no',
-            'rem wmic and no findstr (measured, run 49482459735), and a batch',
-            'rem line whose pipeline member is missing kills the whole batch -',
-            'rem so every probe here is probed with `where` first and never',
-            'rem runs a pipe whose member might be absent.',
+            'rem wmic, no findstr and no find (measured, run 49482459735 and',
+            'rem run 49626846293), and a batch line whose pipeline member is',
+            'rem missing kills the whole batch.  The probe below is a `for /f`',
+            'rem parse of a `reg query ... /v VendorIdentifier` - both cmd',
+            'rem builtins, no pipe, no external tool.',
             # PARENTHESIZED on purpose: an unparenthesized `$x -join "`r`n",`
             # in an array literal parses as `$x -join ("`r`n", <next elements>)`
             # - the comma binds into the -join right operand, the rest of the
@@ -867,10 +898,33 @@ jobs:
             'if defined SUFFIX set "MARK=%MARK%-%SUFFIX%"',
             'set "MARK=%MARK%-%RANDOM%-%RANDOM%"',
             'echo [startnet] MARK=%MARK% NPROC=%NUMBER_OF_PROCESSORS%',
+            'rem Defect-2 evidence (run 49626846293): the guest reached',
+            'rem startnet and echoed its MARK to the screen, but no marker',
+            'rem ever landed on a lettered volume.  The screen (framebuffer',
+            'rem PNG) is the one channel proven to work on that run, so the',
+            'rem volume enumeration is echoed there: the host reads the PNG',
+            'rem and sees exactly which drive letters the guest had BEFORE',
+            'rem wpeinit.  cmd builtins only (for / if exist / echo / vol),',
+            'rem no pipe, no external tool - the same constraints as every',
+            'rem other probe here.',
+            'echo [vols] pre-wpeinit letter scan:',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo [vols] %%d: PRESENT',
+            'echo [vols] pre-wpeinit vol:',
+            'vol 2>&1',
             $markerLine,
             'echo [startnet] marker-write done, running wpeinit',
             'wpeinit',
             'echo [startnet] wpeinit done',
+            'rem Second enumeration AFTER wpeinit: wpeinit is what assigns',
+            'rem drive letters to PnP volumes, so a letter-less boot disk at',
+            'rem startnet entry may be lettered by now.  If the post-wpeinit',
+            'rem scan is also empty, the marker channel itself is broken for',
+            'rem this guest and the defect is in the disk/PnP path, not in',
+            'rem the marker line.',
+            'echo [vols] post-wpeinit letter scan:',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo [vols] %%d: PRESENT',
+            'echo [vols] post-wpeinit vol:',
+            'vol 2>&1',
             $markerLine,
             'echo [startnet] marker-write 2 done, dropping to cmd.exe',
             'cmd.exe'
@@ -1107,15 +1161,78 @@ jobs:
               Start-Sleep -Seconds 5
             }
             if (-not $remounted) { throw "recovery: could not remount $wim into a fresh directory after the WIMMount registration clear - the wim state is unknown - $rmOut" }
+            # Tool-file verification (run 49626846293, defect 1): this
+            # recovery remounts the WIM fresh, but the WIM's own content only
+            # carries what the FIRST commit managed to land.  That commit was
+            # partial - the tools were copied into the mount dir BEFORE the
+            # startnet edit, and the flake killed the commit partway through -
+            # so startnet.cmd could be present while the 14 injected tool
+            # files were lost.  This ladder used to verify ONLY startnet.cmd
+            # (the 'vgpu-s3-journal' match below), so it shipped a media with
+            # no powercfg/pnputil and the guest's [tools] lines read ABSENT.
+            # Verify every tool file here and re-inject any that are missing;
+            # the commit in either branch below lands them.
+            $guestSys32Rec = Join-Path $mount 'Windows\System32'
+            $toolFiles = @($exes) + @($dlls) + @($muis)
+            $toolsMissing = @()
+            foreach ($rel in $toolFiles) {
+              if (-not (Test-Path (Join-Path $guestSys32Rec $rel))) { $toolsMissing += $rel }
+            }
+            Write-Output ("recovery: tool verification: {0}/{1} tool files present in the WIM" -f ($toolFiles.Count - $toolsMissing.Count), $toolFiles.Count)
+            $toolsReinjected = 0
+            if ($toolsMissing.Count -gt 0) {
+              Write-Output ("recovery: {0} tool file(s) missing: {1} - re-injecting" -f $toolsMissing.Count, ($toolsMissing -join ', '))
+              foreach ($rel in $toolsMissing) {
+                $src = Join-Path $hostSys32 $rel
+                $dst = Join-Path $guestSys32Rec $rel
+                if (-not (Test-Path $src)) {
+                  Write-Output "recovery: ERROR $rel not found on host - cannot re-inject"
+                  continue
+                }
+                $dstDir = Split-Path $dst -Parent
+                if (-not (Test-Path $dstDir)) {
+                  New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+                  & icacls $dstDir /grant "*S-1-5-32-544:(OI)(CI)F" /q 2>&1 | Out-Null
+                }
+                try {
+                  Copy-Item $src $dst -Force -ErrorAction Stop
+                  $toolsReinjected++
+                  Write-Output "recovery: re-injected $rel"
+                } catch {
+                  Write-Output ("recovery: ERROR re-injecting {0} : {1}" -f $rel, $_.Exception.Message)
+                }
+              }
+              if ($toolsReinjected -lt $toolsMissing.Count) {
+                throw "recovery: only $toolsReinjected of $($toolsMissing.Count) missing tool files could be re-injected - the media would ship without the injected tools"
+              }
+            }
             $rmTarget = Join-Path $mount 'Windows\System32\startnet.cmd'
             $rmContent = if (Test-Path $rmTarget) { Get-Content $rmTarget -Raw } else { '' }
             if ($rmContent -match 'vgpu-s3-journal') {
-              Write-Output "recovery: the spliced ladder IS in startnet.cmd - the earlier commit landed before the flake; nothing to re-apply"
-              $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Discard 2>&1 | Out-String
-              $unRc = $LASTEXITCODE
-              $unOut | Write-Output
-              if ($unRc -ne 0) { throw "recovery: content verified but the clean unmount failed rc=$unRc - the image data is correct; only the mount registration is stuck" }
+              if ($toolsReinjected -eq 0) {
+                Write-Output "recovery: the spliced ladder IS in startnet.cmd and all tool files are present - the earlier commit landed before the flake; nothing to re-apply"
+                $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Discard 2>&1 | Out-String
+                $unRc = $LASTEXITCODE
+                $unOut | Write-Output
+                if ($unRc -ne 0) { throw "recovery: content verified but the clean unmount failed rc=$unRc - the image data is correct; only the mount registration is stuck" }
+              } else {
+                Write-Output "recovery: startnet is intact but $toolsReinjected tool file(s) were missing - committing the re-injection"
+                $unRc = -1
+                for ($i = 1; $i -le 4; $i++) {
+                  $unOut = & dism.exe /Unmount-Image /MountDir:"$mount" /Commit 2>&1 | Out-String
+                  $unRc = $LASTEXITCODE
+                  $unOut | Write-Output
+                  if ($unRc -eq 0) { break }
+                  Write-Output "recovery tool commit attempt $i/4 failed rc=$unRc - retrying in 10 s"
+                  Start-Sleep -Seconds 10
+                }
+                if ($unRc -ne 0) { throw "recovery: boot.wim could not be committed after tool re-injection (last rc=$unRc) - the media would ship without the injected tools" }
+                Write-Output "recovery: tool re-injection committed"
+              }
             } else {
+              if ($toolsReinjected -gt 0) {
+                Write-Output "recovery: the startnet edit and the $toolsReinjected tool re-injection(s) share one commit"
+              }
               Write-Output "recovery: the spliced ladder is NOT in startnet.cmd - re-applying the edit and committing again"
               [System.IO.File]::WriteAllText($rmTarget, $startnetWithLadder + "`r`n", [System.Text.Encoding]::ASCII)
               Start-Sleep -Seconds 10
