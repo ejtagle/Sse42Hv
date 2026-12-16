@@ -844,16 +844,23 @@ jobs:
           # reached the final cmd.exe but no marker landed on any volume).
           # Tool-environment probe: the screen records exactly which of the
           # tools this media has, so a future "command not found" is
-          # attributable without re-reading the framebuffer.  Every probe is
-          # `where` (internal), never a pipe: a missing piped member kills
-          # the batch (measured above).
+          # attributable without re-reading the framebuffer.
+          # CORRECTED 2026-12-16 (run 49764253565, console_vtx2.png): the old
+          # probes used `where`, which is NOT a cmd builtin - it is where.exe,
+          # and this media has no where.exe (the injected file set carries
+          # powercfg/pnputil but not where).  Every `where` probe therefore
+          # read ABSENT even though the injection landed - the same lie the
+          # DEADEND verdict was built on.  `if exist` is a cmd builtin and
+          # probes the real System32 location, where the injection lands.
+          # Every probe is pipe-free by construction (a missing piped member
+          # kills the batch - measured above).
           $toolProbe = @(
             'echo [tools]',
-            'where findstr >nul 2>nul && echo [tools] findstr PRESENT || echo [tools] findstr ABSENT',
-            'where find >nul 2>nul && echo [tools] find PRESENT || echo [tools] find ABSENT',
-            'where wmic >nul 2>nul && echo [tools] wmic PRESENT || echo [tools] wmic ABSENT',
-            'where powercfg >nul 2>nul && echo [tools] powercfg PRESENT || echo [tools] powercfg ABSENT',
-            'where pnputil >nul 2>nul && echo [tools] pnputil PRESENT || echo [tools] pnputil ABSENT',
+            'if exist "%WINDIR%\System32\findstr.exe" (echo [tools] findstr PRESENT) else (echo [tools] findstr ABSENT)',
+            'if exist "%WINDIR%\System32\find.exe" (echo [tools] find PRESENT) else (echo [tools] find ABSENT)',
+            'if exist "%WINDIR%\System32\wbem\wmic.exe" (echo [tools] wmic PRESENT) else (echo [tools] wmic ABSENT)',
+            'if exist "%WINDIR%\System32\powercfg.exe" (echo [tools] powercfg PRESENT) else (echo [tools] powercfg ABSENT)',
+            'if exist "%WINDIR%\System32\pnputil.exe" (echo [tools] pnputil PRESENT) else (echo [tools] pnputil ABSENT)',
             'if exist "%WINDIR%\System32\rundll32.exe" (echo [tools] rundll32 PRESENT) else (echo [tools] rundll32 ABSENT)'
           )
           # The suffix vendor probe: reg query dumps the CPU Identifier into a
@@ -979,29 +986,36 @@ jobs:
             'if %VGTRY% LSS 12 goto vgpu-gate-loop',
             ':vgpu-gate-end',
             'echo [vgpu-ladder] gate VG=%VG% after %VGTRY% tries',
-            'if "%VG%"=="1" echo %MARK% VGPU-DEVICE-FOUND 1>>COM2 2>nul',
+            'if "%VG%"=="1" echo %MARK% VGPU-DEVICE-FOUND 2>nul 1>>COM2',
             'if not "%VG%"=="1" goto vgpu-ladder-end',
             'rem the device is present: run the S3 probe and journal everything',
-            'set "JOURNAL=%WINDIR%\TEMP\vgpu-s3-journal.txt"',
+            'rem FIX (run 49764253565): %WINDIR%\TEMP does not exist on this',
+            'rem media, so every journal write failed with "The system cannot',
+            'rem find the file specified." (seven on screen) and the evidence',
+            'rem never reached the disk.  X: is the boot volume - the marker',
+            'rem line proves it writable pre-wpeinit - so the journal lives in',
+            'rem a TEMP dir created on X: with the cmd builtin mkdir.',
+            'mkdir X:\TEMP 2>nul',
+            'set "JOURNAL=X:\TEMP\vgpu-s3-journal.txt"',
             'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-LADDER-START 1>>COM2 2>nul',
+            'echo %MARK% VGPU-LADDER-START 2>nul 1>>COM2',
             'rem The tool probe ran at [startnet] enter; its [tools] lines are',
             'rem on the screen.  The journal records the same facts so the',
             'rem disk channel carries them too, and every optional tool is',
             'rem guarded: an ABSENT tool is journaled as evidence, never run.',
             'echo === tool availability (where-probe results echoed at [tools]) === >> "%JOURNAL%" 2>&1',
-            'where powercfg >nul 2>nul && (echo powercfg PRESENT >> "%JOURNAL%" 2>&1) || (echo powercfg ABSENT >> "%JOURNAL%" 2>&1)',
-            'where pnputil >nul 2>nul && (echo pnputil PRESENT >> "%JOURNAL%" 2>&1) || (echo pnputil ABSENT >> "%JOURNAL%" 2>&1)',
+            'if exist "%WINDIR%\System32\powercfg.exe" (echo powercfg PRESENT >> "%JOURNAL%" 2>&1) else (echo powercfg ABSENT >> "%JOURNAL%" 2>&1)',
+            'if exist "%WINDIR%\System32\pnputil.exe" (echo pnputil PRESENT >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT >> "%JOURNAL%" 2>&1)',
             'if exist "%WINDIR%\System32\rundll32.exe" (echo rundll32 PRESENT >> "%JOURNAL%" 2>&1) else (echo rundll32 ABSENT >> "%JOURNAL%" 2>&1)',
             'rem Guarded runs: the tool presence is latched into a variable first,',
             'rem then the if/else pairs with the LATCH, not with the tool''s own',
             'rem exit code - a tool that exists but errors must not read as ABSENT.',
             'set "HASPCFG=0"',
-            'where powercfg >nul 2>nul && set "HASPCFG=1"',
+            'if exist "%WINDIR%\System32\powercfg.exe" set "HASPCFG=1"',
             'echo === powercfg /a === >> "%JOURNAL%" 2>&1',
             'if "%HASPCFG%"=="1" (echo powercfg PRESENT >> "%JOURNAL%" 2>&1 & powercfg /a >> "%JOURNAL%" 2>&1) else (echo powercfg ABSENT - cannot run /a >> "%JOURNAL%" 2>&1)',
             'set "HASPNP=0"',
-            'where pnputil >nul 2>nul && set "HASPNP=1"',
+            'if exist "%WINDIR%\System32\pnputil.exe" set "HASPNP=1"',
             'echo === pnputil /enum-devices /class Display === >> "%JOURNAL%" 2>&1',
             'if "%HASPNP%"=="1" (echo pnputil PRESENT >> "%JOURNAL%" 2>&1 & pnputil /enum-devices /class Display >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot enumerate Display >> "%JOURNAL%" 2>&1)',
             'echo === pnputil /enum-devices /problem === >> "%JOURNAL%" 2>&1',
@@ -1014,7 +1028,7 @@ jobs:
             'echo === display class registry state (after wpeinit) === >> "%JOURNAL%" 2>&1',
             'reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}" /s /f "viogpudo" 2>nul >> "%JOURNAL%" 2>&1 || (echo no viogpudo binding under the Display class >> "%JOURNAL%" 2>&1)',
             'echo %MARK% VGPU-POWERCFG-DONE >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-POWERCFG-DONE 1>>COM2 2>nul',
+            'echo %MARK% VGPU-POWERCFG-DONE 2>nul 1>>COM2',
             'echo === viogpudo driver presence === >> "%JOURNAL%" 2>&1',
             'if exist "%WINDIR%\System32\drivers\viogpudo.sys" (echo viogpudo.sys PRESENT >> "%JOURNAL%" 2>&1) else (echo viogpudo.sys ABSENT >> "%JOURNAL%" 2>&1)',
             'rem The driver-load state, from the registry the guest itself wrote:',
@@ -1030,13 +1044,31 @@ jobs:
             'rem journal back out of winpe.img bytes, so it must already be there.',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
             'echo %MARK% VGPU-BEFORE-SLEEP >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-BEFORE-SLEEP 1>>COM2 2>nul',
+            'echo %MARK% VGPU-BEFORE-SLEEP 2>nul 1>>COM2',
+            'rem HARD S3 EVIDENCE channel: the marker is echoed to the screen AND',
+            'rem written to a lettered volume BEFORE the sleep attempt.  The',
+            'rem framebuffer screenshot is the one channel proven to work on',
+            'rem this media, and a root-dir marker file survives even if the',
+            'rem guest hangs inside SetSuspendState (the journal copy loop below',
+            'rem never runs then).  If S3-BEFORE is on screen / on the volume',
+            'rem and S3-AFTER is not, the guest entered sleep and never came',
+            'rem back - that is a hang, distinguishable from a ladder that never',
+            'rem ran.  The guest-side verdict is the S3-AFTER rc, read back here',
+            'rem with a plain `if exist` scan (no where.exe, no pipes).',
+            'echo %MARK% VGPU-S3-BEFORE',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% VGPU-S3-BEFORE 1>%%d:\VGPU-S3-BEFORE.TXT 2>nul',
             'rem The sleep attempt itself: guarded on rundll32 (probed above).',
             'if exist "%WINDIR%\System32\rundll32.exe" (rundll32 powrprof.dll,SetSuspendState 0,1,0) else (echo rundll32 ABSENT - sleep not attempted >> "%JOURNAL%" 2>&1)',
-            'echo %MARK% VGPU-AFTER-SLEEP rc=%ERRORLEVEL% >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-AFTER-SLEEP rc=%ERRORLEVEL% 1>>COM2 2>nul',
+            'rem Latch the rc ONCE: every echo below is a builtin that resets',
+            'rem ERRORLEVEL to 0, so re-reading %ERRORLEVEL% per line would read',
+            'rem 0 everywhere except the first.  S3RC is the sleep return code.',
+            'set "S3RC=%ERRORLEVEL%"',
+            'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% 2>nul 1>>COM2',
             'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-LADDER-DONE 1>>COM2 2>nul',
+            'echo %MARK% VGPU-LADDER-DONE 2>nul 1>>COM2',
+            'echo %MARK% VGPU-S3-AFTER rc=%S3RC%',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ (echo %MARK% VGPU-S3-AFTER rc=%S3RC% 1>%%d:\VGPU-S3-AFTER.TXT 2>nul & echo %MARK% VGPU-LADDER-DONE 1>%%d:\VGPU-LADDER-DONE.TXT 2>nul)',
             'rem copy the journal to every volume so the host can read it back',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
             ':vgpu-ladder-end'
@@ -2093,15 +2125,15 @@ jobs:
               try {
                 $buf = New-Object byte[] ($chunk + $overlap)
                 $carry = 0
-                $found = $false; $startIdx = -1
+                $found = $false; $startIdx = -1; $baseIdx = 0
                 while ($true) {
                   $n = $fs.Read($buf, $carry, $chunk)
                   if ($n -le 0) { break }
                   $len = $carry + $n
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
-                    $m = [regex]::Match($text, '=== powercfg /a ===')
-                    if ($m.Success) { $found = $true; $startIdx = $m.Index }
+                    $m = [regex]::Match($text, 'VGPU-LADDER-START')
+                    if ($m.Success) { $found = $true; $startIdx = $m.Index; $baseIdx = $baseIdx + $m.Index }
                   }
                   if ($len -gt $overlap) {
                     [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
@@ -2109,7 +2141,7 @@ jobs:
                   } else { $carry = $len }
                 }
                 if ($found) {
-                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $fs.Seek($baseIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
                   $out = New-Object byte[] (65536)
                   $got = $fs.Read($out, 0, 65536)
                   return [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
@@ -2609,15 +2641,15 @@ jobs:
               try {
                 $buf = New-Object byte[] ($chunk + $overlap)
                 $carry = 0
-                $found = $false; $startIdx = -1
+                $found = $false; $startIdx = -1; $baseIdx = 0
                 while ($true) {
                   $n = $fs.Read($buf, $carry, $chunk)
                   if ($n -le 0) { break }
                   $len = $carry + $n
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
-                    $m = [regex]::Match($text, '=== powercfg /a ===')
-                    if ($m.Success) { $found = $true; $startIdx = $m.Index }
+                    $m = [regex]::Match($text, 'VGPU-LADDER-START')
+                    if ($m.Success) { $found = $true; $startIdx = $m.Index; $baseIdx = $baseIdx + $m.Index }
                   }
                   if ($len -gt $overlap) {
                     [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
@@ -2626,7 +2658,7 @@ jobs:
                 }
                 if ($found) {
                   # Re-read from the journal start for a generous window.
-                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $fs.Seek($baseIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
                   $out = New-Object byte[] (65536)
                   $got = $fs.Read($out, 0, 65536)
                   return [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
