@@ -996,6 +996,8 @@ jobs:
             'rem journal lives there directly; the copy loops below keep every',
             'rem other volume in sync for the guest-side readers.',
             'set "JOURNAL=C:\vgpu-s3-journal.txt"',
+            'echo [diag] ladder start, JOURNAL=%JOURNAL%',
+            'if exist C:\ (echo [diag] C: exists) else (echo [diag] C: MISSING)',
             'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-LADDER-START 2>nul 1>>COM2',
             'rem The tool probe ran at [startnet] enter; its [tools] lines are',
@@ -1019,6 +1021,7 @@ jobs:
             'if "%HASPNP%"=="1" (echo pnputil PRESENT >> "%JOURNAL%" 2>&1 & pnputil /enum-devices /class Display >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot enumerate Display >> "%JOURNAL%" 2>&1)',
             'echo === pnputil /enum-devices /problem === >> "%JOURNAL%" 2>&1',
             'if "%HASPNP%"=="1" (pnputil /enum-devices /problem >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot enumerate problems >> "%JOURNAL%" 2>&1)',
+            'echo [diag] after pnputil probes',
             'rem Display adapter state from the registry itself - cmd-native and',
             'rem present even when pnputil is ABSENT: the Display class key lists',
             'rem every bound instance with its Service/Driver values, so a',
@@ -1037,11 +1040,14 @@ jobs:
             'echo === viogpudo service registry state === >> "%JOURNAL%" 2>&1',
             'reg query "HKLM\SYSTEM\CurrentControlSet\Services\viogpudo" 2>nul >> "%JOURNAL%" 2>&1 || (echo viogpudo service key ABSENT >> "%JOURNAL%" 2>&1)',
             'reg query "HKLM\SYSTEM\CurrentControlSet\Enum\PCI" /s /f "VEN_1AF4" /k >> "%JOURNAL%" 2>&1',
+            'echo [diag] after reg queries',
             'rem Land the powercfg/pnputil evidence on disk BEFORE the sleep',
             'rem attempt: if SetSuspendState hangs (a real possibility in an S3',
             'rem test) the end-of-ladder copy never runs, and the host reads the',
             'rem journal back out of winpe.img bytes, so it must already be there.',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
+            'echo [diag] after pre-sleep journal copy',
+            'if exist "%JOURNAL%" (echo [diag] journal exists on disk) else (echo [diag] journal MISSING on disk)',
             'echo %MARK% VGPU-BEFORE-SLEEP >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-BEFORE-SLEEP 2>nul 1>>COM2',
             'rem HARD S3 EVIDENCE channel: the marker is echoed to the screen AND',
@@ -1054,20 +1060,24 @@ jobs:
             'rem back - that is a hang, distinguishable from a ladder that never',
             'rem ran.  The guest-side verdict is the S3-AFTER rc, read back here',
             'rem with a plain `if exist` scan (no where.exe, no pipes).',
+            'echo [diag] before S3-BEFORE marker',
             'echo %MARK% VGPU-S3-BEFORE',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% VGPU-S3-BEFORE 1>%%d:\VGPU-S3-BEFORE.TXT 2>nul',
+            'echo [diag] before sleep attempt',
             'rem The sleep attempt itself: guarded on rundll32 (probed above).',
             'if exist "%WINDIR%\System32\rundll32.exe" (rundll32 powrprof.dll,SetSuspendState 0,1,0) else (echo rundll32 ABSENT - sleep not attempted >> "%JOURNAL%" 2>&1)',
             'rem Latch the rc ONCE: every echo below is a builtin that resets',
             'rem ERRORLEVEL to 0, so re-reading %ERRORLEVEL% per line would read',
             'rem 0 everywhere except the first.  S3RC is the sleep return code.',
             'set "S3RC=%ERRORLEVEL%"',
+            'echo [diag] sleep returned rc=%S3RC%',
             'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% 2>nul 1>>COM2',
             'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-LADDER-DONE 2>nul 1>>COM2',
             'echo %MARK% VGPU-S3-AFTER rc=%S3RC%',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ (echo %MARK% VGPU-S3-AFTER rc=%S3RC% 1>%%d:\VGPU-S3-AFTER.TXT 2>nul & echo %MARK% VGPU-LADDER-DONE 1>%%d:\VGPU-LADDER-DONE.TXT 2>nul)',
+            'echo [diag] before final journal copy',
             'rem copy the journal to every volume so the host can read it back',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
             ':vgpu-ladder-end'
@@ -2124,7 +2134,7 @@ jobs:
               try {
                 $buf = New-Object byte[] ($chunk + $overlap)
                 $carry = 0
-                $found = $false; $startIdx = -1; $baseIdx = 0
+                $found = $false; $startIdx = -1; $filePos = 0
                 while ($true) {
                   $n = $fs.Read($buf, $carry, $chunk)
                   if ($n -le 0) { break }
@@ -2132,15 +2142,23 @@ jobs:
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
                     $m = [regex]::Match($text, 'WINPE-CONSOLE-REACHED-\S+ VGPU-LADDER-START')
-                    if ($m.Success) { $found = $true; $startIdx = $m.Index; $baseIdx = $baseIdx + $m.Index }
+                    if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
+                  # The overlap copied to buf[0] came from file offset
+                  # $filePos + $len - $overlap; that is the next's window file
+                  # position.  WITHOUT this the match offset was taken
+                  # relative to a base of 0, so any match in window 2+
+                  # was sought at $m.Index - missing the window's file
+                  # position - and the 64 KiB re-read landed in sector
+                  # filler (runs 49764253565 / 49798653317 / 49817971549).
+                  $filePos = $filePos + $len - $overlap
                   if ($len -gt $overlap) {
                     [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
                     $carry = $overlap
                   } else { $carry = $len }
                 }
                 if ($found) {
-                  $fs.Seek($baseIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
                   $out = New-Object byte[] (65536)
                   $got = $fs.Read($out, 0, 65536)
                   $s = [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
@@ -2644,7 +2662,7 @@ jobs:
               try {
                 $buf = New-Object byte[] ($chunk + $overlap)
                 $carry = 0
-                $found = $false; $startIdx = -1; $baseIdx = 0
+                $found = $false; $startIdx = -1; $filePos = 0
                 while ($true) {
                   $n = $fs.Read($buf, $carry, $chunk)
                   if ($n -le 0) { break }
@@ -2652,8 +2670,16 @@ jobs:
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
                     $m = [regex]::Match($text, 'WINPE-CONSOLE-REACHED-\S+ VGPU-LADDER-START')
-                    if ($m.Success) { $found = $true; $startIdx = $m.Index; $baseIdx = $baseIdx + $m.Index }
+                    if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
+                  # The overlap copied to buf[0] came from file offset
+                  # $filePos + $len - $overlap; that is the next's window file
+                  # position.  WITHOUT this the match offset was taken
+                  # relative to a base of 0, so any match in window 2+
+                  # was sought at $m.Index - missing the window's file
+                  # position - and the 64 KiB re-read landed in sector
+                  # filler (runs 49764253565 / 49798653317 / 49817971549).
+                  $filePos = $filePos + $len - $overlap
                   if ($len -gt $overlap) {
                     [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
                     $carry = $overlap
@@ -2661,7 +2687,7 @@ jobs:
                 }
                 if ($found) {
                   # Re-read from the journal start for a generous window.
-                  $fs.Seek($baseIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
                   $out = New-Object byte[] (65536)
                   $got = $fs.Read($out, 0, 65536)
                   $s = [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
