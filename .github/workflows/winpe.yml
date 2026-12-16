@@ -989,14 +989,13 @@ jobs:
             'if "%VG%"=="1" echo %MARK% VGPU-DEVICE-FOUND 2>nul 1>>COM2',
             'if not "%VG%"=="1" goto vgpu-ladder-end',
             'rem the device is present: run the S3 probe and journal everything',
-            'rem FIX (run 49764253565): %WINDIR%\TEMP does not exist on this',
-            'rem media, so every journal write failed with "The system cannot',
-            'rem find the file specified." (seven on screen) and the evidence',
-            'rem never reached the disk.  X: is the boot volume - the marker',
-            'rem line proves it writable pre-wpeinit - so the journal lives in',
-            'rem a TEMP dir created on X: with the cmd builtin mkdir.',
-            'mkdir X:\TEMP 2>nul',
-            'set "JOURNAL=X:\TEMP\vgpu-s3-journal.txt"',
+            'rem FIX (runs 49764253565, 49798653317): the journal must land on a',
+            'rem REAL disk, not the X: RAM disk - the host reads it back out of',
+            'rem winpe.img BYTES, and X: has no bytes in the image.  C:\ is the',
+            'rem FAT32 boot disk (the marker proves it writable) and the',
+            'rem journal lives there directly; the copy loops below keep every',
+            'rem other volume in sync for the guest-side readers.',
+            'set "JOURNAL=C:\vgpu-s3-journal.txt"',
             'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-LADDER-START 2>nul 1>>COM2',
             'rem The tool probe ran at [startnet] enter; its [tools] lines are',
@@ -2132,7 +2131,7 @@ jobs:
                   $len = $carry + $n
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
-                    $m = [regex]::Match($text, 'VGPU-LADDER-START')
+                    $m = [regex]::Match($text, 'WINPE-CONSOLE-REACHED-\S+ VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $m.Index; $baseIdx = $baseIdx + $m.Index }
                   }
                   if ($len -gt $overlap) {
@@ -2144,7 +2143,11 @@ jobs:
                   $fs.Seek($baseIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
                   $out = New-Object byte[] (65536)
                   $got = $fs.Read($out, 0, 65536)
-                  return [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                  $s = [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                  if ($s -match 'VGPU-LADDER-START') { return $s }
+                  # The anchor hit was not a real journal - refuse, so the
+                  # caller reports "no journal" instead of shipping filler.
+                  return ""
                 }
               } finally { $fs.Close() }
             } catch { return "" }
@@ -2648,7 +2651,7 @@ jobs:
                   $len = $carry + $n
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
-                    $m = [regex]::Match($text, 'VGPU-LADDER-START')
+                    $m = [regex]::Match($text, 'WINPE-CONSOLE-REACHED-\S+ VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $m.Index; $baseIdx = $baseIdx + $m.Index }
                   }
                   if ($len -gt $overlap) {
@@ -2661,7 +2664,11 @@ jobs:
                   $fs.Seek($baseIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
                   $out = New-Object byte[] (65536)
                   $got = $fs.Read($out, 0, 65536)
-                  return [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                  $s = [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                  if ($s -match 'VGPU-LADDER-START') { return $s }
+                  # The anchor hit was not a real journal - refuse, so the
+                  # caller reports "no journal" instead of shipping filler.
+                  return ""
                 }
               } finally { $fs.Close() }
             } catch { return "" }
