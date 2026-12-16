@@ -1,0 +1,275 @@
+# The SVM identity-map PDPT fix: a 3-GiB block in the wrong 1-GiB window (2026-12-16)
+
+**Result in one line:** the WinPE AMD-V cell died at driver entry because
+`SvmM3aBuildPageTables()` mapped only `PDPT[0]`, while the per-CPU block sat at
+`0xBFB48000` - 1-GiB window **2** of the 32-bit PAE guest's own page tables.
+With 1 GiB of RAM the same block fits below `0x40000000` (window 0) and the
+builder works.  The builder now maps the PDPTE for every 1-GiB window the block
+touches, and `SvmRunIdentityMapTest()` walks the tables before `VMRUN` and
+refuses by name instead of letting the guest triple-fault.
+
+**Emulator-only.**  Every measurement here is Bochs 3.1 (`turion64_tyler`, the
+K8 rev G model) under OVMF.  No AMD silicon has ever run this driver; the board
+in this project is the Intel P5G41T-M LX.  A pass below is a Bochs pass.
+
+## 1. Symptom: the WinPE AMD-V cell dies before BDS
+
+The WinPE AMD-V boot cell (`winpe.yml`; `turion64_tyler`, 2 vCPUs, `megs: 3072`,
+the OVMF WinPE firmware with the driver embedded, the 513.8 MB WinPE disk)
+never reaches BDS, the console or the guest marker.  CI runs **49817971549** and
+**49842423562** reported the same failure; the artifacts of 49842423562
+(commit `3fcf210`) are in `tmp\winpe-artifacts\49842423562\extracted\run\`
+(`com2_amd2.out`, `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`).
+
+The driver's COM2 log ends by naming the death:
+
+```
+[Sse42Hv] SVM: SvmEnable - live EFER=0x500 saved for the restore, HSAVE_PA=0xBFB49000
+[Sse42Hv] REFUSAL: stage=SVM guest shutdown step=0/0 failed=0 status=Device Error v0=0x7F v1=0xBFB4F01C v2=0xBFB52000 v3=0x80000011: guest triple-faulted (#VMEXIT 0x7F): rip=0xBFB4F01C cr3=0xBFB52000 cr0=0x80000011; guest dead, vCPU halts by name
+[Sse42Hv] refusal record published (stage 14) - the boot menu can now name the reason
+[Sse42Hv] SVM: CPU0 guest SHUTDOWN (#VMEXIT 0x7F) at rip=0xBFB4F01C cpl=0 cr3=0xBFB52000 cr0=0x80000011 exits=1 - the guest triple-faulted; halting this vCPU by name (recorded in the refusal record)
+```
+
+The dead guest state from the run record (Bochs debugger; the same values are in
+`v0..v3` of the refusal):
+
+| field | value |
+|---|---|
+| CPU | CPU0, SVM guest; CS/SS 32-bit |
+| EFER | `0x1000` (SVME only) |
+| EIP = CR2 | `0xBFB4F01C` = block `Code` page + `0x1C` |
+| CR3 | `0xBFB52000` = block `0xBFB48000` + `0xA000` (the PAE PDPT page) |
+| CR0 / CR4 / EAX | `0x80000011` / `0x20` / `0x80000011` |
+| stack | `0xBFB51FF0` |
+| IDT | `limit = 0` |
+| exits | `1` (`#VMEXIT SHUTDOWN 0x7F`) |
+| per-CPU block | `0xBFB48000`; HSAVE `0xBFB49000`; the 24-page block ends at `0xBFB60000` |
+
+EIP is the instruction after `mov cr0,eax` in `SvmIdmapBuildGuest` - the CPUID
+that is the first **fetch** after the guest turns paging on.  `CR3` is the
+block's PDPT page, `CR0.PG` is set and `EAX` is the value just written to CR0.
+`exits=1` says the very first exit of the run was the SHUTDOWN: no CPUID and no
+HLT exit ever happened, and the guest marker was never written.
+
+The failing gate is the **production** call site
+`hw/platform/DxeMain.c:1565`: `SvmRunIdentityMapTest()` runs whenever the
+deferred launch is armed.  It is **not** inside the `SSE42HV_SVM_SELFTEST`
+guard, so it runs in the shipped profile, and the WinPE AMD-V cell is the first
+boot arm to run it with 3 GiB of RAM (the VT-x WinPE cells never call it).
+Because the dispatcher's SHUTDOWN
+handler halts the vCPU by name instead of returning, the `SVM identity map:`
+summary line never printed; `assertion_amd2.txt` also warns that the line is
+missing, which is a consequence, not a separate defect.
+
+## 2. Root cause: the 32-bit PAE PDPTE is selected by linear-address bits 31:30
+
+In legacy 32-bit PAE, a 32-bit linear address is split four ways:
+
+```
+  PDPTE index = bits 31:30   -> one of 4 entries in the 32-byte PDPT page in CR3
+  PDE   index = bits 29:21   -> one of 512 entries in the page directory
+  PTE   index = bits 20:12   -> one of 512 entries in the page table
+  offset      = bits 11:0
+```
+
+Each PDPTE therefore covers a **1-GiB window**; entry 0 covers
+`0x00000000..0x3FFFFFFF`, entry 1 `0x40000000..0x7FFFFFFF`, entry 2
+`0x80000000..0xBFFFFFFF`, entry 3 `0xC0000000..0xFFFFFFFF`.
+
+`SvmM3aBuildPageTables()` (`hw/svm/Svm.c`) builds the guest's own tables for the
+per-CPU block: 24 pages (`SVM_VCPU_BLOCK_PAGES`) allocated below 4 GiB as
+`EfiReservedMemoryType`, holding the guest code/data/stack and the page tables
+themselves.  Before this fix it wrote
+
+```
+  Pdpt[0] = PdPa | BIT0;          // only entry 0
+```
+
+and then mapped every 2-MiB region the block occupies - one PDE per region and
+512 identity PTEs per region, with the single Decoy page remapped to the Data
+page (`SvmM3aBuildPageTables()`).  The PDE and PTE arithmetic was right; the
+PDPTE was not.  The block is placed by the firmware and can sit in any 1-GiB
+window:
+
+* **1024 MB rig RAM** (the `run-rig.sh` default): the block is below
+  `0x40000000`, e.g. the `guest CR3 0x3F956000` in the M3a/M3b/identity-map
+  logs.  `(address >> 30) & 3 == 0`, so entry 0 is the right entry and every
+  arm passed.
+* **3072 MB WinPE RAM**: the block is at `0xBFB48000`.
+  `(0xBFB48000 >> 30) & 3 == 2`; entry 2 was zero.
+
+So the first fetch at `0xBFB4F01C` after `CR0.PG` was set found a non-present
+PDPTE (a `#PF`).  The identity-map guest deliberately runs with `IDTR.limit=0`
+(no IDT), so the `#PF` became a `#DF`, then a triple fault, then
+`#VMEXIT SHUTDOWN (0x7F)`.  The host's own identity map was never the problem -
+it is at `0xBFB60000` and the log shows `host CR3 0xBFC01000 -> 0xBFB60000`; this
+is the **guest's** page table.
+
+The counterfactual is the block placement: the 1-GiB CI rigs put the block
+below `0x40000000` and pass; the 3-GiB WinPE AMD-V run puts it at `0xBFB48000`
+and dies with `v0=0x7F` - a real `#VMEXIT SHUTDOWN` after the guest ran
+(`rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011`).  The local 3-GiB
+validation of 2026-12-16 with the full-series Bochs (`bochs16.exe`) **passed**
+on the fixed tree - block at `0xBFB48000`, `SVM identity map: PASS`, Linux
+`GUEST: DONE` with `SMP-OK` (§5); the earlier `bochs.exe` attempts that day
+lacked harness patch 0011 and are invalid (§5).
+
+## 3. Fix (`hw/svm/Svm.c`)
+
+The change is confined to `hw/svm/Svm.c` (worktree diff at the time of writing:
+103 insertions, 8 deletions).
+
+1. **Map the PDPTE per 1-GiB window.**  Inside the per-region loop,
+   `SvmM3aBuildPageTables()` now writes
+
+   ```
+   Pdpt[(RegionBase[Region] >> 30) & 0x3] = PdPa | BIT0;
+   ```
+
+   instead of `Pdpt[0]` once before the loop.  `RegionBase[Region]` is the
+   2-MiB-aligned base of each region the block touches, so a block that
+   crosses a 1-GiB boundary gets both PDPTEs; a block inside one window gets
+   only that window's.  Every PDPTE maps the same page directory (`PdPa`),
+   whose PDEs are indexed by bits 29:21 - the offset inside the 1-GiB window -
+   so the identity entries and the Decoy override are unchanged.  The
+   builder's comment records the counterfactual explicitly.
+
+2. **Fail closed before `VMRUN`.**  New `STATIC BOOLEAN
+   SvmM3aGuestBlockMapped(SVM_VCPU *Vcpu)` walks the tables from the PDPT page
+   the guest loads into CR3 (`BlockPhysical + SVM_VCPU_PDPT_PAGE * 4 KiB`),
+   exactly as the CPU does: present PDPTE, present PDE, present PTE, for all
+   24 block pages; the Decoy page must resolve to `Published.DataPhysical` and
+   every other page to its own address.  It returns `FALSE` on the first
+   missing or wrong entry.
+
+   `SvmRunIdentityMapTest()` calls it immediately after
+   `SvmM3aBuildPageTables()` and **before** `SvmIdmapBuildGuest()` / `VMRUN`.
+   On failure it logs
+
+   ```
+   [Sse42Hv] SVM identity map: the guest's PAE tables do not cover the block
+   at 0x%Lx (1-GiB window %u) - refusing instead of running a guest that
+   would triple-fault
+   ```
+
+   at `DEBUG_ERROR`, sets `Result->Status = EFI_DEVICE_ERROR`, and returns.  The
+   `DxeMain.c` gate then refuses the install with the named stage
+   `SVM identity map test` instead of the guest dying in a SHUTDOWN halt.
+
+The other callers of `SvmM3aBuildPageTables()` - the M3a memory-operand test
+and the M3b paging test (`hw/svm/Svm.c`, the `SvmRunMemoryOperandTest` /
+`SvmRunPagingGuestTest` paths) - get the per-window mapping from the same
+builder.  They do not call the new guard; they only run in the
+`-SvmSelftest` build, and the production gate is the identity-map test.  A
+negative test that deliberately breaks a table and requires the guard's
+refusal is not present (follow-up, §6).
+
+## 4. Why the 1-GiB arms missed it
+
+* `run-rig.sh` defaults to `MEGS=1024`, and the Linux AMD arms
+  (`boot-linux-amd`, `boot-linux-amd-s3`) do not pass `--megs`.  The per-CPU
+  block therefore always landed below `0x40000000` and `PDPT[0]` was the only
+  entry needed.
+* The M3a/M3b/identity-map self-tests (`docs/logs/svm-k8-m3a-com2.txt`,
+  `svm-k8-m3b-com2.txt`, `SVM_DESIGN.md` §15.8) were taken on the same 1-GiB
+  rigs: their guest CR3s are `0x3F956000`, i.e. window 0.
+* The WinPE cells are the only required boots that use `megs: 3072`, and of the
+  two only the **AMD-V** cell runs the SVM identity-map gate.  The VT-x WinPE
+  cell boots the same 3-GiB machine but never calls `SvmRunIdentityMapTest()`;
+  the boot-menu cell is VT-x too.  So the first 3-GiB SVM run was the first
+  time the builder was asked to map a block above 1 GiB.
+* `boot-amd` (3 vCPUs, `turion64_tyler`) also runs at the 1-GiB default.
+
+## 5. Verification status
+
+**The fix is in the worktree; the CI run that gates it is pending.**  The local
+3-GiB re-run with the full-series Bochs (`bochs16.exe`) **passed** on 2026-12-16
+(below); the CI run is still the required gate and its id is a placeholder.
+
+| verification | state |
+|---|---|
+| **WinPE S3 / AMD-V CI cell** (the first gated run of the fix) | **pending** - `(CI run id to be filled in after the fix's run)`.  The required evidence is stage 1-5 of `assert-winpe.ps1`, including `SVM identity map: PASS` in COM2, `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: launch guest's first #VMEXIT code=0x...`, the 2-CPU guest marker and the five S3-ladder journal markers |
+| **local 3-GiB validation, 2026-12-16** (`turion64_tyler`, 2 vCPU, `megs=3072`, `guest-normal.bin`, fixed firmware, `bochs16.exe`; `tmp\amd-real-os-parity\runs\amd-3gb-fix-b16\`) | **PASS - local-only.**  The block landed at `0xBFB48000` - the same 1-GiB window 2 placement as the WinPE failure.  COM2: `SVM identity map: PASS - host CR3 0xBFC01000 -> 0xBFB60000 (identity PML4), guest installed CR3 0xBFB52000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5`, then `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x72`.  COM1: Linux 6.10.14 reached `GUEST: DONE` with `processors=2` / `SMP-OK`.  A second run of the same tree with the dispatcher fix applied (`out\local-fix2-linux\`, `...\runs\amd-3gb-dispatcher-fix\`) reproduced the same PASS + `GUEST: DONE`.  This is a Bochs pass on the fixed tree, not CI and not silicon |
+| **local pre-fix attempt, 2026-12-16** (`amd-3gb-prefix-b16`, pre-fix firmware + `bochs16.exe`) | **inconclusive.**  COM2 is empty and the run ends at BDS with `No bootable option or device was found`, so it yields no identity-map evidence either way.  The pre-fix counterfactual remains the WinPE CI runs' real SHUTDOWN (`v0=0x7F`, `rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011`) and the 1-GiB arms' pass |
+| **1-GiB Linux AMD arms** (`boot-linux-amd`, `boot-linux-amd-s3`) | required, and they exercise window 0 only; they cannot detect a regression of the window-2 mapping |
+| **selftest builds** | the M3a/M3b/identity-map tests also run at 1 GiB; the new guard's false path is untested |
+
+The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
+emulator evidence like everything else here.  A local result needs the
+full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
+rebuilt 18-patch `bochs.exe`) and must show `SVM identity map: PASS` and the
+Linux guest reaching `GUEST: DONE`; the `amd-3gb-fix-b16` run does both.  Check
+`bochs.log` for `VMRUN: VMRUN intercept bit is not set!` first - its presence
+means harness patch 0011 is missing and every `VMRUN` is rejected before the
+guest enters.
+
+**Dispatcher fix (applied in this change).**  `SvmExitDispatch()` handled the
+SHUTDOWN (0x7F) case **unconditionally** after the CPUID block (introduced by
+commit `8739a0d`), which made the `Stats->OtherExits++` / "unexpected #VMEXIT"
+path dead code: any unhandled exit - including a `VMRUN` failure
+(`EXITCODE 0xFFFFFFFFFFFFFFFF`, as the invalid local runs above showed) - was
+reported as "guest triple-faulted (#VMEXIT 0x7F)" and halted the vCPU.  The
+SHUTDOWN block is now gated on `ExitCode == SVM_EXIT_SHUTDOWN`; every other
+unhandled exit reaches the named invalid-exit diagnostic and stops the run
+through the normal refusal path.  This does not change the WinPE diagnosis
+(`v0=0x7F` - a real SHUTDOWN after the guest ran).
+
+## 6. What remains emulator-only, and follow-ups
+
+* **Every result here is emulator-only.**  `turion64_tyler` is a Bochs model;
+  no K8/K10 board has run the driver and no AMD silicon has run this fix.  The
+  32-bit PAE PDPTE index (bits 31:30) is architecture, not a model behaviour,
+  so the fix is not a workaround for a Bochs gap - but the captured dead state
+  and any pass remain Bochs measurements.
+* **The Windows side is still not an S3 proof.**  The WinPE S3 cells gate the
+  guest's own ladder journal (the ladder ran and `SetSuspendState` returned
+  rc=0); the guest still reports S3 unavailable and no `SLP_EN` is written.
+  See `WINPE_VGPU_S3.md` and `CI.md` "The four-cell S3 matrix".
+* **`viogpudo` does not bind in the measured run** - the guest enumerated
+  `SUBSYS_1AF41100` while the INF requires `SUBSYS_11001AF4`; patch 0018's
+  `0x2C`/`0x2E` bytes appear vendor/device swapped.  Recorded in
+  `WINPE_VGPU_S3.md` as a finding; not fixed here (`hw/` untouched).
+* **No >1-GiB Linux AMD arm.**  A 3-GiB variant of `boot-linux-amd` (or a
+  `--megs 3072` arm) would pin the window-2 path in the required gate instead
+  of leaving it to the WinPE AMD-V cell.
+* **The local Bochs binary used for the 3-GiB attempts was stale.**  Run local
+  AMD rigs only with a full-series build (the `bochs16.exe` in
+  `tmp\amd-real-os-parity\rig\bochs\`, or a rebuilt 18-patch `bochs.exe`), and
+  check `bochs.log` for `VMRUN: VMRUN intercept bit is not set!` - its presence
+  means harness patch 0011 is missing and every VMRUN is rejected before the
+  guest enters.  This is the local-build trap `CI.md` already names ("A
+  local-build trap that cost a round"), in a new form.
+* **`SvmExitDispatch()` misreported VMRUN failures as guest triple faults -
+  FIXED in this change.**  The unconditional SHUTDOWN handler made the
+  `OtherExits` / "unexpected #VMEXIT" path dead code, so a `VMRUN` failure
+  (`EXITCODE 0xFFFFFFFFFFFFFFFF`) was printed as "guest triple-faulted (#VMEXIT
+  0x7F)" and halted the vCPU.  The SHUTDOWN block is now gated on
+  `ExitCode == SVM_EXIT_SHUTDOWN`; any other unhandled exit reaches the named
+  invalid-exit diagnostic and stops the run through the normal refusal path.
+* **The guard's refusal path has no test.**  A deliberate corrupt-table case
+  would prove the new `SVM identity map: the guest's PAE tables do not cover
+  the block ...` message and the refusal; only the mapping fix is exercised by
+  the passing runs.
+* **The M3a/M3b selftests do not call the guard** (`-SvmSelftest` only); if
+  they are ever promoted, they should call it too.
+
+## 7. Evidence index
+
+* Failing WinPE AMD-V run (both runs reported the same; captured artifacts for
+  49842423562): `tmp\winpe-artifacts\49842423562\extracted\run\com2_amd2.out`,
+  `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`.
+* Local 3-GiB validation (**PASS - local-only**, 2026-12-16, `bochs16.exe`,
+  fixed firmware): `tmp\amd-real-os-parity\runs\amd-3gb-fix-b16\` - block at
+  `0xBFB48000` (window 2), `SVM identity map: PASS`, Linux `GUEST: DONE` with
+  `SMP-OK`.
+* Earlier local 3-GiB attempts (2026-12-16, **invalid** - see §5):
+  `tmp\amd-real-os-parity\runs\amd-3gb-prefix-b16\` (never reached the driver),
+  `...\amd-3gb-prefix\`, `...\amd-3gb-fix\`, `...\amd-3gb-fix-trace\`, and
+  `...\amd-2cpu\` (`bochs.exe` without patch 0011; VMRUN rejected before entry).
+  The full-series build is `tmp\amd-real-os-parity\rig\bochs\bochs16.exe`.
+* The fix: `hw/svm/Svm.c` (`SvmM3aBuildPageTables`, `SvmM3aGuestBlockMapped`,
+  `SvmRunIdentityMapTest`); the production gate: `hw/platform/DxeMain.c:1565`.
+* Design context: `SVM_DESIGN.md` §12.3 (M3a guest page tables) and §15.8
+  (identity-map test); `SVM_AP_START.md` (the AP/2-CPU work, not this defect).
+* S3 ladder and WinPE evidence: `WINPE_VGPU_S3.md`; the four-cell matrix:
+  `CI.md` "The four-cell S3 matrix (2026-12-16)".

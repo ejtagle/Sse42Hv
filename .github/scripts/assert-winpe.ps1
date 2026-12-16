@@ -16,6 +16,10 @@
 #                     CI launcher and the firmware never calls it.
 #   stage 4 console   WinPE user mode is on the screen AND has written a marker
 #                     to the boot disk it was started from.
+#   stage 5 s3 ladder the guest's own virtio-gpu S3 ladder ran and its journal,
+#                     read back out of winpe.img, records the `powercfg /a`
+#                     probe, the pre-sleep marker, a sleep return of 0 and the
+#                     ladder-done marker.
 #
 # Stage 4 is two independent observations, because the two channels this arm
 # used before were both blind:
@@ -34,10 +38,11 @@
 #     COM2 channel: WinPE has no COM2 device, so "no marker on COM2" never
 #     meant anything.
 #
-# The gate is all four stages when the workflow passes -RequireLoader
-# -RequireConsole (the winpe job does).  A stage that is not observed is
-# reported as "not reached" and fails if it was required; nothing here is
-# claimed unless it is in the capture.
+# The gate is all four boot stages when the workflow passes -RequireLoader
+# -RequireConsole, plus the S3 ladder stage when it passes -S3Journal ...
+# -RequireS3.  The two REQUIRED WinPE S3 cells (VT-x and AMD-V) pass all of
+# them.  A stage that is not observed is reported as "not reached" and fails if
+# it was required; nothing here is claimed unless it is in the capture.
 #
 #   powershell -File .github\scripts\assert-winpe.ps1 `
 #       -Com1 out\winpe\com1.out -Com2 out\winpe\com2.out `
@@ -46,13 +51,17 @@
 #       -DiskImage out\winpe\winpe.img -MarkerPrefix WINPE-CONSOLE-REACHED-123 `
 #       -ExpectedCpus 1 -RequireLoader -RequireConsole
 #
-# The AMD (SVM) 2-CPU EXPERIMENTAL cells pass -SvmMode.  The SVM backend has
+# The AMD-V (SVM) 2-CPU WinPE S3 cell passes -SvmMode.  The SVM backend has
 # no VMCS, no VMLAUNCH and no KAT battery, so stage 1's VT-x lines are not
 # evidence of a correct AMD boot; the positive proof is the SVM install, the
 # identity-map test, the deferred-launch arm, the ExitBootServices handoff and
 # the AP park markers, mirroring assert-rig.ps1's svm-linux mode.  The CPU
 # count is asserted through the driver's "detected N logical CPU(s)" line and
 # the guest's own NPROC marker line, never through the VT-x-only lines.
+#
+# The S3 ladder evidence is the guest's OWN journal, read back out of
+# winpe.img by the boot step and passed as -S3Journal: -RequireS3 makes the
+# five markers in it a required stage 5 (the two WinPE S3 cells both pass it).
 
 param(
     [Parameter(Mandatory = $true)][string]$Com1,
@@ -70,10 +79,15 @@ param(
     # The guest-written marker: prefix plus cmd's two %RANDOM% suffixes.
     [string]$DiskImage = "",
     [string]$MarkerPrefix = "",
-    # The AMD-V (SVM) 2-CPU EXPERIMENTAL cells: the backend has no KAT battery
-    # and no VMX lines, so the VT-x stage-1 evidence is replaced by the SVM
+    # The AMD-V (SVM) 2-CPU WinPE S3 cell: the backend has no KAT battery and
+    # no VMX lines, so the VT-x stage-1 evidence is replaced by the SVM
     # install/handoff/AP evidence (see assert-rig.ps1's svm-linux mode).
-    [switch]$SvmMode
+    [switch]$SvmMode,
+    # The guest's own S3 ladder journal (vgpu-s3-journal.txt, read back out of
+    # winpe.img by the boot step).  -RequireS3 makes its five guest markers a
+    # required stage 5; both WinPE S3 cells pass -S3Journal and -RequireS3.
+    [string]$S3Journal = "",
+    [switch]$RequireS3
 )
 
 $ErrorActionPreference = "Stop"
@@ -164,10 +178,10 @@ if (-not $SvmMode) {
 # The driver's "detected N logical CPU(s)" line is the VT-x-path CPU-count
 # evidence; on the SVM path it is printed only after a CLEAN gate pass
 # (hw/platform/DxeMain.c, the gSse42HvBackend == Svm block).  In SVM mode a
-# gate refusal (e.g. the identity-map self-test failing at 2 CPUs) skips it,
-# so it is not a hard requirement here - the SVM CPU-count proof is the guest
-# CPU pin ("MADT enabled=N of N") below plus the guest's own NPROC marker in
-# stage 4.  Its absence is surfaced as a finding, never silently dropped.
+# gate refusal skips it, so it is not a hard requirement here - the SVM
+# CPU-count proof is the guest CPU pin ("MADT enabled=N of N") below plus the
+# guest's own NPROC marker in stage 4.  Its absence is surfaced as a finding,
+# never silently dropped.
 if (-not $SvmMode) {
     Need "driver CPU detection line" $com2 '\[Sse42Hv\] detected \d+ logical CPU\(s\)' | Out-Null
 } else {
@@ -264,21 +278,15 @@ if ($SvmMode) {
     else { Write-Output '::warning title=winpe-assert-svm::no [AP-PARKED] on COM1 - the AP park may not have run before the capture ended' }
     if ($apStart) { Write-Output 'AMD: the AP started (COM1 [AP-START])' }
     else { Write-Output '::warning title=winpe-assert-svm::no [AP-START] on COM1 - the AP may not have started before the capture ended' }
-    # The identity map is a self-test gate, and its result is measured evidence:
-    # PASS proves the host exit path under a guest-owned CR3; FAIL (measured on
-    # the first 2-CPU SVM run, 49214160069) refuses the install but does NOT
-    # stop the launch - the armed deferred launch stays resident and fires at
-    # EBS anyway (SvmHost.c installs the map at launch).  This is a driver
-    # FINDING, not this cell's boot assertion: it is reported as a warning so
-    # the cell's red/green verdict stays about "did WinPE boot on SVM with 2
-    # CPUs", and the finding is carried in the run report.  Never dropped.
-    if ($com2 -match 'SVM identity map: PASS') {
-        Write-Output 'AMD: identity map self-test PASS'
-    } elseif ($com2 -match 'SVM identity map: FAIL') {
-        Write-Output '::warning title=winpe-assert-svm::FINDING - AMD identity map self-test FAILED on this run (unexpected #VMEXIT in the test guest); the gate REFUSED, yet the armed deferred launch still fired at EBS and the guest ran under SVM. Reported, not weakened.'
-    } else {
-        Write-Output '::warning title=winpe-assert-svm::no "SVM identity map:" line in COM2'
-    }
+    # The identity-map self-test is a required gate: PASS proves the host exit
+    # path under a guest-owned CR3 with the guest page tables mapping the PDPT
+    # window the guest block sits in (the fix for the 2-CPU turion64_tyler
+    # triple fault at driver entry).  FAIL refuses the install; the old
+    # FAIL-tolerated run (49214160069) and the AMD-V WinPE run that died at
+    # #VMEXIT 0x7F before the fix therefore never proved the cell, so a FAIL or
+    # a missing line is a required MISSING here, not a warning.
+    Need "AMD: identity map self-test PASS (SVM identity map: PASS)" `
+         $com2 'SVM identity map: PASS' | Out-Null
     Forbid "AMD: no VMX initialisation"    $com2 'initialising VMX'
     Forbid "AMD: no VMLAUNCH"              $com2 'VMLAUNCH'
     Forbid "AMD: no VmxInitialize"         $com2 'VmxInitialize'
@@ -493,6 +501,49 @@ if ($RequireConsole -and $Png -ne "" -and -not [System.IO.File]::Exists($Png)) {
 }
 
 # ---------------------------------------------------------------------------
+# stage 5: the guest's own S3 ladder evidence, read back out of winpe.img.
+#
+# Both WinPE S3 cells boot with BX_VIRTIO_GPU=1, so the patch-0018 virtio-gpu
+# device is present and the device-gated startnet ladder runs in the same
+# guest run: it records the `powercfg /a` probe, echoes the pre-sleep marker,
+# attempts SetSuspendState, records its return code and the ladder-done
+# marker, and copies the journal to every lettered volume.  The boot step
+# reads that journal back out of the disk image bytes into vgpu-s3-journal.txt
+# and passes it as -S3Journal.  This stage requires the GUEST's OWN markers in
+# it; the Bochs log or the host's stop reason is never substituted for them.
+# ---------------------------------------------------------------------------
+$s3Markers = [ordered]@{
+    'VGPU-LADDER-START'     = 'VGPU-LADDER-START'
+    'VGPU-BEFORE-SLEEP'     = 'VGPU-BEFORE-SLEEP'
+    'VGPU-AFTER-SLEEP rc=0' = 'VGPU-AFTER-SLEEP rc=0'
+    'VGPU-LADDER-DONE'      = 'VGPU-LADDER-DONE'
+    '=== powercfg /a ==='   = '=== powercfg /a ==='
+}
+$s3JournalText = ""
+$s3Measured = $false
+if ($S3Journal -ne "") {
+    $s3JournalText = Read-Text $S3Journal
+    $s3Measured = [System.IO.File]::Exists($S3Journal)
+}
+$s3Missing = @()
+if ($s3Measured) {
+    foreach ($s3Want in $s3Markers.Keys) {
+        if (-not $s3JournalText.Contains($s3Markers[$s3Want])) { $s3Missing += $s3Want }
+    }
+}
+$stage5 = $s3Measured -and ($s3Missing.Count -eq 0)
+if ($s3Measured) {
+    Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f $(if ($stage5) { "PASS" } else { "FAIL" }),
+        $(if ($stage5) { "the guest's own journal carries all five S3 markers" }
+          else { "the guest's journal lacks: $($s3Missing -join ', ')" }))
+} elseif ($RequireS3) {
+    Write-Output ("stage 5 s3 ladder : FAIL  ({0})" -f `
+        $(if ($S3Journal -eq "") { "no -S3Journal was passed" } else { "no S3 journal at '$S3Journal'" }))
+} else {
+    Write-Output "stage 5 s3 ladder : not measured (no -S3Journal)"
+}
+
+# ---------------------------------------------------------------------------
 # Forbidden: every marker the project treats as a failed boot, plus the failure
 # modes this arm exists to catch.
 # ---------------------------------------------------------------------------
@@ -548,6 +599,14 @@ if ($RequireConsole -and -not $stage4) {
     $errors.Add("MISSING: stage 4 (WinPE console) - -RequireConsole was passed, " + ($why -join "; "))
     $gateFailed = $true
 }
+if ($RequireS3 -and -not $stage5) {
+    $why = @()
+    if ($S3Journal -eq "") { $why += "no -S3Journal was passed" }
+    elseif (-not $s3Measured) { $why += "no S3 journal at '$S3Journal'" }
+    else { $why += "the guest's journal lacks: " + ($s3Missing -join ', ') }
+    $errors.Add("MISSING: stage 5 (S3 ladder) - -RequireS3 was passed, " + ($why -join "; "))
+    $gateFailed = $true
+}
 
 $cpuText = if ($detectedCpus -gt 0) { "$detectedCpus vCPU(s)" } else { "no CPU line" }
 $bootMgrText = if ($stage2) { $bootMgrMatch.Groups[1].Value.Trim() } else { '-' }
@@ -570,8 +629,11 @@ Write-Output ("stage 3 loader    : {0}  ({1})" -f `
 Write-Output ("stage 4 console   : {0}  ({1})" -f `
     $(if ($stage4) { "PASS" } else { "FAIL" }), `
     $(if ($stage4) { "screen shows the console and the guest wrote its disk marker" } else { "screen and/or disk marker did not show the console" }))
-Write-Output ("required now      : stage 1-2{0}{1}" -f `
-    $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }))
+Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f `
+    $(if ($stage5) { "PASS" } else { "FAIL" }), `
+    $(if ($stage5) { "the guest's own S3 journal has LADDER-START, BEFORE-SLEEP, AFTER-SLEEP rc=0, LADDER-DONE and powercfg /a" } else { "the guest's S3 ladder evidence is missing or incomplete" }))
+Write-Output ("required now      : stage 1-2{0}{1}{2}" -f `
+    $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }), $(if ($RequireS3) { ", stage 5" } else { "" }))
 if ($BudgetSeconds -gt 0) { Write-Output ("boot budget       : {0} s" -f $BudgetSeconds) }
 Write-Output ("capture sizes     : com1={0} B com2={1} B bochs.log={2} B" -f $com1.Length, $com2.Length, $log.Length)
 if ($boots -gt 1) { Write-Output ("WARNING: {0} 'Booting from' lines in the Bochs log - the guest reset" -f $boots) }
@@ -590,5 +652,8 @@ $deepest = if ($stage4) { "the WinPE console is on the corrected framebuffer and
            else { "the Windows Boot Manager was started from the WinPE disk; the loader/console stages are out of the boot budget" }
 $kathText = if ($SvmMode) { "SVM backend installed and the guest launched via VMRUN" }
             else { "KAT $katTotal/0 and driver entry path" }
-Write-Output "WINPE ASSERTION: PASS - $kathText; $deepest; no crash, panic or reset marker"
+$s3Pass = if ($stage5) {
+    "; the guest's own S3 ladder journal is complete (VGPU-LADDER-START, VGPU-BEFORE-SLEEP, VGPU-AFTER-SLEEP rc=0, VGPU-LADDER-DONE, powercfg /a)"
+} else { "" }
+Write-Output "WINPE ASSERTION: PASS - $kathText; $deepest; no crash, panic or reset marker$s3Pass"
 exit 0

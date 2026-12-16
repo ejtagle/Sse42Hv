@@ -12,6 +12,20 @@ This closes the question the earlier attempt could not answer ("did the script
 run, did `SetSuspendState` refuse, or did the WIM edit not take effect?"): all
 three were open; the answer is the second.
 
+> **Update (2026-12-16): the later ladder / tool-injection work confirms this.**
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) ran the same WinPE guest with
+> `powercfg`, `pnputil` and `rundll32` injected into the WIM and the
+> device-gated virtio-gpu ladder, and the guest still refuses: `powercfg /a`
+> reports Standby (S3) unavailable for "Windows Preinstallation Environment"
+> and "Graphics", `SetSuspendState 0,1,0` returns rc=0 without sleeping
+> (`VGPU-AFTER-SLEEP rc=0`), and the hypervisor sees only non-sleep PM1a
+> writes (`OUT 0xB004 <- 0x0` and `<- 0x1`, `SLP_TYP=0`, `SLP_EN` clear) - no
+> suspend and no reset.  The tool-absence findings of the earlier virtio-gpu
+> attempt ([WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md)) are therefore
+> superseded; the measured facts in §2-§4 below stand unchanged, and what the
+> ladder adds is the guest's own journal plus the measured `viogpudo`
+> non-binding (`SUBSYS_1AF41100` vs the INF's `SUBSYS_11001AF4`).
+
 ## 1. The fixture
 
 * **Emulator:** Bochs 3.1.devel, the workspace's local MSVC build

@@ -20,8 +20,10 @@
 #     PCI BAR base (0xC0000000), must show the WinPE desktop with a console
 #     window painting text; and the guest itself must write a per-run marker
 #     into the FAT32 boot disk, which the host reads back out of the image.
-# It does NOT prove anything about real hardware, S3, a full Windows
-# installation, or a real board.  README.md section 8 stays authoritative.
+# It does NOT prove anything about real hardware, a real S3 cycle (the two
+# WinPE S3 cells gate the guest's own S3 ladder and sleep return; an actual
+# SLP_EN + resume is the Linux S3 arms' claim), a full Windows installation,
+# or a real board.  README.md section 8 stays authoritative.
 #
 # What the previous capture did wrong (do not undo these three fixes)
 # -------------------------------------------------------------------
@@ -134,11 +136,6 @@ env:
   WINPE_IMAGE_MB: "512"
   WINPE_CHS: "1044,16,63"
   WINPE_CPUS: "1"
-  # Post-EBS grace for the 2-CPU EXPERIMENTAL cells: the guest's own marker
-  # (COM2 echo or disk scan) is the primary stop evidence; this is the ceiling
-  # the disk scan is trusted after, and the per-cell budget still caps the run.
-  WINPE_2CPU_GRACE_SEC: "60"
-
 jobs:
   # ---------------------------------------------------------------------------
   # The emulator: pinned Bochs baseline + the ten harness patches, built with
@@ -407,11 +404,11 @@ jobs:
       REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'true' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'true' }}
       # The guest marker's name: unique per run, and the %RANDOM% suffix in
-      # startnet.cmd is only known to the guest.  Every WinPE cell (the OVMF
-      # console cell, the boot-menu cell and the two 2-CPU EXPERIMENTAL cells)
-      # shares this prefix and the same winpe.img, so the host attributes a
-      # marker to the cell that booted it by comparing against the markers the
-      # previous cell's assertion already accounted for.
+      # startnet.cmd is only known to the guest.  The two merged WinPE S3 cells
+      # (VT-x and AMD-V) and the boot-menu cell share this prefix and the same
+      # winpe.img, so the host attributes a marker to the cell that booted it
+      # by comparing against the markers the previous cell's assertion already
+      # accounted for.
       WINPE_MARKER_PREFIX: WINPE-CONSOLE-REACHED-${{ github.run_id }}
       # The per-cell marker token (VTX2 / AMD2) is derived IN THE GUEST:
       # startnet.cmd reads the CPUID vendor string (a `reg query` on the CPU's
@@ -423,26 +420,26 @@ jobs:
       # on run 49626846293's console_vtx2.png), which is why the old
       # findstr-based suffix probe left the VT-x guest writing a BARE marker
       # while its assert scanned for -VTX2.
-      # The 2-CPU EXPERIMENTAL cells' wall budget, in minutes.  The 1-CPU console
-      # cell measured 816 s wall to the console marker (598 s of it to EBS), so
-      # the 2-CPU arms need the same plus margin for the second vCPU; 30 min
-      # covers boot + the post-EBS console grace, and the job's 120-minute
-      # timeout is the hard cap.  A timeout fails the experimental cell, never
-      # skips it (the cell names carry EXPERIMENTAL and the steps are
-      # continue-on-error, so the release gate still ignores them).
+      # The 2-CPU boot window of each merged WinPE S3 cell, in minutes.  The
+      # 1-CPU console cell measured 816 s wall to the console marker (598 s of
+      # it to EBS), so the 2-CPU arms need the same plus margin for the second
+      # vCPU; 30 min covers boot + the post-EBS console grace, and the job's
+      # 120-minute timeout is the hard cap.  Both merged cells are REQUIRED: a
+      # timeout fails the cell, it is never skipped.
       WINPE_2CPU_BUDGET_MINUTES: '30'
-      # The virtio-gpu S3 EXPERIMENTAL arm (patch 0018 + the viogpudo vendor
-      # driver).  The ISO is the kubevirt-pinned virtio-win 0.1.266 build on the
-      # GCS mirror; the sha256 is the mirror's own digest and the in-job step
-      # verifies it before mounting.  Only this arm downloads and injects it.
+      # The virtio-gpu S3 device (patch 0018 + the viogpudo vendor driver),
+      # enabled in both merged WinPE S3 cells with BX_VIRTIO_GPU=1.  The ISO is
+      # the kubevirt-pinned virtio-win 0.1.266 build on the GCS mirror; the
+      # sha256 is the mirror's own digest and the in-job step verifies it
+      # before mounting.  Only the WinPE job downloads and injects it.
       VIRTIO_WIN_ISO_URL: https://storage.googleapis.com/builddeps/57b0f6dc8dc92dc2ae8621f8b1bfbd8a873de9bedc788c4c4b305ea28acc77cd
       VIRTIO_WIN_ISO_SHA256: 57B0F6DC8DC92DC2AE8621F8B1BFBD8A873DE9BEDC788C4C4B305EA28ACC77CD
       VIRTIO_WIN_ISO_MB: '691'
-      # The arm's wall budget, in minutes.  The guest reaches the console on
-      # this 1-CPU arm in ~816 s measured, and the ladder (powercfg /a + a real
-      # SetSuspendState) needs minutes more; 20 min is the ceiling, the guest's
-      # own markers are the stop evidence.  The cell is continue-on-error, so a
-      # timeout fails only the arm, never the job's required cells.
+      # The S3-ladder window, in minutes.  The guest reaches the console on the
+      # 1-CPU arm in ~816 s measured, and the ladder (powercfg /a + a real
+      # SetSuspendState) needs minutes more; 20 min is the ceiling for the
+      # ladder's share of the merged cell's budget, and the guest's own markers
+      # are the stop evidence.
       WINPE_VGPU_BUDGET_MINUTES: '20'
 
     steps:
@@ -880,7 +877,7 @@ jobs:
             '@echo off',
             'echo [startnet] enter',
             'rem Windows-guest CI arm marker channel (docs/CI.md).',
-            'rem Per-cell marker suffix: the 2-CPU EXPERIMENTAL cells assert',
+            'rem Per-cell marker suffix: the two merged WinPE S3 cells assert',
             'rem -AMD2 (the turion64_tyler/SVM cell) / -VTX2 (the core2_penryn/',
             'rem VT-x cell) so their markers are attributable on the shared',
             'rem winpe.img.  Pick from the CPUID vendor string the guest itself',
@@ -949,20 +946,20 @@ jobs:
           [System.IO.File]::WriteAllText($target, $startnet + "`r`n", [System.Text.Encoding]::ASCII)
           Write-Output "wrote $target ($($startnet.Length) bytes)"
 
-          # --- virtio-gpu S3 EXPERIMENTAL ladder (gated, guest-owned) --------
-          # The virtio-gpu arm boots the SAME boot.wim but its Bochs has the
-          # patch-0018 device (BX_VIRTIO_GPU=1), so its guest alone sees a
-          # PCI\VEN_1AF4 device.  This ladder is therefore gated on the device
-          # being present: every other cell's guest takes the original
-          # marker -> wpeinit -> cmd path untouched, and only the virtio-gpu
-          # guest runs the S3 probe.  The guest writes its FULL evidence to a
-          # journal on the disk (the host reads it back out of winpe.img) AND
-          # echoes it to COM2; the disk journal is the primary channel because
-          # COM2 is best-effort on this media (docs/WINPE_S3.md, run 49235504966).
-          # Verdict source = the guest's OWN output (powercfg /a + the S3
-          # ladder), never the Bochs log alone.
+          # --- virtio-gpu S3 ladder (gated, guest-owned) ----------------------
+          # The two merged WinPE S3 cells (VT-x and AMD-V) boot the SAME
+          # boot.wim with the patch-0018 device (BX_VIRTIO_GPU=1), so their
+          # guests alone see a PCI\VEN_1AF4 device.  This ladder is therefore
+          # gated on the device being present: every other cell's guest takes the
+          # original marker -> wpeinit -> cmd path untouched, and only the
+          # virtio-gpu guest runs the S3 probe.  The guest writes its FULL
+          # evidence to a journal on the disk (the host reads it back out of
+          # winpe.img) AND echoes it to COM2; the disk journal is the primary
+          # channel because COM2 is best-effort on this media (docs/WINPE_S3.md,
+          # run 49235504966).  Verdict source = the guest's OWN output (powercfg
+          # /a + the S3 ladder), never the Bochs log alone.
           $vgpuLadder = @(
-            'rem ---- virtio-gpu S3 EXPERIMENTAL ladder (gated on the device) ----',
+            'rem ---- virtio-gpu S3 ladder (gated on the device) ----',
             'rem Gate: only the virtio-gpu cell boots a Bochs with the patch-0018',
             'rem device (BX_VIRTIO_GPU=1), so only that guest sees a VEN_1AF4 PCI',
             'rem device.  The gate is a plain `reg query /s /f` - NO pipe and NO',
@@ -996,6 +993,10 @@ jobs:
             'rem journal lives there directly; the copy loops below keep every',
             'rem other volume in sync for the guest-side readers.',
             'set "JOURNAL=C:\vgpu-s3-journal.txt"',
+            'rem Each cell boots the SAME winpe.img: start a fresh journal so the',
+            'rem AMD-V cell does not append to the VT-x cell''s journal (and the',
+            'rem host read-back from the -AMD2 anchor stays contiguous).',
+            'if exist "%JOURNAL%" del "%JOURNAL%"',
             'echo [diag] ladder start, JOURNAL=%JOURNAL%',
             'if exist C:\ (echo [diag] C: exists) else (echo [diag] C: MISSING)',
             'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
@@ -2020,21 +2021,25 @@ jobs:
           exit $rc
 
       # -----------------------------------------------------------------------
-      # The merged cell (2026-12-15).  ONE boot proves everything the job used
-      # to need three separate guest runs for:
+      # WinPE S3 / VT-x: the merged 2-CPU cell (2026-12-15; promoted 2026-12-16
+      # into the 4-cell S3 matrix).  ONE boot proves everything the job used to
+      # need three separate guest runs for:
       #   * the hypervisor gate - the driver's KAT summary + the ExitBootServices
-      #     handoff (asserted by the 2-CPU VT-x assert below);
+      #     handoff (asserted by the assert step below);
       #   * the WinPE console - framebuffer + the guest's own disk marker with
       #     NPROC=2 (the same assert);
-      #   * the virtio-gpu S3 experiment - BX_VIRTIO_GPU=1 adds the patch-0018
-      #     device, the startnet ladder is gated on it, and this guest's COM2
-      #     carries the ladder's markers (VGPU-DEVICE-FOUND ... VGPU-LADDER-DONE),
-      #     so the full journal is read back out of winpe.img bytes.
-      # The old 1-CPU console cell and the separate virtio-gpu arm are
-      # commented out above; the KAT floor above still gates the job on a
-      # source-side KAT regression before any boot burns budget.
+      #   * the guest's virtio-gpu S3 ladder - BX_VIRTIO_GPU=1 adds the
+      #     patch-0018 device, the startnet ladder is gated on it, and the guest
+      #     writes its journal to the disk (read back out of winpe.img bytes)
+      #     while echoing the ladder markers to COM2 (VGPU-DEVICE-FOUND ...
+      #     VGPU-LADDER-DONE).  The assert step gates the guest journal as
+      #     stage 5 (-RequireS3).
+      # The sibling WinPE S3 / AMD-V cell (below) is the same evidence shape on
+      # turion64_tyler.  The old 1-CPU console cell and the separate virtio-gpu
+      # arm are commented out above; the KAT floor above still gates the job on
+      # a source-side KAT regression before any boot burns budget.
       # -----------------------------------------------------------------------
-      - name: "REQUIRED: 2-CPU WinPE on core2_penryn_t9600 (VT-x + virtio-gpu S3, merged)"
+      - name: "REQUIRED: WinPE S3 / VT-x: 2-CPU WinPE on core2_penryn_t9600 (VT-x + virtio-gpu S3, merged)"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2124,7 +2129,7 @@ jobs:
           # journal is the primary stop channel for the ladder - if the COM2
           # echo of VGPU-LADDER-DONE is lost, the journal still ends the run
           # instead of burning the whole budget.
-          function Find-DiskJournal([string]$Path) {
+          function Find-DiskJournal([string]$Path, [string]$Marker) {
             if (-not [System.IO.File]::Exists($Path)) { return "" }
             $chunk = 4MB; $overlap = 256
             try {
@@ -2141,7 +2146,11 @@ jobs:
                   $len = $carry + $n
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
-                    $m = [regex]::Match($text, 'WINPE-CONSOLE-REACHED-\S+ VGPU-LADDER-START')
+                    # Anchor on THIS cell's expanded marker ($Marker is
+                    # "...-VTX2" or "...-AMD2"): the shared winpe.img already
+                    # holds the VT-x journal when the AMD-V cell boots, so a
+                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   # The overlap copied to buf[0] came from file offset
@@ -2218,7 +2227,7 @@ jobs:
             # marker is in it.  This catches a lost COM2 echo (measured: COM2 is
             # best-effort on this media) instead of burning the whole budget.
             if (($poll % 12) -eq 0) {
-              $dj = Find-DiskJournal $img
+              $dj = Find-DiskJournal $img $markerPrefix
               if ($dj -match 'VGPU-LADDER-DONE') {
                 $ladderDone = $true
                 $stopWhy = 'ladder-done-disk'
@@ -2259,9 +2268,14 @@ jobs:
           }
           # The guest's OWN S3 evidence, read back out of the disk image bytes
           # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
-          $journal = Find-DiskJournal $img
+          $journal = Find-DiskJournal $img $markerPrefix
           if ($journal -ne '') {
-            $journal | Set-Content (Join-Path $root 'vgpu-s3-journal.txt')
+            # Per-cell host copy: the AMD-V cell boots the same winpe.img after
+            # this cell and its read-back must not overwrite the VT-x journal in
+            # the artifact set.  The shared name is kept for the assert step
+            # that runs next (VT-x cell only so far).
+            $journal | Set-Content (Join-Path $root 'vgpu-s3-journal_vtx2.txt')
+            Copy-Item (Join-Path $root 'vgpu-s3-journal_vtx2.txt') (Join-Path $root 'vgpu-s3-journal.txt') -Force
             Write-Output ("S3 journal read back: {0} B (stop={1})" -f $journal.Length, $stopWhy)
           } else {
             Write-Output "no S3 journal in the disk image - the ladder never ran or the device was absent"
@@ -2271,7 +2285,7 @@ jobs:
           $com2Tail = ''
           try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
           Write-Output "::notice title=winpe-2cpu-vtx::stop=$stopWhy ladder_done=$ladderDone panic=$panic com2_tail=$com2Tail"
-          foreach ($f in @($com1, $com2, $log, 'rip_vtx2.txt', 'console_vtx2.png', 'vgpu-s3-journal.txt')) {
+          foreach ($f in @($com1, $com2, $log, 'rip_vtx2.txt', 'console_vtx2.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_vtx2.txt')) {
             $path = Join-Path $root $f
             if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
           }
@@ -2280,11 +2294,13 @@ jobs:
           "winpe_2cpu_vtx_ladder_done=$ladderDone" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
       # The hypervisor gate of the merged cell: KAT + EBS + console + marker +
-      # NPROC in one assertion.  A failure here aborts the job - every later
-      # cell boots the same image in the same firmware.  The S3 journal is
-      # reported as evidence, never a gate: the ladder is an experiment, and
-      # its result must not block the release path (the old arm's own rule).
-      - name: "REQUIRED: assert the merged 2-CPU VT-x cell (KAT, EBS, console, marker, NPROC)"
+      # NPROC + the guest's own S3 ladder journal in one assertion.  A failure
+      # here aborts the job - every later cell boots the same image in the same
+      # firmware.  The S3 journal (read back out of winpe.img by the boot step)
+      # is now a REQUIRED stage 5 (-RequireS3): the 4-cell S3 matrix's
+      # WinPE / VT-x leg is this cell, so a ladder that never runs or never
+      # records the sleep return must make it red.
+      - name: "REQUIRED: WinPE S3 / VT-x: assert the merged 2-CPU cell (KAT, EBS, console, marker, NPROC, S3 ladder)"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2301,8 +2317,10 @@ jobs:
             Png           = (Join-Path $root 'console_vtx2.png')
             DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
             MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-VTX2"
+            S3Journal     = (Join-Path $root 'vgpu-s3-journal.txt')
             RequireLoader = $true
             RequireConsole = $true
+            RequireS3     = $true
           }
           $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
           $rc = $LASTEXITCODE
@@ -2311,7 +2329,8 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
           $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
           Write-Output "::notice title=winpe-merged-assert::$verdict"
-          # The S3 evidence: reported, never gated.
+          # The S3 evidence is gated by assert-winpe.ps1's stage 5
+          # (-RequireS3, passed in $assertArgs); repeated here for the summary.
           $journalPath = Join-Path $root 'vgpu-s3-journal.txt'
           if (Test-Path $journalPath) {
             $j = Get-Content $journalPath -Raw
@@ -2329,8 +2348,7 @@ jobs:
           }
           exit $rc
 
-      - name: "EXPERIMENTAL, not required: 2-CPU WinPE on turion64_tyler (AMD SVM, first ever)"
-        continue-on-error: true
+      - name: "REQUIRED: WinPE S3 / AMD-V: 2-CPU WinPE on turion64_tyler (AMD-V + virtio-gpu S3, merged)"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2347,27 +2365,25 @@ jobs:
           $rgb   = Join-Path $root 'vga_amd2.rgb'
           $rip   = Join-Path $root 'rip_amd2.txt'
           $cfgPath = Join-Path $root 'bochsrc_amd2.txt'
-          $budget = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
+          # The merged cell carries the S3 ladder on top of the 2-CPU boot
+          # (same budget shape as the VT-x merged cell).
+          $budget = ([int]$env:WINPE_2CPU_BUDGET_MINUTES + [int]$env:WINPE_VGPU_BUDGET_MINUTES) * 60
           $markerPrefix = "$($env:WINPE_MARKER_PREFIX)-AMD2"
-          # The guest's own evidence channel: startnet.cmd writes
+          # The guest's own marker channel: startnet.cmd writes
           # "<prefix>-AMD2-<n>-<n> NPROC=<n>" to WINPE-MARK.TXT on every
           # volume with a drive letter (the suffix comes from the guest's own
-          # CPUID vendor probe - see the startnet.cmd injection).  The COM2
-          # serial echo is best-effort on this media (measured: the VT-x
-          # guest reached the console and COM2 stayed empty), so the disk
-          # marker is the primary stop evidence here too; this cell's failed
-          # run (49235504966) died at #VMEXIT 0x7F inside the kernel and never
-          # reached startnet, which the svm-shutdown-halt stop below records.
-          # $bootGracSec is the post-handoff grace before the marker scan is
-          # believed; the budget still caps the cell.
-          $bootGracSec = [int]$env:WINPE_2CPU_GRACE_SEC
+          # CPUID vendor probe - see the startnet.cmd injection).  It is
+          # ASSERTION evidence (stage 4, NPROC=2), not a stop condition: the
+          # marker is written BEFORE the S3 ladder, so stopping on it would
+          # cut the S3 attempt off (the VT-x merged cell has the same rule).
           $chs = $env:WINPE_CHS.Split(',')
           $cfg = @(
-            '# CI-only EXPERIMENTAL: the FIRST EVER WinPE boot on the SVM',
-            '# backend.  turion64_tyler, 2 vCPUs; the gate must select SVM and',
-            '# the guest must report 2 CPUs online.  If WinPE/Bochs cannot boot',
-            '# SVM this cell goes red and that is the finding - the assertion is',
-            '# never weakened and the cell is never skipped.',
+            '# CI-only REQUIRED: the WinPE S3 / AMD-V cell - one image, one guest',
+            '# run.  turion64_tyler, 2 vCPUs; the gate must select SVM, the guest',
+            '# must report 2 CPUs online and reach the console, AND BX_VIRTIO_GPU=1',
+            '# (set below) adds the patch-0018 virtio-gpu 2D device so the',
+            '# device-gated startnet ladder runs a real S3 attempt in this same',
+            '# guest run.  Stop at the ladder''s own evidence or the budget.',
             'megs: 3072',
             "romimage: file=`"$fw`", address=0xffc00000",
             "vgaromimage: file=`"$vga`"",
@@ -2393,6 +2409,11 @@ jobs:
           Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
           Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
           $env:BX_TRACE = $rip
+          # registers the virtio-gpu 2D function only when BX_VIRTIO_GPU=1 at
+          # run time (virtio_gpu.cc init()).  With it this guest sees a
+          # PCI\VEN_1AF4&DEV_1050 device, the device-gated startnet ladder runs,
+          # and the S3 journal lands on the disk and COM2 for this same run.
+          $env:BX_VIRTIO_GPU = '1'
           function Read-Shared([string]$Path) {
             if (-not [System.IO.File]::Exists($Path)) { return "" }
             try {
@@ -2437,6 +2458,55 @@ jobs:
             } catch { return "" }
             return ""
           }
+          # The guest's S3 journal, read back out of the disk image bytes:
+          # the same scanner the VT-x merged cell uses (fixed offset math).  It
+          # is the primary ladder stop channel on this media because COM2 is
+          # best-effort (measured: the guest reached the console and COM2
+          # stayed empty).  Only the expanded marker anchor is matched, so the
+          # ladder's own source text embedded in the image is never read back
+          # as a journal.
+          function Find-DiskJournal([string]$Path, [string]$Marker) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            $chunk = 4MB; $overlap = 256
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $buf = New-Object byte[] ($chunk + $overlap)
+                $carry = 0
+                $found = $false; $startIdx = -1; $filePos = 0
+                while ($true) {
+                  $n = $fs.Read($buf, $carry, $chunk)
+                  if ($n -le 0) { break }
+                  $len = $carry + $n
+                  $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
+                  if (-not $found) {
+                    # Anchor on THIS cell's expanded marker ($Marker is
+                    # "...-VTX2" or "...-AMD2"): the shared winpe.img already
+                    # holds the VT-x journal when the AMD-V cell boots, so a
+                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
+                  }
+                  $filePos = $filePos + $len - $overlap
+                  if ($len -gt $overlap) {
+                    [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                    $carry = $overlap
+                  } else { $carry = $len }
+                }
+                if ($found) {
+                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $out = New-Object byte[] (65536)
+                  $got = $fs.Read($out, 0, 65536)
+                  $s = [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                  if ($s -match 'VGPU-LADDER-START') { return $s }
+                  return ""
+                }
+              } finally { $fs.Close() }
+            } catch { return "" }
+            return ""
+          }
           $sw = [Diagnostics.Stopwatch]::StartNew()
           $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
                -RedirectStandardOutput (Join-Path $root 'bochs_amd2.stdout') `
@@ -2444,12 +2514,17 @@ jobs:
                -PassThru -WindowStyle Hidden
           $stopWhy = 'budget'
           $poll = 0
-          # Same as the VT-x arm: the SVM handoff is launch evidence, NOT a
-          # stop condition - the guest keeps running after it (the first-ever
-          # AMD run reached the kernel and its I/O under SVM before the
-          # handoff-stop fired).  Stop at the guest's own marker, or after a
-          # generous post-handoff grace / the budget.
-          $handoffAt = $null
+          # The driver's EBS/handoff line ('SVM: ExitBootServices handoff') is
+          # launch evidence, NOT a stop condition: the guest keeps running for
+          # minutes after EBS and the ladder needs the whole post-EBS window for
+          # its S3 attempt.  Stop at the ladder's own evidence - its COM2 markers
+          # OR the disk journal (the primary channel; COM2 is best-effort on
+          # this media) - a definitive boot death, the widened post-EBS grace,
+          # or the budget.  The guest's disk marker is ASSERTION evidence only:
+          # it is written BEFORE the ladder, so stopping on it would cut the S3
+          # attempt off (same rule as the VT-x merged cell).
+          $ebsAt   = $null
+          $ladderDone = $false
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -2457,32 +2532,40 @@ jobs:
             $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
             $c2 = Read-Shared $com2
-            if ($null -eq $handoffAt -and $c2 -match 'SVM: ExitBootServices handoff') {
-              $handoffAt = $sw.Elapsed.TotalSeconds
-              Write-Output ("+{0:N0} s: 2-CPU SVM handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
+            if ($null -eq $ebsAt -and $c2 -match 'SVM: ExitBootServices handoff') {
+              $ebsAt  = $sw.Elapsed.TotalSeconds
+              Write-Output ("+{0:N0} s: 2-CPU SVM EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
-            if ($c2 -match [regex]::Escape($markerPrefix)) { $stopWhy = 'marker'; break }
-            # The disk marker is the primary channel (COM2 is best-effort on
-            # this media): scan the shared image for this cell's -AMD2 marker
-            # once the post-handoff grace has passed, exactly as the VT-x arm
-            # does.  Only -AMD2 matches, so neither the boot-menu cell's bare
-            # marker nor the merged cell's -VTX2 marker is ever attributed here.
-            if ((($null -eq $handoffAt) -or (($sw.Elapsed.TotalSeconds - $handoffAt) -ge $bootGracSec))) {
-              if ((Find-DiskMarker $img $markerPrefix) -ne '') {
-                $stopWhy = 'disk-marker'
-                Write-Output ("+{0:N0} s: 2-CPU SVM disk marker found - stopping" -f $sw.Elapsed.TotalSeconds)
+            if ($c2 -match 'VGPU-DEVICE-FOUND') {
+              Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
+            }
+            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
+            # The disk journal is the ladder's primary stop channel: every 2 min,
+            # read it back out of winpe.img bytes and stop when the ladder's end
+            # marker is in it (catches a lost COM2 echo without burning the cell).
+            if (($poll % 12) -eq 0) {
+              $dj = Find-DiskJournal $img $markerPrefix
+              if ($dj -match 'VGPU-LADDER-DONE') {
+                $ladderDone = $true
+                $stopWhy = 'ladder-done-disk'
+                Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+                break
+              }
+              if ($dj -match 'VGPU-AFTER-SLEEP') {
+                $stopWhy = 'after-sleep-disk'
+                Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
             }
-            # A definitive SVM death is evidence, not a reason to wait: the
-            # guest can SHUTDOWN-exit (0x7F) and the VMM halts on its own stack
-            # ("STOP-UNWIND REFUSED ... the machine halts"), measured on the
-            # first 2-CPU SVM run.  Stop there so the capture records the halt;
-            # the assertion still runs and still fails - nothing is weakened.
-            if ($c2 -match 'STOP-UNWIND REFUSED') { $stopWhy = 'svm-shutdown-halt'; break }
-            # 900 s of post-handoff grace (same reasoning as the VT-x arm);
-            # the 30 min budget still caps it.
-            if (($null -ne $handoffAt) -and (($sw.Elapsed.TotalSeconds - $handoffAt) -ge 900)) { $stopWhy = "handoff+900s"; break }
+            # A definitive boot death is evidence, not a reason to wait: the
+            # driver may refuse, the guest may SHUTDOWN-exit (0x7F) and halt by
+            # name, or the kernel may die under the hypervisor - none of those
+            # can reach startnet, so stop where the evidence is recorded.
+            if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED|CPU0 guest SHUTDOWN') { $stopWhy = 'boot-death'; break }
+            # Post-handoff grace, widened for the ladder (a real SetSuspendState
+            # needs minutes).
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 1500)) { $stopWhy = "ebs+1500s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU SVM booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
@@ -2499,20 +2582,37 @@ jobs:
               if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
             } else { Write-Output "incomplete frame: $fsz B" }
           }
+          # The guest's OWN S3 evidence, read back out of the disk image bytes
+          # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
+          $journal = Find-DiskJournal $img $markerPrefix
+          $s3After = 'absent'
+          if ($journal -ne '') {
+            $journal | Set-Content (Join-Path $root 'vgpu-s3-journal_amd2.txt')
+            Copy-Item (Join-Path $root 'vgpu-s3-journal_amd2.txt') (Join-Path $root 'vgpu-s3-journal.txt') -Force
+            Write-Output ("S3 journal read back: {0} B (stop={1})" -f $journal.Length, $stopWhy)
+            if ($journal -match 'VGPU-AFTER-SLEEP rc=(\d+)') { $s3After = "rc=$($Matches[1])" }
+          } else {
+            Write-Output "no S3 journal in the disk image - the ladder never ran or the device was absent"
+          }
           $panic = $false
           if (Test-Path $log) { try { $panic = ((Read-Shared $log) -match '>>PANIC<<') } catch { } }
           $com2Tail = ''
           try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
-          Write-Output "::notice title=winpe-2cpu-amd::stop=$stopWhy panic=$panic com2_tail=$com2Tail"
-          foreach ($f in @($com1, $com2, $log, 'rip_amd2.txt', 'console_amd2.png')) {
+          Write-Output "::notice title=winpe-2cpu-amd::stop=$stopWhy ladder_done=$ladderDone after_sleep=$s3After panic=$panic com2_tail=$com2Tail"
+          foreach ($f in @($com1, $com2, $log, 'rip_amd2.txt', 'console_amd2.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_amd2.txt')) {
             $path = Join-Path $root $f
             if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
           }
           "winpe_2cpu_amd_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "winpe_2cpu_amd_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_2cpu_amd_ladder_done=$ladderDone" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_2cpu_amd_after_sleep=$s3After" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
-      - name: "EXPERIMENTAL, not required: assert the 2-CPU AMD SVM cell"
-        continue-on-error: true
+      # The hypervisor gate of the merged AMD-V cell: SVM gate + EBS + console +
+      # marker + NPROC + the guest's own S3 ladder journal in one assertion.  A
+      # failure here fails the job: WinPE S3 / AMD-V is a required cell of the
+      # 4-cell S3 matrix (VT-x/AMD-V x Linux/WinPE).
+      - name: "REQUIRED: WinPE S3 / AMD-V: assert the merged 2-CPU AMD-V cell (SVM gate, EBS, console, marker, NPROC, S3 ladder)"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2522,14 +2622,16 @@ jobs:
             Com2          = (Join-Path $root 'com2_amd2.out')
             BochsLog      = (Join-Path $root 'bochs_amd2.log')
             ExpectedCpus  = 2
-            BudgetSeconds = [int]$env:WINPE_2CPU_BUDGET_MINUTES * 60
+            BudgetSeconds = ([int]$env:WINPE_2CPU_BUDGET_MINUTES + [int]$env:WINPE_VGPU_BUDGET_MINUTES) * 60
             Framebuffer   = (Join-Path $root 'console_amd2.rgb')
             ScreenGeom    = '1280x800x32'
             Png           = (Join-Path $root 'console_amd2.png')
             DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
             MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-AMD2"
+            S3Journal     = (Join-Path $root 'vgpu-s3-journal_amd2.txt')
             RequireLoader = $true
             RequireConsole = $true
+            RequireS3     = $true
             SvmMode       = $true
           }
           $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
@@ -2539,6 +2641,19 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
           $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
           Write-Output "::notice title=winpe-2cpu-amd-assert::$verdict"
+          # The S3 evidence is gated by assert-winpe.ps1's stage 5
+          # (-RequireS3, passed in $assertArgs); repeated here for the summary.
+          $journalPath = Join-Path $root 'vgpu-s3-journal_amd2.txt'
+          if (Test-Path $journalPath) {
+            $j = Get-Content $journalPath -Raw
+            $done = if ($j -match 'VGPU-LADDER-DONE') { 'yes' } else { 'no' }
+            $after = if ($j -match 'VGPU-AFTER-SLEEP rc=(\d+)') { "rc=$($Matches[1])" } else { 'absent' }
+            Write-Output "::notice title=winpe-s3-journal-amd::ladder_done=$done after_sleep=$after"
+            "winpe_s3_amd_ladder_done=$done" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            "winpe_s3_amd_after_sleep=$after" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          } else {
+            Write-Output "::notice title=winpe-s3-journal-amd::the ladder wrote no journal - device absent or ladder never ran"
+          }
           if ($rc -ne 0) {
             $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*CPU COUNT' }) -join ' || '
             Write-Output "::error title=WINPE 2CPU AMD ASSERT::$why"
@@ -2652,7 +2767,7 @@ jobs:
           # ladder copies vgpu-s3-journal.txt to every lettered volume, so the
           # host scans winpe.img for its contents.  This is the guest's OWN output
           # (powercfg /a, pnputil, the SetSuspendState rc) - the verdict source.
-          function Find-DiskJournal([string]$Path) {
+          function Find-DiskJournal([string]$Path, [string]$Marker) {
             if (-not [System.IO.File]::Exists($Path)) { return "" }
             $chunk = 4MB; $overlap = 256
             try {
@@ -2669,7 +2784,11 @@ jobs:
                   $len = $carry + $n
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
-                    $m = [regex]::Match($text, 'WINPE-CONSOLE-REACHED-\S+ VGPU-LADDER-START')
+                    # Anchor on THIS cell's expanded marker ($Marker is
+                    # "...-VTX2" or "...-AMD2"): the shared winpe.img already
+                    # holds the VT-x journal when the AMD-V cell boots, so a
+                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   # The overlap copied to buf[0] came from file offset
@@ -2741,7 +2860,7 @@ jobs:
             } else { Write-Output "incomplete frame: $fsz B" }
           }
           # The guest's OWN evidence: the S3 journal read back out of the disk.
-          $journal = Find-DiskJournal $img
+          $journal = Find-DiskJournal $img $markerPrefix
           $journal | Set-Content (Join-Path $root 'vgpu-s3-journal.txt')
           $panic = $false
           if (Test-Path $log) { try { $panic = ((Read-Shared $log) -match '>>PANIC<<') } catch { } }
@@ -2914,8 +3033,8 @@ jobs:
           # carries the markers of the cells that ran before this one: a bare
           # "marker found" is NOT evidence of this guest.  Scan for all markers
           # and attribute: anything recorded by an earlier cell's assertion is
-          # not the boot-menu guest's.  The earlier cells are the merged
-          # 2-CPU VT-x cell (REQUIRED) and the AMD 2-CPU cell (EXPERIMENTAL);
+          # not the boot-menu guest's.  The earlier cells are the two merged
+          # 2-CPU cells, both REQUIRED (WinPE S3 / VT-x and WinPE S3 / AMD-V);
           # each writes "<prefix>[-suffix]-<rand>-<rand>" and its own assertion
           # names the marker it saw, so this reads every earlier assertion file
           # and excludes what they account for.
@@ -3047,11 +3166,11 @@ jobs:
           # deliberately absent from this list (docs/CI.md); the raw
           # framebuffer dump is not uploaded, only its PNG rendering.
           path: |
-            # The merged 2-CPU VT-x cell is the single required boot: its
-            # serials, log, bochsrc, assertion, console PNG and the S3 journal
-            # (the ladder's own guest output).  The old separate 1-CPU console
-            # cell and virtio-gpu arm are commented out, so their files are no
-            # longer produced; the entries below that belonged to them are gone.
+            # WinPE S3 / VT-x (merged 2-CPU cell): its serials, log, bochsrc,
+            # assertion, console PNG and its own S3 journal read-back (the
+            # ladder's guest output).  The old separate 1-CPU console cell and
+            # virtio-gpu arm are commented out, so their files are no longer
+            # produced; the entries below that belonged to them are gone.
             ${{ github.workspace }}/_winpe/run/com1_vtx2.out
             ${{ github.workspace }}/_winpe/run/com2_vtx2.out
             ${{ github.workspace }}/_winpe/run/bochs_vtx2.log
@@ -3059,16 +3178,19 @@ jobs:
             ${{ github.workspace }}/_winpe/run/assertion_vtx2.txt
             ${{ github.workspace }}/_winpe/run/console_vtx2.png
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal.txt
+            ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_vtx2.txt
             ${{ github.workspace }}/_winpe/run/vgpu-driver-list.txt
             ${{ github.workspace }}/_winpe/run/kat-audit.txt
             ${{ github.workspace }}/_winpe/marker.txt
-            # The AMD 2-CPU cell: same evidence shape as the merged cell.
+            # WinPE S3 / AMD-V (merged 2-CPU cell): same evidence shape as the
+            # VT-x cell, with its own per-cell journal read-back.
             ${{ github.workspace }}/_winpe/run/com1_amd2.out
             ${{ github.workspace }}/_winpe/run/com2_amd2.out
             ${{ github.workspace }}/_winpe/run/bochs_amd2.log
             ${{ github.workspace }}/_winpe/run/bochsrc_amd2.txt
             ${{ github.workspace }}/_winpe/run/assertion_amd2.txt
             ${{ github.workspace }}/_winpe/run/console_amd2.png
+            ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_amd2.txt
             # The boot-menu cell: its serials, log, bochsrc, result and PNG.
             ${{ github.workspace }}/_winpe/run/com1_bootmenu.out
             ${{ github.workspace }}/_winpe/run/com2_bootmenu.out

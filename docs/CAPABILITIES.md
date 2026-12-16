@@ -4,7 +4,8 @@ This is the single current answer to **"what does this do today?"**.  It is the
 authoritative summary; the detailed pages own the evidence and are linked, never
 paraphrased.  It was refreshed on 2026-12-10 after the SVM OS-AP merge: the
 launch VMCB now intercepts `#UD`, so the emulator is active on the OS-facing
-CPU; the guest-visible CPU set is pinned to the one virtualized BSP; and the
+CPU; the guest-visible CPU set is pinned to the CPUs this backend virtualizes
+(one BSP in that round; the 2-CPU OS-AP path followed on 2026-12-13); and the
 phase-5b harness fingerprints moved from 810/1164 to 809/1171 (I/O only, boot
 timing - §16.5.1 of the design).  The phase-5b material (the general GIF
 re-arm, the 864 -> 810 fix and the VT-x APIC-identity fix) is unchanged; the
@@ -15,6 +16,19 @@ two-track status and the hide table are new, the hides are classified by the
 four-state taxonomy (publish / hide-for-performance / hide-for-conflict /
 absent), and the board results that exist are labelled as such instead of being
 folded into the emulation evidence.
+
+**Refreshed 2026-12-16.**  The AMD-V rows now record the required real-OS arms:
+`boot-linux-amd` boots Linux 6.10.14 under SVM to `/init` with 2 CPUs (the OS
+starts its own AP), and `boot-linux-amd-s3` completes the full S3 cycle; the
+two WinPE S3 cells (VT-x and AMD-V) are required and gate the guest's own
+S3-ladder journal, but WinPE still refuses to sleep.  The WinPE AMD-V cell's
+first defect - the identity-map PDPT window (`docs/SVM_IDENTITY_MAP_PDPT.md`) -
+is fixed in the worktree with its CI run pending.  **No row is upgraded to
+board evidence: there is still no AMD machine.**  Sentences from the 2026-12-10
+text that said "no OS has booted under SVM", "the guest-side proof is a
+synthetic launcher", "the guest now sees one CPU" or "the AMD profile arm is
+not part of the release gate" are superseded by these rows and by
+[`docs/CI.md`](CI.md).
 
 ## The contract the project is built on
 
@@ -121,9 +135,9 @@ cannot be exercised in Bochs**, whose SVM model does not present a locked
 |---|---|---|
 | **hypervisor launches** | **partially proved.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where that path ran - `docs/V60_KAT_XSAVE_LEGACY_FDP.md` records the board's own driver run and KAT gate.  The launch itself has no committed capture: it is **board-observed** (†), and under the project's rule that is not "proved on hardware" (`AGENTS.md` §1).  The image also carries the AMD-V backend, which the gate does not select on this CPU (`docs/logs/two-model-penryn.txt`). | **Bochs only**.  `VMRUN` on the K8/K10 models.  The shipped image contains both back-ends and the gate selects SVM on an AuthenticAMD CPU; the install, the AP park and the `VV` cascade run in Bochs (`docs/logs/two-model-tyler.txt`).  No AMD board has run it (`docs/SVM_DESIGN.md` §15.12-§16.5). |
 | **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` **host** word (`0x0408E3BD`) is a recorded board result; its set bits include `VMX`, `PDCM`, `CX16`, `SSE4.1` and `XSAVE`, while SSE4.2 and POPCNT are clear.  The driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`hw/cpuid/Cpuid.c`, commits `d0509aa`, `4667135`).  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only**.  The guest word is measured through a real VM exit (`docs/CI.md`), never on silicon. |
-| **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture; see "Not verified" in `README.md` §8. | **never attempted**.  No OS has booted under SVM; the guest-side proof is a synthetic launcher (`docs/SVM_DESIGN.md` §16). |
-| **APs under the hypervisor** | **VT-x park path**.  The APs are brought up and parked in VMX non-root at driver entry, and the OS's own INIT-SIPI bring-up runs through the SIPI emulation (`README.md` §4.4, `docs/V40_CPU1_ONLINE.md`).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade**.  Scan -> cache -> capture -> pin, all four tiers proved in Bochs/OVMF, including a decoy the scan must reject (`docs/SVM_AP_CASCADE.md` §4, `docs/logs/svm-ap-cascade-*.txt`). |
-| **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm (`docs/S3_SVM_AP_RESUME.md` §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job (`docs/S3_VTX_AP_RESUME.md`; `docs/CI.md`, "The VT-x S3 cycle is a required gate").  A real Linux 6.10.14 guest also completes the **whole** PI path: OVMF's **16-bit** `AsmTransferControl` transfer runs in a ring-0 real-mode view instead of a CPL-3 VM86 guest, the firmware's own relocated AP loop runs under VMX, its halt is parked for the OS, and the OS's `INIT-SIPI-SIPI` brings CPU1 back (`S3-OK cpu1_online=1`); `boot-linux-s3` is now a **required** `rig` job (`docs/S3_PI_16BIT_TRANSFER.md` sections 7.5 and 7.8).  No real-hardware S3 on any backend. | **full cycle proved in Bochs**: suspend, platform reset, `VM_CR`/`EFER.SVME`/`HSAVE` rebuild, AP re-park, `VMRUN` at the guest's stashed vector (`docs/S3_SVM_AP_RESUME.md` §4, `docs/logs/s3-svm-ap-resume-*.txt`). |
+| **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture; see "Not verified" in `README.md` §8. | **Bochs only.**  Linux 6.10.14 boots to `/init` and user mode under SVM (`boot-linux-amd`, required; 2 CPUs, the OS starts its own AP, `GUEST: DONE`).  The required WinPE S3 / AMD-V cell is the first Windows guest; its first gated run is pending the identity-map PDPT fix (`docs/SVM_IDENTITY_MAP_PDPT.md`).  No AMD board. |
+| **APs under the hypervisor** | **VT-x park path**.  The APs are brought up and parked in VMX non-root at driver entry, and the OS's own INIT-SIPI bring-up runs through the SIPI emulation (`README.md` §4.4, `docs/V40_CPU1_ONLINE.md`).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade + OS-started APs**.  Scan -> cache -> capture -> pin, all four tiers proved in Bochs/OVMF, including a decoy the scan must reject (`docs/SVM_AP_CASCADE.md` §4, `docs/logs/svm-ap-cascade-*.txt`).  The required `boot-linux-amd` arm measures the OS's own SIPI starting the parked AP and both CPUs online (`GUEST: online=[0-1]`; `docs/SVM_AP_START.md`). |
+| **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm (`docs/S3_SVM_AP_RESUME.md` §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job (`docs/S3_VTX_AP_RESUME.md`; `docs/CI.md`, "The VT-x S3 cycle is a required gate").  A real Linux 6.10.14 guest also completes the **whole** PI path: OVMF's **16-bit** `AsmTransferControl` transfer runs in a ring-0 real-mode view instead of a CPL-3 VM86 guest, the firmware's own relocated AP loop runs under VMX, its halt is parked for the OS, and the OS's `INIT-SIPI-SIPI` brings CPU1 back (`S3-OK cpu1_online=1`); `boot-linux-s3` is now a **required** `rig` job (`docs/S3_PI_16BIT_TRANSFER.md` sections 7.5 and 7.8).  No real-hardware S3 on any backend. | **full cycle proved in Bochs**: suspend, platform reset, `VM_CR`/`EFER.SVME`/`HSAVE` rebuild, AP re-park, `VMRUN` at the guest's stashed vector (`docs/S3_SVM_AP_RESUME.md` §4, `docs/logs/s3-svm-ap-resume-*.txt`).  The required `boot-linux-amd-s3` arm runs it with a real 2-CPU Linux guest (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; `docs/SVM_AP_START.md` §5).  The required WinPE S3 / AMD-V cell runs the guest's device-gated ladder, **not** a sleep (WinPE refuses S3; `docs/WINPE_VGPU_S3.md`).  No board. |
 | **native USB** | **produced block devices**.  The board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind - `BlockSize=0` on the no-media LUN - and that is fixed (commit `2a56b09`); **no file system yet** (`part` unchanged, no `SimpleFileSystem`; `docs/USB_NATIVE_HARVEST.md`, `docs/USB_NATIVE_RELEASE_NOTES.md`). | **the same code**.  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
 
 **† Board-observed, not yet captured.**  Seen on the P5G41T-M LX in a board
@@ -240,7 +254,7 @@ if any manifest label did not pass, and `tools/kat_form_coverage.py` fails the
 | Platform | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | **Intel VT-x** (Core 2, 45/65 nm; NetBurst admitted by the gate) | **Yes.** `prod`/`lin`/`diag`/`x2`/`s3test` profiles build the VMX backend; the release image boots it through DUET on a legacy BIOS and through OVMF on UEFI. | **Yes.** Driver entry, KAT `269/0`, deferred `VMLAUNCH` inside `ExitBootServices`, guest CPUID vendor leaf, Linux 6.10 to `/init`, WinPE 25H2 console (OVMF), GPT/ESP install/repair/uninstall, Merom model with every emulated instruction trapped, and the **complete 2-vCPU S3 cycle on both resume mechanisms** (legacy FACS wake chain and PI boot-script dispatch: the SLP_EN exit is not resumed, VMX is rebuilt, every AP re-parks, the guest is entered at its own waking vector under VMX).  Evidence: [`README.md` §8](../README.md#8-project-status), [`docs/CI.md`](CI.md), [`docs/S3_VTX_AP_RESUME.md`](S3_VTX_AP_RESUME.md). | **Partly.** The board **has** run the driver and the VT-x path (`docs/V60_KAT_XSAVE_LEGACY_FDP.md`; "the board-proven VT-x path" in `docs/logs/README.md`), and this round it reached Windows' boot logo and then hung - undiagnosed, board-observed (†), no capture.  No completed OS boot.  The older high-water mark, DUET's `WELCOME TO EFI WORLD!`, and the PCI-VGA thunk candidate for the black screen are in [`README.md` §8](../README.md#8-project-status).  S3 on the board, ACPI-NVS restoration and a real OS's wake trampoline are unproven. |
-| **AMD-V / SVM** (K8 rev F, K10) | **Bochs-only, and runtime-selected.**  One image carries both back-ends (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12); the CPU gate selects SVM on an AuthenticAMD CPU with usable AMD-V and installs it (Bochs-proven: install, AP park, `VV` cascade, deferred `VMRUN`).  **No AMD board has run it**, so this is not a hardware-support claim, and the Intel path is unaffected (the gate never selects SVM on GenuineIntel). | **Yes, in Bochs.** Phases 1-5b and the OS-AP round ran on the K8/K10 models: minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, the 100/100 length decoder, M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps, the deferred launch and the **M3 payload marker on 1 and 2 CPUs** (`launch exits=809 (9/796/4)` and `=1171 (20/1142/9)`; the pre-pin 810/1164 moved, I/O only - §16.5.1), `MpInitChangeApLoopCallback() done!` on 2 CPUs.  The launch VMCB now intercepts `#UD` (`BIT6`), so the M2 emulation path applies to the launch guest: the guest-side proof reads `enabled=1 of 2` MADT entries, sees `CPUID.1H:ECX[20]=0` and still gets `popcnt(0x12345678)=13` / `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` from the emulator, then prints `AP proof PASS`.  **Before that fix the launch VMCB had `InterceptExceptions=0`: M3 demonstrated the launch, not emulation on the launched CPU.**  The VT-x 2-CPU arm completes too (`why=ebs total=155`, `MpInitChangeApLoopCallback() done!`, marker).  The BSP-GIF gap is closed with the invariant **GIF=1 whenever firmware runs**.  Evidence: [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5, [`docs/logs/svm-k8-osap-*.txt`](logs/). | **Yes.** No K8/K10 board has run it and no OS has booted on it.  Still unproven: that a production OS honours `Enabled=0` on type-0/type-9 MADT entries and never starts the APs (the guest-side proof is a synthetic launcher; the OS-honours-`Enabled=0` claim is **inferred** from ACPI semantics, not measured); that the native APs stay parked after EBS; NMI/SMI delivery (not directly injectable; only the timer path is measured); the VT-x LAPIC-base assumption (`0xFEE00000`, not relocated); and **any board result**.  Full AP virtualization (option 2: per-AP VMCB, virtual x2APIC, SIPI trap) is **designed and costed, not implemented**; the launch virtualizes the BSP only. |
+| **AMD-V / SVM** (K8 rev F, K10) | **Bochs-only, and runtime-selected.**  One image carries both back-ends (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12); the CPU gate selects SVM on an AuthenticAMD CPU with usable AMD-V and installs it (Bochs-proven: install, AP park, `VV` cascade, deferred `VMRUN`).  **No AMD board has run it**, so this is not a hardware-support claim, and the Intel path is unaffected (the gate never selects SVM on GenuineIntel). | **Yes, in Bochs.** Phases 1-5b and the OS-AP round ran on the K8/K10 models: minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, the 100/100 length decoder, M3b CR intercepts and the `CR0.PG` illusion, the MSR/I/O permission maps, the deferred launch and the **M3 payload marker on 1 and 2 CPUs** (`launch exits=809 (9/796/4)` and `=1171 (20/1142/9)`; the pre-pin 810/1164 moved, I/O only - §16.5.1), `MpInitChangeApLoopCallback() done!` on 2 CPUs.  The launch VMCB now intercepts `#UD` (`BIT6`), so the M2 emulation path applies to the launch guest: the guest-side proof reads `enabled=1 of 2` MADT entries, sees `CPUID.1H:ECX[20]=0` and still gets `popcnt(0x12345678)=13` / `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` from the emulator, then prints `AP proof PASS`.  **Before that fix the launch VMCB had `InterceptExceptions=0`: M3 demonstrated the launch, not emulation on the launched CPU.**  The VT-x 2-CPU arm completes too (`why=ebs total=155`, `MpInitChangeApLoopCallback() done!`, marker).  The BSP-GIF gap is closed with the invariant **GIF=1 whenever firmware runs**.  Evidence: [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5, [`docs/logs/svm-k8-osap-*.txt`](logs/). | **Yes.** No K8/K10 board has run it.  In Bochs the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot a real 2-CPU Linux guest and complete an S3 cycle (`docs/SVM_AP_START.md`); the required WinPE S3 / AMD-V cell is the first Windows guest, first gated run pending the identity-map PDPT fix (`docs/SVM_IDENTITY_MAP_PDPT.md`).  Still unproven: **any board result**; a Windows S3 sleep/restore (WinPE refuses S3; `docs/WINPE_VGPU_S3.md`); a second suspend/resume cycle; NMI/SMI delivery beyond the measured timer path; the VT-x LAPIC-base assumption (`0xFEE00000`, not relocated).  The launch advertises only the CPUs it pre-staged (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable) and starts each parked AP as a `VMRUN` guest at the OS's own SIPI vector. |
 
 ## 2. By component
 
@@ -324,32 +338,35 @@ if any manifest label did not pass, and `tools/kat_form_coverage.py` fails the
   that wants 810/1164 back must **bisect the pre-`VMRUN` timing, not revert the
   pin**.  Marker, `MpInitChangeApLoopCallback() done!` and `M2: PASS on 2 CPU(s)`
   hold at 809/1171.
-* **The guest now sees one CPU, and that is the fix, not a limitation.**  The
-  launch pins the ACPI MADT to the BSP and reports the same count in the CPUID
-  topology leaves, and it refuses the launch unless it can prove
-  `guest_visible_cpus == 1` with that entry being the BSP.  The invariant is
-  **`guest_visible_cpus <= virtualized_cpus`**: every CPU the OS can run is a CPU
-  this backend virtualizes, so an emulated SSE4.2/POPCNT instruction cannot
-  behave natively on a second, native CPU.  With `BIT6` on the launch VMCB the
-  M2 path now applies to the launched guest, which is what makes the emulation
-  the product exists for actually active on the OS-facing CPU.  Full AP
-  virtualization (option 2) raises the right-hand side; it is designed and
-  costed, **not implemented**.
-* **What is inferred, not proved:** a production OS honouring `Enabled=0` and
-  never starting the parked APs.  The guest-side proof is a synthetic launcher,
-  not an OS; the ACPI behaviour is inferred from the specification.
+* **`guest_visible_cpus <= virtualized_cpus` is the invariant; the 2-CPU OS-AP
+  path now raises the right-hand side.**  The launch advertises exactly the
+  CPUs it pre-staged (the BSP and every parked AP; the MADT rewrite enables
+  them and disables anything else, repairing the checksum), and the OS's own
+  INIT-SIPI-SIPI starts each parked AP as a `VMRUN` guest at the OS's vector;
+  a machine where the AP path cannot be armed falls back to the one-CPU pin.
+  The required `boot-linux-amd` arm measures the OS-started AP and 2 CPUs
+  online (`docs/SVM_AP_START.md`); the required `boot-linux-amd-s3` arm
+  re-parks the AP and brings it back after resume.  With `BIT6` on the launch
+  VMCB the M2 path applies to the launched guest, which is what makes the
+  emulation the product exists for actually active on the OS-facing CPU.
+* **What is still inferred/untested:** a production OS that ignores the MADT
+  and starts CPUs outside the pre-staged set (the launch refuses that machine
+  by its invariant), a Windows S3 sleep/restore (WinPE refuses S3), a second
+  suspend/resume cycle, and any board result.  The guest-side proof is now the
+  real Linux guest (`boot-linux-amd`), not only the synthetic launcher.
 * The VT-x control arm completes on 2 CPUs too (`why=ebs total=155 (128/27)`,
   marker).  The 864 -> 810 change is a **harness** property (the same image with
   and without the BSP GIF re-arm), and 48 of the 54 removed exits are 44 + 4
   single-byte LSR polls, not eight six-read iterations.  Source:
   [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5.
-* **The gates now:** at `a555ded` (2026-12-09) `verify`, `build`, `rig` and
-  `release` are green; `release` run `48332428067` published
-  `usb-2026.12.09-a555ded` with nine assets.  The earlier Linux-arm failure was
-  the emulated ACPI DSDT hard-coding the 3 GB PCI window on a 1 GB machine, not
-  the VGA capture: patch 0008 read the framebuffer correctly all along.  The
-  three experimental arm groups stay red under `continue-on-error` and are not
-  part of the required gate.  Source: `.github/workflows/`, `docs/CI.md`.
+* **The gates now:** since 2026-12-12 the release gate requires **four** green
+  per-push gates for the same commit - `verify`, `build`, `rig` and `winpe`
+  (`docs/CI.md`, "The four-gate release").  The historical `a555ded` release
+  (run `48332428067`, 2026-12-09) predates that gate.  The earlier Linux-arm
+  failure was the emulated ACPI DSDT hard-coding the 3 GB PCI window on a 1 GB
+  machine, not the VGA capture: patch 0008 read the framebuffer correctly all
+  along.  Still `continue-on-error`: `boot-linux-x2apic` and the boot-menu
+  Linux arm.  Source: `.github/workflows/`, `docs/CI.md`.
 
 ## 4. What "emulation-proven" does not mean
 
@@ -382,8 +399,8 @@ next round of edits.
   write, the reset and the report.
 * [The SPI read backends](SPI_ROM_BACKENDS.md) - rungs 0-3 and what the Bochs
   models do not prove.
-* [AMD-V (SVM): the second backend](SVM_DESIGN.md) - what is merged, what is
-  reused, and what is not shipping.
+* [AMD-V (SVM): the second backend](SVM_DESIGN.md) - what ships, what is
+  reused, and what is proved only in Bochs.
 * [Limitations](wiki/Limitations.md) - the honest list.
 
 ---

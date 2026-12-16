@@ -285,7 +285,8 @@ open item is now named precisely.**  Three things changed in run
 **New in the previous round: the boot matrix.**  Two cells that had never been tested
 now have jobs: the **release-candidate boot image itself as the boot medium**
 with a Linux payload (`rig.yml` `bootmenu-image` + `bootmenu-linux`, per push)
-and with a WinPE payload (`winpe.yml` `bootmenu-winpe`, nightly).  First
+and with a WinPE payload (`winpe.yml` `bootmenu-winpe`; nightly at the time,
+now on the push path with the rest of `winpe.yml`).  First
 results: the image builds and the Linux cell's *ordering* half passed in run
 **47861236365** (the menu enumerated the second disk, started the loader, and
 the driver's `exit-summary why=ebs` proves the deferred VMLAUNCH fired inside
@@ -547,9 +548,10 @@ it refuses a boot file that is not an x86-64 EFI PE image.
 cache; the boot itself measured **117 s** on the development host at 1 GIPS
 (menu + timeout + loader + the loader's 5 s ReadyToBoot fallback).  The job cap
 is 20 min, the probe's hard cap 600 s, and the run stops as soon as the guest
-prints `GUEST: DONE`/`Kernel panic`.  `bootmenu-winpe` is a second boot inside the
-existing `winpe` job (cap raised to 120 min; the arm's own budget defaults to
-25 min).  It runs on push together with the OVMF cell and asserts the boot-menu
+prints `GUEST: DONE`/`Kernel panic`.  `bootmenu-winpe` is the third Windows boot
+in the `winpe` job since 2026-12-16 (the two WinPE S3 cells run first; before
+that it was the second boot), and the cap is 120 min; its own budget defaults to
+25 min.  It runs on push together with the OVMF cells and asserts the boot-menu
 chain - the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI` and the driver's
 `ExitBootServices` handoff (`exit-summary why=ebs`, now also the stop marker so
 the cell does not burn its budget on a guest that dies after the handoff).  The
@@ -1447,11 +1449,18 @@ boot-script path does not use the wake chain.  This is independent of the AMD
 back-end, and the run at `8c84d63` confirms it: both VT-x S3 legs pass
 (`armed=1`, 1/1 AP parked and re-parked, the real OUT, the guest entered at its
 vector).
-**Not proven.**  Two CPUs on AMD (D14), WinPE on AMD, any AMD silicon, and a
-second suspend/resume cycle.  Both required AMD arms are green locally on the
-firmware this branch builds (`svm-linux` and `svm-linux-s3` assertions pass on
-their own captures), so the release gate is no longer blocked by the AMD arms;
-the board and a multi-CPU AMD guest remain open.
+**Not proven.**  Any AMD silicon (no AMD board has ever run this driver), a
+second suspend/resume cycle, and WinPE on AMD as a *passing* cell: WinPE S3 /
+AMD-V is required from 2026-12-16, but the identity-map fix it needs is not yet
+CI-verified (`SVM_IDENTITY_MAP_PDPT.md`).  Two CPUs on AMD and the Linux AMD S3
+cycle are no longer in this list: `boot-linux-amd` and `boot-linux-amd-s3` are
+required and pass their assertions on their own captures (measured locally on
+the firmware this branch builds) - the OS brings its own AP up under SVM (`smp:
+Brought up 1 node, 2 CPUs`, `GUEST: online=[0-1]`) and the S3 arm completes the
+package-reset/resume cycle (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1`).
+The WinPE guest still refuses S3 itself (see "The WinPE S3 cells"), so no
+Windows S3 sleep or wake vector is proved; the board remains the open question
+for every AMD row.
 
 
 
@@ -1462,6 +1471,46 @@ test fails (`SVM identity map: FAIL ... cpuid=0 hlt=0 other=1`) and the driver
 fail-closes; the same firmware on the full seventeen-patch build reports
 `cpuid=1 hlt=1 other=0`.  A local AMD result is meaningless unless the
 emulator is the full series.
+
+### The four-cell S3 matrix (2026-12-16)
+
+The real-OS S3 evidence is **four required cells**: two backends x two real
+guests.  Each cell has its own assertion and fails the gate on its own evidence;
+none of them is a hardware result.
+
+| cell | backend | guest | required, gated evidence |
+|---|---|---|---|
+| **`boot-linux-s3`** (`rig.yml`) | VT-x | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs | `assert-rig.ps1 -Mode linux-s3`: the SLP_EN write is trapped and not resumed, the AP is parked, OVMF's PI resume runs, the firmware's S3 SIPI is parked, the guest resumes (`S3INIT: WAKE-OK`), the OS brings CPU1 back (`GUEST: S3-OK cpu1_online=1 online=[0-1]`), KAT 0 failed.  `docs/S3_PI_16BIT_TRANSFER.md` §7.8 |
+| **`boot-linux-amd-s3`** (`rig.yml`) | SVM | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs, `turion64_tyler`, `OVMF-ci-linuxlegacy.fd` | `assert-rig.ps1 -Mode svm-linux-s3`: the SLP_EN write is trapped, the FACS is stashed, the AP is parked/re-parked (`[AP-S3-REPARK]`, `[AP-S3-OK]`, `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset`), `S3-SVM: invariant holds - guest_visible_cpus=2`, `S3-SVM: VMRUN -> guest at CS:IP 971D:0000`, `S3INIT: WAKE-OK`, `[AP-START]` after the resume, `GUEST: S3-OK cpu1_online=1 online=[0-1]`, `GUEST: DONE`.  `docs/SVM_AP_START.md` §5 |
+| **WinPE S3 / VT-x** (`winpe.yml`) | VT-x | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1` | `assert-winpe.ps1`: KAT, `NPROC=2`, BDS -> Windows Boot Manager, the Windows loader's `ExitBootServices`, console frame + disk marker, **plus stage 5** - the guest's own S3-ladder journal (`-S3Journal` + `-RequireS3`) carries `VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP`, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE` and `=== powercfg /a ===`.  This is a ladder and a sleep *call*, not a sleep: `powercfg /a` still refuses S3 and no `SLP_EN` is written (`docs/WINPE_VGPU_S3.md`) |
+| **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS` (new 2026-12-16), the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  **The first gated run is pending** - the driver fix is not yet CI-verified (`docs/SVM_IDENTITY_MAP_PDPT.md`); `(CI run id to be filled in after the fix's run)` |
+
+The two WinPE cells' step names in `winpe.yml` (2026-12-16):
+
+* boot: `REQUIRED: WinPE S3 / VT-x: 2-CPU WinPE on core2_penryn_t9600 (VT-x + virtio-gpu S3, merged)`
+  and `REQUIRED: WinPE S3 / AMD-V: 2-CPU WinPE on turion64_tyler (AMD-V + virtio-gpu S3, merged)`;
+* assert: `REQUIRED: WinPE S3 / VT-x: assert the merged 2-CPU cell (KAT, EBS, console, marker, NPROC, S3 ladder)`
+  and `REQUIRED: WinPE S3 / AMD-V: assert the merged 2-CPU AMD-V cell (SVM gate, EBS, console, marker, NPROC, S3 ladder)`.
+
+Both WinPE cells pass `-S3Journal` and `-RequireS3`; a missing journal or a
+missing marker is a red cell, not a warning.  `VGPU-S3-BEFORE` and
+`VGPU-S3-AFTER rc=0` are **not** journal rows - they are the screen/root-file
+channel (`VGPU-S3-BEFORE.TXT` / `VGPU-S3-AFTER.TXT`), and they also appear as
+FAT residue inside the raw 64 KiB journal read-back window.
+
+`boot-ovmf-s3` (the synthetic 2-vCPU launcher on both VT-x chains, above)
+remains the hypervisor-side proof for VT-x and is not one of the four real-OS
+cells; the SVM synthetic S3 proof (`docs/S3_SVM_AP_RESUME.md`) is local-rig
+evidence, not a required cell.  The four cells prove the real guest's own
+suspend path for **Linux**; for **WinPE** they prove the ladder and the
+guest's refusal (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`).
+
+What the matrix does **not** prove: real hardware on either backend, a Windows
+`SLP_EN`/resume (the WinPE guest will not request S3), a second suspend/resume
+cycle on any backend, or AMD silicon.  WinPE S3 / VT-x ran stages 1-4 in
+49842423562 (and the ladder's five journal markers are in that run's capture);
+that run predates the stage-5 gate, so the first gated runs of both WinPE cells
+are still outstanding.
 
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
@@ -2632,17 +2681,29 @@ weeks.  The trigger is landed with the fix that makes the step mean something;
 `release.yml` is unchanged and still refuses a release without a green run for
 the same commit.
 
+> **Updated 2026-12-16.**  The job's OVMF work is no longer one 1-vCPU cell: it
+> is two required cells - **WinPE S3 / VT-x** and **WinPE S3 / AMD-V** - each a
+> 2-vCPU WinPE boot with the patch-0018 virtio-gpu device and the guest's own
+> S3 ladder, gated in **five** stages (the four below plus stage 5, the
+> ladder journal).  The old 1-vCPU console cell and the separate virtio-gpu arm
+> are commented out in `winpe.yml`.  See "The WinPE S3 cells (2026-12-16)"
+> below; the paragraphs here that speak of "the OVMF cell", one vCPU or "no S3"
+> describe the 2026-12-13 configuration and are corrected in that subsection
+> and in "What it does not prove".
+
 ### What it proves, in stages
 
-The OVMF cell is graded in four stages, and the `winpe` job requires **all four**
-on that cell.  Every stage that is observed is asserted; the dispatch inputs
-`require_loader` / `require_console` (both default `true`) exist to run a
-budget-limited diagnostic, not to weaken the gate.  The job's second Windows
-boot - the boot-menu cell on the release-candidate image - requires the
-equivalents of stages 1-3 (menu markers + the handoff, `exit-summary why=ebs`);
-its stage-4 observations are captured as evidence only, because that guest dies
-after the handoff on the legacy DUET chain (see "The boot-menu chain's guest
-dies after the handoff" below).
+The OVMF cells are graded in five stages: the four in the table below (the
+2026-12-13 cell counted four), plus stage 5, the guest's own S3-ladder journal
+(see "The WinPE S3 cells" below).  The `winpe` job requires all five on both
+the VT-x and the AMD-V cell.  Every stage that is observed is asserted; the
+dispatch inputs `require_loader` / `require_console` (both default `true`) exist
+to run a budget-limited diagnostic, not to weaken the gate.  The job's third
+Windows boot - the boot-menu cell on the release-candidate image, after the two
+S3 cells - requires the equivalents of stages 1-3 (menu markers + the handoff,
+`exit-summary why=ebs`); its stage-4 observations are captured as evidence only,
+because that guest dies after the handoff on the legacy DUET chain (see "The
+boot-menu chain's guest dies after the handoff" below).
 
 | stage | channel | evidence | what it establishes |
 |---|---|---|---|
@@ -2686,14 +2747,113 @@ FAILED`, any Bochs `>>PANIC<<` other than a guest ACPI power-off (Bochs reports
 a guest-issued power-off as a panic; the guest is allowed to power off), and a
 reset.
 
+### The WinPE S3 cells (2026-12-16)
+
+The 2026-12-15/16 work merged the console, 2-CPU, virtio-gpu and S3-ladder
+experiments into two required 2-vCPU OVMF cells; the old 1-vCPU console cell
+and the separate virtio-gpu arm are commented out in `winpe.yml`.
+
+| cell | machine | backend | guest run |
+|---|---|---|---|
+| **WinPE S3 / VT-x** | `core2_penryn_t9600`, 2 vCPUs, 3072 MB | VT-x | the shared WinPE 10.0.26100.1 image with `BX_VIRTIO_GPU=1` |
+| **WinPE S3 / AMD-V** | `turion64_tyler`, 2 vCPUs, 3072 MB | SVM | the same image with `BX_VIRTIO_GPU=1` |
+
+Exact step names: `REQUIRED: WinPE S3 / VT-x: 2-CPU WinPE on core2_penryn_t9600
+(VT-x + virtio-gpu S3, merged)` and `REQUIRED: WinPE S3 / AMD-V: 2-CPU WinPE on
+turion64_tyler (AMD-V + virtio-gpu S3, merged)`, with `REQUIRED: WinPE S3 /
+VT-x: assert the merged 2-CPU cell (KAT, EBS, console, marker, NPROC, S3
+ladder)` and `REQUIRED: WinPE S3 / AMD-V: assert the merged 2-CPU AMD-V cell
+(SVM gate, EBS, console, marker, NPROC, S3 ladder)`.  Both cells pass
+`-S3Journal` and `-RequireS3`; neither has `continue-on-error`.
+
+**The device and the ladder.**  `BX_VIRTIO_GPU=1` makes Bochs register the
+patch-0018 virtio-gpu 2D function (`VEN_1AF4&DEV_1050`, 0:05.0).  The shared
+`startnet.cmd` contains a ladder **gated on that device** (it scans the PCI
+enumeration for `VEN_1AF4`); only these two guests see the device, so every
+other cell's guest takes the ordinary marker -> `wpeinit` -> `cmd.exe` path.
+After `wpeinit` the ladder:
+
+1. probes `powercfg`, `pnputil`, `rundll32` (present in the injected media) and
+   echoes the results;
+2. runs `powercfg /a`, `pnputil /enum-devices /class Display`,
+   `pnputil /enum-devices /problem`, reads the display-class registry state and
+   checks for `viogpudo.sys` / its service key;
+3. copies the journal to every lettered volume **before** the sleep attempt;
+4. writes `VGPU-BEFORE-SLEEP`, prints `VGPU-S3-BEFORE`, writes
+   `VGPU-S3-BEFORE.TXT`, and calls
+   `rundll32 powrprof.dll,SetSuspendState 0,1,0`;
+5. records `VGPU-AFTER-SLEEP rc=<n>`, prints `VGPU-S3-AFTER rc=<n>`, writes
+   `VGPU-S3-AFTER.TXT` and `VGPU-LADDER-DONE.TXT`, and copies the journal again;
+6. writes `VGPU-LADDER-DONE`.
+
+**What is gated (stage 5).**  `assert-winpe.ps1` reads the host's read-back of
+the guest's journal (`vgpu-s3-journal.txt`, copied per cell as
+`vgpu-s3-journal_vtx2.txt` / `vgpu-s3-journal_amd2.txt`) and requires exactly
+five literal strings:
+
+```
+VGPU-LADDER-START
+VGPU-BEFORE-SLEEP
+VGPU-AFTER-SLEEP rc=0
+VGPU-LADDER-DONE
+=== powercfg /a ===
+```
+
+A missing journal or marker is `MISSING: stage 5 (S3 ladder) - -RequireS3 was
+passed, ...` and fails the cell; `VGPU-S3-BEFORE` and `VGPU-S3-AFTER rc=0` are
+**not** required (they are the screen and `*.TXT` channel; the raw 64 KiB
+journal read-back window also contains FAT directory/file residue).  The Bochs
+log and the host's stop reason are never substituted for the guest's own text.
+
+**What the WinPE cells prove and do not prove.**  The five markers prove that
+the guest saw the device, the ladder ran inside real WinPE, `powercfg /a` was
+executed by the guest, and `SetSuspendState` was **called and returned rc=0**.
+They do **not** prove an S3 sleep or resume: in the measured run 49842423562
+(VT-x) the guest's `powercfg /a` still reports Standby (S3) unavailable
+(`Windows Preinstallation Environment does not support this standby state`;
+`Graphics`), the hypervisor's COM2 shows only non-sleep PM1a writes
+(`OUT 0xB004 <- 0x0` and `OUT 0xB004 <- 0x1`, both `SLP_TYP=0 S3=0 S5=0`,
+`SLP_EN` clear, `class=0`), and the Bochs log shows no suspend and no reset.
+The measured state, the guest's verbatim output and the viogpudo finding are in
+`docs/WINPE_VGPU_S3.md`; the four real-OS S3 cells are in "The four-cell S3
+matrix (2026-12-16)" above.
+
+**Measured state at the time of writing.**
+
+* *WinPE S3 / VT-x:* run **49842423562** (`core2_penryn_t9600`, 2 vCPU,
+  3072 MB, commit `3fcf210`) passed stages 1-4 (KAT, BDS -> Windows Boot
+  Manager, the Windows loader's `ExitBootServices`, console + marker,
+  `NPROC=2`) and its journal carries the five markers; `console_vtx2.png` shows
+  the ladder's `[diag]` lines and `VGPU-S3-BEFORE` -> `sleep returned rc=0` ->
+  `VGPU-S3-AFTER rc=0`.  That run predates the stage-5 gate; the first gated
+  run is `(CI run id to be filled in after the 2026-12-16 promotion)`.
+* *WinPE S3 / AMD-V:* **not yet passed.**  Runs **49817971549** and
+  **49842423562** died at driver entry - `#VMEXIT SHUTDOWN (0x7F)` at
+  `rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011` - because the guest's
+  PAE tables did not map the block's 1-GiB window (`PDPT[0]` only; block
+  `0xBFB48000` is window 2).  The fix is in `hw/svm/Svm.c` and is **not yet
+  CI-verified**; the first gated cell result is `(CI run id to be filled in
+  after the fix's run)`.  A local 3-GiB Bochs run with the full-series
+  `bochs16.exe` passed on the fixed tree (block at `0xBFB48000`,
+  `SVM identity map: PASS`, Linux `GUEST: DONE` with `SMP-OK` - local-only,
+  not CI).  Root cause, counterfactual, guard and local evidence:
+  `docs/SVM_IDENTITY_MAP_PDPT.md`.
+
 ### What it does not prove
 
-* **Nothing about real hardware.**  The machine is Bochs 3.1 with
-  `cpu: model=core2_penryn_t9600` (no SSE4.2, no POPCNT - that is the point).
+* **Nothing about real hardware.**  The machines are Bochs 3.1 models:
+  `core2_penryn_t9600` for VT-x (no SSE4.2, no POPCNT - that is the point) and
+  `turion64_tyler` for AMD-V (K8 rev G); no AMD silicon has ever run the
+  driver.
 * **Not a full Windows installation.**  WinPE is the deployment environment,
   not the installed OS: no setup, no driver store, no servicing stack, no
   desktop.  A full Windows 11 installation is still not covered by CI.
-* **No S3, no USB boot path, no DUET/CSM.**  One boot, one disk, one arm.
+* **No actual S3 sleep, no USB boot path, no DUET/CSM in the OVMF cells.**  The
+  two WinPE S3 cells run the device-gated ladder and gate its journal, but the
+  guest's `powercfg /a` still refuses S3 and `SetSuspendState` returns rc=0
+  without an `SLP_EN` write - no suspend, no resume, no Windows FACS waking
+  vector.  Each cell is one boot, one disk; the third Windows boot (the
+  boot-menu cell) is the DUET/CSM chain.
 * **The console stage is budget-bound, and it is required.**  WinPE's WIM load
   and first boot are what take the time under Bochs; the boot step stops as
   soon as the console is on the framebuffer (plus a settle so the guest's disk
@@ -2763,7 +2923,11 @@ turned back into the media.
 ### Cost, measured
 
 Numbers from the runs named in the table, taken from their own step timings and
-the job summary the workflow writes:
+the job summary the workflow writes.  **These are the 2026-12-13 two-boot
+numbers**; since 2026-12-16 the job runs **three** Windows boots - the two WinPE
+S3 cells (each with the device-gated S3 ladder) and the boot-menu cell - so the
+wall time is longer.  The first green three-boot run's numbers and run id:
+`(to be filled in after the first gated WinPE S3 run)`.
 
 | step | wall clock | note |
 |---|---|---|
@@ -2993,11 +3157,11 @@ run and none of them is visible in a design review:
   fw_cfg (`iodev/fw_cfg.cc` -> `etc/acpi/tables`, `etc/acpi/rsdp`), which is
   why `rig.yml` enables it and passes the same gate.  The assertion forbids
   `FAIL-CLOSED`, so this cannot be mistaken for a boot.
-* **Two vCPUs stall in the AP bring-up under this firmware.**  A 2-vCPU run
-  spent the entire 35 min budget with COM2 still printing AP1 `MODE LMA` /
-  `CR3 access` lines; the arm therefore uses **one vCPU**, the configuration
-  `rig.yml` has proven, and the console stage reports
-  `NUMBER_OF_PROCESSORS=1`.  A 2-vCPU WinPE arm is a follow-up, not a claim.
+* **The 2026-12-13 cell ran one vCPU because a 2-vCPU run stalled in AP
+  bring-up under the then-current firmware.**  That stall does not reproduce on
+  the current firmware (below), and the two 2026-12-16 WinPE S3 cells run **2
+  vCPUs** with `NPROC=2` as required evidence.  The one-vCPU configuration is
+  kept only in the commented-out 1-CPU arms in `winpe.yml`.
 * **A guest ACPI power-off is not a crash.**  Bochs reports it as
   `>>PANIC<< ACPI control: soft power off` and the `nogui` display library
   exits with code 1 through its `exit()` stub.  The assertion allows that one
@@ -3021,21 +3185,33 @@ by a *Windows* S3 therefore remains unmeasured - WinPE never writes one.  The
 required synthetic `boot-ovmf-s3` arms still prove the whole cycle; what this
 run adds is that the real guest will not ask for it.
 
+**The later ladder run confirms it with the tools and the dGPU present (run 49842423562, VT-x).**
+The 2026-12-16 cells inject `powercfg`, `pnputil` and `rundll32` into the media
+and add the patch-0018 virtio-gpu device, so the guest runs its own ladder:
+`VGPU-LADDER-START` -> `VGPU-BEFORE-SLEEP` -> `VGPU-AFTER-SLEEP rc=0` ->
+`VGPU-LADDER-DONE`, with `powercfg /a` still reporting S3 unavailable for
+"Windows Preinstallation Environment" and "Graphics", and the hypervisor's only
+PM1a writes being `SLP_TYP=0`/`SLP_EN` clear.  The ladder, the verbatim output
+and the viogpudo `SUBSYS` finding are in `docs/WINPE_VGPU_S3.md`; the cells and
+the gated journal markers are under "The WinPE S3 cells (2026-12-16)".
+
 **The 2-vCPU stall above does not reproduce on the `3a757f0` firmware.**  The
 local arm with **2 vCPUs** reached the console (window at 1511 s, `startnet.cmd`
 running at 1532 s, the guest's `DONE` by ~1755 s) with Windows' own SIPI
-bringing CPU1 up at 1098 s (`CPU1: SIPI vec=0x01 -> launch`).  The arm keeps
-**one vCPU** for cost and because that is the configuration `rig.yml` proves -
-not because two are broken.
+bringing CPU1 up at 1098 s (`CPU1: SIPI vec=0x01 -> launch`).  Since 2026-12-16
+the required WinPE S3 cells use **2 vCPUs** and require `NPROC=2`; the 1-vCPU
+cell survives only as the commented-out history arm in `winpe.yml`.
 
-### Why it is manual and nightly
+### Why it is expensive - and why it is on the push path
 
-The three per-push gates stay `verify.yml`, `build.yml` and `rig.yml`.  This
-arm installs a multi-gigabyte ADK and then spends minutes-to-tens-of-minutes
-inside a Bochs WinPE boot, so a per-push trigger would burn that on every
-commit for a result that changes only when the driver, the firmware or the ADK
-changes.  The nightly run is the regression signal; `workflow_dispatch` is for
-the day a Windows-guest question comes up.
+`winpe.yml` runs on pushes to `master`, on `workflow_dispatch` and nightly.  It
+installs a multi-gigabyte ADK and spends tens of minutes inside Bochs WinPE
+boots (three boots since 2026-12-16: the two S3 cells and the boot-menu cell),
+so it is the long pole of the gate.  It is on the push path anyway:
+`release.yml` requires a green `winpe` run for the release commit, and a
+nightly-only arm could not gate a release that names a newer commit (see "The
+four-gate release" below).  `workflow_dispatch` is for a Windows-guest question
+outside a push.
 
 ### This is not a board test
 
@@ -3379,7 +3555,8 @@ back to `label-only` and the arm goes red saying so.
   is still experimental, and the boot-menu cell's Linux arm still dies in the
   real-mode trampoline allocation (experimental; the boot-matrix table records
   the measurement).  A real Microsoft OS is only
-  reached by the manual/nightly `winpe` arm, which builds its WinPE image from
+  reached by the `winpe` arm (on the push path since 2026-12-12; see "The
+  four-gate release"), which builds its WinPE image from
   the ADK at run time and deletes it with the job - no Microsoft payload is in
   the repository, in the Actions cache or in any artifact (see "The licence
   boundary" above).  A full Windows installation is still not covered anywhere.
@@ -3505,9 +3682,10 @@ back to `label-only` and the arm goes red saying so.
 * Timeouts: `verify` 10 min, `build` 20 min, `rig` 20 min per build job,
   15 min for the boot jobs (`boot-merom` 25 min because it runs two arms),
   `bootmenu-image` 30 min, `bootmenu-linux` 20 min;
-  `winpe` 120 min because it now runs two boots (the ADK install, the WinPE
-  boot and the boot-menu boot are the slow parts; the budgets default to 50 min
-  for the OVMF cell and 25 min for the boot-menu cell).  Expected warm-cache
+  `winpe` 120 min because it runs **three** Windows boots since 2026-12-16 (the
+  two WinPE S3 cells and the boot-menu cell; the ADK install and the boots are
+  the slow parts; the budgets default to 50 min for each OVMF cell and 25 min
+  for the boot-menu cell).  Expected warm-cache
   times are far below that.  A cold `rig` run has
   to build Bochs and OVMF once; a cold Bochs configure+make with the USB models
   measured **39 s** on the 2026-12-08 runner.  Both caches are keyed by the

@@ -1,6 +1,22 @@
-﻿# WinPE virtio-gpu S3 experiment — dead-end verdict
+# WinPE virtio-gpu S3 experiment — dead-end verdict
 
-**Date:** 2026-12-15
+> **SUPERSEDED / OUTDATED (2026-12-16).  Kept as the 2026-12-15 record only.**
+> The tool-absence findings below no longer hold: the media now injects the
+> tools into `boot.wim` (`powercfg`, `pnputil` and `rundll32` echoed PRESENT in
+> the guest; `findstr`/`find`/`wmic` remain absent), and the device-gated
+> ladder runs: the guest writes its own journal (`VGPU-LADDER-START` /
+> `VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` / `VGPU-LADDER-DONE`) and the
+> screen/root-file markers `VGPU-S3-BEFORE` / `VGPU-S3-AFTER rc=0` work.  The
+> 512 MB / 65 KiB-of-NUL journal state described below is neither the current
+> media nor the current run (the media is 513.8 MB and the journal is readable).
+> **Current evidence and verdict:** [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) and
+> `CI.md` "The four-cell S3 matrix (2026-12-16)" / "The WinPE S3 cells
+> (2026-12-16)".  Measured current state: the ladder runs; `SetSuspendState`
+> returns rc=0 without sleeping; S3 is still reported unavailable (WinPE +
+> Graphics); and `viogpudo` does not bind because the guest sees
+> `SUBSYS_1AF41100` while the INF requires `SUBSYS_11001AF4`.
+
+**Date:** 2026-12-15 (superseded; see the banner above)
 **Branch:** `ci/vg-winpe-s3` (PR #15, closed)
 **Master:** `a72cb1e` (merge of the arm + ladder fixes)
 **Verdict:** **(d) proved dead end** — WinPE lacks the power-policy tools required for the S3 experiment.

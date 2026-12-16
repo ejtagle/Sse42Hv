@@ -4952,6 +4952,13 @@ SvmExitDispatch (
   // skip (the guest is dead; resuming it would spin) and never a reset (the
   // machine would reboot under the OS without a record).
   //
+  // GATED on the actual exit code: this block used to fall through to every
+  // unhandled exit, so a VMRUN the model refused before entry (EXITCODE
+  // 0xFFFFFFFFFFFFFFFF, measured on the pre-patch rig binary) was reported as
+  // "guest triple-faulted (#VMEXIT 0x7F)" - a false diagnosis that hid the real
+  // fact that the guest never entered.  Any other unhandled exit stops the run
+  // through the path at the bottom of this dispatcher instead.
+  //
   // WHY THE HALT HAPPENS HERE, INSIDE THE DISPATCHER, RATHER THAN RETURNING 1:
   // a non-zero return unwinds to the launch trampoline, which turns it into
   // SvmHostStopRefuse() and its "STOP-UNWIND REFUSED" stop banner.  That is the
@@ -4964,38 +4971,40 @@ SvmExitDispatch (
   // the VMM-owned stack - the same end state the stop refusal reaches, reached
   // here by name instead of by refusal.
   //
-  Stats->ShutdownExits++;
-  SvmHostRestoreNmiGate ();
-  Sse42HvRefuseEx (
-    Sse42HvRefusalStageSvmLaunch,
-    "SVM guest shutdown",
-    EFI_DEVICE_ERROR,
-    ExitCode,
-    Guest->OrigRip,
-    (UINT64)Vmcb->Save.Cr3,
-    (UINT64)Vmcb->Save.Cr0,
-    0, 0, 0,
-    //
-    // Kept short on purpose: Detail is CHAR8[160] and the three %lx values
-    // can each expand to 18 characters, so the fixed text has to leave room.
-    // AsciiVSPrint truncates safely, but a cut-off sentence in the refusal
-    // record names nothing.
-    //
-    "guest triple-faulted (#VMEXIT 0x7F): rip=0x%lx cr3=0x%lx cr0=0x%lx; "
-    "guest dead, vCPU halts by name",
-    Guest->OrigRip,
-    (UINT64)Vmcb->Save.Cr3,
-    (UINT64)Vmcb->Save.Cr0
-    );
-  DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] SVM: CPU%u guest SHUTDOWN (#VMEXIT 0x7F) at rip=0x%Lx "
-          "cpl=%u cr3=0x%Lx cr0=0x%Lx exits=%u - the guest triple-faulted; "
-          "halting this vCPU by name (recorded in the refusal record)\n",
-          (UINT64)CpuIndex, Guest->OrigRip, (UINT64)Vmcb->Save.Cpl,
-          Vmcb->Save.Cr3, Vmcb->Save.Cr0, Stats->Exits));
-  DisableInterrupts ();
-  for ( ; ; ) {
-    CpuDeadLoop ();
+  if (ExitCode == SVM_EXIT_SHUTDOWN) {
+    Stats->ShutdownExits++;
+    SvmHostRestoreNmiGate ();
+    Sse42HvRefuseEx (
+      Sse42HvRefusalStageSvmLaunch,
+      "SVM guest shutdown",
+      EFI_DEVICE_ERROR,
+      ExitCode,
+      Guest->OrigRip,
+      (UINT64)Vmcb->Save.Cr3,
+      (UINT64)Vmcb->Save.Cr0,
+      0, 0, 0,
+      //
+      // Kept short on purpose: Detail is CHAR8[160] and the three %lx values
+      // can each expand to 18 characters, so the fixed text has to leave room.
+      // AsciiVSPrint truncates safely, but a cut-off sentence in the refusal
+      // record names nothing.
+      //
+      "guest triple-faulted (#VMEXIT 0x7F): rip=0x%lx cr3=0x%lx cr0=0x%lx; "
+      "guest dead, vCPU halts by name",
+      Guest->OrigRip,
+      (UINT64)Vmcb->Save.Cr3,
+      (UINT64)Vmcb->Save.Cr0
+      );
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u guest SHUTDOWN (#VMEXIT 0x7F) at rip=0x%Lx "
+            "cpl=%u cr3=0x%Lx cr0=0x%Lx exits=%u - the guest triple-faulted; "
+            "halting this vCPU by name (recorded in the refusal record)\n",
+            (UINT64)CpuIndex, Guest->OrigRip, (UINT64)Vmcb->Save.Cpl,
+            Vmcb->Save.Cr3, Vmcb->Save.Cr0, Stats->Exits));
+    DisableInterrupts ();
+    for ( ; ; ) {
+      CpuDeadLoop ();
+    }
   }
 
   Stats->OtherExits++;
@@ -5441,12 +5450,26 @@ SvmM3aBuildGuest (
 }
 
 /**
-  Build the guest's own page tables: 32-bit PAE, PDPT[0] -> PD, one PD entry
-  per 2-MiB region the block occupies -> PT, identity entries for everything,
-  and one PTE overridden so that virtual DecoyVa resolves to the data page.
+  Build the guest's own page tables: 32-bit PAE, the PDPT entry for the block's
+  1-GiB window -> PD, one PD entry per 2-MiB region the block occupies -> PT,
+  identity entries for everything, and one PTE overridden so that virtual
+  DecoyVa resolves to the data page.
 
   Two PT pages (12 and the spare page) cover the case where the per-CPU block
   straddles a 2-MiB boundary, which AllocatePages does not prevent.
+
+  THE PDPT ENTRY IS SELECTED BY BITS 31:30 OF THE LINEAR ADDRESS.  A legacy PAE
+  PDPT has four entries, one per 1-GiB window, and the block is allocated below
+  4 GiB at a firmware-chosen address, so which entry the guest's identity map
+  needs is a run-time value, not always entry 0.  Mapping entry 0 alone worked
+  on the 1-GiB rigs (block below 0x40000000) and broke the 3-GiB WinPE AMD-V
+  cell: the block landed at 0xBFB48000 (window 2), so the first fetch after the
+  identity-map guest set CR0.PG was a #PF; IDTR.limit is deliberately 0 in that
+  guest, so the #PF became a double fault, then a triple fault, then a #VMEXIT
+  SHUTDOWN (0x7F) that halts the vCPU at driver entry (run 49842423562; dead
+  guest RIP=0xBFB4F01C = Code+0x1C, the CPUID after `mov cr0,eax`, CR3=0xBFB52000
+  = the block's PDPT page, CR0=0x80000011, EFER=0x1000, exits=1).  Map every
+  window the block touches.
 **/
 STATIC
 VOID
@@ -5490,15 +5513,16 @@ SvmM3aBuildPageTables (
   RegionBase[0] = BlockPa & ~(UINT64)0x1FFFFFULL;
   RegionBase[1] = RegionBase[0] + 0x200000ULL;
 
-  //
-  // Legacy PAE PDPTE: present only (R/W and U/S are reserved there).
-  //
-  Pdpt[0] = PdPa | BIT0;
-
   for (Region = 0; Region < 2; Region++) {
     if (RegionBase[Region] >= BlockPa + (UINT64)SVM_VCPU_BLOCK_PAGES * EFI_PAGE_SIZE) {
       break;
     }
+    //
+    // Legacy PAE PDPTE: present only (R/W and U/S are reserved there).  The
+    // entry index is bits 31:30 of the linear address - the block's 1-GiB
+    // window (see the comment above), not always entry 0.
+    //
+    Pdpt[(RegionBase[Region] >> 30) & 0x3] = PdPa | BIT0;
     Pd[(RegionBase[Region] >> 21) & 0x1FF] = PtPa[Region] | BIT0 | BIT1;
     for (i = 0; i < 512; i++) {
       Pt[Region][i] = (RegionBase[Region] + (UINT64)i * EFI_PAGE_SIZE) |
@@ -5513,6 +5537,71 @@ SvmM3aBuildPageTables (
   Pt[Region][(DecoyVa >> 12) & 0x1FF] = DataPa | BIT0 | BIT1;
 
   Vcpu->Vmcb->Save.Cr3 = PdptPa;
+}
+
+/**
+  Walk the guest's own 32-bit PAE tables and verify that they cover every page
+  of the per-CPU block, with the Decoy page mapping to the Data page.
+
+  This is the fail-closed guard for SvmM3aBuildPageTables(): a defect in that
+  builder must not surface as a guest #PF with IDTR.limit=0, which is a double
+  fault and a #VMEXIT SHUTDOWN - the dispatcher halts the vCPU and the failing
+  step is hidden (measured: run 49842423562).  SvmRunIdentityMapTest() calls
+  this before VMRUN and refuses by name instead.
+
+  The walk starts from the PDPT the guest loads into CR3
+  (BlockPhysical + SVM_VCPU_PDPT_PAGE), exactly like the CPU does.
+
+  @param[in] Vcpu  The vCPU whose block page tables are walked.
+  @retval TRUE     Every block page is mapped as intended.
+**/
+STATIC
+BOOLEAN
+SvmM3aGuestBlockMapped (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  UINT64  *Pdpt;
+  UINT64  *Pd;
+  UINT64  *Pt;
+  UINT64   BlockPa;
+  UINT64   Address;
+  UINT64   Entry;
+  UINT64   Expected;
+  UINTN    Page;
+
+  BlockPa = Vcpu->BlockPhysical;
+  Pdpt    = (UINT64 *)(UINTN)(BlockPa +
+                              (UINT64)SVM_VCPU_PDPT_PAGE * EFI_PAGE_SIZE);
+
+  for (Page = 0; Page < SVM_VCPU_BLOCK_PAGES; Page++) {
+    Address = BlockPa + (UINT64)Page * EFI_PAGE_SIZE;
+
+    Entry = Pdpt[(Address >> 30) & 0x3];
+    if ((Entry & BIT0) == 0) {
+      return FALSE;
+    }
+    Pd  = (UINT64 *)(UINTN)(Entry & 0x000FFFFFFFFFF000ULL);
+    Entry = Pd[(Address >> 21) & 0x1FF];
+    if ((Entry & BIT0) == 0) {
+      return FALSE;
+    }
+    Pt  = (UINT64 *)(UINTN)(Entry & 0x000FFFFFFFFFF000ULL);
+    Entry = Pt[(Address >> 12) & 0x1FF];
+    if ((Entry & BIT0) == 0) {
+      return FALSE;
+    }
+
+    Expected = (Page == SVM_VCPU_DECOY_PAGE)
+                 ? (UINT64)Vcpu->Published.DataPhysical
+                 : Address;
+    if ((Entry & 0x000FFFFFFFFFF000ULL) !=
+        (Expected & 0x000FFFFFFFFFF000ULL)) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
 }
 
 /**
@@ -7509,6 +7598,21 @@ SvmRunIdentityMapTest (
   GuestCr3          = Vcpu->BlockPhysical +
                       (UINT64)SVM_VCPU_PDPT_PAGE * EFI_PAGE_SIZE;
   Result->GuestCr3  = GuestCr3;
+  //
+  // Fail closed before VMRUN rather than dying inside the guest: a table that
+  // does not cover the block turns the first post-paging fetch into a #PF and
+  // (IDTR.limit=0) a SHUTDOWN #VMEXIT that halts the vCPU.
+  //
+  if (!SvmM3aGuestBlockMapped (Vcpu)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM identity map: the guest's PAE tables do not cover "
+            "the block at 0x%Lx (1-GiB window %u) - refusing instead of "
+            "running a guest that would triple-fault\n",
+            Vcpu->BlockPhysical,
+            (UINT32)((Vcpu->BlockPhysical >> 30) & 0x3)));
+    Result->Status = EFI_DEVICE_ERROR;
+    return Result->Status;
+  }
   SvmIdmapBuildGuest (Vcpu, GuestCr3);
   SvmIdmapFillVmcb (Vcpu, GuestCr3);
 

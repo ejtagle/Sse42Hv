@@ -12,7 +12,11 @@
 > SVM is the selected backend, and `VmxInitializeForCpu()` refuses unless VT-x
 > is.  Bochs proves both directions (`rig.yml` `boot-amd`; logs
 > `docs/logs/two-model-*.txt`).  **It is still Bochs-only**: no K8/K10 board has
-> run it and no OS has booted under it.  Current status:
+> run it.  Since 2026-12-13 real Linux 6.10.14 guests boot under SVM in Bochs -
+> the required `boot-linux-amd` arm (2 CPUs, the OS starts its own AP) and
+> `boot-linux-amd-s3` (the full S3 cycle) - and the WinPE S3 / AMD-V cell is
+> required from 2026-12-16 with its first gated run pending
+> ([`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md)).  Current status:
 > [`docs/CAPABILITIES.md`](CAPABILITIES.md); the gate:
 > [`docs/CI.md`](CI.md), "the one-image gate" and "the two-model arm".  The
 > sections below are the design history and remain accurate as history; the
@@ -1084,6 +1088,16 @@ the guest's own tables map elsewhere.
   VMCB             = CR0.PG|PE|ET, CR4.PAE, EFER.SVME, #UD + HLT + SHUTDOWN
 ```
 
+> **Correction (2026-12-16): the PDPT entry is per 1-GiB window.**  The sketch
+> above held only while the block sat in window 0.  In legacy 32-bit PAE the
+> PDPTE is selected by linear-address bits 31:30; the 1-GiB rigs put the block
+> below `0x40000000` (entry 0), but a 3-GiB WinPE run put it at `0xBFB48000`
+> (window 2) and mapping `PDPT[0]` alone made the first post-`CR0.PG` fetch a
+> `#PF` -> double fault -> triple fault -> `#VMEXIT SHUTDOWN`.  The builder now
+> maps every window the block touches and the identity-map test walks the
+> tables before `VMRUN`; root cause, counterfactual and the guard are in
+> [`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md).
+
 The guest executes `popcnt eax, [X]` and `crc32 eax, [X+4]` (the `F3 0F B8 05`
 and `F2 0F 38 F1 05` forms), stores the results natively at identity-mapped
 addresses and compares them with the architectural answers itself.
@@ -2014,6 +2028,15 @@ unexercised.  The same run measured (full COM2, the driver log, in
 | entry/exit RIP and copy membership | the identity-map run's exit path is `0x3EC692E7`, `in copy=0` - correct for a pre-EBS run whose exit path is the DXE image; the deferred-launch entry RIP is recorded but the launch itself did not happen | **partial** |
 | copy-sync `drift=0` before the relocated call | not reached: the check lives in the `ExitBootServices` wrapper, and `ExitBootServices` was never called | **open** |
 | `SvmRunIdentityMapTest()` | PASS: host CR3 `0x3FC01000` -> `0x3FB60000`, guest CR3 `0x3F956000`, 1 CPUID + 1 HLT exit, guest marker `0xC3D1D0A5` | **proved** |
+
+> **Later correction (2026-12-16).**  The identity-map guest uses the same
+> `SvmM3aBuildPageTables()` as M3a/M3b; the 2026-12-09 run above is a 1-GiB
+> run, where the block (`guest CR3 0x3F956000`) is in PDPT window 0.  The
+> builder then mapped only `PDPT[0]`; a 3-GiB WinPE run placed the block at
+> `0xBFB48000` (window 2), and the first fetch after `CR0.PG` triple-faulted.
+> The builder now maps the PDPTE per 1-GiB window and
+> `SvmM3aGuestBlockMapped()` refuses before `VMRUN` if any block page is
+> unmapped; see [`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md).
 
 The launcher then ran - the test-only protocol publish satisfies its Depex -
 and reached ReadyToBoot:
