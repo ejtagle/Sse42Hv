@@ -244,6 +244,24 @@ on the boot stub's IDT when it faults; check the overlay's leaf-0/0xD answers
 and the CR4 intercept handler on that path, or split the two changes and
 bisect).
 
+**Bisect (rounds 5-6).**  The CR4 read/write intercept + OSXSAVE view shadow
+was re-applied *alone* (no CPUID overlay routing) in `e4a35d9`; rig run
+49989902091 still failed the required Linux AMD-V arm, so **the CR4 intercept
+path is the culprit, not the CPUID overlay routing** (reverted in `45f0fde`).
+The failed run's COM1 shows what the CR4 intercept does to the firmware
+(launch) guest right after `[AP-PARKED]`: an OVMF `X64 Exception Type 06 (#UD)`
+at `RIP=0x103F1`, `CS=0x38`, `CR3=0x3F760000`, `CR4=0x668`, firmware
+`GDTR=0x3F5EB000/0x47` and `IDTR=0x3BB7AE58/0xFFF`, `RSP=0x3F75F958`,
+`R13=0xFFFFFFFF90027AC9` (the same RIP the guest later reports as the
+triple-fault), `RBX=0x7F`, `RDI=0x8000000000000007`; then the guest dies at
+`0xFFFFFFFF90027AC9` with the early-boot `Idtr=0x10A05000/0x1FF`.  The firmware
+guest jumping to low `0x103F1` with `SvmExitDispatch`-shaped registers suggests
+the CR4 intercept corrupts the launch guest's control flow/RIP (the `mov cr4`
+handler or its decode) before the OS even starts.  Next round: fix or bypass
+the CR4 intercept for the OS/launch guest (only the OS needs the OSXSAVE
+shadow; the firmware guest does not), then re-apply the CPUID overlay routing
+and test `rig` first, `winpe` second.
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
