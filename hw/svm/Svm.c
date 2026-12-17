@@ -2175,10 +2175,11 @@ SvmCr4Action (
   // all of them.  The intercept must raise the same #GP the silicon would,
   // which is the opposite of the VT-x decision there (it masks CR4_FIXED1 and
   // deliberately accepts OSXSAVE into the read shadow because it advertises it
-  // in CPUID).  On SVM the VMM advertises nothing it cannot load, so there is
-  // nothing to be liberal about.
+  // in CPUID).  On SVM the one view-only bit is OSXSAVE (SVM_CR4_VIEW_ONLY_MASK):
+  // accepted into GuestCr4View, never loaded live.
   //
-  if ((RequestedCr4 & ~(UINT64)SVM_CR4_SUPPORTED_MASK) != 0) {
+  if ((RequestedCr4 & ~((UINT64)SVM_CR4_SUPPORTED_MASK |
+                        (UINT64)SVM_CR4_VIEW_ONLY_MASK)) != 0) {
     return SvmCr4RejectReserved;
   }
   //
@@ -3421,6 +3422,11 @@ SvmHandleCr4Write (
   return EFI_SUCCESS;
 }
 
+//
+// Bounded CR-exit trace counter (see SvmHandleCrExit).
+//
+STATIC UINT32 mSvmCrTraceCount;
+
 /**
   The CR half of the dispatcher.  Returns EFI_SUCCESS to resume the guest, or an
   error to stop the run; *RaiseGp asks for EVENTINJ(#GP, 0) with RIP untouched.
@@ -3486,6 +3492,25 @@ SvmHandleCrExit (
             Guest->OrigRip, ExitCode, (UINT32)ExpectedCr, (UINT32)CrNum));
     return EFI_DEVICE_ERROR;
   }
+
+  //
+  // Bounded CR-exit trace: the OS-guest CR4 intercepts are new, and enabling
+  // them broke the firmware (launch) guest's early boot (OVMF #UD at a low RIP
+  // right after the park, rig run 49989902091).  Log the first accesses with
+  // the decoded instruction so the firmware's CR4 access and the handler's
+  // view/live values are on the wire.  Bounded, so it cannot flood a boot.
+  //
+  if (mSvmCrTraceCount < 32) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u CR exit #%u exit=0x%Lx rip=0x%Lx len=%u cr=%u "
+            "gpr=%u write=%u clts=%u | cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx view=0x%Lx\n",
+            (UINT64)Vcpu->Published.CpuIndex, mSvmCrTraceCount, ExitCode,
+            Guest->OrigRip, (UINT32)Insn.Length, (UINT32)CrNum, (UINT32)Gpr,
+            (UINT32)IsWrite, (UINT32)IsClts,
+            Vmcb->Save.Cr0, Vmcb->Save.Cr3, Vmcb->Save.Cr4,
+            Vcpu->GuestCr4View));
+  }
+  mSvmCrTraceCount++;
 
   if (IsClts) {
     //
