@@ -749,7 +749,13 @@ jobs:
             'umpo.dll',        # User-mode Power Service client
             'umpdc.dll',       # User-mode Power Dependency Coordinator
             'energy.dll',      # Power efficiency diagnostics
-            'pnputil.dll',     # PnPUtil backend library
+            #
+            # pnputil.dll: the runner's Windows no longer ships it (2026-12-17,
+            # run 50018399250 logged "pnputil.dll not found on host, skipping"),
+            # so the host's pnputil.exe is self-contained there.  Listing a file
+            # the host no longer has only produced a warning and a half-injected
+            # media.
+            #
             'drvstore.dll',    # Driver Store API
             'newdev.dll',      # Device installation library
             'difxapi.dll'      # Driver Install Frameworks API
