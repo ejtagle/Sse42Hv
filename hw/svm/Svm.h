@@ -1238,18 +1238,6 @@ typedef enum {
                                    BIT4 | BIT3 | BIT2 | BIT1 | BIT0)
 
 //
-// CR4 bits the guest may set that the part cannot load into the live register
-// and that therefore live in GuestCr4View only: OSXSAVE (bit 18).  The shared
-// CPUID overlay advertises XSAVE/OSXSAVE (the driver emulates XSAVE), so the
-// guest's `mov cr4, OSXSAVE` must be accepted and read back: the live CR4
-// cannot hold it on a K8/K10 (no XSAVE, so loading it would #GP), exactly the
-// split the VT-x back-end makes with the VMCS CR4 read shadow.  Added with the
-// CPUID overlay on the SVM OS guest (2026-12-17): before that the AMD-V path
-// bypassed the overlay and advertised nothing it could not load.
-//
-#define SVM_CR4_VIEW_ONLY_MASK    BIT18
-
-//
 // The guest's physical-address width.  K8/K10 are 36-bit parts, so a CR3 with a
 // bit above 35 set is a #GP(0) (SDM: reserved bits in CR3).
 //
