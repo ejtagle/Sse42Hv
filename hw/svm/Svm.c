@@ -3759,6 +3759,24 @@ SvmHandleMsrExit (
     Vcpu->MsrReads++;
   }
 
+  if ((Lookup.Action == SvmMsrRefuseSvm) && !IsWrite && (Msr == 0xC0010114u)) {
+    //
+    // VM_CR is architecturally READABLE, and the Windows kernel reads it in
+    // its early hypervisor/SVM detection: WinPE AMD-V (c3c7bce without the
+    // CR-exit trace, run 50081561987) reached ExitBootServices and the kernel,
+    // did its EFER writes, then read 0xC0010114 at RIP 0xFFFFF80579CF5579 and
+    // stopped on the refused #GP.  Report SVM disabled and locked
+    // (SvmDis|Lock = 0x18) so the guest concludes SVM is unavailable and never
+    // touches it; the write stays refused.
+    //
+    Value = 0x18u;
+    Vcpu->MsrLastReadValue = Value;
+    X86SetGpr32 (REG_RAX, (UINT32)Value);
+    X86SetGpr32 (REG_RDX, (UINT32)(Value >> 32));
+    Guest->OrigRip += 2;
+    return EFI_SUCCESS;
+  }
+
   if (Lookup.Action == SvmMsrRefuseSvm) {
     //
     // VM_CR / SMM_CTL / VM_HSAVE_PA: the guest may not read or write them.
