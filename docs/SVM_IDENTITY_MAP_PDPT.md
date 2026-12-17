@@ -281,6 +281,24 @@ raise the trace cap to 64, to see whether the write exits at all.  `a839db8` is
 reverted in `9369d8e`; the tree is the rig-green `66d135d` content.  Both the
 Linux AMD-V arms and WinPE AMD-V are red until the OSXSAVE write is handled.
 
+**The OSXSAVE write never reaches the handler - Bochs validates CR4 before the
+SVM intercept (rounds 15-16).**  Re-applying the CPUID half with a
+`SvmHandleCr4Write` verdict trace (`0a1b0b4`, reverted in `fc14421`) shows the
+handler accepts every CR4 write the guest makes (`requested=0x70 / 0xF0 / 0x6F0
+action=0`) and never sees `requested=0x406f0`: Bochs's `SetCR4` checks the new
+value against the CPU's supported mask and raises `#GP` *before* the SVM CR4
+write intercept (`edkenv/Bochs/bochs/cpu/crregs.cc:1453`, the intercept check
+sits after the validation and TLB-flush paths), so a guest `mov cr4, 0x406f0`
+(OSXSAVE, which a K8 cannot load) faults without a `#VMEXIT`.  Two ways out:
+(a) a Bochs harness patch that checks `SVM_CR_WRITE_INTERCEPTED(4)` before the
+reserved-bit validation (the VMM then decides and can inject the `#GP` itself);
+or (b) do not advertise XSAVE/OSXSAVE on the SVM CPUID path - mask bits 26/27
+of CPUID.1:ECX after `CpuidHandle` - so the guest never writes
+CR4.OSXSAVE (SSE4.2/POPCNT stay advertised and emulated; Windows 11 24H2's
+requirement is SSE4.2/POPCNT, XSAVE is optional).  (b) is the smaller change
+and the one to try first: re-apply `a839db8`'s overlay routing plus a leaf-1
+ECX mask, then `rig` and `winpe`.
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
