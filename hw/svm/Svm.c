@@ -2172,13 +2172,14 @@ SvmCr4Action (
   //
   // Every bit outside the part's implemented set is reserved: VMXE (bit 13) is
   // Intel's, LA57/SMEP/SMAP/PKE are K10+ or later, and a K8 raises #GP(0) for
-  // all of them.  The intercept must raise the same #GP the silicon would,
-  // which is the opposite of the VT-x decision there (it masks CR4_FIXED1 and
-  // deliberately accepts OSXSAVE into the read shadow because it advertises it
-  // in CPUID).  On SVM the VMM advertises nothing it cannot load, so there is
-  // nothing to be liberal about.
+  // all of them.  OSXSAVE (bit 18) is the one exception: the shared CPUID
+  // overlay advertises XSAVE/OSXSAVE (the driver emulates XSAVE), so the guest
+  // sets it and reads it back; it is accepted into GuestCr4View only and never
+  // loaded live (SVM_CR4_VIEW_ONLY_MASK) - the same split the VT-x back-end
+  // makes with the VMCS CR4 read shadow.
   //
-  if ((RequestedCr4 & ~(UINT64)SVM_CR4_SUPPORTED_MASK) != 0) {
+  if ((RequestedCr4 & ~((UINT64)SVM_CR4_SUPPORTED_MASK |
+                        (UINT64)SVM_CR4_VIEW_ONLY_MASK)) != 0) {
     return SvmCr4RejectReserved;
   }
   //
