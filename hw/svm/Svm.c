@@ -5058,7 +5058,11 @@ SvmExitDispatch (
       UINT64  Idt0Hi;
       UINT64  GdtPhys;
       UINT64  Gdt[4];
-      UINT64  Stack[24];
+      UINT64  Stack[64];
+      UINT64  Anchor;
+      UINT64  BcVa;
+      UINT64  BcPhys;
+      UINT64  Bc[6];
       UINTN   i;
 
       IdtBase = Vmcb->Save.Idtr.Base;
@@ -5088,12 +5092,30 @@ SvmExitDispatch (
         Gdt[2] = *(volatile UINT64 *)(UINTN)(GdtPhys + 16);
         Gdt[3] = *(volatile UINT64 *)(UINTN)(GdtPhys + 24);
       }
-      for (i = 0; i < 24; i++) {
+      for (i = 0; i < 64; i++) {
         UINT64  Sp;
 
         Sp = SvmDiagGuestPhys (Vmcb->Save.Cr3, Vmcb->Save.Rsp + i * 8ULL);
         Stack[i] = ((Sp != ~(UINT64)0) && (Sp <= 0x100000000ULL)) ?
                    *(volatile UINT64 *)(UINTN)Sp : 0;
+      }
+      //
+      // The stack showed KiBugCheckDebugBreak / KiBugCheckProgress / KeBugCheck2:
+      // the guest bugchecked before its IDT was populated.  The nt anchor is the
+      // guest's RIP minus nt!RtlpBreakWithStatusInstruction's RVA (0x488AD0; the
+      // stack hit five RVAs in the 26100.1 PDB cleanly, so the anchor is sound).
+      // KiBugCheckData[0..4] is the bugcheck code and its four parameters.
+      //
+      Anchor = Guest->OrigRip - 0x488AD0ULL;
+      BcVa   = Anchor + 0xF21300ULL;             // nt!KiBugCheckData
+      BcPhys = SvmDiagGuestPhys (Vmcb->Save.Cr3, BcVa);
+      for (i = 0; i < 6; i++) {
+        Bc[i] = 0;
+      }
+      if ((BcPhys != ~(UINT64)0) && ((BcPhys + 48ULL) <= 0x100000000ULL)) {
+        for (i = 0; i < 6; i++) {
+          Bc[i] = *(volatile UINT64 *)(UINTN)(BcPhys + i * 8ULL);
+        }
       }
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: CPU%u shutdown state: Idtr=0x%Lx/0x%x "
@@ -5112,23 +5134,18 @@ SvmExitDispatch (
               (UINT64)CpuIndex, Phys, Idt0Lo, Idt0Hi, GdtPhys,
               Gdt[0], Gdt[1], Gdt[2], Gdt[3]));
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: CPU%u shutdown stack rsp=0x%Lx: "
-              "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
-              (UINT64)CpuIndex, Vmcb->Save.Rsp,
-              Stack[0], Stack[1], Stack[2], Stack[3],
-              Stack[4], Stack[5], Stack[6], Stack[7]));
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: CPU%u shutdown stack +0x40: "
-              "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
-              (UINT64)CpuIndex,
-              Stack[8], Stack[9], Stack[10], Stack[11],
-              Stack[12], Stack[13], Stack[14], Stack[15]));
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: CPU%u shutdown stack +0x80: "
-              "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
-              (UINT64)CpuIndex,
-              Stack[16], Stack[17], Stack[18], Stack[19],
-              Stack[20], Stack[21], Stack[22], Stack[23]));
+              "[Sse42Hv] SVM: CPU%u shutdown rsp=0x%Lx | bugcheck data "
+              "@0x%Lx phys=0x%Lx: 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex, Vmcb->Save.Rsp, BcVa, BcPhys,
+              Bc[0], Bc[1], Bc[2], Bc[3], Bc[4], Bc[5]));
+      for (i = 0; i < 64; i += 8) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u shutdown stack +0x%x: "
+                "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
+                (UINT64)CpuIndex, (UINT32)(i * 8),
+                Stack[i], Stack[i + 1], Stack[i + 2], Stack[i + 3],
+                Stack[i + 4], Stack[i + 5], Stack[i + 6], Stack[i + 7]));
+      }
     }
 
     Stats->ShutdownExits++;
