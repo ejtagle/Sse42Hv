@@ -140,6 +140,12 @@ VOID
 SvmMsrViewInit (
   IN OUT SVM_VCPU  *Vcpu
   );
+
+//
+// EFER-read counter for the throttled guest-state timeline dump (the
+// Windows-on-SVM early-crash diagnostic; see the RDMSR EFER handler).
+//
+STATIC UINT32 mSvmEferRdDump;
 #endif // SSE42HV_SVM_LAUNCH
 
 //
@@ -3887,6 +3893,25 @@ SvmHandleMsrExit (
               (UINT32)((Value & SVM_EFER_LME) != 0),
               (UINT32)((Value & SVM_EFER_LMA) != 0),
               Vmcb->Save.Efer, (UINT64)(UINTN)SvmExitDispatch));
+      //
+      // Guest-state timeline for the Windows-on-SVM early crash: the boot BSP's
+      // first EFER reads and every 64th after, so the run shows when the guest's
+      // CR3, stack and descriptor tables move.  Throttled to a handful of lines.
+      //
+      if ((Vcpu->Published.CpuIndex == 0) &&
+          ((mSvmEferRdDump < 4) || ((mSvmEferRdDump % 64) == 3))) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU0 EFER read #%u guest state: rip=0x%Lx "
+                "cr3=0x%Lx rsp=0x%Lx rflags=0x%Lx Idtr=0x%Lx/0x%x "
+                "Gdtr=0x%Lx/0x%x Ss=0x%x Tr=0x%x Cpl=%u\n",
+                mSvmEferRdDump + 1, Guest->OrigRip, Vmcb->Save.Cr3,
+                Vmcb->Save.Rsp, Vmcb->Save.Rflags,
+                Vmcb->Save.Idtr.Base, (UINT32)Vmcb->Save.Idtr.Limit,
+                Vmcb->Save.Gdtr.Base, (UINT32)Vmcb->Save.Gdtr.Limit,
+                (UINT32)Vmcb->Save.Ss.Selector, (UINT32)Vmcb->Save.Tr.Selector,
+                (UINT32)Vmcb->Save.Cpl));
+      }
+      mSvmEferRdDump++;
     }
     break;
   case 0x00000277u:                                  // PAT
@@ -4423,6 +4448,48 @@ SvmHandleCpuidExit (
 }
 
 
+
+//
+// Guest virtual -> physical through the guest's own page tables.  The host
+// identity map covers 0..4 GiB, so a physical address below that ceiling is
+// directly readable from the host.  Returns ~0 on an unmapped walk.  Diagnostic
+// only (the guest-SHUTDOWN dump and the EFER timeline); never on a boot path.
+//
+STATIC
+UINT64
+SvmDiagGuestPhys (
+  IN UINT64  Cr3,
+  IN UINT64  Va
+  )
+{
+  UINT64  Phys;
+  UINTN   Level;
+
+  Phys = Cr3 & ~(UINT64)0xFFF;
+  for (Level = 0; Level < 4; Level++) {
+    UINT64  Entry;
+    UINT64  Index;
+
+    if (Phys >= 0x100000000ULL) {
+      return ~(UINT64)0;
+    }
+    Index = (Va >> (39 - Level * 9)) & 0x1FFULL;
+    Entry = *(volatile UINT64 *)(UINTN)(Phys + Index * 8);
+    if ((Entry & 1ULL) == 0) {
+      return ~(UINT64)0;
+    }
+    if ((Level == 2) && ((Entry & 0x80ULL) != 0)) {
+      return ((Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x1FFFFF) +
+             (Va & 0x1FFFFFULL);
+    }
+    if ((Level == 1) && ((Entry & 0x80ULL) != 0)) {
+      return ((Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x3FFFFFFF) +
+             (Va & 0x3FFFFFFFULL);
+    }
+    Phys = Entry & 0x000FFFFFFFFFF000ULL;
+  }
+  return Phys + (Va & 0xFFFULL);
+}
 
 /**
   One #VMEXIT.  Called by the trampoline with the guest's GPR/XMM file already
@@ -4984,15 +5051,15 @@ SvmExitDispatch (
     {
       UINT64  IdtBase;
       UINT64  IdtVa;
+      UINT64  Phys;
       UINT64  GateLo;
       UINT64  GateHi;
       UINT64  Idt0Lo;
       UINT64  Idt0Hi;
-      UINT64  Phys;
-      UINT64  Entry;
-      UINT64  Walk[4];
-      UINT8   WalkLevel;
-      UINTN   Level;
+      UINT64  GdtPhys;
+      UINT64  Gdt[4];
+      UINT64  Stack[24];
+      UINTN   i;
 
       IdtBase = Vmcb->Save.Idtr.Base;
       IdtVa   = IdtBase + 0x30ULL;             // vector 3 (#BP): 3 * 16 bytes
@@ -5000,60 +5067,33 @@ SvmExitDispatch (
       GateHi  = 0;
       Idt0Lo  = 0;
       Idt0Hi  = 0;
-      Walk[0] = 0;
-      Walk[1] = 0;
-      Walk[2] = 0;
-      Walk[3] = 0;
-      WalkLevel = 0;
-      Phys    = Vmcb->Save.Cr3 & ~(UINT64)0xFFF;
-      for (Level = 0; Level < 4; Level++) {
-        UINT64  Index;
-
-        if (Phys >= 0x100000000ULL) {
-          break;
-        }
-        Index = (IdtVa >> (39 - Level * 9)) & 0x1FFULL;
-        Entry = *(volatile UINT64 *)(UINTN)(Phys + Index * 8);
-        Walk[Level] = Entry;
-        if ((Entry & 1ULL) == 0) {
-          break;                               // not present
-        }
-        if ((Level == 2) && ((Entry & 0x80ULL) != 0)) {
-          // 2-MiB page: Phys is the final physical address.
-          Phys  = (Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x1FFFFF;
-          Phys += IdtVa & 0x1FFFFFULL;
-          WalkLevel = 4;
-          break;
-        }
-        if ((Level == 1) && ((Entry & 0x80ULL) != 0)) {
-          // 1-GiB page: Phys is the final physical address.
-          Phys  = (Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x3FFFFFFF;
-          Phys += IdtVa & 0x3FFFFFFFULL;
-          WalkLevel = 5;
-          break;
-        }
-        Phys = Entry & 0x000FFFFFFFFFF000ULL;
-        if (Level == 3) {
-          Phys += IdtVa & 0xFFFULL;
-          WalkLevel = 4;
-          break;
-        }
-      }
-      if (((WalkLevel == 4) || (WalkLevel == 5)) &&
-          ((Phys + 16ULL) <= 0x100000000ULL)) {
+      Phys    = SvmDiagGuestPhys (Vmcb->Save.Cr3, IdtVa);
+      if ((Phys != ~(UINT64)0) && ((Phys + 16ULL) <= 0x100000000ULL)) {
         GateLo = *(volatile UINT64 *)(UINTN)Phys;
         GateHi = *(volatile UINT64 *)(UINTN)(Phys + 8);
+        if ((Phys & 0xFFFULL) >= 0x30ULL) {
+          // Vector 0 sits 0x30 bytes below vector 3 in the same page.
+          Idt0Lo = *(volatile UINT64 *)(UINTN)(Phys - 0x30ULL);
+          Idt0Hi = *(volatile UINT64 *)(UINTN)(Phys - 0x30ULL + 8);
+        }
       }
-      //
-      // Also read the IDT header itself (vector 0): if the vector-3 page walk
-      // landed in the IDT page, vector 0 is 0x30 bytes below it.  A zeroed IDT
-      // says the table was loaded but never filled.
-      //
-      if (((WalkLevel == 4) || (WalkLevel == 5)) &&
-          ((Phys & 0xFFFULL) >= 0x30ULL) &&
-          ((Phys - 0x30ULL + 16ULL) <= 0x100000000ULL)) {
-        Idt0Lo = *(volatile UINT64 *)(UINTN)(Phys - 0x30ULL);
-        Idt0Hi = *(volatile UINT64 *)(UINTN)(Phys - 0x30ULL + 8ULL);
+      Gdt[0] = 0;
+      Gdt[1] = 0;
+      Gdt[2] = 0;
+      Gdt[3] = 0;
+      GdtPhys = SvmDiagGuestPhys (Vmcb->Save.Cr3, Vmcb->Save.Gdtr.Base);
+      if ((GdtPhys != ~(UINT64)0) && ((GdtPhys + 32ULL) <= 0x100000000ULL)) {
+        Gdt[0] = *(volatile UINT64 *)(UINTN)GdtPhys;
+        Gdt[1] = *(volatile UINT64 *)(UINTN)(GdtPhys + 8);
+        Gdt[2] = *(volatile UINT64 *)(UINTN)(GdtPhys + 16);
+        Gdt[3] = *(volatile UINT64 *)(UINTN)(GdtPhys + 24);
+      }
+      for (i = 0; i < 24; i++) {
+        UINT64  Sp;
+
+        Sp = SvmDiagGuestPhys (Vmcb->Save.Cr3, Vmcb->Save.Rsp + i * 8ULL);
+        Stack[i] = ((Sp != ~(UINT64)0) && (Sp <= 0x100000000ULL)) ?
+                   *(volatile UINT64 *)(UINTN)Sp : 0;
       }
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: CPU%u shutdown state: Idtr=0x%Lx/0x%x "
@@ -5066,12 +5106,29 @@ SvmExitDispatch (
               (UINT32)Vmcb->Save.Ds.Selector, (UINT32)Vmcb->Save.Tr.Selector,
               (UINT32)Vmcb->Save.Cpl, GateLo, GateHi));
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: CPU%u shutdown walk: cr3=0x%Lx va=0x%Lx "
-              "PML4=0x%Lx PDPT=0x%Lx PD=0x%Lx PT=0x%Lx phys=0x%Lx leaf=%u | "
-              "IDT[0]=0x%Lx 0x%Lx\n",
-              (UINT64)CpuIndex, Vmcb->Save.Cr3, IdtVa,
-              Walk[0], Walk[1], Walk[2], Walk[3], Phys, (UINT32)WalkLevel,
-              Idt0Lo, Idt0Hi));
+              "[Sse42Hv] SVM: CPU%u shutdown data: idt_phys=0x%Lx "
+              "IDT[0]=0x%Lx 0x%Lx | gdt_phys=0x%Lx "
+              "GDT0=0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex, Phys, Idt0Lo, Idt0Hi, GdtPhys,
+              Gdt[0], Gdt[1], Gdt[2], Gdt[3]));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u shutdown stack rsp=0x%Lx: "
+              "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex, Vmcb->Save.Rsp,
+              Stack[0], Stack[1], Stack[2], Stack[3],
+              Stack[4], Stack[5], Stack[6], Stack[7]));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u shutdown stack +0x40: "
+              "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex,
+              Stack[8], Stack[9], Stack[10], Stack[11],
+              Stack[12], Stack[13], Stack[14], Stack[15]));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u shutdown stack +0x80: "
+              "0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex,
+              Stack[16], Stack[17], Stack[18], Stack[19],
+              Stack[20], Stack[21], Stack[22], Stack[23]));
     }
 
     Stats->ShutdownExits++;
