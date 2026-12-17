@@ -197,6 +197,24 @@ kernel then triple-faults before the console (see the row below).
 | **1-GiB Linux AMD arms** (`boot-linux-amd`, `boot-linux-amd-s3`) | required, and they exercise window 0 only; they cannot detect a regression of the window-2 mapping |
 | **selftest builds** | the M3a/M3b/identity-map tests also run at 1 GiB; the new guard's false path is untested |
 
+**Diagnostic of the new Windows-on-SVM crash, runs 49948303489 and 49957418990
+(commits `90161f0`, `6a67e67`).**  The SHUTDOWN handler now dumps the guest's
+descriptor-table state and, walking the guest's own page tables, the vector-3
+gate.  Measured (49957418990): `Idtr=0xFFFFF80737F95000/0xFFF`,
+`Gdtr=0xFFFFF80737F97FB0/0x57`, `Cs=0x10 Ss=0x0 Ds=0x2B Tr=0x0 Cpl=0`; the walk
+resolves vector 3 to physical `0x3879000`
+(`PML4=0x1EE063 PDPT=0x1ED063 PD=0x7FF063 PT=0x8000000003879063`, 4 KiB leaf)
+and reads **`IDT[3]=0x0 0x0` and `IDT[0]=0x0 0x0`** - the IDT page is **zero**.
+So the guest executes `int3` while the IDTR names a *loaded but never populated*
+IDT page (with `SS=0`, `TR=0`: the early-kernel state); the `#BP` cannot be
+delivered (Bochs' "gate descriptor is not valid sys seg"), the `#GP`/`#DF` also
+fail, and the guest triple-faults.  The identity-map defect is not involved.
+Still open: why the kernel takes this `int3` before installing its own IDT,
+and why the guest's descriptor state at that point is the loader's (the VT-x
+Penryn cell does not crash there).  The host-side `#GP` at `0x9D008` (the
+S3-SVM wake page run as 64-bit code, after `SvmHostRestoreNmiGate()`) is a
+separate consequence in the SHUTDOWN handler, not the cause of the guest exit.
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
