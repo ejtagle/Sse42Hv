@@ -2172,11 +2172,11 @@ SvmCr4Action (
   //
   // Every bit outside the part's implemented set is reserved: VMXE (bit 13) is
   // Intel's, LA57/SMEP/SMAP/PKE are K10+ or later, and a K8 raises #GP(0) for
-  // all of them.  The intercept must raise the same #GP the silicon would,
-  // which is the opposite of the VT-x decision there (it masks CR4_FIXED1 and
-  // deliberately accepts OSXSAVE into the read shadow because it advertises it
-  // in CPUID).  On SVM the one view-only bit is OSXSAVE (SVM_CR4_VIEW_ONLY_MASK):
-  // accepted into GuestCr4View, never loaded live.
+  // all of them.  OSXSAVE (bit 18) is the one exception: the shared CPUID
+  // overlay advertises XSAVE/OSXSAVE (the driver emulates XSAVE), so the guest
+  // sets it and reads it back; it is accepted into GuestCr4View only and never
+  // loaded live (SVM_CR4_VIEW_ONLY_MASK) - the same split the VT-x back-end
+  // makes with the VMCS CR4 read shadow.
   //
   if ((RequestedCr4 & ~((UINT64)SVM_CR4_SUPPORTED_MASK |
                         (UINT64)SVM_CR4_VIEW_ONLY_MASK)) != 0) {
@@ -3145,31 +3145,16 @@ SvmHandleCrRead (
   Rip = Guest->OrigRip;
   switch (CrNum) {
   case 0:
-    //
-    // A zero view means the shadow was never seeded for this vCPU (the launch
-    // path's CR4 read at Linux startup_64 returned 0 while Save.Cr4 was 0x668,
-    // rig run 49995901029).  CR0/CR3/CR4 are never legitimately zero in long
-    // mode, so seed the view from the live register instead of answering 0.
-    //
-    if (Vcpu->GuestCr0View == 0) {
-      Vcpu->GuestCr0View = Vcpu->Vmcb->Save.Cr0;
-    }
     Value = Vcpu->GuestCr0View;
     Vcpu->Cr0Reads++;
     Vcpu->LastCr0Read = Value;
     break;
   case 3:
-    if (Vcpu->GuestCr3View == 0) {
-      Vcpu->GuestCr3View = Vcpu->Vmcb->Save.Cr3;
-    }
     Value = Vcpu->GuestCr3View;
     Vcpu->Cr3Reads++;
     Vcpu->LastCr3Read = Value;
     break;
   case 4:
-    if (Vcpu->GuestCr4View == 0) {
-      Vcpu->GuestCr4View = Vcpu->Vmcb->Save.Cr4;
-    }
     Value = Vcpu->GuestCr4View;
     Vcpu->Cr4Reads++;
     break;
@@ -3437,11 +3422,6 @@ SvmHandleCr4Write (
   return EFI_SUCCESS;
 }
 
-//
-// Bounded CR-exit trace counter (see SvmHandleCrExit).
-//
-STATIC UINT32 mSvmCrTraceCount;
-
 /**
   The CR half of the dispatcher.  Returns EFI_SUCCESS to resume the guest, or an
   error to stop the run; *RaiseGp asks for EVENTINJ(#GP, 0) with RIP untouched.
@@ -3507,25 +3487,6 @@ SvmHandleCrExit (
             Guest->OrigRip, ExitCode, (UINT32)ExpectedCr, (UINT32)CrNum));
     return EFI_DEVICE_ERROR;
   }
-
-  //
-  // Bounded CR-exit trace: the OS-guest CR4 intercepts are new, and enabling
-  // them broke the firmware (launch) guest's early boot (OVMF #UD at a low RIP
-  // right after the park, rig run 49989902091).  Log the first accesses with
-  // the decoded instruction so the firmware's CR4 access and the handler's
-  // view/live values are on the wire.  Bounded, so it cannot flood a boot.
-  //
-  if (mSvmCrTraceCount < 32) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: CPU%u CR exit #%u exit=0x%Lx rip=0x%Lx len=%u cr=%u "
-            "gpr=%u write=%u clts=%u | cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx view=0x%Lx\n",
-            (UINT64)Vcpu->Published.CpuIndex, mSvmCrTraceCount, ExitCode,
-            Guest->OrigRip, (UINT32)Insn.Length, (UINT32)CrNum, (UINT32)Gpr,
-            (UINT32)IsWrite, (UINT32)IsClts,
-            Vmcb->Save.Cr0, Vmcb->Save.Cr3, Vmcb->Save.Cr4,
-            Vcpu->GuestCr4View));
-  }
-  mSvmCrTraceCount++;
 
   if (IsClts) {
     //
@@ -4411,6 +4372,11 @@ SvmHandleCpuidExit (
   UINT8   Bytes[2];
   UINT64  Linear;
   UINT32  Leaf;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT32  GuestCpus;
   EFI_STATUS  Status;
 
   Linear = Vcpu->Vmcb->Save.Cs.Base + Guest->OrigRip;
@@ -4424,48 +4390,37 @@ SvmHandleCpuidExit (
   }
 
   Leaf = (UINT32)X86GetGpr32 (REG_RAX);
+  Eax  = Leaf;
+  Ecx  = (UINT32)X86GetGpr32 (REG_RCX);
+  AsmCpuidEx (Eax, Ecx, &Eax, &Ebx, &Ecx, &Edx);
   //
-  // The guest's CPUID is the SHARED overlay, exactly as on the VT-x path
-  // (VmxExit.c HandleCpuid -> CpuidHandle): the raw host CPUID is only the
-  // starting point and CpuidHandle patches it (leaf 0 max raise, leaf 1 ECX,
-  // leaf 7 mask, leaf 0xB/0xD synthesis, hypervisor-vendor leaves, out-of-range
-  // zeroing).  This handler used to issue the raw AsmCpuidEx and hand the
-  // host's words to the guest, so the AMD-V Windows guest saw the raw K8 CPUID
-  // - no SSE4.1/4.2/POPCNT/XSAVE advertisement and no leaf 0/0xD synthesis -
-  // and Windows 11 24H2 answered with bugcheck 0x5D UNSUPPORTED_PROCESSOR
-  // before its own IDT was installed (run 49972331347).  CpuidHandle writes
-  // RAX..RDX and advances OrigRip; on this backend the VT-x exit-length read
-  // fails closed (VmxOn is clear) and falls back to the 2-byte CPUID.
+  // OS-facing CPU count (docs/SVM_DESIGN.md section 16).  The deferred launch
+  // virtualizes CPU0 only, and SvmPinGuestCpuSet() has already cleared every
+  // other MADT processor entry.  Report the same count from the topology
+  // leaves, so a guest that cross-checks CPUID against the MADT cannot conclude
+  // there are CPUs this VMM does not run.  GuestCpus is 0 for every pre-launch
+  // test guest (the pin has not run), so their values are untouched.
   //
-  // The overlay reads the guest's CR4 (CPUID.1:ECX.OSXSAVE follows it) from the
-  // VT-x read shadow, which does not exist here: hand it this vCPU's CR4 view
-  // through the existing view override for the duration of the call.
-  //
-  CpuidSetTestCr4View (Vcpu->GuestCr4View);
-  Status = CpuidHandle ();
-  CpuidClearTestCr4View ();
-  if (EFI_ERROR (Status)) {
-    return Status;
+  GuestCpus = SvmHostGuestCpuCount ();
+  if (GuestCpus != 0) {
+    if (Leaf == 1u) {
+      //
+      // CPUID.1H:EBX[23:16] = maximum addressable IDs for logical processors
+      // in this package.
+      //
+      Ebx = (Ebx & 0x00FFFFFFu) | ((GuestCpus & 0xFFu) << 16);
+    } else if (Leaf == 0x80000008u) {
+      //
+      // CPUID.80000008H:ECX[7:0] = number of physical cores - 1.
+      //
+      Ecx = (Ecx & ~0xFFu) | ((GuestCpus - 1u) & 0xFFu);
+    }
   }
-  //
-  // Withdraw XSAVE/OSXSAVE from CPUID.1:ECX on this back-end.  A K8/K10 has no
-  // XSAVE, and Bochs validates a CR4 write against the CPU's supported mask
-  // BEFORE the SVM CR4-write intercept (crregs.cc SetCR4), so a guest
-  // `mov cr4, OSXSAVE` #GPs natively and never reaches SvmHandleCr4Write
-  // (traced: the handler accepts 0x70/0xF0/0x6F0 and never sees 0x406f0; rig
-  // run 50012300949).  With the bits withdrawn the guest never asks for
-  // OSXSAVE; SSE4.1/4.2/POPCNT stay advertised and emulated, and Windows 11
-  // 24H2's requirement is SSE4.2/POPCNT, not XSAVE.
-  //
-  if (Leaf == 1u) {
-    Guest->Rcx &= ~((UINT64)(BIT26 | BIT27));
-  }
-
   //
   // M3: the payload's hypervisor-vendor leaf is the marker the CI launcher
   // prints.  Report the launch's own exit breakdown at the first one; the
   // counters were reset at VMRUN, so these are the exits it took to get here.
-  // The leaf was read BEFORE CpuidHandle ran.
+  // The leaf must be compared BEFORE AsmCpuidEx overwrites EAX with the result.
   //
   if ((Leaf == 0x40000000u) && !mSvmM3Reported) {
     SVM_EXIT_STATS  *M3Stats;
@@ -4480,12 +4435,16 @@ SvmHandleCpuidExit (
             "eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x\n",
             M3Stats->Exits, M3Stats->CpuidExits, M3Stats->IoExits,
             M3Stats->MsrExits, M3Stats->OtherExits, Vcpu->IoBytes,
-            (UINT32)Guest->Rax, (UINT32)Guest->Rbx,
-            (UINT32)Guest->Rcx, (UINT32)Guest->Rdx));
+            Eax, Ebx, Ecx, Edx));
 #if SSE42HV_SVM_IO_HISTOGRAM
     SvmIoHistogramDump ();
 #endif
   }
+  X86SetGpr32 (REG_RAX, Eax);
+  X86SetGpr32 (REG_RBX, Ebx);
+  X86SetGpr32 (REG_RCX, Ecx);
+  X86SetGpr32 (REG_RDX, Edx);
+  Guest->OrigRip += 2;
   return EFI_SUCCESS;
 }
 
