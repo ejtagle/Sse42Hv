@@ -262,6 +262,25 @@ the CR4 intercept for the OS/launch guest (only the OS needs the OSXSAVE
 shadow; the firmware guest does not), then re-apply the CPUID overlay routing
 and test `rig` first, `winpe` second.
 
+**CR4 shadow fixed and verified; the remaining block is the OSXSAVE CR4 read/
+write path (rounds 8-13).**  The CR-exit trace showed the early-boot breakage
+was a CR4 *read* answering `GuestCr4View = 0` while `Save.Cr4 = 0x668` (Linux
+`startup_64`); `66d135d` seeds zero CR views from the live VMCB registers and
+`rig` run 50003113580 is **SUCCESS** with the CR4 read/write intercept and the
+OSXSAVE view shadow active.  Re-applying the CPUID overlay on top (`a839db8`)
+gets the Linux guest much further - CR4 read/write at `native_write_cr4+0x6`
+(`0xFFFFFFFF9003A806`) are intercepted and accepted (`0x70 <-> 0xF0`), views
+match - and then it stops at the **first CR4 write carrying OSXSAVE**:
+`mov cr4, rdi` with `RDI = 0x406f0` (`RDX = 0x40000`) at `native_write_cr4+0x6`
+faults with `#GP` ("maybe for address 0x406f0") and panics, while the trace
+ends at exit #21 (a CR4 read at `0xFFFFFFFF904F1ACE`, `cr4=0x6F0 view=0x6F0`):
+no CR4-write exit for `0x406f0` was logged.  `SvmCr4Action` would accept
+`0x406f0` (OSXSAVE is `SVM_CR4_VIEW_ONLY_MASK`), so the next step is to log the
+`Requested` value and the `SvmCr4Action` result in `SvmHandleCr4Write` and
+raise the trace cap to 64, to see whether the write exits at all.  `a839db8` is
+reverted in `9369d8e`; the tree is the rig-green `66d135d` content.  Both the
+Linux AMD-V arms and WinPE AMD-V are red until the OSXSAVE write is handled.
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
