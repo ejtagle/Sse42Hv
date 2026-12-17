@@ -3145,16 +3145,31 @@ SvmHandleCrRead (
   Rip = Guest->OrigRip;
   switch (CrNum) {
   case 0:
+    //
+    // A zero view means the shadow was never seeded for this vCPU (the launch
+    // path's CR4 read at Linux startup_64 returned 0 while Save.Cr4 was 0x668,
+    // rig run 49995901029).  CR0/CR3/CR4 are never legitimately zero in long
+    // mode, so seed the view from the live register instead of answering 0.
+    //
+    if (Vcpu->GuestCr0View == 0) {
+      Vcpu->GuestCr0View = Vcpu->Vmcb->Save.Cr0;
+    }
     Value = Vcpu->GuestCr0View;
     Vcpu->Cr0Reads++;
     Vcpu->LastCr0Read = Value;
     break;
   case 3:
+    if (Vcpu->GuestCr3View == 0) {
+      Vcpu->GuestCr3View = Vcpu->Vmcb->Save.Cr3;
+    }
     Value = Vcpu->GuestCr3View;
     Vcpu->Cr3Reads++;
     Vcpu->LastCr3Read = Value;
     break;
   case 4:
+    if (Vcpu->GuestCr4View == 0) {
+      Vcpu->GuestCr4View = Vcpu->Vmcb->Save.Cr4;
+    }
     Value = Vcpu->GuestCr4View;
     Vcpu->Cr4Reads++;
     break;
