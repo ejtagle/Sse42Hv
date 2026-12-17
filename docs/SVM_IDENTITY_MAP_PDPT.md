@@ -316,6 +316,21 @@ VT-x stage-4 failure in the reruns is a runner/media issue to clear with a
 fresh workflow run; the WinPE S3 / AMD-V cell with the overlay has not been
 measured yet.
 
+**Correction (rounds 39-40): the VT-x stage-4 regression starts at `edc9179`,
+not at the runner/media.**  `49989902134` (`e4a35d9`, 06:12 UTC) still had the
+VT-x cell green (95 text rows, marker) and the AMD-V cell ran (the early-boot
+`view=0` failure); `49995899232` (`edc9179`, 06:53 UTC) is the first run whose
+VT-x cell fails at stage 4, and every later one fails the same way - including
+`c3c7bce`, its revert (`5af8ba8`) and the workflow after `pnputil.dll` was
+dropped from the injected list.  The runner image version and the ADK
+(10.1.26100.9457) are the same in both runs, so the "runner/media changed"
+explanation recorded below is not supported.  `edc9179`'s only delta over
+`e4a35d9` is the CR-exit trace in `SvmHandleCrExit` plus `mSvmCrTraceCount`
+(the S3 arm prints a different dispatch-hook address, `0xBEAE2714` vs
+`0xBEAE46E4`); the failing guests stop mid-ladder after 6 (vs 11) `0xB004`
+I/Os, with a guest broadcast NMI (Bochs' only NMI source: LAPIC
+`APIC_DM_NMI`, the Windows stop path) and a black screen.
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
