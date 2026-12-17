@@ -3652,7 +3652,31 @@ SvmEmulateAtRip (
     return EFI_DEVICE_ERROR;
   }
 
-  return EmulatorEmulateStream (Bytes, sizeof (Bytes));
+  //
+  // The emulator's FS/GS operand base comes from the VMCS on VT-x and, when
+  // VMX is not on, from the live MSRs.  On SVM VMX is never on and in root
+  // the live FS_BASE/GS_BASE MSRs hold the HOST's value, not the guest's
+  // (VMRUN saves/restores them via the VMCB): a guest gs:/fs: operand (the
+  // Windows kernel's KPCR - the POPCNT at 0xFFFFF805E0544A20, run 50161152705)
+  // was translated with the host base and the walk failed with
+  // EFI_NO_MAPPING.  Point the live MSRs at the VMCB's bases for the duration
+  // of the emulation - no change to the emulator module, so the VT-x cell is
+  // untouched - and put the previous values back afterwards.
+  //
+  {
+    UINT64  SavedFsBase;
+    UINT64  SavedGsBase;
+    UINT64  EmuStatus;
+
+    SavedFsBase = AsmReadMsr64 (0xC0000100u);   // IA32_FS_BASE
+    SavedGsBase = AsmReadMsr64 (0xC0000101u);   // IA32_GS_BASE
+    AsmWriteMsr64 (0xC0000100u, Vmcb->Save.Fs.Base);
+    AsmWriteMsr64 (0xC0000101u, Vmcb->Save.Gs.Base);
+    EmuStatus = EmulatorEmulateStream (Bytes, sizeof (Bytes));
+    AsmWriteMsr64 (0xC0000100u, SavedFsBase);
+    AsmWriteMsr64 (0xC0000101u, SavedGsBase);
+    return EmuStatus;
+  }
 }
 
 /**
