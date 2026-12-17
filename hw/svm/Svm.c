@@ -4972,6 +4972,70 @@ SvmExitDispatch (
   // here by name instead of by refusal.
   //
   if (ExitCode == SVM_EXIT_SHUTDOWN) {
+    //
+    // Windows-on-SVM early-crash diagnostic (WinPE S3 / AMD-V cell, run
+    // 49913034330): the guest died on an `int3` whose IDT gate Bochs reported as
+    // "gate descriptor is not valid sys seg".  Dump the guest's descriptor
+    // tables as the VMCB saved them and, via the guest's own page tables, the
+    // 16 bytes of the vector-3 gate the CPU read.  The host identity map covers
+    // 0..4 GiB, so a physical address below that ceiling is directly readable
+    // from the host.  Prints only on a fatal guest, so it cannot cost a boot.
+    //
+    {
+      UINT64  IdtBase;
+      UINT64  IdtVa;
+      UINT64  GateLo;
+      UINT64  GateHi;
+      UINT64  Phys;
+      UINT64  Entry;
+      UINTN   Level;
+
+      IdtBase = Vmcb->Save.Idtr.Base;
+      IdtVa   = IdtBase + 0x30ULL;             // vector 3 (#BP): 3 * 16 bytes
+      GateLo  = 0;
+      GateHi  = 0;
+      Phys    = Vmcb->Save.Cr3 & ~(UINT64)0xFFF;
+      for (Level = 0; Level < 4; Level++) {
+        UINT64  Index;
+
+        if (Phys >= 0x100000000ULL) {
+          break;
+        }
+        Index = (IdtVa >> (39 - Level * 9)) & 0x1FFULL;
+        Entry = *(volatile UINT64 *)(UINTN)(Phys + Index * 8);
+        if ((Entry & 1ULL) == 0) {
+          break;                               // not present
+        }
+        if ((Level == 2) && ((Entry & 0x80ULL) != 0)) {
+          // 2-MiB page: Phys is the final physical address.
+          Phys  = (Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x1FFFFF;
+          Phys += IdtVa & 0x1FFFFFULL;
+          Level = 4;
+          break;
+        }
+        Phys = Entry & 0x000FFFFFFFFFF000ULL;
+        if (Level == 3) {
+          Phys += IdtVa & 0xFFFULL;
+          Level = 4;
+          break;
+        }
+      }
+      if ((Level == 4) && ((Phys + 16ULL) <= 0x100000000ULL)) {
+        GateLo = *(volatile UINT64 *)(UINTN)Phys;
+        GateHi = *(volatile UINT64 *)(UINTN)(Phys + 8);
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u shutdown state: Idtr=0x%Lx/0x%x "
+              "Gdtr=0x%Lx/0x%x Cs=0x%x Ss=0x%x Ds=0x%x Tr=0x%x Cpl=%u | "
+              "IDT[3]=0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex,
+              IdtBase, (UINT32)Vmcb->Save.Idtr.Limit,
+              Vmcb->Save.Gdtr.Base, (UINT32)Vmcb->Save.Gdtr.Limit,
+              (UINT32)Vmcb->Save.Cs.Selector, (UINT32)Vmcb->Save.Ss.Selector,
+              (UINT32)Vmcb->Save.Ds.Selector, (UINT32)Vmcb->Save.Tr.Selector,
+              (UINT32)Vmcb->Save.Cpl, GateLo, GateHi));
+    }
+
     Stats->ShutdownExits++;
     SvmHostRestoreNmiGate ();
     Sse42HvRefuseEx (
