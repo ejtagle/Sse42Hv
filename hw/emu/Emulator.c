@@ -237,6 +237,38 @@ EmulatorClearPagingStateProvider (
   mPagingStateContext[CpuIndex]  = NULL;
 }
 
+//
+// Backend-supplied segment bases (see EmulatorSetSegmentBaseProvider in
+// Emulator.h), per CPU, mirroring the paging-state provider.
+//
+STATIC EMULATOR_SEGMENT_BASE_PROVIDER  mSegBaseProvider[SSE42HV_MAX_VCPU + 1];
+STATIC VOID                           *mSegBaseContext[SSE42HV_MAX_VCPU + 1];
+
+VOID
+EmulatorSetSegmentBaseProvider (
+  IN EMULATOR_SEGMENT_BASE_PROVIDER  Provider,
+  IN VOID                           *Context
+  )
+{
+  UINTN  CpuIndex;
+
+  CpuIndex = EmulatorCurrentCpuIndex ();
+  mSegBaseContext[CpuIndex]  = Context;
+  mSegBaseProvider[CpuIndex] = Provider;
+}
+
+VOID
+EmulatorClearSegmentBaseProvider (
+  VOID
+  )
+{
+  UINTN  CpuIndex;
+
+  CpuIndex = EmulatorCurrentCpuIndex ();
+  mSegBaseProvider[CpuIndex] = NULL;
+  mSegBaseContext[CpuIndex]  = NULL;
+}
+
 
 //
 // Segment bases for the synthetic (KAT) path; only used while VMX is off,
@@ -1292,7 +1324,16 @@ DecodeMemOperand (
       UINTN  GuestBase;
       UINTN  CpuFs = VmxGetCurrentCpuIndex ();
       if ((CpuFs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuFs].VmxOn) {
-        if ((mTestSegValid & (1u << X86_SEG_FS)) != 0) {
+        if (mSegBaseProvider[EmulatorCurrentCpuIndex ()] != NULL) {
+          UINT64  SegBase;
+          if (EFI_ERROR (mSegBaseProvider[EmulatorCurrentCpuIndex ()] (
+                           mSegBaseContext[EmulatorCurrentCpuIndex ()],
+                           X86_SEG_FS, &SegBase))) {
+            EmulatorSetPendingGp ();
+            return FALSE;
+          }
+          GuestBase = (UINTN)SegBase;
+        } else if ((mTestSegValid & (1u << X86_SEG_FS)) != 0) {
           GuestBase = (UINTN)mTestSegBase[X86_SEG_FS];
         } else {
           GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_FS_BASE);
@@ -1308,7 +1349,16 @@ DecodeMemOperand (
       UINTN  GuestBase;
       UINTN  CpuGs = VmxGetCurrentCpuIndex ();
       if ((CpuGs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuGs].VmxOn) {
-        if ((mTestSegValid & (1u << X86_SEG_GS)) != 0) {
+        if (mSegBaseProvider[EmulatorCurrentCpuIndex ()] != NULL) {
+          UINT64  SegBase;
+          if (EFI_ERROR (mSegBaseProvider[EmulatorCurrentCpuIndex ()] (
+                           mSegBaseContext[EmulatorCurrentCpuIndex ()],
+                           X86_SEG_GS, &SegBase))) {
+            EmulatorSetPendingGp ();
+            return FALSE;
+          }
+          GuestBase = (UINTN)SegBase;
+        } else if ((mTestSegValid & (1u << X86_SEG_GS)) != 0) {
           GuestBase = (UINTN)mTestSegBase[X86_SEG_GS];
         } else {
           GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
