@@ -4934,6 +4934,13 @@ SvmExitDispatch (
       return 0;
     }
 
+    if (Stats->UdExits == 1) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u #UD emulation failed status=0x%Lx at "
+              "rip=0x%Lx (first #UD)\n",
+              (UINT64)CpuIndex, (UINT64)Status, Guest->OrigRip));
+    }
+
     //
     // Decide which event the guest sees.  A pending fault recorded by the
     // emulator wins (the instruction was emulatable but its operand faulted);
