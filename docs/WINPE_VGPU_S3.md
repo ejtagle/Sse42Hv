@@ -36,8 +36,8 @@ before the ladder; see [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md).
 | device state | `3D Video Controller`, Problem Code **28** (`CM_PROB_FAILED_INSTALL`), Problem Status `0xC0000490` |
 | did the machine sleep? | **no.** `SetSuspendState` returned rc=0; the only PM1a writes are `OUT 0xB004 <- 0x0` and `OUT 0xB004 <- 0x1`, both `SLP_TYP=0 S3=0 S5=0`, `SLP_EN` clear, `class=0`; Bochs shows no suspend-to-RAM and no reset |
 | resume | n/a (nothing slept) |
-| CI run | 49842423562 (VT-x cell of that run); the **AMD-V** WinPE S3 cell is required from 2026-12-16 and its first gated run is pending: `(CI run id to be filled in after the fix's run)` |
-| first run with the stage-5 S3 gate | pending: `(CI run id to be filled in after the 2026-12-16 promotion)` - run 49842423562 predates `-RequireS3` |
+| CI run | 49842423562 (VT-x cell of that run); **49913034330** is the first gated run of both cells: VT-x passes all five stages (incl. the five-marker journal), the **AMD-V** cell is red at stages 4-5 (the Windows kernel triple-faults before the console; `SVM identity map: PASS` and EBS are reached) |
+| first run with the stage-5 S3 gate | **49913034330** (commit `dc623d3`, 2026-12-16): VT-x PASS, AMD-V FAIL at console/S3 ladder - run 49842423562 predates `-RequireS3` |
 
 **What the run does prove about the ladder** (guest's own journal, read back out
 of `winpe.img`): the patch-0018 device is seen by the guest, `powercfg`,
@@ -358,9 +358,18 @@ S3, merged)`.  It has **no passing run yet**:
   with the full-series `bochs16.exe` passed on the fixed tree (block at
   `0xBFB48000`, `SVM identity map: PASS`, Linux `GUEST: DONE` with `SMP-OK` -
   local-only, not CI, not silicon);
-* the first gated AMD-V WinPE result is
-  `(CI run id to be filled in after the fix's run)`.  Do not fill it in from
-  the local 3-GiB run or assume a pass.
+* the first gated AMD-V WinPE result is **run 49913034330** (commit
+  `dc623d3`, 2026-12-16): **red at stages 4-5.**  Stage 1-3 pass - `SVM
+  identity map: PASS`, `SVM: ExitBootServices handoff`, first `#VMEXIT` 0x72,
+  `MADT enabled=2 of 2` - so the identity-map fix is CI-verified; the Windows
+  kernel then triple-faults before the console: `int3` at
+  `nt!RtlpBreakWithStatusInstruction` (RIP `0xFFFFF8057BE88AD0`, `cr3=0x1AD000`,
+  `cr0=0x80050033`), the IDT gate is reported invalid, and the host SHUTDOWN
+  handler #GPs at `0x9D008` (the S3-SVM wake page run as 64-bit code).
+  Stage 4 (console) and stage 5 (journal) are missing, so the cell is red and
+  stays required.  This is a new Windows-on-SVM defect, not the identity-map
+  one; no passing run exists yet and the local 3-GiB Linux pass does not cover
+  it.
 
 Even when it passes, the AMD-V WinPE cell proves the same things as the VT-x
 one: an SVM-booted WinPE guest, 2 CPUs, the device-gated ladder and its
@@ -380,10 +389,11 @@ journal - not a sleep and not a bound viogpudo.
    records: WinPE power policy refuses S3 and lists `Graphics`.  A bound
    viogpudo may or may not remove the `Graphics` line; that is the experiment
    the next run can finally perform.
-3. **The first gated runs are pending.**  Run 49842423562's VT-x ladder is
-   evidence that the ladder runs, but the stage-5 gate and the required AMD-V
-   cell are new; see the placeholders in §0 and `CI.md` "The WinPE S3 cells
-   (2026-12-16)".
+3. **The first gated run is 49913034330.**  The VT-x cell passes all five
+   stages (the ladder and its five-marker journal); the required AMD-V cell is
+   red at stages 4-5 because the Windows kernel triple-faults before the
+   console (see §5 and `CI.md` "The WinPE S3 cells (2026-12-16)").  The
+   `viogpudo` binding finding below is still unmeasured on AMD-V.
 4. **The dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) is
    superseded** - the tools were injected later and the ladder now runs.
 

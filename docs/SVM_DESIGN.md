@@ -15,8 +15,10 @@
 > run it.  Since 2026-12-13 real Linux 6.10.14 guests boot under SVM in Bochs -
 > the required `boot-linux-amd` arm (2 CPUs, the OS starts its own AP) and
 > `boot-linux-amd-s3` (the full S3 cycle) - and the WinPE S3 / AMD-V cell is
-> required from 2026-12-16 with its first gated run pending
-> ([`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md)).  Current status:
+> required from 2026-12-16; its first gated run (49913034330) passes stages 1-3
+> (identity map, EBS, first #VMEXIT 0x72) but the Windows kernel triple-faults
+> before the console ([`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md)).
+> Current status:
 > [`docs/CAPABILITIES.md`](CAPABILITIES.md); the gate:
 > [`docs/CI.md`](CI.md), "the one-image gate" and "the two-model arm".  The
 > sections below are the design history and remain accurate as history; the

@@ -182,13 +182,16 @@ refusal is not present (follow-up, §6).
 
 ## 5. Verification status
 
-**The fix is in the worktree; the CI run that gates it is pending.**  The local
-3-GiB re-run with the full-series Bochs (`bochs16.exe`) **passed** on 2026-12-16
-(below); the CI run is still the required gate and its id is a placeholder.
+**The fix is CI-verified for the identity-map defect (run 49913034330), but the
+WinPE S3 / AMD-V cell is still red for a different defect.**  The local 3-GiB
+re-run with the full-series Bochs (`bochs16.exe`) **passed** on 2026-12-16
+(below); the required CI run **49913034330** (commit `dc623d3`) shows the
+identity map PASS and the guest reaching `ExitBootServices`, but the Windows
+kernel then triple-faults before the console (see the row below).
 
 | verification | state |
 |---|---|
-| **WinPE S3 / AMD-V CI cell** (the first gated run of the fix) | **pending** - `(CI run id to be filled in after the fix's run)`.  The required evidence is stage 1-5 of `assert-winpe.ps1`, including `SVM identity map: PASS` in COM2, `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: launch guest's first #VMEXIT code=0x...`, the 2-CPU guest marker and the five S3-ladder journal markers |
+| **WinPE S3 / AMD-V CI cell** (first gated run, **49913034330**) | **RED at stages 4-5; identity-map defect CI-verified.**  Stage 1-3 PASS: `SVM identity map: PASS`, `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: launch guest's first #VMEXIT code=0x72`, `SVM: guest CPU pin - MADT enabled=2 of 2`; the kernel starts and 284 `RDMSR EFER` exits are logged, then the guest executes `int3` at `nt!RtlpBreakWithStatusInstruction` (RIP `0xFFFFF8057BE88AD0`, `cr3=0x1AD000`, `cr0=0x80050033`), the IDT gate is reported invalid and it triple-faults (`#VMEXIT SHUTDOWN 0x7F`); the host SHUTDOWN handler then #GPs at `0x9D008` (S3-SVM wake page, error code 0x38, run as 64-bit code).  Stage 4 (console), stage 5 (journal) FAIL and the cell is required, so the four-cell matrix is 3 green / 1 red.  A local pass of the *identity-map* fix does not cover this new Windows-on-SVM defect |
 | **local 3-GiB validation, 2026-12-16** (`turion64_tyler`, 2 vCPU, `megs=3072`, `guest-normal.bin`, fixed firmware, `bochs16.exe`; `tmp\amd-real-os-parity\runs\amd-3gb-fix-b16\`) | **PASS - local-only.**  The block landed at `0xBFB48000` - the same 1-GiB window 2 placement as the WinPE failure.  COM2: `SVM identity map: PASS - host CR3 0xBFC01000 -> 0xBFB60000 (identity PML4), guest installed CR3 0xBFB52000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5`, then `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x72`.  COM1: Linux 6.10.14 reached `GUEST: DONE` with `processors=2` / `SMP-OK`.  A second run of the same tree with the dispatcher fix applied (`out\local-fix2-linux\`, `...\runs\amd-3gb-dispatcher-fix\`) reproduced the same PASS + `GUEST: DONE`.  This is a Bochs pass on the fixed tree, not CI and not silicon |
 | **local pre-fix attempt, 2026-12-16** (`amd-3gb-prefix-b16`, pre-fix firmware + `bochs16.exe`) | **inconclusive.**  COM2 is empty and the run ends at BDS with `No bootable option or device was found`, so it yields no identity-map evidence either way.  The pre-fix counterfactual remains the WinPE CI runs' real SHUTDOWN (`v0=0x7F`, `rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011`) and the 1-GiB arms' pass |
 | **1-GiB Linux AMD arms** (`boot-linux-amd`, `boot-linux-amd-s3`) | required, and they exercise window 0 only; they cannot detect a regression of the window-2 mapping |

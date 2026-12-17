@@ -1483,7 +1483,7 @@ none of them is a hardware result.
 | **`boot-linux-s3`** (`rig.yml`) | VT-x | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs | `assert-rig.ps1 -Mode linux-s3`: the SLP_EN write is trapped and not resumed, the AP is parked, OVMF's PI resume runs, the firmware's S3 SIPI is parked, the guest resumes (`S3INIT: WAKE-OK`), the OS brings CPU1 back (`GUEST: S3-OK cpu1_online=1 online=[0-1]`), KAT 0 failed.  `docs/S3_PI_16BIT_TRANSFER.md` §7.8 |
 | **`boot-linux-amd-s3`** (`rig.yml`) | SVM | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs, `turion64_tyler`, `OVMF-ci-linuxlegacy.fd` | `assert-rig.ps1 -Mode svm-linux-s3`: the SLP_EN write is trapped, the FACS is stashed, the AP is parked/re-parked (`[AP-S3-REPARK]`, `[AP-S3-OK]`, `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset`), `S3-SVM: invariant holds - guest_visible_cpus=2`, `S3-SVM: VMRUN -> guest at CS:IP 971D:0000`, `S3INIT: WAKE-OK`, `[AP-START]` after the resume, `GUEST: S3-OK cpu1_online=1 online=[0-1]`, `GUEST: DONE`.  `docs/SVM_AP_START.md` §5 |
 | **WinPE S3 / VT-x** (`winpe.yml`) | VT-x | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1` | `assert-winpe.ps1`: KAT, `NPROC=2`, BDS -> Windows Boot Manager, the Windows loader's `ExitBootServices`, console frame + disk marker, **plus stage 5** - the guest's own S3-ladder journal (`-S3Journal` + `-RequireS3`) carries `VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP`, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE` and `=== powercfg /a ===`.  This is a ladder and a sleep *call*, not a sleep: `powercfg /a` still refuses S3 and no `SLP_EN` is written (`docs/WINPE_VGPU_S3.md`) |
-| **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS` (new 2026-12-16), the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  **The first gated run is pending** - the driver fix is not yet CI-verified (`docs/SVM_IDENTITY_MAP_PDPT.md`); `(CI run id to be filled in after the fix's run)` |
+| **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS` (new 2026-12-16), the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  **Required and red in the first gated run, 49913034330 (2026-12-16):** stages 1-3 pass (`SVM identity map: PASS`, the EBS handoff, first `#VMEXIT` 0x72, `MADT enabled=2 of 2`), but the Windows kernel triple-faults before the console: `int3` at `nt!RtlpBreakWithStatusInstruction` with the IDT gate reported invalid (`interrupt(long mode): gate descriptor is not valid sys seg`), then `#VMEXIT SHUTDOWN 0x7F`; the host SHUTDOWN handler then #GPs at `0x9D008` (the S3-SVM wake page run as 64-bit code).  Stages 4-5 fail; the cell stays required.  `docs/SVM_IDENTITY_MAP_PDPT.md` §5 |
 
 The two WinPE cells' step names in `winpe.yml` (2026-12-16):
 
@@ -1508,9 +1508,16 @@ guest's refusal (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`).
 What the matrix does **not** prove: real hardware on either backend, a Windows
 `SLP_EN`/resume (the WinPE guest will not request S3), a second suspend/resume
 cycle on any backend, or AMD silicon.  WinPE S3 / VT-x ran stages 1-4 in
-49842423562 (and the ladder's five journal markers are in that run's capture);
-that run predates the stage-5 gate, so the first gated runs of both WinPE cells
-are still outstanding.
+49842423562 (and the ladder's five journal markers are in that run's capture;
+that run predates the stage-5 gate).  The first gated run of both WinPE cells
+is **49913034330** (commit `dc623d3`, 2026-12-16): the VT-x cell passes all
+five stages (KAT, EBS, console, `NPROC=2`, the five ladder markers); the
+AMD-V cell passes stages 1-3 and fails stages 4-5 - the Windows kernel
+triple-faults (`int3` at `nt!RtlpBreakWithStatusInstruction`, invalid IDT
+gate, `#VMEXIT SHUTDOWN 0x7F`) and the host SHUTDOWN handler then #GPs at
+`0x9D008` (the S3-SVM wake page executed as 64-bit code).  The cell is
+required, so the four-cell matrix is 3 green / 1 red until that defect is
+fixed; details in "Measured state at the time of writing" below.
 
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
@@ -2825,19 +2832,27 @@ matrix (2026-12-16)" above.
   Manager, the Windows loader's `ExitBootServices`, console + marker,
   `NPROC=2`) and its journal carries the five markers; `console_vtx2.png` shows
   the ladder's `[diag]` lines and `VGPU-S3-BEFORE` -> `sleep returned rc=0` ->
-  `VGPU-S3-AFTER rc=0`.  That run predates the stage-5 gate; the first gated
-  run is `(CI run id to be filled in after the 2026-12-16 promotion)`.
+  `VGPU-S3-AFTER rc=0`.  That run predates the stage-5 gate.  The first gated
+  run is **49913034330** (commit `dc623d3`, 2026-12-16): the VT-x cell passes
+  all five stages, including the five-marker journal (`-RequireS3`); the
+  `console_vtx2.png` capture shows the WinPE console, and the assertion
+  reports `NPROC=2` and the complete journal.
 * *WinPE S3 / AMD-V:* **not yet passed.**  Runs **49817971549** and
   **49842423562** died at driver entry - `#VMEXIT SHUTDOWN (0x7F)` at
   `rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011` - because the guest's
   PAE tables did not map the block's 1-GiB window (`PDPT[0]` only; block
-  `0xBFB48000` is window 2).  The fix is in `hw/svm/Svm.c` and is **not yet
-  CI-verified**; the first gated cell result is `(CI run id to be filled in
-  after the fix's run)`.  A local 3-GiB Bochs run with the full-series
-  `bochs16.exe` passed on the fixed tree (block at `0xBFB48000`,
-  `SVM identity map: PASS`, Linux `GUEST: DONE` with `SMP-OK` - local-only,
-  not CI).  Root cause, counterfactual, guard and local evidence:
-  `docs/SVM_IDENTITY_MAP_PDPT.md`.
+  `0xBFB48000` is window 2).  The fix is in `hw/svm/Svm.c` and is **CI-verified
+  in run 49913034330**: the identity map PASSes and the guest reaches
+  `ExitBootServices` (`SVM: ExitBootServices handoff`, `SVM: launch guest's
+  first #VMEXIT code=0x72`, `MADT enabled=2 of 2`).  In that same run the
+  required cell is **red at stages 4-5**: after the kernel starts, the BSP
+  executes `int3` at `nt!RtlpBreakWithStatusInstruction` (resolved against the
+  26100.1 PDB; the CI image is 26100.9457), the IDT gate is reported invalid
+  and the guest triple-faults (`#VMEXIT SHUTDOWN 0x7F`, `rip=0xFFFFF8057BE88AD0`,
+  `cr3=0x1AD000`, `cr0=0x80050033`; 284 `RDMSR EFER` exits precede it); the
+  host SHUTDOWN handler then #GPs at `0x9D008` (the S3-SVM wake page error
+  code 0x38, run as 64-bit code).  Root cause, counterfactual, guard and local
+  evidence: `docs/SVM_IDENTITY_MAP_PDPT.md`.  The cell stays required.
 
 ### What it does not prove
 
