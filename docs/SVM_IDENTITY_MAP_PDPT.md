@@ -299,6 +299,23 @@ requirement is SSE4.2/POPCNT, XSAVE is optional).  (b) is the smaller change
 and the one to try first: re-apply `a839db8`'s overlay routing plus a leaf-1
 ECX mask, then `rig` and `winpe`.
 
+**Fix applied, `rig` green; WinPE cells blocked by the CI runner (rounds
+17-25).**  Commit `c3c7bce` routes the SVM CPUID through the shared overlay and
+masks XSAVE/OSXSAVE (CPUID.1:ECX bits 26/27) off on the SVM path; SSE4.1/4.2/
+POPCNT stay advertised and emulated.  `rig` run 50018399169 is **SUCCESS**:
+Linux S3 VT-x and AMD-V green with the overlay active, Penryn control green.
+The WinPE workflow run 50018399250 (commit `c3c7bce`) has still not produced a
+cell result for AMD-V: the first attempt failed in the WinPE OVMF build
+(`packages.microsoft.com` 403), the reruns failed either in the pre-clean
+(`virtio-win-0.1.266.iso` locked on the runner) or in the VT-x cell at stage 4
+- the guest boots (EBS, 2 CPUs, `MpInitChangeApLoopCallback() done!`, CPU1
+CR3/NMI activity) but the WinPE shell/console never renders (0 text rows, no
+marker, no 0xB004 I/O; Bochs ends ~209 s; the passing 49913034330 run rendered
+the console at ~141 s with 95 text rows).  `c3c7bce` is SVM-only, so the
+VT-x stage-4 failure in the reruns is a runner/media issue to clear with a
+fresh workflow run; the WinPE S3 / AMD-V cell with the overlay has not been
+measured yet.
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
