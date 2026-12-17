@@ -916,12 +916,11 @@ SvmLaunchGuestPrepare (
   }
   Vmcb->Control.InterceptExceptions = BIT6;  // vector 6 = #UD -> emulator
   //
-  // CR4 read/write intercepts for the OS guest.  The shared CPUID overlay
-  // advertises XSAVE/OSXSAVE (the driver emulates XSAVE), so the guest's
-  // `mov cr4, OSXSAVE` must be accepted, held in GuestCr4View and read back:
-  // the live CR4 cannot carry OSXSAVE on a K8/K10 (SvmCr4Action and
-  // SvmHandleCr4Write keep the view and the live register apart).  CR0/CR3
-  // stay native; their views are only used by the test VMCBs.
+  // CR4 read/write intercepts for the OS guest: the shared CPUID overlay
+  // advertises XSAVE/OSXSAVE, so the guest's `mov cr4, OSXSAVE` must be
+  // accepted into GuestCr4View and read back (the live CR4 cannot hold it on a
+  // K8/K10).  CR0/CR3 stay native.  Being instrumented (SvmHandleCrExit trace)
+  // while the launch-guest early-boot regression is bisected.
   //
   Vmcb->Control.InterceptCrRead  = BIT4;   // CR4 read -> GuestCr4View
   Vmcb->Control.InterceptCrWrite = BIT4;   // CR4 write -> OSXSAVE shadow
@@ -995,8 +994,7 @@ SvmLaunchGuestPrepare (
   Vmcb->Save.Cr3  = mSvmGuestCr3;
   Vmcb->Save.Cr4  = AsmReadCr4 ();
   //
-  // The software views the CR4 read/write intercepts answer from (CR4.OSXSAVE
-  // follows the view, not the live register).
+  // The software views the CR4 read/write intercepts answer from.
   //
   Vcpu->GuestCr0View = Vmcb->Save.Cr0;
   Vcpu->GuestCr3View = Vmcb->Save.Cr3;
