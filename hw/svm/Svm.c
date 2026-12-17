@@ -4986,14 +4986,25 @@ SvmExitDispatch (
       UINT64  IdtVa;
       UINT64  GateLo;
       UINT64  GateHi;
+      UINT64  Idt0Lo;
+      UINT64  Idt0Hi;
       UINT64  Phys;
       UINT64  Entry;
+      UINT64  Walk[4];
+      UINT8   WalkLevel;
       UINTN   Level;
 
       IdtBase = Vmcb->Save.Idtr.Base;
       IdtVa   = IdtBase + 0x30ULL;             // vector 3 (#BP): 3 * 16 bytes
       GateLo  = 0;
       GateHi  = 0;
+      Idt0Lo  = 0;
+      Idt0Hi  = 0;
+      Walk[0] = 0;
+      Walk[1] = 0;
+      Walk[2] = 0;
+      Walk[3] = 0;
+      WalkLevel = 0;
       Phys    = Vmcb->Save.Cr3 & ~(UINT64)0xFFF;
       for (Level = 0; Level < 4; Level++) {
         UINT64  Index;
@@ -5003,6 +5014,7 @@ SvmExitDispatch (
         }
         Index = (IdtVa >> (39 - Level * 9)) & 0x1FFULL;
         Entry = *(volatile UINT64 *)(UINTN)(Phys + Index * 8);
+        Walk[Level] = Entry;
         if ((Entry & 1ULL) == 0) {
           break;                               // not present
         }
@@ -5010,19 +5022,38 @@ SvmExitDispatch (
           // 2-MiB page: Phys is the final physical address.
           Phys  = (Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x1FFFFF;
           Phys += IdtVa & 0x1FFFFFULL;
-          Level = 4;
+          WalkLevel = 4;
+          break;
+        }
+        if ((Level == 1) && ((Entry & 0x80ULL) != 0)) {
+          // 1-GiB page: Phys is the final physical address.
+          Phys  = (Entry & 0x000FFFFFFFFFF000ULL) & ~(UINT64)0x3FFFFFFF;
+          Phys += IdtVa & 0x3FFFFFFFULL;
+          WalkLevel = 5;
           break;
         }
         Phys = Entry & 0x000FFFFFFFFFF000ULL;
         if (Level == 3) {
           Phys += IdtVa & 0xFFFULL;
-          Level = 4;
+          WalkLevel = 4;
           break;
         }
       }
-      if ((Level == 4) && ((Phys + 16ULL) <= 0x100000000ULL)) {
+      if (((WalkLevel == 4) || (WalkLevel == 5)) &&
+          ((Phys + 16ULL) <= 0x100000000ULL)) {
         GateLo = *(volatile UINT64 *)(UINTN)Phys;
         GateHi = *(volatile UINT64 *)(UINTN)(Phys + 8);
+      }
+      //
+      // Also read the IDT header itself (vector 0): if the vector-3 page walk
+      // landed in the IDT page, vector 0 is 0x30 bytes below it.  A zeroed IDT
+      // says the table was loaded but never filled.
+      //
+      if (((WalkLevel == 4) || (WalkLevel == 5)) &&
+          ((Phys & 0xFFFULL) >= 0x30ULL) &&
+          ((Phys - 0x30ULL + 16ULL) <= 0x100000000ULL)) {
+        Idt0Lo = *(volatile UINT64 *)(UINTN)(Phys - 0x30ULL);
+        Idt0Hi = *(volatile UINT64 *)(UINTN)(Phys - 0x30ULL + 8ULL);
       }
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: CPU%u shutdown state: Idtr=0x%Lx/0x%x "
@@ -5034,6 +5065,13 @@ SvmExitDispatch (
               (UINT32)Vmcb->Save.Cs.Selector, (UINT32)Vmcb->Save.Ss.Selector,
               (UINT32)Vmcb->Save.Ds.Selector, (UINT32)Vmcb->Save.Tr.Selector,
               (UINT32)Vmcb->Save.Cpl, GateLo, GateHi));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u shutdown walk: cr3=0x%Lx va=0x%Lx "
+              "PML4=0x%Lx PDPT=0x%Lx PD=0x%Lx PT=0x%Lx phys=0x%Lx leaf=%u | "
+              "IDT[0]=0x%Lx 0x%Lx\n",
+              (UINT64)CpuIndex, Vmcb->Save.Cr3, IdtVa,
+              Walk[0], Walk[1], Walk[2], Walk[3], Phys, (UINT32)WalkLevel,
+              Idt0Lo, Idt0Hi));
     }
 
     Stats->ShutdownExits++;
