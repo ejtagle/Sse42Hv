@@ -215,6 +215,35 @@ Penryn cell does not crash there).  The host-side `#GP` at `0x9D008` (the
 S3-SVM wake page run as 64-bit code, after `SvmHostRestoreNmiGate()`) is a
 separate consequence in the SHUTDOWN handler, not the cause of the guest exit.
 
+**Root cause of the WinPE crash - run 49972331347, commit `70f152e`.**  The
+SHUTDOWN dump read `nt!KiBugCheckData` (anchor = guest RIP - `0x488AD0`,
+`+0xF21300`; the 64-qword stack then hit five 26100.1 PDB RVAs cleanly:
+`KiBugCheckDebugBreak+0x12`, `KiBugCheckProgress+0x0`, `KeBugCheck2+0xFF5`,
+`KiInitialThread`, `KeBugCheckCallbackListHead`) and returned
+`0x5D 0xFFFFFFFF 0x1 0x100000 0x2`.  **0x5D is UNSUPPORTED_PROCESSOR** - the
+x64 parameters are CPUID.1:EDX, CPUID.80000001H:EDX, CPUID.80000001H:ECX and
+the prefetchw fault count.  **`SvmHandleCpuidExit` issued the raw host CPUID
+(`AsmCpuidEx`) and never called the shared overlay** (`CpuidHandle`, which
+`VmxExit.c HandleCpuid` calls on the VT-x path): the AMD-V guest saw the raw
+K8 CPUID - no SSE4.1/4.2/POPCNT/XSAVE advertisement, no leaf-0 max raise, no
+leaf-0xD/0xB synthesis, no leaf-7 mask - and Windows 11 24H2 requires
+SSE4.2/POPCNT.  That is why the Penryn/VT-x cell (overlay) booted while the
+AMD-V cell bugchecked before its IDT was populated.
+
+**Attempted fix and revert (`d6143f8`, reverted in `dea2c21`).**  Routing
+`SvmHandleCpuidExit` through `CpuidHandle`, plus a CR4/OSXSAVE view shadow
+(`SVM_CR4_VIEW_ONLY_MASK`, CR4 read/write intercepts on the launch VMCB and
+the view fed to the overlay), passed `build` and `svm-profiles` but regressed
+the required Linux AMD-V arms in rig run 49980074651: `boot-linux-amd` then
+triple-faulted early (`rip=0xFFFFFFFF90027AC9 cr3=0x10DBC000 cr0=0x80010033`,
+guest `Idtr=0x10A05000/0x1FF` - the early-boot IDT) before printing the kernel
+banner.  The revert restores the green Linux arms; the WinPE AMD-V cell stays
+red for the now-diagnosed defect.  Next round: re-apply the CPUID routing and
+the CR4 shadow, and find the Linux early-boot regression (the guest is still
+on the boot stub's IDT when it faults; check the overlay's leaf-0/0xD answers
+and the CR4 intercept handler on that path, or split the two changes and
+bisect).
+
 The local 3-GiB validation above is **not** CI, and the WinPE counterfactual is
 emulator evidence like everything else here.  A local result needs the
 full-series Bochs (`bochs16.exe` in `tmp\amd-real-os-parity\rig\bochs\`, or a
