@@ -3652,32 +3652,7 @@ SvmEmulateAtRip (
     return EFI_DEVICE_ERROR;
   }
 
-  //
-  // The emulator's FS/GS operand base comes from the VMCS on VT-x and falls
-  // back to the live MSRs when VMX is not on.  On SVM VMX is never on and the
-  // live FS/GS base MSRs in root are the HOST's, not the guest's (VMRUN
-  // loads/restores them from the VMCB): a guest `gs:`/`fs:` memory operand
-  // (the Windows kernel's KPCR - e.g. the POPCNT at 0xFFFFF806E6144A20, run
-  // 50103950306) then computes a host-based linear address, the walk fails
-  // with EFI_NO_MAPPING and the #UD handler turns it into a #PF the guest did
-  // not ask for.  Publish the VMCB's segment bases as the emulator's
-  // overrides for the duration of the call (the same override interface the
-  // KATs use); long mode only uses FS/GS, 16/32-bit modes also CS/DS/ES/SS.
-  //
-  EmulatorSetTestSegmentBase (X86_SEG_CS, Vmcb->Save.Cs.Base);
-  EmulatorSetTestSegmentBase (X86_SEG_DS, Vmcb->Save.Ds.Base);
-  EmulatorSetTestSegmentBase (X86_SEG_ES, Vmcb->Save.Es.Base);
-  EmulatorSetTestSegmentBase (X86_SEG_SS, Vmcb->Save.Ss.Base);
-  EmulatorSetTestSegmentBase (X86_SEG_FS, Vmcb->Save.Fs.Base);
-  EmulatorSetTestSegmentBase (X86_SEG_GS, Vmcb->Save.Gs.Base);
-  Status = EmulatorEmulateStream (Bytes, sizeof (Bytes));
-  EmulatorClearTestSegmentBase (X86_SEG_CS);
-  EmulatorClearTestSegmentBase (X86_SEG_DS);
-  EmulatorClearTestSegmentBase (X86_SEG_ES);
-  EmulatorClearTestSegmentBase (X86_SEG_SS);
-  EmulatorClearTestSegmentBase (X86_SEG_FS);
-  EmulatorClearTestSegmentBase (X86_SEG_GS);
-  return Status;
+  return EmulatorEmulateStream (Bytes, sizeof (Bytes));
 }
 
 /**
