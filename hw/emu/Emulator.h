@@ -121,34 +121,6 @@ EmulatorClearPagingStateProvider (
   VOID
   );
 
-//
-// Backend-supplied guest segment bases, per CPU.  On VT-x the emulator reads
-// the guest's FS/GS/CS/DS/ES/SS bases from the VMCS; when VMX is not on (the
-// KAT harness, and the SVM backend) it falls back to the live MSRs, which in
-// SVM root hold the HOST's bases (VMRUN saves/restores them from the VMCB).
-// A backend that registers this provider makes a guest gs:/fs: operand (the
-// Windows kernel's KPCR) translate with the guest's base instead; NULL keeps
-// the historic live-register/KAT-override path.
-//
-typedef
-EFI_STATUS
-(EFIAPI *EMULATOR_SEGMENT_BASE_PROVIDER)(
-IN  VOID    *Context,
-IN  UINT32   Seg,
-OUT UINT64  *Base
-);
-
-VOID
-EmulatorSetSegmentBaseProvider (
-  IN EMULATOR_SEGMENT_BASE_PROVIDER  Provider,
-  IN VOID                           *Context
-  );
-
-VOID
-EmulatorClearSegmentBaseProvider (
-  VOID
-  );
-
 // Guest-linear memory accessors used by all instruction emulators.  These
 // translate with the paging state the backend supplies (or, with no provider
 // registered, the historical VMCS/live-register state) and access guest

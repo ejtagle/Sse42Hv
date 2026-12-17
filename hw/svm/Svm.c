@@ -1719,45 +1719,6 @@ SvmGetGuestPagingState (
   return EFI_SUCCESS;
 }
 
-//
-// Backend-supplied guest segment bases for the emulator's FS/GS operands.
-// The emulator reads the bases from the VMCS on VT-x and from the live MSRs
-// when VMX is off; in SVM root the live FS/GS bases are the HOST's (VMRUN
-// saves/restores them from the VMCB), so a guest gs:/fs: operand (the Windows
-// kernel's KPCR, e.g. the POPCNT at 0xFFFFF806E6144A20 in run 50103950306)
-// translated with a host base and the walk failed with EFI_NO_MAPPING.  The
-// provider is registered with the paging one (SvmPagingStateProviderOn) and
-// never touches the VT-x path.
-//
-STATIC
-EFI_STATUS
-EFIAPI
-SvmGetGuestSegmentBase (
-  IN  VOID    *Context,
-  IN  UINT32   Seg,
-  OUT UINT64  *Base
-  )
-{
-  SVM_VCPU  *Vcpu;
-  SVM_VMCB  *Vmcb;
-
-  Vcpu = (SVM_VCPU *)Context;
-  if ((Vcpu == NULL) || (Vcpu->Vmcb == NULL) || (Base == NULL)) {
-    return EFI_INVALID_PARAMETER;
-  }
-  Vmcb = Vcpu->Vmcb;
-  switch (Seg) {
-    case X86_SEG_CS: *Base = Vmcb->Save.Cs.Base; break;
-    case X86_SEG_DS: *Base = Vmcb->Save.Ds.Base; break;
-    case X86_SEG_ES: *Base = Vmcb->Save.Es.Base; break;
-    case X86_SEG_SS: *Base = Vmcb->Save.Ss.Base; break;
-    case X86_SEG_FS: *Base = Vmcb->Save.Fs.Base; break;
-    case X86_SEG_GS: *Base = Vmcb->Save.Gs.Base; break;
-    default:         return EFI_UNSUPPORTED;
-  }
-  return EFI_SUCCESS;
-}
-
 /**
   Publish the AMD-V guest-paging provider for an OS-facing run.
 
@@ -1781,7 +1742,6 @@ SvmPagingStateProviderOn (
   )
 {
   EmulatorSetPagingStateProvider (SvmGetGuestPagingState, Vcpu);
-  EmulatorSetSegmentBaseProvider (SvmGetGuestSegmentBase, Vcpu);
 }
 
 /**
@@ -1793,7 +1753,6 @@ SvmPagingStateProviderOff (
   )
 {
   EmulatorClearPagingStateProvider ();
-  EmulatorClearSegmentBaseProvider ();
 }
 
 STATIC
