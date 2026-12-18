@@ -182,12 +182,15 @@ refusal is not present (follow-up, §6).
 
 ## 5. Verification status
 
-**The fix is CI-verified for the identity-map defect (run 49913034330), but the
-WinPE S3 / AMD-V cell is still red for a different defect.**  The local 3-GiB
-re-run with the full-series Bochs (`bochs16.exe`) **passed** on 2026-12-16
-(below); the required CI run **49913034330** (commit `dc623d3`) shows the
-identity map PASS and the guest reaching `ExitBootServices`, but the Windows
-kernel then triple-faults before the console (see the row below).
+**The fix is CI-verified for the identity-map defect (run 49913034330).**  The
+local 3-GiB re-run with the full-series Bochs (`bochs16.exe`) **passed** on
+2026-12-16 (below); the required CI run **49913034330** (commit `dc623d3`)
+shows the identity map PASS and the guest reaching `ExitBootServices`, but the
+Windows kernel then triple-faults before the console - a different defect,
+whose sequence of fixes (`d6143f8` .. `8c1df88`) is recorded in "Resolution and
+current state (2026-12-18)" above and in `docs/CI.md`.  The current cell result
+is at the end of that section; the rows below are the history of the
+identity-map defect and of the first crash diagnoses.
 
 | verification | state |
 |---|---|
@@ -351,6 +354,84 @@ unhandled exit reaches the named invalid-exit diagnostic and stops the run
 through the normal refusal path.  This does not change the WinPE diagnosis
 (`v0=0x7F` - a real SHUTDOWN after the guest ran).
 
+**Resolution and current state (2026-12-18).**  Four steps, in order:
+
+1. *The two-image provider defect is removed by construction.*  Commit
+   `13339be` ("entry: relocate the image at the entry point and run from the
+   copy") makes the one `EfiReservedMemoryType` copy at the first instruction
+   of `Sse42HvDxeEntry`, before any other initialization, and jumps into the
+   copied entry point; every later global, callback, provider array and exit
+   handler lives in that one image.  `mPagingStateProvider[]` and the
+   `SvmPagingStateProviderOn(Vcpu)` publish therefore refer to the same array
+   the emulator reads, so the 2026-12-17 diagnosis ("the copy's provider array
+   was never synced") no longer applies.  `SvmEmulateAtRip()` is not wrapped in
+   a second provider publish (the `0d751c8` experiment, reverted in `efa3661`).
+
+2. *The provider experiment was reverted for a second reason: the WinPE VT-x
+   layout boundary.*  Adding the provider code (or any other code) that pushes
+   the WinPE-arm DEBUG OVMF image from `SizeOfImage` `0x126000` to `0x127000`
+   makes the required **VT-x** cell fail stage 4 at a fixed guest point (CPU0
+   XGETBV, then the guest's broadcast NMI; copy at `0xBEACE000`, original image
+   at `0xBEBF5000..`), while `<= 0x126000` (copy at `>= 0xBEAD0000`) passes.
+   This is measured across 20 failing and 20 passing WinPE artifacts plus both
+   attempts of run 50310364969, and was first bisected on 2026-12-17
+   (`edc9179` -> `979a95f`); the mechanism is unknown - the boundary is recorded
+   in `docs/CI.md` "The WinPE S3 cells".  Commit `adcf029` removed the dead
+   late-copy fallback from `VmxHostPrepare()`/`SvmHostPrepare()`, bringing the
+   WinPE-arm image back to `SizeOfImage` `0x126000`; WinPE run **50324982783**
+   (`adcf029`) then passes the VT-x cell's five stages.
+
+3. *The AMD-V POPCNT `#UD`: the provider was cleared by the guest's first
+   instruction.*  Run **50335905882** (`a3438fb`) added the walker/VMCB
+   diagnostics; its AMD-V cell still failed at the `POPCNT`, and the two lines
+   name the cause:
+   - `SVM: first #UD state: cr0=0x80050033 cr3=0x1AD000 cr4=0x6F8 cpl=0
+     efer=0x5D01` - the VMCB state at the `#UD` is the guest's own paging
+     state;
+   - `emu: guest-memory read failed No mapping at 0xFFFFF8037BE15290 len=8;
+     state cr0=0x80010033 cr3=0xBFB60000 cr4=0x668 efer=0x1D00 cpl=0
+     provider=0 pf=0x0` - the walk used the *live host* CR3 (the identity map,
+     `0xBFB60000`) because the provider was NULL.
+   The deferred launch is a capture: on success the instruction after the call
+   to `AsmSvmLaunchGuest()` is the guest's first instruction, so the
+   continuation of `SvmDeferredLaunch()` runs in GUEST mode.
+   `SvmPagingStateProviderOff()` sat between the call and the host/guest mode
+   check, so the guest itself cleared the slot before executing its first
+   emulated instruction.  That is why the Linux arms passed (their boot path
+   hits no emulated instruction) and the Windows guest failed at its first
+   `#UD`.
+   Fix (commit `0bd941f`): move `SvmPagingStateProviderOff()` into the
+   HOST-mode branch (guest never ran: prepare failed / VMRUN refused); the
+   provider stays published for the guest's whole life; S3 resume and the AP
+   start path register/withdraw their own provider around their run loops
+   (`AsmSvmRunLoop`, which returns to the host), unchanged.  In run
+   **50348414996** (`0bd941f`) the first `#UD` is emulated and the AMD-V guest
+   boots the Windows kernel to a bugcheck screen; that run's VT-x cell also
+   passes all five stages (`SizeOfImage` `0x126000`, `.text` `0x56a43`).
+
+4. *The remaining AMD-V defect: the NMI doorbell intercept was dropped too
+   early.*  In run **50348414996** the AMD-V guest reached a bugcheck screen:
+   `Stop code: NMI_HARDWARE_FAILURE` (0x80), with the AP started (`[AP-START]`,
+   16 recorded exits).  The Bochs log shows 27 `[APIC0] Deliver NMI` in a row
+   while the AP's ring loop waited for its `VV`; the capture resolved on the
+   first ring (the BSP's scan was still running and the AP kept ringing), the
+   old `SvmApVvDoorbellDisarm()` cleared `SVM_INTERCEPT_NMI` because every AP
+   now carried a `VV`, and the pending NMI was delivered to the guest as a
+   hardware NMI.
+   Fix (commit `8c1df88`): keep the NMI intercept armed for the guest's whole
+   life (the KVM shape); `SvmApVvDoorbellSettle()` only reports the resolved
+   mask (`[AP-VV-DB] keep`), and `SvmApHandleNmi()` classifies every NMI by the
+   AP's `DoorbellSeq != DoorbellAck` flag: in-flight/later rings are consumed
+   in the host and only a real NMI is forwarded once through `EVENTINJ`.  The
+   capture-miss path no longer clears it either.  Result: run **50361762297**
+   (`8c1df88`, 2026-12-18) is **green on both WinPE cells** - the AMD-V cell
+   passes all five stages (console, marker
+   `WINPE-CONSOLE-REACHED-50361762297-AMD2-11247-26510`, `NPROC=2`,
+   `[AP-PARKED]` + `[AP-START]`, and the guest's own five-marker S3 journal),
+   and the VT-x cell passes all five stages in the same run.  Both Linux S3
+   cells are green in the same commit's rig run **50361762326**, so the
+   four-cell matrix is **4 green / 0 red**.
+
 ## 6. What remains emulator-only, and follow-ups
 
 * **Every result here is emulator-only.**  `turion64_tyler` is a Bochs model;
@@ -392,6 +473,17 @@ through the normal refusal path.  This does not change the WinPE diagnosis
 
 ## 7. Evidence index
 
+* 2026-12-18 WinPE runs (artifacts in `tmp\winpe-artifacts\wp-13339be`,
+  `wp-rerun`, `wp-adcf029`, `wp-a3438fb`, `wp-0bd941f`): **50310364969**
+  (`13339be`; VT-x red in both attempts, `SizeOfImage` `0x127000`, copy
+  `0xBEACE000`, root NMI), **50324982783** (`adcf029`; VT-x green all five
+  stages, AMD-V red at the first post-launch POPCNT `#UD` with
+  `EFI_NO_MAPPING`), **50335905882** (`a3438fb`; the walker/VMCB diagnostics:
+  `provider=0`, VMCB state correct), **50348414996** (`0bd941f`; provider-lifetime
+  fix: VT-x green, AMD-V first `#UD` emulated, guest bugchecks
+  `NMI_HARDWARE_FAILURE`), **50361762297** (`8c1df88`; NMI intercept kept
+  armed: **both WinPE cells green, all five stages**; Linux S3 cells green in
+  the same commit's rig run **50361762326**; four-cell matrix 4/4).
 * Failing WinPE AMD-V run (both runs reported the same; captured artifacts for
   49842423562): `tmp\winpe-artifacts\49842423562\extracted\run\com2_amd2.out`,
   `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`.

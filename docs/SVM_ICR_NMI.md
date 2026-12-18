@@ -70,9 +70,26 @@ The intercept **must be armed at launch**: the APM says `VMRUN` reads the
 control area (section 15.5.1, pp. 523-524), and the prior round proved
 measured that an AP's write to the sender's VMCB is inert until the sender
 re-enters (`docs/SVM_ICR_DOORBELL.md` §1, `-DAP_ARMS`).  The NMI is what
-causes that re-entry, so it cannot be the thing armed by that re-entry.  The
-window is therefore `launch -> capture-or-miss`, and the NMI intercept is
-cleared in `SvmApIcrDisarm()` with PAUSE/RDTSC.
+causes that re-entry, so it cannot be the thing armed by that re-entry.  It
+then stays armed for the guest's whole life: the capture window is the
+PAUSE/RDTSC part (`SvmApIcrDisarm()` clears only those), and the NMI intercept
+is never dropped.
+
+**2026-12-18: why the intercept is never dropped.**  The earlier design dropped
+`SVM_INTERCEPT_NMI` once every parked AP carried a `VV`
+(`SvmApVvDoorbellDisarm()`), on the theory that the doorbell had no work left.
+WinPE AMD-V run **50348414996** (`0bd941f`) showed the race: the capture
+resolved on the first ring while the AP was still ringing during the BSP's
+scan, the pending NMI sat latched at the sender, the old `[AP-VV-DB] drop`
+cleared the guard, and the guest took that NMI as a hardware one - Windows
+bugchecked `NMI_HARDWARE_FAILURE` (0x80) just before the console.  The
+intercept now stays armed: `SvmApVvDoorbellSettle()` only reports the resolved
+mask (`[AP-VV-DB] keep resolved=...`), and `SvmApHandleNmi()` consumes every
+in-flight/later ring by its `DoorbellSeq != DoorbellAck` flag.  A real NMI is
+still forwarded exactly once through the host-take + EVENTINJ path, which is
+also how KVM runs (`INTERCEPT_NMI` left set in `init_vmcb()`).  The
+`[AP-VV-DB] drop` lines in captures elsewhere in `docs/` are the pre-change
+behaviour.
 
 ## 2. The AP rings the sender from its INIT handler
 

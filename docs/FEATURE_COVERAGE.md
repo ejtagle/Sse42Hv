@@ -18,6 +18,22 @@ cell's first defect - the identity-map PDPT window (`SVM_IDENTITY_MAP_PDPT.md`)
 - is fixed in the worktree with its CI run pending.  No AMD silicon exists and
 no row is upgraded to board evidence.
 
+**Update (2026-12-18): the four-cell S3 matrix is green.**  The image copy is
+made once at the first instruction of the driver entry and the driver runs from
+it (`docs/wiki/Architecture.md` §4; commits `13339be`/`adcf029`).  WinPE run
+**50361762297** (`8c1df88`) passes **both** WinPE cells' five stages: VT-x
+(KAT 269/265, `NPROC=2`, console + marker `...-VTX2-7988-14737`, five-marker S3
+journal) and AMD-V (`NPROC=2`, console + marker `...-AMD2-11247-26510`,
+`[AP-PARKED]` + `[AP-START]`, five-marker S3 journal); the Linux S3 cells are
+green in the same commit's rig run **50361762326**.  The AMD-V cell was red at
+its first post-launch `POPCNT` `#UD` until the paging-provider fix (`0bd941f`)
+and then at `NMI_HARDWARE_FAILURE` until the NMI-doorbell intercept fix
+(`8c1df88`) (`docs/CI.md`, "The WinPE S3 cells"; `docs/SVM_IDENTITY_MAP_PDPT.md`
+§5).  The WinPE-arm driver image must stay at `SizeOfImage <= 0x126000`:
+`0x127000` fails the VT-x cell deterministically; the current image is
+`0x126000` (`.text` `0x569a8`).  No AMD silicon exists and no row is upgraded
+to board evidence.
+
 It answers one question per row: **is this feature tested, by what, on which
 guest, on which CPU, and how strong is that evidence?**  A feature existing in
 the source is not evidence that it was tested; a row with no rig, no CI arm and
@@ -109,7 +125,7 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **D7** CPUID overlay - hidden set and four-state policy | VMX, PDCM/leaf `0A`, PCID, TSC_DEADLINE, x2APIC (shipped), AVX/AVX-512, AES-NI, PCLMULQDQ, MOVBE, RDRAND, RDSEED, leaf `0C`/out-of-range, hypervisor leaf = 0; each with a tier and a reversal condition | `hw/cpuid/Cpuid.c`; `[D]` prints host vs guest vs policy; `docs/CAPABILITIES.md` "The hides, and why"; tier-2 instructions have KATs (`AES*`, `PCLMULQDQ*`, `MOVBE*`, `RDRAND*`); guest CPUID observed in CI.  The **policy itself** has no runtime assertion beyond the guest word; the board word is consistent | synthetic CI launcher; Linux 6.10.14 | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
 | **D8** VT-x launch (`VMXON`, `VMLAUNCH`, deferred at `ExitBootServices`) | driver entry runs KAT/CPU gate/VMXON/MADT/S3 policy; the BSP stays native until the selected loader's `ExitBootServices`, where a wrapper `VMLAUNCH`es the guest | required `rig.yml` `boot` (KAT, `initialising VMX`, `launching BSP guest (VMLAUNCH, deferred)`, guest CPUID vendor, no crash), `boot-merom`, `bootmenu-pcivga`, `bootmenu-gpt`, `bootmenu-gate`; release `probe` arms; Linux 2-CPU and WinPE arms.  Board: the driver ran and the launch is **†** (reached the Windows logo, then hung) | synthetic CI launcher; Linux 6.10.14; WinPE; board † | core2_penryn_t9600; core2_duo_merom_t7700; board P5G41T-M LX | partially proved - full mechanism in Bochs; the board launch is board-observed only |
 | **D9** SVM launch (`VMRUN`) | AMD-V install, identity map, relocated deferred launch, `VMRUN` at `ExitBootServices`, M1/M2/M3 markers | required `rig.yml` `boot-amd` on turion64_tyler (3 vCPU): `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached - launch exits=...`, `[AP-PARKED]`; **required `boot-linux-amd` launches the pinned Linux 6.10.14 payload on turion64_tyler**: `SVM identity map: PASS ... cpuid=1 hlt=1 other=0`, `SVM: ExitBootServices handoff`, `SVM: launch guest's first #VMEXIT code=0x72`, the loader's boot_params/e820 handoff and the jump to the kernel entry, where **Linux 6.10.14 itself now boots** (version banner, e820/memblock, the firmware ACPI tables, PCI, the 8250 console, `i8042`) to t=2.10 s after the `SVM: VMRUN PDPTR check failed` defect was diagnosed and fixed (`VMCB.Save.Efer` is now the authority for the guest's EFER; `docs/CI.md`).  The boot reaches user mode and prints `GUEST: DONE` (the post-`Run /init` double fault was the guest's first `syscall` with zero STAR/LSTAR, not a Bochs TR/FS/GS gap; the MSRs are now written through - `docs/CI.md`, "The AMD-V real-OS arms"), the OS brings its own AP up (`smp: Brought up 1 node, 2 CPUs`, `GUEST: online=[0-1]`) and the S3 arm completes the S3 cycle (D16); both required AMD arms pass their assertions on their own captures.  The WinPE AMD-V cell's identity-map PDPT defect is fixed in the worktree, CI pending (`docs/SVM_IDENTITY_MAP_PDPT.md`); local logs `svm-k8-*`; `svm-profiles.yml` proves exactly 8 SVM instructions are compiled in | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler (K8 rev G) | real OS in Bochs - required `boot-linux-amd`; no board |
-| **D10** SVM `VV` cascade (scan -> cache -> capture -> pin) | four tiers resolve the AP's STARTUP vector: scan the guest's page table, cache the result, capture the sender's ICR write on one exit, pin (leave the AP parked) as fail-closed | local Bochs proofs with test-only `CI_LAUNCHER_VV_CASCADE` modes 1..4 and committed logs `docs/logs/svm-ap-cascade-scan.txt`, `-cache`, `-pin`, `-linux`; the CI `boot-amd` arm exercises scan+cache on 3 vCPUs (`[AP-VV] source=Scan`, `source=Cache`, `[AP-VV-DB] drop`).  Capture and pin are local-only; no board | synthetic CI launcher; no OS | turion64_tyler | proved in Bochs |
+| **D10** SVM `VV` cascade (scan -> cache -> capture -> pin) | four tiers resolve the AP's STARTUP vector: scan the guest's page table, cache the result, capture the sender's ICR write on one exit, pin (leave the AP parked) as fail-closed | local Bochs proofs with test-only `CI_LAUNCHER_VV_CASCADE` modes 1..4 and committed logs `docs/logs/svm-ap-cascade-scan.txt`, `-cache`, `-pin`, `-linux`; the CI `boot-amd` arm exercises scan+cache on 3 vCPUs (`[AP-VV] source=Scan`, `source=Cache`, `[AP-VV-DB] keep` - the NMI intercept stays armed).  Capture and pin are local-only; no board | synthetic CI launcher; no OS | turion64_tyler | proved in Bochs |
 | **D11** runtime vendor selection (one image, both backends) | one firmware; `ShouldRunHere()` selects GenuineIntel -> VT-x, AuthenticAMD -> SVM, otherwise a named refusal; each backend refuses if entered unselected | required `rig.yml` `boot-amd` boots **one** `OVMF-ci-amd.fd` on `core2_penryn_t9600` (SELECTED=VMX, `SVM-entry-calls=0`, no SVM line), `turion64_tyler` (SELECTED=SVM, `VMX-entry-calls=0`, no `initialising VMX`/`VMLAUNCH`) and `p4_prescott_celeron_336` (`CPUID.1H:ECX.VMX=0` refusal, no launch); **required `boot-linux-amd` boots ONE `OVMF-ci-linuxlegacy.fd` on both models with the same OS payload** (VT-x control: 2 CPUs online; AMD: SELECTED=SVM, no VMX line, the Linux loader and kernel running); committed logs `docs/logs/two-model-*.txt`; `svm-profiles.yml` on the compile side | synthetic CI launcher; **Linux 6.10.14** | core2_penryn_t9600; turion64_tyler; p4_prescott_celeron_336 | real OS in Bochs |
 | **D12** APs under VT-x (park + OS bring-up) | APs are virtualized at driver entry; the OS's own INIT-SIPI-SIPI bring-up runs through the SIPI emulation; the BSP guest is launched at EBS | required `boot-linux-2cpu` (real Linux: `smp: Brought up 1 node, 2 CPUs`, guest `online=[0-1]`) and `boot`/`boot-merom`; WinPE KD sample: `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, CPU1 clock-interrupt count 28121 (`docs/V40_CPU1_ONLINE.md` section 5.3); local `vtx-2cpu-apwake-fixed-*.txt`; `svm-k8-osap-vtx-2cpu-*.txt` control | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
 | **D13** APs under SVM (park, re-park, start, invariant) | INIT intercept parks each AP in a stub below 1 MiB; the launch advertises the virtualized CPU set; the OS's SIPI starts a parked AP as a VMRUN guest at the guest's own vector (the stub hands the AP to the VMM's 64-bit host loop after the INIT); a later INIT re-parks it; S3 re-parks every AP | required `boot-amd` requires `[AP-PARKED]`; **required `boot-linux-amd` shows the OS-started AP: `[AP-PARKED]`, `[AP-INIT-REPARK]`, `[AP-RUN]`, `[AP-START]`, `smp: Brought up 1 node, 2 CPUs`, `GUEST: online=[0-1]`**; local logs `svm-k8-phase-a-park-*`, `svm-ap-park-placement-*`, `svm-k8-osap-cpupin-*`, `svm-k8-m3-2cpu-*`; invariant `guest_visible_cpus <= virtualized_cpus`, launch refused if unprovable.  No board | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler | proved in Bochs |
@@ -186,15 +202,17 @@ Both required arms pass their assertions on their own captures (measured
 locally on the firmware this branch builds), so the rows whose feature needs a
 completed boot are upgraded exactly where the matrix rows above record the
 completed evidence: D13/D14 (2 CPUs, the OS starts its own AP under SVM) and
-D16 (the full S3 cycle).  What is **not** upgraded: WinPE on AMD - the required
-WinPE S3 / AMD-V cell is new (2026-12-16); its first gated run,
-**49913034330**, is CI-verified for the identity-map PDPT fix (stages 1-3 pass:
-`SVM identity map: PASS`, EBS handoff, `MADT enabled=2 of 2`) but **red at
-stages 4-5**: the Windows kernel triple-faults before the console
-(`docs/SVM_IDENTITY_MAP_PDPT.md`); the WinPE
-guest still refuses to sleep (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`), so
-no Windows S3 resume is proved.  The board column stays untouched: no AMD
-silicon exists.
+D16 (the full S3 cycle).  What the row now includes: WinPE on AMD - the required
+WinPE S3 / AMD-V cell (new 2026-12-16) **passes all five stages** in run
+**50361762297** (2026-12-18): 2-CPU WinPE, console, marker
+`...-AMD2-11247-26510`, `NPROC=2`, and the guest's own five-marker S3 ladder
+journal (`docs/SVM_IDENTITY_MAP_PDPT.md` §5: the provider-lifetime fix
+`0bd941f` and the NMI-doorbell intercept fix `8c1df88`; the earlier kernel
+triple fault, identity-map and CPUID-overlay defects were fixed before them).
+The WinPE S3 / VT-x cell passes all five stages in the same run.  What is
+**not** upgraded: the WinPE guest still refuses to sleep (`docs/WINPE_S3.md`,
+`docs/WINPE_VGPU_S3.md`), so no Windows S3 resume is proved; and the board
+column stays untouched - no AMD silicon exists.
 
 **`[D]` is three pages.**  `MENU_DIAG_PAGE_ROWS` is 21 and `Pages` is
 `(mDiagLineCount + 20) / 21`, so the number is derived from the line count and

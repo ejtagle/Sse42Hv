@@ -664,32 +664,55 @@ This property is the source of every memory-isolation limitation in this
 document: there is no boundary between guest memory and hypervisor memory, and
 the driver makes no attempt to fake one.
 
-### 4.3 The two-image design
+### 4.3 The single-image early copy
 
 UEFI loads the driver into `EfiBootServicesCode`/`EfiBootServicesData` memory.
 At `ExitBootServices` the OS takes ownership of the memory map and may reuse
-those pages — but the VMCS `HOST_RIP` points at the exit trampoline inside that
-image.  `VmxHostPrepare()`, called at driver entry, therefore:
+those pages — but the VMCS `HOST_RIP` (and the AMD-V exit path) points at code
+inside that image.  The driver therefore copies itself at the **very start of
+its entry point**, before any other initialization (`VmxHostRelocateSelfEarly`,
+called from `Sse42HvDxeEntry`):
 
-1. allocates the relocated image copy as `EfiReservedMemoryType` and copies the
-   entire loaded PE/COFF image (code, data, BSS) into it.  It is not
+1. allocates a runtime-surviving copy of the whole loaded PE/COFF image (code,
+   data, BSS) as `EfiReservedMemoryType` below 4 GiB.  It is not
    `EfiRuntimeServices*` on purpose: a loader's e820 conversion reports runtime
    memory as usable RAM, and the OS would then hand the pages out and overwrite
-   the VMX state;
-2. walks the PE base-relocation directory and applies the delta to every
-   absolute address in the copy;
-3. points `HOST_RIP` at the copy's `VmxAsmHostEntry` and allocates the per-CPU
-   VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks) in the same
-   reserved memory below 4 GiB (`hw/vmx/VmxHost.c`).
+   the VMX/SVM state;
+2. byte-copies the image and walks the PE base-relocation directory, applying
+   the delta to every absolute address in the copy;
+3. tail-jumps to the copied entry point.
 
-The copy is a **snapshot**, not a shared mapping.  Every mutable global that code
-running from the copy reads must be explicitly published into the copy after it
-is made (`VmxHostSyncScalar()` and the S3/ACPI publish sites); a forgotten
-publish is a stale read deep inside the exit path that looks like a guest bug.
-A manifest of the fields this design requires (`mCopySyncFields[]`) is compared
-between the original and the copy before the guest is launched — and at
-`ReadyToBoot` when an entry-time launch has already happened — in every build, so
-drift shows up as a refused launch or a startup line rather than a later fault.
+Everything that follows — CPU gate, KATs, protocol installs, event registration,
+AP bring-up, the deferred launch and every VM exit — runs from the copy.  There
+is no second copy and no snapshot to synchronize: a global or callback
+registered after the jump already holds the copy's address.  The few values
+captured before the copy (the original image base/size) are mapped by
+`VmxHostGetRelocatedSymbol`/`VmxHostCopyOf`; once the driver runs from the copy
+those helpers are identity operations, as are `VmxHostSyncScalar` and the
+copy-sync comparison (kept for the pre-copy window).
+
+The per-CPU VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks) and
+the identity page tables are allocated separately below 4 GiB in
+`EfiReservedMemoryType` by `VmxHostPrepare()`; the AMD-V backend builds its own
+identity map and adopts the shared copy through `SvmHostAdoptImageCopy()`.  The
+late-copy fallback that `VmxHostPrepare()`/`SvmHostPrepare()` used to carry was
+removed in commit `adcf029`: the entry point returns before the body when the
+early copy fails, so it was dead code and the last remnant of the two-image
+design.
+
+**Layout sensitivity (measured).**  The WinPE-arm build is a DEBUG OVMF build of
+the driver, and its loaded image size has a hard effect on the WinPE VT-x cell:
+every run whose `SizeOfImage` was `0x127000` failed stage 4 at the same guest
+point (CPU0 XGETBV, then a broadcast NMI; no console, no marker, no ladder) and
+every run whose `SizeOfImage` was `<= 0x126000` passed.  The failing layout puts
+the copy at `0xBEACE000` (original image `0xBEBF5000..`); the passing layout
+puts it at `0xBEAD0000` (original `0xBEBF6000..`).  This was first bisected on
+2026-12-17: a CR-exit trace in SVM-only code pushed the image over the boundary
+and broke the VT-x cell; deleting the trace restored it (`edc9179` ->
+`979a95f`).  The mechanism behind the boundary is still unknown (the failing
+and passing guest logs are identical up to the crash); the working rule is to
+check the WinPE-arm image's `SizeOfImage` after a change and bisect before
+calling a crossing a regression.  See `docs/CI.md`.
 
 ### 4.4 The deferred launch at ExitBootServices
 
@@ -728,8 +751,9 @@ BIOS POST
   -> \BOOT          Clover boot7          prints '7', enters long mode
   ->                CloverX64.efi         a UEFI environment running on the BIOS
   ->                EFI/CLOVER/drivers/BIOS/Sse42HvDxe.efi
-                      driver entry: CPU gate, KAT, VmxHostPrepare, AP bring-up,
-                      MADT truncation, S3 arming, wrapper on gBS->ExitBootServices
+                      driver entry: copy and run from the relocated image,
+                      CPU gate, KAT, VmxHostPrepare, AP bring-up, MADT
+                      truncation, S3 arming, wrapper on gBS->ExitBootServices
   ->                bootmgfw.efi -> winload -> ntoskrnl
                       VMLAUNCH happens inside the ExitBootServices wrapper;
                       everything from here on runs in VMX non-root
@@ -761,11 +785,11 @@ stage 2 are the same bytes either way.
 
 ```
 VMX root (the driver; the firmware until EBS)             VMX non-root (the guest)
-  original PE image                                         the APs, parked from driver entry
-    EfiBootServicesCode; freed at EBS                       after EBS: bootmgfw -> winload ->
-  relocated image copy          <---- HOST_RIP                ntoskrnl and the guest itself
-    EfiReservedMemoryType                                     run natively except...
-    exit trampoline, emulator, dispatcher                       #UD          (vector 6)
+  relocated image copy (one image; the driver has          the APs, parked from driver entry
+    run from it since the first instruction of entry)      after EBS: bootmgfw -> winload ->
+    EfiReservedMemoryType: code/data/BSS, exit             ntoskrnl and the guest itself
+    trampoline, emulator, dispatcher                       run natively except...
+    original image: never executed after the copy            #UD          (vector 6)
   per-CPU arena                                                 CPUID        (reason 10)
     EfiReservedMemoryType: VMXON, VMCS,                         RDMSR/WRMSR  (31/32)
     MSR/I/O bitmaps, host stacks                                CR access    (28)
@@ -778,8 +802,9 @@ VMX root (the driver; the firmware until EBS)             VMX non-root (the gues
 
 The driver refuses to launch rather than run on state it cannot vouch for.  The
 CPU gate refuses before any allocation or VMXON; the KAT suite and the other
-self-tests run before any VMX work; and the MADT, copy-sync and S3-trust checks
-run immediately before `VMLAUNCH` and set a refusal flag.  A refused launch is
+self-tests run before any VMX work; and the MADT and S3-trust checks run
+immediately before `VMLAUNCH` and set a refusal flag (the copy-sync comparison
+is an identity check in the single-image model).  A refused launch is
 logged and, on the hardware profile, painted; the guest is not launched.  For
 the CPU-gate refusals the firmware continues to boot natively (on this hardware
 that means Linux survives and Windows cannot boot).  There is no path that
@@ -1010,7 +1035,7 @@ is the cheapest rule in the project:
 |---|---|---|
 | **hypervisor launches** | **partially proved.**  The driver enters VMX root and `VMLAUNCH`es the guest at the loader's `ExitBootServices`; the board is where that path ran - [`V60`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) records the board's own driver run and KAT gate.  But the launch itself has no committed capture: it is **board-observed** (†), and under the project's rule that is not "proved on hardware" (`AGENTS.md` §1).  The image also carries the AMD-V backend, which the gate does not select on this CPU. | **Bochs only, real OS included.**  `VMRUN` on the K8/K10 models; one image carries both back-ends and the gate selects SVM on an AuthenticAMD CPU, then installs it (install, AP park, `VV` cascade, deferred `VMRUN`).  The required `boot-linux-amd` arm boots Linux 6.10.14 to `/init`, prints `GUEST: DONE` and has the OS start its own AP (`GUEST: online=[0-1]`); the required WinPE S3 / AMD-V cell is the Windows guest (`docs/CI.md`, "The four-cell S3 matrix").  No AMD board has run it. |
 | **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` host word (`0x0408E3BD`; VMX and PDCM set) is a recorded board result, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`hw/cpuid/Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
-| **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **Bochs only.**  Linux 6.10.14 boots to `/init` and user mode under SVM (`boot-linux-amd`, required; `GUEST: DONE`); the WinPE S3 / AMD-V cell (required from 2026-12-16) is the first Windows guest on AMD-V; its first gated run (**49913034330**) passes stages 1-3 (identity map, EBS) but the Windows kernel triple-faults before the console, so it is red at stages 4-5 (`docs/SVM_IDENTITY_MAP_PDPT.md`).  No AMD board has run it. |
+| **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **Bochs only.**  Linux 6.10.14 boots to `/init` and user mode under SVM (`boot-linux-amd`, required; `GUEST: DONE`); the WinPE S3 / AMD-V cell (required from 2026-12-16) is the first Windows guest on AMD-V - it **passes all five stages** (run **50361762297**, 2026-12-18: 2-CPU WinPE, console, marker `...-AMD2-11247-26510`, `NPROC=2`, the five-marker S3 ladder journal) after the paging-provider (`0bd941f`) and NMI-doorbell (`8c1df88`) fixes (`docs/SVM_IDENTITY_MAP_PDPT.md` §5).  The WinPE S3 / VT-x cell passes all five stages in the same run.  No AMD board has run it. |
 | **APs under the hypervisor** | **VT-x park path.**  The APs are parked in VMX non-root at driver entry and the OS's own INIT-SIPI bring-up runs through the SIPI emulation ([`docs/V40_CPU1_ONLINE.md`](docs/V40_CPU1_ONLINE.md)).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade + OS-started APs.**  Scan -> cache -> capture -> pin, all four tiers proved in Bochs, including a decoy the scan must reject ([`SVM_AP_CASCADE.md`](docs/SVM_AP_CASCADE.md) §4).  On AMD the OS's own INIT-SIPI-SIPI starts the parked AP as a `VMRUN` guest: the required `boot-linux-amd` arm measures 2 CPUs online and the S3 arm re-parks and restarts it ([`SVM_AP_START.md`](docs/SVM_AP_START.md)). |
 | **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  The real 2-CPU Linux S3 arm `boot-linux-s3` is required too.  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`).  The required `boot-linux-amd-s3` arm runs it with a real 2-CPU Linux guest (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; [`SVM_AP_START.md`](docs/SVM_AP_START.md) §5).  The Windows-guest cell (WinPE S3 / AMD-V) is required from 2026-12-16; WinPE does not sleep (`powercfg /a` refuses S3), so the Windows FACS waking vector remains unmeasured.  See `docs/CI.md`, "The four-cell S3 matrix (2026-12-16)". |
 | **native USB** | **produced block devices**: the board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind because a no-media LUN published `BlockSize=0` - fixed in commit `2a56b09`; **no file system yet** (`part` unchanged, no `SimpleFileSystem`). | **the same code.**  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
@@ -1053,7 +1078,7 @@ row can be Bochs-green and board-red (the boot KAT is `269/0` in Bochs and was
 |---|---|---|
 | Intel VT-x boot: driver entry, KAT, deferred VMLAUNCH, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **partly** - driver entry and the KAT gate ran (`V60`); the launch is board-observed (†) |
 | Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 269 passed / 0 failed, floor 265; guest self-test 15/0 in VMX non-root | **partly** - the KAT ran on the board and found the bad vector (`V60`) |
-| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs and the required CI arms: Linux on both backends (`boot-linux-2cpu`, `boot-linux-amd`) and the 2-CPU Linux S3 arms (`boot-linux-s3`, `boot-linux-amd-s3`); the WinPE 25H2 2-CPU console + ladder is measured on the VT-x cell (first gated run 49913034330 passes all five stages), and the AMD-V WinPE cell's first gated run (same run) is red at stages 4-5 because the Windows kernel triple-faults before the console.  The 2-CPU Linux arm has been gating since `a555ded`, after the ACPI DSDT was fixed to put the PCI window where a 1 GB guest can use it | **no** |
+| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs and the required CI arms: Linux on both backends (`boot-linux-2cpu`, `boot-linux-amd`) and the 2-CPU Linux S3 arms (`boot-linux-s3`, `boot-linux-amd-s3`); the WinPE 25H2 2-CPU console + ladder passes all five stages on **both** WinPE cells (run **50361762297**, 2026-12-18: VT-x `...-VTX2-7988-14737` and AMD-V `...-AMD2-11247-26510`; earlier VT-x 50324982783/50348414996 and 49913034330, AMD-V red until the provider and NMI fixes).  The 2-CPU Linux arm has been gating since `a555ded`, after the ACPI DSDT was fixed to put the PCI window where a 1 GB guest can use it | **no** |
 | GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** - no real ESP, and the installer has not run on the board |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
 | BIOS analyser: derived bit on real ROM images | **yes** - four families: 1228/1287 Intel images and 33/34 AMD ROMs answer; TrustedCore is recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | **no** - the bit has never been compared with a live menu |
@@ -1281,12 +1306,14 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   `boot-linux-amd` arm boots Linux 6.10.14 under SVM - the OS starts its own AP
   and reaches `GUEST: DONE` - and `boot-linux-amd-s3` completes the full S3
   cycle; the WinPE S3 / AMD-V cell (required from 2026-12-16) is the first
-  Windows guest: its first gated run (**49913034330**) passes stages 1-3
-  (identity-map PDPT fix CI-verified, EBS reached) but the Windows kernel
-  triple-faults before the console, so the cell is red at stages 4-5
-  (`docs/SVM_IDENTITY_MAP_PDPT.md`).  The WinPE guest still refuses to
-  sleep (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`).  All of that is Bochs
-  evidence; the board and a second suspend/resume cycle remain open.
+  Windows guest: it **passes all five stages** in run **50361762297**
+  (2026-12-18, 2-CPU WinPE, console, marker `...-AMD2-11247-26510`, `NPROC=2`,
+  the five-marker S3 ladder journal), after the paging-provider (`0bd941f`) and
+  NMI-doorbell (`8c1df88`) fixes that followed the identity-map and CPUID-overlay
+  fixes (`docs/SVM_IDENTITY_MAP_PDPT.md` §5; `docs/CI.md`).  The WinPE S3 /
+  VT-x cell passes all five stages in the same run.  The WinPE guest still
+  refuses to sleep (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`).  All of that
+  is Bochs evidence; the board and a second suspend/resume cycle remain open.
 
 ### Known limitations
 
@@ -1305,10 +1332,11 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   S3 cycle under a real Linux guest (D13/D14/D16 in `docs/FEATURE_COVERAGE.md`).
   Still unproven: **no AMD board**, a Windows S3 sleep/restore (WinPE refuses S3
   and `SetSuspendState` returns rc=0 without `SLP_EN`), a second suspend/resume
-  cycle, and NMI/SMI delivery beyond the measured timer path.  The 2026-12-16
-  WinPE S3 / AMD-V cell is required; its first gated run (**49913034330**)
-  reaches EBS but the Windows kernel triple-faults before the console, so the
-  cell is red at stages 4-5 (`docs/SVM_IDENTITY_MAP_PDPT.md`).
+  cycle, and NMI/SMI delivery beyond the measured timer path.  The WinPE S3 /
+  AMD-V cell is required and **passes all five stages** in run **50361762297**
+  (2026-12-18; after the paging-provider `0bd941f` and NMI-doorbell `8c1df88`
+  fixes; see `docs/SVM_IDENTITY_MAP_PDPT.md` §5).  The WinPE S3 / VT-x cell
+  passes all five stages in the same run.
 * **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
   guest kernel can read or write the hypervisor.  This is a compatibility shim
   for a trusted single-tenant guest, not a security boundary

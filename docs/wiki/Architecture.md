@@ -76,45 +76,66 @@ The CR read/write shadows are per-CPU and published into the relocated image, so
 the exit path sees them ([`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c),
 [`hw/vmx/Vmx.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/Vmx.c)).
 
-## 4. The two images
+## 4. One image: the early copy
 
 UEFI loads the driver into `EfiBootServicesCode`/`EfiBootServicesData` memory.
 At `ExitBootServices` the OS takes ownership of the memory map and may reuse
-those pages - but the VMCS `HOST_RIP` points at the exit trampoline inside that
-image.  `VmxHostPrepare()`, called at driver entry, therefore:
+those pages - but the VMCS `HOST_RIP` (and the AMD-V exit path) points at code
+inside that image.  The driver therefore copies itself at the **very start of
+its entry point**, before any other initialization (`VmxHostRelocateSelfEarly`,
+called from `Sse42HvDxeEntry`):
 
 1. allocates a **relocated copy** of the loaded PE/COFF image as
-   `EfiReservedMemoryType` and copies code, data and BSS into it.  It is
-   deliberately *not* `EfiRuntimeServices*`: a loader's e820 conversion reports
-   runtime memory as usable RAM, and the OS would then hand the pages out and
-   overwrite the VMX state;
+   `EfiReservedMemoryType` below 4 GiB and byte-copies code, data and BSS into
+   it.  It is deliberately *not* `EfiRuntimeServices*`: a loader's e820
+   conversion reports runtime memory as usable RAM, and the OS would then hand
+   the pages out and overwrite the VMX/SVM state;
 2. walks the PE base-relocation directory and applies the delta to every
    absolute address in the copy;
-3. points `HOST_RIP` at the copy's `VmxAsmHostEntry` and allocates the per-CPU
-   VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks, GDT/TSS/IDT
-   slots) in the same reserved memory below 4 GiB.
+3. tail-jumps to the copied entry point.  The CPU gate, KATs, protocol
+   installs, event registration, AP bring-up, the deferred launch and every VM
+   exit then run from the copy; the original image is never executed again.
 
 ```
 UEFI-loaded image                                relocated copy
 EfiBootServicesCode / EfiBootServicesData        EfiReservedMemoryType
   .text  .data  .bss                               the same image at a new base
-  globals decided at driver entry                  HOST_RIP -> VmxAsmHostEntry
+  read only by the copy                            all code, data and callbacks
   freed when the OS takes the memory map           outlives ExitBootServices
-        |                                                 ^
-        |   VmxHostSyncScalar(&global, sizeof global)     |
-        +------------- per mutable global ---------------+
 ```
 
-The copy is a **snapshot, not a shared mapping**.  Every mutable global that code
-running from the copy reads must be explicitly published into it
-(`VmxHostSyncScalar()` and the S3/ACPI publish sites).  A forgotten publish is a
-stale read deep inside the exit path that looks like a guest bug, so the fields
-this design depends on are listed in `mCopySyncFields[]` and compared between
-original and copy before the guest is launched - and at `ReadyToBoot` when an
-entry-time launch has already happened - **in every build**.  Drift shows up as
-a refused launch or a startup line, not as a later fault
-([`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
-`VmxHostCheckCopySync`; [`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c)).
+There is no second copy and no post-copy snapshot to synchronize: a global or a
+callback registered after the jump already holds the copy's address.  The few
+values captured before the copy are mapped by `VmxHostGetRelocatedSymbol` /
+`VmxHostCopyOf`; once the driver runs from the copy those helpers are identity
+operations, as are `VmxHostSyncScalar` and the copy-sync comparison (kept for
+the pre-copy window;
+[`hw/vmx/VmxHost.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxHost.c),
+`VmxHostCheckCopySync`;
+[`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c)).
+The per-CPU VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks,
+GDT/TSS/IDT slots) and the identity page tables are allocated separately by
+`VmxHostPrepare()` below 4 GiB in `EfiReservedMemoryType`; the AMD-V backend
+builds its own identity map and adopts the shared copy through
+`SvmHostAdoptImageCopy()`.
+
+Library constructors run before the entry point and are the one place that
+could still capture a pointer into the original image; the fixed set this
+driver links was audited and stores only protocol and HOB pointers.
+
+**Layout sensitivity (measured).**  The WinPE-arm build is a DEBUG OVMF build of
+the driver, and its loaded image size has a hard effect on the WinPE VT-x cell:
+every run whose `SizeOfImage` was `0x127000` failed stage 4 at the same guest
+point (CPU0 XGETBV, then a broadcast NMI; no console, no marker, no ladder) and
+every run whose `SizeOfImage` was `<= 0x126000` passed.  The failing layout puts
+the copy at `0xBEACE000` (original image `0xBEBF5000..`); the passing layout
+puts it at `0xBEAD0000` (original `0xBEBF6000..`).  This was first bisected on
+2026-12-17: a CR-exit trace in SVM-only code pushed the image over the boundary
+and broke the VT-x cell; deleting the trace restored it (`edc9179` -> `979a95f`).
+The mechanism behind the boundary is still unknown (the failing and passing
+guest logs are identical up to the crash); the working rule is to check the
+WinPE-arm image's `SizeOfImage` after a change and bisect before calling a
+crossing a regression.  See [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).
 
 The exit path itself:
 

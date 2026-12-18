@@ -137,8 +137,10 @@ suppress the doorbell's own samples).
 A resolution is *stamped into every AP's status page*, not just the AP whose
 INIT triggered it: the OS's trampoline does not move during a boot, so a second
 bring-up of the same AP (or the next AP) needs neither the ICR nor the doorbell.
-That is also why the doorbell can be dropped once the set is resolved, as
-before.
+The NMI intercept itself is never dropped: it stays armed for the guest's whole
+life, so a ring in flight at resolution time is consumed in the host rather than
+delivered to the guest (WinPE run 50348414996 bugchecked `NMI_HARDWARE_FAILURE`
+when it was dropped; the marker is now `[AP-VV-DB] keep`).
 
 ## 3. What was measured
 
@@ -151,7 +153,7 @@ built from this branch, the pinned Bochs with the seventeen-patch harness series
 [Sse42Hv] SVM AP invariant: launch allowed - guest_visible=2 ...
 HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]...
 [AP-VV] source=Scan origin=Scan vv=0x00000097 ap=0x00000001 ...
-[AP-VV-DB] drop resolved=0x00000002 cpus=0x00000002
+[AP-VV-DB] keep resolved=0x00000002 cpus=0x00000002
 [AP-START] cpu=0x00000001 vv=0x00000097 csbase=0x00097000 starts=0x00000001
 [AP-VECTOR] vv=0x00000097 0xFA 0x0F 0x09 0xEA 0x08 0x10 0x00 0x96
 [AP-EXIT] #1 code=0x00000072 rip=0x00001076 cs=0x00096000 ...
@@ -163,6 +165,10 @@ GUEST: online=[0-1]
 GUEST: SMP-OK
 GUEST: DONE
 ```
+
+(The `[AP-VV-DB]` line read `drop` in the committed capture; the NMI intercept
+now stays armed and the line reads `keep` - see the 2026-12-18 note in §2 and
+`docs/SVM_ICR_NMI.md`.)
 
 The committed capture is `docs/logs/svm-ap-start-2cpu.txt` (with the pre-fix counterfactual), and `docs/logs/svm-ap-s3-2cpu.txt` is the S3 cycle.  `[AP-VECTOR]` is Linux's `trampoline_start` byte for byte (`cli; wbinvd; ljmpw
 $0x9600,$0x1008`), so the scan's vector and the state the AP starts in agree

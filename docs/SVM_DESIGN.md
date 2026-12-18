@@ -34,6 +34,23 @@
 > instructions" is a dated measurement of the round that produced it - not a
 > description of the current tree, which carries both back-ends and selects one
 > at runtime.
+>
+> **2026-12-18: single-image early copy.**  The image copy is now made once, at
+> the very first instruction of the driver entry (`VmxHostRelocateSelfEarly`),
+> and the driver runs from it; `SvmHostPrepare()` only builds this backend's
+> identity page tables (`SvmHostAdoptImageCopy()` records the bases before the
+> copy).  Earlier sections that describe this backend building its own copy in
+> `SvmHostPrepare()` and publishing fields into a separate relocated image (the
+> copy-sync manifest, `SvmHostSyncScalar` call sites) are design history: those
+> publishes are identity operations now and the manifest compares one image with
+> itself.  Two further WinPE AMD-V defects were fixed the same day and are
+> recorded in `docs/CI.md` ("The WinPE S3 cells") and
+> `SVM_IDENTITY_MAP_PDPT.md` §5: the paging-state provider was withdrawn in
+> guest mode by the deferred launch's continuation (`SvmPagingStateProviderOff`
+> ran as the guest's first instruction; fixed in `0bd941f`), and the NMI
+> doorbell intercept was dropped too early (a pending in-flight ring became a
+> guest `NMI_HARDWARE_FAILURE`; fixed in `8c1df88` by keeping
+> `SVM_INTERCEPT_NMI` armed for the guest's life).
 
 Status: **branch started, scaffold landed, and the minimal VMRUN test runs
 in Bochs on both a K8-class (no NPT) and a K10-class model.  Phase 2 is in:

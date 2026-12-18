@@ -1032,7 +1032,7 @@ on a non-AMD CPU (`CiVvIsAmd`) - three times:
 | `cpu: model=` | vCPU | what runs | what the log must show |
 |---|---|---|---|
 | `core2_penryn_t9600` | 1 | the VT-x path | `backend: gate SELECTED=VMX`, `backend: launch SELECTED=VMX`, `SVM-entry-calls=0`, KAT complete, `initialising VMX`, deferred `VMLAUNCH`, the post-launch guest CPUID and `guest workload done`; **no `[Sse42Hv] SVM` line at all** |
-| `turion64_tyler` | 3 | the AMD-V path | `backend: gate SELECTED=SVM`, `VMX-entry-calls=0`, `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached`, `[AP-PARKED]`, `[AP-VV] source=Scan`, `[AP-VV] source=Cache`, `[AP-VV-DB] drop`, both launcher tiers `PASS`, `guest workload done`; **no `initialising VMX` / `VMLAUNCH` / `VmxInitialize` line** |
+| `turion64_tyler` | 3 | the AMD-V path | `backend: gate SELECTED=SVM`, `VMX-entry-calls=0`, `the SVM backend is INSTALLED`, `SVM: deferred launch ARMED`, `SVM identity map: PASS`, `SVM: ExitBootServices handoff`, `SVM M3: payload CPUID.40000000H reached`, `[AP-PARKED]`, `[AP-VV] source=Scan`, `[AP-VV] source=Cache`, `[AP-VV-DB] keep`, both launcher tiers `PASS`, `guest workload done`; **no `initialising VMX` / `VMLAUNCH` / `VmxInitialize` line** |
 | `p4_prescott_celeron_336` | 1 | neither | the named `CPUID.1H:ECX.VMX=0` refusal, then the `no usable virtualization backend` summary; no VMX init, no SVM install, no launch, and the guest workload never runs |
 
 Three vCPUs on the AMD model, not two: the cache tier is the **second** parked
@@ -1132,7 +1132,7 @@ vCPUs, `guest-normal.bin`).** The run reaches:
 [Sse42Hv] SVM AP invariant: launch allowed - guest_visible=2 ...
 HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]...
 [AP-VV] source=Scan origin=Scan vv=0x00000097 ...
-[AP-VV-DB] drop resolved=0x00000002 cpus=0x00000002
+[AP-VV-DB] keep resolved=0x00000002 cpus=0x00000002
 [AP-START] cpu=0x00000001 vv=0x00000097 csbase=0x00097000 starts=0x00000001
 [AP-VECTOR] vv=0x00000097 0xFA 0x0F 0x09 0xEA 0x08 0x10 0x00 0x96
 [AP-EXIT] #1 code=0x00000072 (CPUID) rip=0x1076 ...
@@ -1472,7 +1472,7 @@ fail-closes; the same firmware on the full seventeen-patch build reports
 `cpuid=1 hlt=1 other=0`.  A local AMD result is meaningless unless the
 emulator is the full series.
 
-### The four-cell S3 matrix (2026-12-16)
+### The four-cell S3 matrix (2026-12-16; all four green 2026-12-18)
 
 The real-OS S3 evidence is **four required cells**: two backends x two real
 guests.  Each cell has its own assertion and fails the gate on its own evidence;
@@ -1516,8 +1516,33 @@ AMD-V cell passes stages 1-3 and fails stages 4-5 - the Windows kernel
 triple-faults (`int3` at `nt!RtlpBreakWithStatusInstruction`, invalid IDT
 gate, `#VMEXIT SHUTDOWN 0x7F`) and the host SHUTDOWN handler then #GPs at
 `0x9D008` (the S3-SVM wake page executed as 64-bit code).  The cell is
-required, so the four-cell matrix is 3 green / 1 red until that defect is
-fixed; details in "Measured state at the time of writing" below.
+required, so the four-cell matrix was then 3 green / 1 red until that defect
+was fixed; details in "Measured state at the time of writing" below.
+
+**Update (2026-12-18): the four-cell matrix is green.**  Commits `13339be` and
+`adcf029` make the image copy once, at the first instruction of the driver
+entry, and run everything from it (see "The WinPE S3 cells" ->
+"2026-12-18: ..." for the mechanism, the WinPE layout boundary and the run
+ids).  The cell history on 2026-12-18:
+
+* VT-x passed from run **50324982783** (`adcf029`, the restored `0x126000`
+  layout) on;
+* the AMD-V cell stayed red at its first post-launch `POPCNT` `#UD` until the
+  paging-provider fix (`0bd941f`, run **50348414996**, which got the Windows
+  kernel to a bugcheck screen), and then at `NMI_HARDWARE_FAILURE` until the
+  NMI-doorbell intercept fix (`8c1df88`);
+* **run 50361762297** (`8c1df88`) passes **both WinPE cells, all five stages**
+  (VT-x and AMD-V), the AMD-V journal carrying the five S3 markers
+  (`WINPE-CONSOLE-REACHED-50361762297-AMD2-11247-26510`);
+* the Linux S3 cells are green in the same commit's rig run **50361762326**
+  (`boot VT-x 2-vCPU S3`, `boot Linux 2-vCPU S3 ...`, `boot AMD-V 2-vCPU S3
+  with Linux`).
+
+The four-cell matrix is therefore **4 green / 0 red on `8c1df88`** (Linux S3
+VT-x and AMD-V in `rig`; WinPE S3 VT-x and AMD-V in `winpe`).  The 2026-12-16
+text above remains as the history of the earlier identity-map and triple-fault
+defects; the two `EXPERIMENTAL, not required` rig arms are outside the matrix
+and remain red as before.
 
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
@@ -2825,7 +2850,8 @@ The measured state, the guest's verbatim output and the viogpudo finding are in
 `docs/WINPE_VGPU_S3.md`; the four real-OS S3 cells are in "The four-cell S3
 matrix (2026-12-16)" above.
 
-**Measured state at the time of writing.**
+**Measured state at the time of writing (2026-12-16, before the early-copy
+restructure).**
 
 * *WinPE S3 / VT-x:* run **49842423562** (`core2_penryn_t9600`, 2 vCPU,
   3072 MB, commit `3fcf210`) passed stages 1-4 (KAT, BDS -> Windows Boot
@@ -2853,6 +2879,133 @@ matrix (2026-12-16)" above.
   host SHUTDOWN handler then #GPs at `0x9D008` (the S3-SVM wake page error
   code 0x38, run as 64-bit code).  Root cause, counterfactual, guard and local
   evidence: `docs/SVM_IDENTITY_MAP_PDPT.md`.  The cell stays required.
+
+**2026-12-18: the single-image early copy, the WinPE layout boundary, and the
+two AMD-V defects that kept the WinPE AMD-V cell red (the paging provider and
+the NMI doorbell).**
+
+* **One image, copied at the first instruction of entry.**  Commit `13339be`
+  makes the copy at the very start of `Sse42HvDxeEntry`
+  (`VmxHostRelocateSelfEarly`: allocate `EfiReservedMemoryType` below 4 GiB,
+  CopyMem the whole image, apply the PE/COFF base relocations, jump to the
+  copied entry point).  The CPU gate, KATs, protocol installs, event
+  registrations, AP bring-up, the deferred launch and every VM exit run from
+  the copy; the original image is never executed again.  Commit `adcf029`
+  removed the dead late-copy/relocation fallback from
+  `VmxHostPrepare()`/`SvmHostPrepare()`: both now refuse to prepare without the
+  early copy.  `docs/wiki/Architecture.md` §4 and `README.md` §4.3 describe the
+  model; the copy-sync publish sites and the `mCopySyncFields[]` manifest are
+  identity operations kept as a record of the fields the launch depends on
+  (`SvmHostSyncScalar()`/`SvmHostCheckCopySync()` now compare one image with
+  itself).  The remaining two-image comments in `hw/svm/` were rewritten for
+  the single-image model in commit `8c1df88`.
+
+* **The WinPE VT-x layout boundary (`SizeOfImage` 0x127000).**  Run
+  **50310364969** (commit `13339be`) failed the required VT-x cell in both
+  attempts: the WinPE-arm driver image had `SizeOfImage` `0x127000`, the copy
+  landed at `0xBEACE000` (original image `0xBEBF5000..`), and stage 4 failed
+  (0.1% desktop, 0 text rows, no marker, no journal) with the guest's broadcast
+  NMI at the end of COM2 (`root NMI delivered to cpu1 ... rip=0xBEAD0ADF` in
+  attempt 1, `...rip=0xBEADC1E7` in attempt 2; both attempts identical).  Every
+  WinPE VT-x failure in the saved artifact set (20 of 20, plus these two
+  attempts) has `SizeOfImage` `0x127000`; every pass (20 of 20, including
+  `efa3661`'s run 50246381044) has `SizeOfImage` `<= 0x126000` and the copy at
+  `>= 0xBEAD0000`.  The failing and passing guest logs are identical up to the
+  crash (same CR3w loop, same `access_read_linear()` burst, same guest RIPs;
+  only host/guest addresses differ) and the crash is at the same guest point
+  every time, so this is the layout sensitivity first bisected on 2026-12-17 (a
+  CR-exit trace in SVM-only code pushed the image over the boundary and broke
+  the VT-x cell; `edc9179` -> `979a95f`), not a defect in the early-copy
+  restructure.  Removing the dead late-copy fallback (`adcf029`) shrank the
+  WinPE-arm image back to `SizeOfImage` `0x126000` (`.text` `0x56dfb`, `.reloc`
+  at RVA `0x125000`; measured from run 50324982783's `ovmf-winpe` artifact),
+  the same geometry as the passing runs.  Gating the hot-path traces out of the
+  default build (`9de21e0`, see below) shrank the image further: run
+  50348414996's `ovmf-winpe` artifact is `SizeOfImage` `0x126000`, `.text`
+  `0x56a43` (ends `0x57a43`, about `0x5bd` bytes below the `0x58000` `.rdata`
+  start), `.reloc` at RVA `0x125000`; run 50361762297 (`8c1df88`) is
+  `SizeOfImage` `0x126000`, `.text` `0x569a8` (ends `0x579a8`, about `0x658`
+  bytes of `.text` headroom), `.reloc` at RVA `0x125000`.  The mechanism
+  behind the boundary is still unknown; the operational rule is to check the
+  WinPE-arm image's `SizeOfImage` after a change (and to keep `.text` below
+  `0x58000`).
+
+* **WinPE run 50324982783** (commit `adcf029`, 2026-12-18): the **VT-x cell
+  passes** all five stages (`49.9% desktop, 42.1% console client, 1.39% text,
+  95 text rows`; marker `...-VTX2-2382-30853`; `NPROC=2`; the complete
+  five-marker S3 journal; stage 5 PASS) and the extracted firmware's driver is
+  the `0x126000` image.  The **AMD-V cell is red at stage 4**: stages 1-3 pass
+  (`SVM identity map: PASS`, `SVM: deferred launch ARMED`,
+  `ExitBootServices handoff`, `first #VMEXIT code=0x72`, `MADT enabled=2 of 2`,
+  guest CR3 `0x1AD000`) and the first post-launch `#UD` is
+  `popcnt rcx, [rdx+0x10]` at `nt!MmGetControlAreaPartition+0x68`
+  (`rdx=0xFFFFF80395415280`), with `#UD emulation failed
+  status=0x8000000000000011` (`EFI_NO_MAPPING`).
+
+* **The AMD-V POPCNT `#UD`: the paging provider was cleared by the guest's
+  first instruction.**  Commit `a3438fb` added bounded, one-shot diagnostics
+  (walker state, provider presence, VMCB state at the first `#UD`); run
+  **50335905882** printed
+  `first #UD state: cr0=0x80050033 cr3=0x1AD000 cr4=0x6F8 cpl=0 efer=0x5D01` and
+  `emu: guest-memory read failed No mapping at ...; state cr0=0x80010033
+  cr3=0xBFB60000 ... provider=0 pf=0x0`.  The VMCB state was the guest's own;
+  the walk used the live host CR3 (`0xBFB60000`, the identity map) because
+  `mPagingStateProvider[CPU]` was NULL.  The deferred launch is a capture: on
+  success the instruction after the `call AsmSvmLaunchGuest` is the guest's
+  first instruction, so the continuation of `SvmDeferredLaunch` runs in GUEST
+  mode - and `SvmPagingStateProviderOff()` sat between the call and the
+  host/guest mode check, so the guest itself cleared the provider before its
+  first emulated instruction.  Commit `0bd941f` moves the `Off()` into the
+  HOST-mode branch; the provider stays published for the guest's life.  Run
+  **50348414996** (`0bd941f`): VT-x passes all five stages; AMD-V emulates the
+  first `#UD`, starts the AP (`[AP-START]`, 16 recorded exits) and boots the
+  Windows kernel to a bugcheck screen: **`Stop code: NMI_HARDWARE_FAILURE`**
+  (0x80).
+
+* **The second AMD-V defect: the NMI doorbell intercept was dropped too early.**
+  Run 50348414996's Bochs log shows 27 `[APIC0] Deliver NMI` in a row while the
+  AP's ring loop waited for its `VV`: the capture resolved on the first ring
+  while the BSP's scan was still running and the AP kept ringing, the old
+  `SvmApVvDoorbellDisarm()` cleared `SVM_INTERCEPT_NMI` once every AP carried a
+  `VV`, and the pending NMI was delivered to the guest as a hardware NMI.
+  Commit `8c1df88` keeps the NMI intercept armed for the guest's whole life
+  (the KVM shape): `SvmApVvDoorbellSettle()` only reports the resolved mask
+  (`[AP-VV-DB] keep`), `SvmApHandleNmi()` consumes in-flight/later rings by the
+  AP's `DoorbellSeq != DoorbellAck` flag and forwards only a real NMI once
+  through `EVENTINJ`; a capture miss no longer clears it either.  Result: run
+  **50361762297** (`8c1df88`, 2026-12-18) is **green on both WinPE cells** -
+  the VT-x cell passes all five stages (`49.9% desktop, 42.1% console client,
+  1.38% text, 95 text rows`; marker `...-VTX2-7988-14737`; `NPROC=2`; the
+  five-marker journal; KAT 269/265) and the **AMD-V cell passes all five
+  stages** (`49.9% desktop, 42.1% console client, 1.39% text, 95 text rows`;
+  marker `...-AMD2-11247-26510`; `NPROC=2`; `[AP-PARKED]` + `[AP-START]`; the
+  guest's own journal carries LADDER-START, BEFORE-SLEEP, AFTER-SLEEP rc=0,
+  LADDER-DONE and `powercfg /a`).  The AMD-V guest's first post-launch `#UD` is
+  emulated with the VMCB state (`first #UD state: cr0=0x80050033 cr3=0x1AD000
+  cr4=0x6F8 cpl=0 efer=0x5D01`), the AP's first `#UD` too, and the journal
+  marker is `WINPE-CONSOLE-REACHED-50361762297-AMD2-11247-26510`.  The
+  **Linux S3 cells** (VT-x and AMD-V) are green in the same commit's rig run
+  **50361762326** (`boot VT-x 2-vCPU S3 - FACS wake chain + PI boot script`,
+  `boot Linux 2-vCPU S3 guest through the PI resume, AP back online`,
+  `boot AMD-V 2-vCPU S3 with Linux - SLP_EN trap, VMRUN re-arm, guest resume`
+  all success), so the **four-cell matrix is 4 green / 0 red** on `8c1df88`.
+  The two `EXPERIMENTAL, not required` rig arms (boot-menu + Linux payload,
+  Linux x2APIC guest) remain red, as they were before; they are not part of
+  the matrix.
+
+* **Hot-path traces off the COM port by default.**  The WinPE AMD-V log of run
+  50324982783 had 285 `RDMSR EFER` lines, 63 MSR-exit lines, 64 I/O lines, 16
+  `CPUID.1` lines and 8 guest-state lines on the BSP exit path alone; at ~9 ms
+  per COM2 line (115200 baud, IF=0) that is ~4 s of vCPU stalls, and Windows
+  has 200 us-class timeouts in its early kernel/AP bring-up.  Commit `9de21e0`
+  puts the per-exit traces (SVM MSR/EFER/I/O/HLT, the VT-x `MODE` print, the
+  `CPUID.1` APIC-ID diagnostic) behind `PcdSse42HvHotPathTrace` (FeaturePcd,
+  default FALSE, so they compile out of the shipped/WinPE image); the ring
+  recording and the triple-fault ring dump are untouched, and the
+  circular-buffer transport (`PcdSse42HvDebugTransport=1`, `BX_LOG_RING`, Bochs
+  patch 0003) remains the supported way to get a noisy log without COM cost.
+  The one-shot failure diagnostics from `a3438fb` stay on COM2.  Measured: the
+  WinPE-arm `.text` went from `0x56f18` (`a3438fb`) to `0x56a43` (`0bd941f`).
 
 ### What it does not prove
 

@@ -105,19 +105,27 @@ the cumulative `scans=` / `icr_reads=`.
 
 If nothing resolved, no VV is published: the AP's stub times out, the AP stays
 parked, `SvmApFailClosed()`/the one-CPU pin stand, and the guest's visible CPU
-set stays one.  A miss also drops the NMI doorbell (there is nothing left for
-it to announce).
+set stays one.  The NMI intercept stays armed (see below), so a late ring from a
+parked AP is consumed in the host by its DoorbellSeq flag and never becomes a
+guest NMI.
 
 ### The doorbell's lifetime
 
 Before this change the NMI intercept was dropped together with the capture
 window.  That is wrong once a second AP must be answered from the cache: the
 doorbell is the deterministic exit at *each* AP's INIT.  `SvmApIcrDisarm()` now
-drops only PAUSE+RDTSC; the NMI intercept is dropped by
-`SvmApVvDoorbellDisarm()` once every parked AP carries a `VV`
-(`[AP-VV-DB] drop resolved=...`), or by a capture miss (tier 4 for everyone).
-While the doorbell is armed a real NMI still costs one host exit and is
-forwarded unchanged through the existing host-take + EVENTINJ path.
+drops only PAUSE+RDTSC.  The NMI intercept is **never** dropped: it stays armed
+for the guest's whole life.  The earlier design cleared it in
+`SvmApVvDoorbellDisarm()` once every parked AP carried a `VV`
+(`[AP-VV-DB] drop resolved=...`) or on a capture miss; WinPE AMD-V run
+**50348414996** (2026-12-18) showed why that races: the capture resolved on the
+first ring while the AP was still ringing during the BSP's scan, the pending
+NMI was latched, and clearing the guard delivered it to the Windows guest as a
+hardware NMI (`NMI_HARDWARE_FAILURE`, 0x80).  `SvmApVvDoorbellSettle()` now only
+reports the mask (`[AP-VV-DB] keep resolved=...`); `SvmApHandleNmi()` consumes
+in-flight/later rings by the `DoorbellSeq != DoorbellAck` flag and forwards only
+a real NMI (Seq == Ack) once through the host-take + EVENTINJ path.  The
+`[AP-VV-DB] drop` lines in the captures below are the pre-change logs.
 
 ### Invalidation at the boot/resume boundary
 

@@ -3726,8 +3726,9 @@ Sse42HvArmBootServicesRepair (
   gCompatBsState = 1;
 
   //
-  // The VM-exit path executes from the relocated image and reads its own
-  // .data, so publish all three into that copy (VmxHostSyncScalar).
+  // The driver runs from the relocated copy, so these globals and the VM-exit
+  // path share one .data image; the publish calls are identity operations in
+  // the single-image model and are kept for values captured before the copy.
   //
   VmxHostSyncScalar (&gCompatSavedBs, sizeof (gCompatSavedBs));
   VmxHostSyncScalar (&gCompatBsPhys, sizeof (gCompatBsPhys));
@@ -4368,12 +4369,10 @@ Sse42HvReadyToBootCallback (
   S3WakeChainPrepare ();
   Sse42HvAcpiLateUpdate ();
   //
-  // AMD-V: the SLP_EN trap and the wake entry run from the relocated copy, so
-  // the arm state the late ACPI rescan just completed must be published into
-  // that copy before ExitBootServices.  A no-op on VT-x (whose copy is
-  // published through gVmxContext instead) - but only a no-op if it is not
-  // CALLED there: with both back-ends in one image the backend test is
-  // explicit, so an Intel boot never enters the AMD-V S3 publisher.
+  // AMD-V: the SLP_EN trap and the wake entry run from the same relocated copy
+  // the driver has executed from since entry, so the publish inside this call
+  // is an identity operation.  The backend test is still explicit, so an Intel
+  // boot never enters the AMD-V S3 publisher.
   //
   if (gSse42HvBackend == Sse42HvBackendSvm) {
     S3SvmSyncArmState ();
@@ -4497,9 +4496,10 @@ Sse42HvReadyToBootCallback (
     mCopySyncRan = TRUE;
     if (Drift != 0) {
       //
-      // A publish was forgotten: the exit path is reading the copy's stale
-      // value.  Before the launch this is a hard reason to refuse; after it
-      // (the callback can run as the guest) the ERROR line is the only option.
+      // In the two-image design a forgotten publish left the exit path reading
+      // a stale copy; in the single-image model both sides are the same .data
+      // image, so Drift is always 0.  The refusal is kept for the pre-copy
+      // window and for any future split.
       //
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] COPY-SYNC: %lu field(s) drifted - refusing the guest "
@@ -5062,9 +5062,9 @@ ApSelfStartProbeSipiWake (
 
   for (Try = 0; Try < 8; Try++) {
     //
-    // Publish the probe in both copies: the AP's handler runs from the
-    // relocated image and clears the relocated flag, the original copy is
-    // kept in step so a later VmxHostSyncCpuState cannot resurrect it.
+    // The AP's handler and this helper run in the same relocated copy, so the
+    // two names below resolve to the same slot; both writes are kept so the
+    // probe also works if the helper is ever reached before the copy is made.
     //
     Relocated->ProbeSipiPending = 1;
     gVmxContext[CpuIndex].ProbeSipiPending = 1;

@@ -2359,7 +2359,7 @@ SvmApSerialHex (
 // Per-CPU line assembly for the host-mode COM2 writers, plus the COM2 UART
 // lock they share.  Measured on the 3-vCPU two-model arm (run 49076427785):
 // the BSP's exit handler prints "[AP-VV] source=Cache ..." and "[AP-VV-DB]
-// drop ..." while an AP's own exit handler prints its [AP-START]/[AP-VECTOR]
+// keep ..." while an AP's own exit handler prints its [AP-START]/[AP-VECTOR]
 // lines, and because the per-field writers below poll THRE only per field,
 // the characters of two CPUs' lines interleave on the shared UART and neither
 // line is legible.  The fix is line-atomics: every host-mode fragment is
