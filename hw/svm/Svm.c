@@ -4932,7 +4932,14 @@ SvmExitDispatch (
       UINT64  UdLinear;
 
       Stats->FirstUdRip = Guest->OrigRip;
-      UdLinear = Vmcb->Save.Cs.Base + Guest->OrigRip;
+      //
+      // Dump the bytes AFTER the opcode: the WinPE AMD-V first #UD is
+      // F3 48 0F B8 (POPCNT r64) at 0xFFFFF80674344A20 and the ModRM/SIB/disp
+      // that form the operand sit at rip+4.  Keep the same 4-byte dump so the
+      // code size (and the relocated layout the VT-x cell is sensitive to)
+      // stays as close as possible.
+      //
+      UdLinear = Vmcb->Save.Cs.Base + Guest->OrigRip + 4;
       if (!SvmGuestIs64Bit (Vmcb)) {
         UdLinear &= 0xFFFFFFFFULL;
       }
