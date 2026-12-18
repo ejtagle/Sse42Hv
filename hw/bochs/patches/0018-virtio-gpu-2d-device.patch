@@ -73,7 +73,7 @@ new file mode 100644
 index 0000000..b855307
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1540 @@
+@@ -0,0 +1,1551 @@
 +/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -294,15 +294,26 @@ index 0000000..b855307
 +  // fills vid/did/rev/class/header/irq, so without these writes the device
 +  // reads as SUBSYS_00000000 - and the vendor viogpudo.inf matches exactly
 +  // PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01 (no bare VID/DID fallback),
-+  // so nothing would bind.  QEMU reserves subsystem 0x1100 / vendor 0x1AF4
-+  // for its emulated virtio devices (docs/specs/pci-ids.rst: "The 1100
-+  // device ID is used as PCI Subsystem ID for existing hardware devices
++  // so nothing would bind.  QEMU reserves subsystem vendor 0x1AF4 / subsystem
++  // ID 0x1100 for its emulated virtio devices (docs/specs/pci-ids.rst: "The
++  // 1100 device ID is used as PCI Subsystem ID for existing hardware devices
 +  // emulated by qemu"), and a real Windows host enumerates virtio-gpu as
 +  // SUBSYS_11001AF4.  Mirror that here so the unmodified vendor driver binds.
-+  pci_conf[0x2C] = 0x00;                       // subsystem ID 0x1100 (lo)
-+  pci_conf[0x2D] = 0x11;                       // subsystem ID 0x1100 (hi)
-+  pci_conf[0x2E] = 0xF4;                       // subsystem vendor 0x1AF4 (lo)
-+  pci_conf[0x2F] = 0x1A;                       // subsystem vendor 0x1AF4 (hi)
++  //
++  // PCI header layout (Linux include/uapi/linux/pci_regs.h):
++  //   0x2C = SUBSYSTEM VENDOR ID, 0x2E = SUBSYSTEM ID
++  // and Windows builds its hardware ID as
++  //   SUBSYS_<subsystem ID><subsystem vendor>
++  // (Microsoft "Identifiers for PCI devices": SUBSYS_s(4)n(4)).
++  // The first version of this patch wrote the two words the other way round
++  // (0x2C=0x1100, 0x2E=0x1AF4), so the guest enumerated SUBSYS_1AF41100 and
++  // viogpudo never bound (measured runs 49842423562 and 50371677849).  Swap
++  // them: 0x2C takes the subsystem VENDOR (0x1AF4), 0x2E the subsystem ID
++  // (0x1100), which yields SUBSYS_11001AF4.
++  pci_conf[0x2C] = 0xF4;                       // subsystem vendor 0x1AF4 (lo)
++  pci_conf[0x2D] = 0x1A;                       // subsystem vendor 0x1AF4 (hi)
++  pci_conf[0x2E] = 0x00;                       // subsystem ID 0x1100 (lo)
++  pci_conf[0x2F] = 0x11;                       // subsystem ID 0x1100 (hi)
 +
 +  // BAR0: 64-bit memory, 16 KiB, prefetchable.  The low nibble must read
 +  // 0x4 before the bus sizes it (same pattern as the xHCI/NVMe models).
