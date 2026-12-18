@@ -1711,24 +1711,27 @@ SvmRunIdentityMapTest (
 //
 #if SSE42HV_SVM_LAUNCH
 /**
-  Build the runtime-surviving copy of this image (the SVM twin of
-  VmxHostPrepare's relocation): allocate EfiReservedMemoryType below 4 GiB,
-  byte-copy, apply the PE/COFF base relocations so the copy's absolute addresses
-  point at the copy, build this backend's own identity page tables from
-  EfiReservedMemoryType, and publish the copy base and the PML4 physical address
-  into the copy.  Called at driver entry, before any guest can run that late.
+  Build this backend's identity page tables (0..4 GiB, 2 MiB pages, the top
+  512 MiB of that as UC) from EfiReservedMemoryType and publish the PML4
+  physical address.  The runtime-surviving copy of the image was already made at
+  the very start of the driver entry by the vendor-neutral
+  VmxHostRelocateSelfEarly(), which also called SvmHostAdoptImageCopy(); the
+  driver runs from that copy and there is no second copy here.  Called at
+  driver entry, before any guest can run.
 
   The differences from the VT-x twin, both load-bearing:
-    * the identity map is mapped 0..4 GiB with 2 MiB pages and the top 512 MiB of
-      that as UC, and the relocated image is FORCED below 4 GiB - the SVM host
-      CR3 is whatever the driver installs (VMX's is a VMCS host field), so the
-      map has to be built and installed by this backend rather than inherited;
+    * this backend builds and installs its own identity map (the SVM host CR3 is
+      whatever the driver installs; VMX's is a VMCS host field), and the copy is
+      FORCED below 4 GiB so one map covers both the exit path and every
+      guest-physical access it makes;
     * nothing here touches a VMX MSR or the VMX arena: on a K8 those are #GP.
 
-  @param[in] ImageHandle  The driver's own image handle.
+  @param[in] ImageHandle  The driver's own image handle (unused; kept so the
+                          signature matches the VT-x prepare hook).
 
-  @retval EFI_SUCCESS  The copy exists and its physical addresses are published.
-  @retval other       Nothing was published; the deferred launch must refuse.
+  @retval EFI_SUCCESS  The identity map is built and its physical address is
+                       published.
+  @retval other        Nothing was published; the deferred launch must refuse.
 **/
 EFI_STATUS
 SvmHostPrepare (

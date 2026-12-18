@@ -1907,20 +1907,18 @@ VmxRead (
 //                     image is never referenced again.
 //   VmxHostPrepare  - allocate the host block (arena, GDT/TSS/private IDT,
 //                     identity page tables) inside the copy.  The image copy
-//                     itself is normally already made by
-//                     VmxHostRelocateSelfEarly; the in-function copy remains
-//                     only as a self-contained fallback.
-//   VmxHostSyncState - refresh the per-CPU gVmxContext snapshot in the
-//                     copy (call after any field is updated post-prepare).
+//                     is already made by VmxHostRelocateSelfEarly; there is
+//                     no second copy, and a caller without the early copy is
+//                     refused.
+//   VmxHostSyncState - publish the per-CPU gVmxContext snapshot into the
+//                     relocated copy.  With the single-image design the caller
+//                     already runs in the copy, so it is an identity operation
+//                     kept for the pre-copy call sites.
 //   VmxHostNotifyExitBootServices - record the transition so no future
 //                     teardown path touches gBS after the OS owns the
 //                     machine.  No-op today except for the snapshot.
-//   VmxHostTeardown  - release the relocated image and the runtime arena.
-//                     v48 (audit H-02): called only from the native-fallback
-//                     path that runs when NO AP was ever launched.  After an
-//                     AP launch it is deliberately not called: the APs halt
-//                     inside the relocated image, so freeing it would be a
-//                     use-after-free (the refusal path POST-halts instead).
+//   VmxHostTeardown  - release the runtime arena.  The relocated image is NOT
+//                     freed: the caller and every launched AP execute from it.
 // -------------------------------------------------------------------
 EFI_STATUS
 VmxHostRelocateSelfEarly (

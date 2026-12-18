@@ -22,42 +22,45 @@
   THE FIX
   -------
 
-  VmxHostPrepare() does three things at driver entry:
+  The image is copied at the very START of the driver entry, before any other
+  initialization, by VmxHostRelocateSelfEarly() (called from the entry
+  wrapper, Sse42HvDxeEntry):
 
-    1. Allocates a runtime-surviving block as EfiReservedMemoryType for the
-       relocated image copy, and a second EfiReservedMemoryType block for the
-       per-CPU VMX state arena.  Reserved memory survives ExitBootServices and
-       is reported to the OS as reserved, so it is never handed out: runtime
-       memory is reported as usable RAM by a loader's e820 conversion and
-       would be recycled (see the allocation comment in VmxHostPrepare).
+    1. It allocates a runtime-surviving block as EfiReservedMemoryType for the
+       relocated image copy below 4 GiB.  Reserved memory survives
+       ExitBootServices and is reported to the OS as reserved, so it is never
+       handed out: runtime memory is reported as usable RAM by a loader's
+       e820 conversion and would be recycled.  The per-CPU VMX state arena is
+       allocated the same way in VmxHostPrepare().
 
-    2. memcpy's the entire loaded PE/COFF image (code + data + BSS)
-       into the EfiReservedMemoryType region.
+    2. It memcpy's the entire loaded PE/COFF image (code + data + BSS) into
+       that block and walks the PE/COFF base-relocation directory, applying
+       delta = (new base - original base) to every absolute address embedded
+       in the image.  After this step every `movabs $sym` in the copy resolves
+       to the copy's addresses, not the original's.  PC-relative `call`/`jmp`
+       instructions need no fixup (their offset is preserved by the byte
+       copy).
 
-    3. Walks the PE/COFF base-relocation directory and applies
-       delta = (new base - original base) to every absolute address
-       embedded in the image.  After this step every `movabs $sym`
-       in the copied trampoline resolves to the copied image's
-       addresses, not the original's.  PC-relative `call`/`jmp`
-       instructions need no fixup (their offset is preserved by the
-       byte copy).
+    3. It tail-jumps to the copied entry point.  Everything that follows - the
+       CPU gate, the KATs, protocol installs, event registration, AP bring-up,
+       the deferred launch and every VM exit - runs from the copy; the
+       original image is only read (by the copy itself), never executed again.
 
-  VmxHostGetRelocatedSymbol(OriginalAddr) maps any address in the
-  original image to its corresponding address in the relocated copy.
-  VmxSetupVmcsHost() uses it to write the relocated VmxAsmHostEntry
-  address into VMCS HOST_RIP - so VM-exits after ExitBootServices land
-  in the surviving copy, not the freed original.
+  Because the copy predates every pointer that is stored in the image, no
+  post-copy synchronization is needed: a global or a callback registered after
+  the jump already holds the copy's address.  The original-image mapping
+  helpers (VmxHostGetRelocatedSymbol / VmxHostCopyOf / VmxHostSyncScalar)
+  remain for the few values that were captured before the copy; once the
+  driver runs from the copy they are identity operations.
 
   HONEST CAVEAT
   -------------
 
-  PE relocation adjusts addresses embedded in the image, but it does
-  not synchronize data initialized after the image copy.  The public
-  host block and each per-CPU VMX context are therefore explicitly
-  copied into the relocated image after initialization.  This remains
-  a snapshot-based design and every newly added mutable global must be
-  audited; the authoritative runtime-state architecture is not yet a
-  shared reserved-memory block.
+  Library constructors (which run before the driver entry point) are the one
+  place that can still capture a pointer into the original image.  The fixed
+  set of constructors this driver links was audited and stores only protocol
+  and HOB pointers.  A newly added library with a constructor must be audited
+  with the same rule.
 
   END-TO-END VERIFICATION
   -----------------------
@@ -1490,8 +1493,14 @@ VmxHostRelocateSelfEarly (
 // -------------------------------------------------------------------
 // VmxHostPrepare
 //
-//   ImageHandle   the driver's own image handle (passed to its entry
-//                 point by the DXE core).
+//   Builds the root-mode infrastructure the VM-exit path needs (arena,
+//   identity page tables, private GDT/TSS, private IDT) and caches the
+//   VMX capability bits.  The relocated image copy was already made at
+//   the start of the driver entry by VmxHostRelocateSelfEarly() and the
+//   driver is running from it; there is no second copy and no fallback.
+//
+//   ImageHandle   the driver's own image handle (unused; kept so the
+//                 signature matches the shared prepare hook).
 //   NumCpus       number of logical CPUs to size the per-CPU arena for.
 // -------------------------------------------------------------------
 EFI_STATUS
@@ -1500,13 +1509,24 @@ VmxHostPrepare (
   IN UINTN        NumCpus
   )
 {
-  EFI_STATUS                 Status;
-  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
-  UINTN                      ImagePages;
-  UINTN                      ArenaPages;
-  EFI_PHYSICAL_ADDRESS       ImagePhys;
-  EFI_PHYSICAL_ADDRESS       ArenaPhys;
-  BOOLEAN                    ImageCreatedHere;
+  EFI_STATUS            Status;
+  UINTN                 ArenaPages;
+  EFI_PHYSICAL_ADDRESS  ArenaPhys;
+
+  //
+  // The relocated image copy is made at the very START of the driver entry,
+  // before ANY other initialization, by VmxHostRelocateSelfEarly(), and the
+  // driver has been running from that copy since.  There is no second copy
+  // and no fallback here: reaching this function without the early copy
+  // cannot happen through the entry point, and refusing is the only safe
+  // answer if it ever does.
+  //
+  (VOID)ImageHandle;
+  if (mRelocatedImageBase == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: no early image copy - refusing to prepare\n"));
+    return EFI_NOT_READY;
+  }
 
   if (NumCpus == 0) {
     NumCpus = 1;
@@ -1515,71 +1535,13 @@ VmxHostPrepare (
     NumCpus = SSE42HV_MAX_VCPU;
   }
 
-  ImagePhys        = 0;
-  ImagePages       = 0;
-  ArenaPhys        = 0;
-  ArenaPages       = 0;
-  ImageCreatedHere = FALSE;
+  ArenaPhys  = 0;
+  ArenaPages = 0;
 
   //
-  // The relocated image copy is normally made at the very START of the
-  // driver entry, before ANY other initialization, by
-  // VmxHostRelocateSelfEarly(), and the driver then runs from that copy.
-  // Only a caller that arrives here without it needs the copy made now;
-  // that path is kept so this function remains self-contained.
-  //
-  if (mRelocatedImageBase == 0) {
-    //
-    // Locate our own loaded image protocol to get ImageBase / ImageSize.
-    //
-    Status = gBS->HandleProtocol (
-                    ImageHandle,
-                    &gEfiLoadedImageProtocolGuid,
-                    (VOID **)&LoadedImage
-                    );
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VmxHost: LoadedImage locate failed: %r\n", Status));
-      return Status;
-    }
-
-    mOriginalImageBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
-    mOriginalImageSize = (UINTN)LoadedImage->ImageSize;
-    ImagePages = EFI_SIZE_TO_PAGES (mOriginalImageSize);
-
-    //
-    // Allocate EfiReservedMemoryType for the relocated image copy.
-    //
-    // This memory must survive ExitBootServices AND must never be handed to
-    // the OS.  EfiRuntimeServicesCode/Data survive ExitBootServices but the
-    // loader's e820 conversion (harness SelfTest.c: EfiTypeToE820) reports
-    // runtime memory as *usable RAM*, so starting with the kernel's page
-    // allocator init the OS hands out these very pages and overwrites the
-    // VMXON region, the VMCS, the MSR load/store areas and the host stacks -
-    // which shows up as "VMX LoadMSRs 1: broken msr index" + VMXABORT a few
-    // seconds into the kernel boot.  EfiReservedMemoryType is reported as
-    // e820 reserved, so nothing in the OS ever touches it.
-    //
-    ImagePhys = VMX_HOST_PHYSICAL_LIMIT - 1;
-    Status = gBS->AllocatePages (
-                    AllocateMaxAddress,
-                    EfiReservedMemoryType,
-                    ImagePages,
-                    &ImagePhys
-                    );
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VmxHost: rt-code alloc %lu pages failed: %r\n",
-              (UINT64)ImagePages, Status));
-      return Status;
-    }
-    ImageCreatedHere = TRUE;
-  }
-
-  //
-  // Allocate EfiReservedMemoryType for the per-CPU VMX-state arena (see the
-  // note above the image allocation: runtime memory is reported as usable
-  // RAM by the loader's e820 conversion and would be recycled by the OS).
+  // Allocate EfiReservedMemoryType for the per-CPU VMX-state arena - the
+  // same reason as the early image copy: runtime memory is reported as usable
+  // RAM by the loader's e820 conversion and would be recycled by the OS.
   //
   // Sizing: VMX_HOST_ARENA_PER_CPU_PAGES per CPU (VMXON region, VMCS,
   // MSR bitmap, I/O bitmap A+B, host stack) PLUS a fixed infrastructure
@@ -1614,55 +1576,15 @@ VmxHostPrepare (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VmxHost: rt-data arena alloc %lu pages failed: %r\n",
             (UINT64)ArenaPages, Status));
-    if (ImageCreatedHere) {
-      gBS->FreePages (ImagePhys, ImagePages);
-    }
     return Status;
   }
 
   //
-  // Record everything so the relocator and the arena allocator can run.
+  // Record the arena so the arena allocator can run.
   //
   mHostArenaBase      = ArenaPhys;
   mHostArenaSize      = ArenaPages * SIZE_4KB;
   mHostArenaNextOff   = 0;
-
-  if (ImageCreatedHere) {
-    mRelocatedImageBase = ImagePhys;
-    mRelocatedImageSize = mOriginalImageSize;
-
-    //
-    // Byte-copy the entire image (header + code + data + BSS) into the
-    // runtime-surviving region.  After this, the copy is byte-identical
-    // to the original; every absolute address still points at the
-    // original image.
-    //
-    CopyMem (
-      (VOID *)(UINTN)ImagePhys,
-      (VOID *)(UINTN)mOriginalImageBase,
-      mOriginalImageSize
-      );
-
-    //
-    // Walk the PE/COFF base-reloc directory and apply delta = new - old
-    // to every absolute fixup.  After this step every static absolute
-    // address inside the copy points at the copy.
-    //
-    Status = PeCoffApplyRelocations (
-               (VOID *)(UINTN)mOriginalImageBase,
-               (VOID *)(UINTN)ImagePhys,
-               mOriginalImageSize
-               );
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VmxHost: PE/COFF relocation failed: %r\n", Status));
-      gBS->FreePages (ImagePhys, ImagePages);
-      gBS->FreePages (ArenaPhys, ArenaPages);
-      mRelocatedImageBase = 0;
-      mHostArenaBase      = 0;
-      return Status;
-    }
-  }
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] VmxHost: image relocated orig=0x%lx new=0x%lx size=0x%lx; "
@@ -1683,10 +1605,6 @@ VmxHostPrepare (
             "[Sse42Hv] VmxHost: identity PT build failed: %r\n", Status));
     gBS->FreePages (ArenaPhys, ArenaPages);
     mHostArenaBase = 0;
-    if (ImageCreatedHere) {
-      gBS->FreePages (ImagePhys, ImagePages);
-      mRelocatedImageBase = 0;
-    }
     return Status;
   }
 
@@ -1697,10 +1615,6 @@ VmxHostPrepare (
             "[Sse42Hv] VmxHost: GDT/TSS build failed: %r\n", Status));
     gBS->FreePages (ArenaPhys, ArenaPages);
     mHostArenaBase = 0;
-    if (ImageCreatedHere) {
-      gBS->FreePages (ImagePhys, ImagePages);
-      mRelocatedImageBase = 0;
-    }
     return Status;
   }
 
@@ -1711,10 +1625,6 @@ VmxHostPrepare (
             "[Sse42Hv] VmxHost: private IDT build failed: %r\n", Status));
     gBS->FreePages (ArenaPhys, ArenaPages);
     mHostArenaBase = 0;
-    if (ImageCreatedHere) {
-      gBS->FreePages (ImagePhys, ImagePages);
-      mRelocatedImageBase = 0;
-    }
     return Status;
   }
 
