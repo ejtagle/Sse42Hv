@@ -4928,7 +4928,7 @@ SvmExitDispatch (
     Stats->UdExits++;
     Stats->LastUdRip = Guest->OrigRip;
     if (Stats->UdExits == 1) {
-      UINT8   UdBytes[8];
+      UINT8   UdBytes[4];
       UINT64  UdLinear;
 
       Stats->FirstUdRip = Guest->OrigRip;
@@ -4941,22 +4941,10 @@ SvmExitDispatch (
                                 TRUE, NULL, NULL);
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: CPU%u first #UD after the launch at rip=0x%Lx "
-              "bytes=%02x %02x %02x %02x %02x %02x %02x %02x launchactive=%u\n",
+              "bytes=%02x %02x %02x %02x launchactive=%u\n",
               (UINT64)CpuIndex, Guest->OrigRip, (UINT32)UdBytes[0],
               (UINT32)UdBytes[1], (UINT32)UdBytes[2], (UINT32)UdBytes[3],
-              (UINT32)UdBytes[4], (UINT32)UdBytes[5], (UINT32)UdBytes[6],
-              (UINT32)UdBytes[7], (UINT32)SvmHostLaunchGuestActive ()));
-      //
-      // The POPCNT #UD walks the operand (memaddr) through the guest page
-      // tables; print the VMCB paging state and the FS/GS bases the walker
-      // will use (WinPE AMD-V, run 50171013395 - EFI_NO_MAPPING).
-      //
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: first #UD state: cr3=0x%Lx cr4=0x%Lx cpl=%u "
-              "efer=0x%Lx fsbase=0x%Lx gsbase=0x%Lx\n",
-              Vmcb->Save.Cr3, Vmcb->Save.Cr4,
-              (UINT32)(Vmcb->Save.Cpl & 3), Vmcb->Save.Efer,
-              Vmcb->Save.Fs.Base, Vmcb->Save.Gs.Base));
+              (UINT32)SvmHostLaunchGuestActive ()));
     } else if (Stats->UdExits == 2) {
       Stats->SecondUdRip = Guest->OrigRip;
     }
