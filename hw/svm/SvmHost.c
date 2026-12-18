@@ -1433,16 +1433,24 @@ SvmDeferredLaunch (
   //
   // The emulator must translate guest linear addresses through the guest's own
   // page tables for this run.  Without the VMCB-backed provider it falls back
-  // to the VT-x machine model, which this backend never fills in, so the first
-  // emulated instruction after the OS installs its page tables is fetched at a
-  // virtual address read as physical (measured: Linux, host #GP inside
-  // EmulatorFetchGuestInstruction).
+  // to the live host CRs (this backend never fills the VT-x machine model in),
+  // so the first emulated instruction after the OS installs its page tables is
+  // fetched at a virtual address read as physical (measured: Linux, host #GP
+  // inside EmulatorFetchGuestInstruction).
+  //
+  // The provider is published here and must STAY published for the guest's
+  // whole life: on success the instruction after the call below is the guest's
+  // first instruction, so this function's continuation runs in GUEST mode.  A
+  // SvmPagingStateProviderOff() there cleared the slot before the guest ran
+  // its first emulated instruction - measured on WinPE AMD-V run 50335905882:
+  // provider=0 at the first #UD, so the operand walk used the live host CR3
+  // (0xBFB60000, the identity map) instead of the VMCB's 0x1AD000 and failed
+  // with EFI_NO_MAPPING.  It is withdrawn only in the HOST-mode branch below.
   //
   SvmPagingStateProviderOn (Vcpu);
   Result = AsmSvmLaunchGuest (Vcpu->Published.VmcbPhysical,
                               (UINT64)(UINTN)Vmcb, Guest, CpuIndex,
                               (UINTN)Vcpu->HostStackTop);
-  SvmPagingStateProviderOff ();
 
   //
   // Which mode is this?  The host runs with the identity map installed above;
@@ -1453,15 +1461,19 @@ SvmDeferredLaunch (
     //
     // GUEST MODE: the launch succeeded and this is the firmware continuing.
     // Nothing to undo - the host's state is in the HSAVE page and will be
-    // restored at every exit.
+    // restored at every exit; the paging-state provider stays published for
+    // every later emulated instruction (see above).
     //
     return EFI_SUCCESS;
   }
 
   //
-  // HOST MODE: the guest stopped (HLT) or an exit could not be handled.  Leave
-  // the machine as it was and let the ExitBootServices path continue natively.
+  // HOST MODE: the guest never ran (prepare failed / VMRUN refused), or it
+  // stopped (HLT) or an exit could not be handled.  Withdraw the provider so
+  // host-mode emulation cannot see stale guest state, then leave the machine
+  // as it was and let the ExitBootServices path continue natively.
   //
+  SvmPagingStateProviderOff ();
   SvmHostRestoreNmiGate ();
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] SVM: deferred launch guest STOPPED (dispatcher=%lu) after "
