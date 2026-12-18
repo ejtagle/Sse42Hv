@@ -1736,6 +1736,26 @@ SvmHostPrepare (
   );
 
 /**
+  Adopt the vendor-neutral image copy made at the very start of the driver
+  entry (VmxHostRelocateSelfEarly): records the original/copy bases and sizes
+  in the ORIGINAL image before the byte copy, so the copy inherits them and
+  SvmHostRelocated() is correct from its first instruction.  SvmHostPrepare()
+  then only builds the identity page tables.
+
+  @param[in] OriginalBase  Base of the firmware-loaded DXE image.
+  @param[in] OriginalSize  Size of the DXE image.
+  @param[in] CopyBase      Base of the relocated copy below 4 GiB.
+  @param[in] CopySize      Size of the relocated copy.
+**/
+VOID
+SvmHostAdoptImageCopy (
+  IN EFI_PHYSICAL_ADDRESS  OriginalBase,
+  IN UINTN                 OriginalSize,
+  IN EFI_PHYSICAL_ADDRESS  CopyBase,
+  IN UINTN                 CopySize
+  );
+
+/**
   TRUE when SvmHostPrepare succeeded: a relocated copy exists, so the exit path
   can outlive ExitBootServices.
 **/

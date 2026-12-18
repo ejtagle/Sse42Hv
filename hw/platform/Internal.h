@@ -1899,10 +1899,17 @@ VmxRead (
 // that fires after ExitBootServices jumps into freed boot-services
 // memory and triple-faults.
 //
-//   VmxHostPrepare  - allocate the host block, copy the driver image
-//                     into it, set up the relocated image's GDT/IDT/
-//                     stack/identity page tables, and snapshot the
-//                     APIC-ID map + gVmxContext into the copy.
+//   VmxHostRelocateSelfEarly - FIRST action of the entry point: copy the
+//                     driver image into EfiReservedMemoryType below 4 GiB
+//                     and apply the PE/COFF base relocations, before any
+//                     other state is initialized.  The driver then executes
+//                     from the copy; both back-ends share it and the original
+//                     image is never referenced again.
+//   VmxHostPrepare  - allocate the host block (arena, GDT/TSS/private IDT,
+//                     identity page tables) inside the copy.  The image copy
+//                     itself is normally already made by
+//                     VmxHostRelocateSelfEarly; the in-function copy remains
+//                     only as a self-contained fallback.
 //   VmxHostSyncState - refresh the per-CPU gVmxContext snapshot in the
 //                     copy (call after any field is updated post-prepare).
 //   VmxHostNotifyExitBootServices - record the transition so no future
@@ -1915,6 +1922,11 @@ VmxRead (
 //                     inside the relocated image, so freeing it would be a
 //                     use-after-free (the refusal path POST-halts instead).
 // -------------------------------------------------------------------
+EFI_STATUS
+VmxHostRelocateSelfEarly (
+  IN EFI_HANDLE  ImageHandle
+  );
+
 EFI_STATUS
 VmxHostPrepare (
   IN EFI_HANDLE  ImageHandle,

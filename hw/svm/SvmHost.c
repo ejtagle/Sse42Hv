@@ -300,8 +300,13 @@ SvmHostRelocated (
   @param[out] Expected  SvmHostRelocated (SvmHostCopyProbe).
   @param[out] Original  SvmHostCopyProbe in the DXE image.
   @retval EFI_SUCCESS     RanAt is inside the relocated copy.
-  @retval EFI_NOT_READY   No copy, or the probe did not move.
+  @retval EFI_NOT_READY   No relocated copy exists yet.
   @retval EFI_DEVICE_ERROR The call ran outside the copy.
+
+  With the early self-copy the driver already executes from the copy, so the
+  probe address is already a copy address and SvmHostRelocated() returns it
+  unchanged (Expect == Orig); the call still lands in the copy and the Ran
+  range check below is the invariant that actually matters.
 **/
 EFI_STATUS
 SvmHostCheckRelocatedCall (
@@ -331,7 +336,7 @@ SvmHostCheckRelocatedCall (
     *Original = Orig;
   }
 
-  if ((mSvmRelocatedBase == 0) || (Expect == Orig)) {
+  if (mSvmRelocatedBase == 0) {
     return EFI_NOT_READY;
   }
   if ((Ran < (UINT64)mSvmRelocatedBase) ||
@@ -621,8 +626,31 @@ SvmHostBuildIdentityPageTables (
 }
 
 /**
-  Build the runtime-surviving copy of this image and this backend's identity
-  page tables.  Allocations happen here, at driver entry; the launch itself is
+  Adopt the image copy made at the very start of the driver entry
+  (VmxHostRelocateSelfEarly).  Called in the ORIGINAL image before the byte
+  copy, so the copy inherits these scalar bases and SvmHostRelocated() is
+  correct from its first instruction.  The copy itself is vendor-neutral and
+  is made once for both back-ends; SvmHostPrepare() no longer makes a second
+  one.
+**/
+VOID
+SvmHostAdoptImageCopy (
+  IN EFI_PHYSICAL_ADDRESS  OriginalBase,
+  IN UINTN                 OriginalSize,
+  IN EFI_PHYSICAL_ADDRESS  CopyBase,
+  IN UINTN                 CopySize
+  )
+{
+  mSvmOriginalBase  = OriginalBase;
+  mSvmOriginalSize  = OriginalSize;
+  mSvmRelocatedBase = CopyBase;
+  mSvmRelocatedSize = CopySize;
+}
+
+/**
+  Build this backend's identity page tables, and - for a caller that did not
+  make the copy at driver entry - the runtime-surviving copy of this image.
+  Allocations happen here, at driver entry; the launch itself is
   allocation-free.
 **/
 EFI_STATUS
@@ -634,66 +662,82 @@ SvmHostPrepare (
   EFI_STATUS                 Status;
   EFI_PHYSICAL_ADDRESS       ImagePhys;
   UINTN                      ImagePages;
+  BOOLEAN                    ImageCreatedHere;
 
-  if (mSvmRelocatedBase != 0) {
-    return EFI_SUCCESS;                    // idempotent
-  }
-
-  Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid,
-                                (VOID **)&LoadedImage);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] SVM: LoadedImage locate failed: %r\n",
-            Status));
-    return Status;
-  }
-
-  mSvmOriginalBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
-  mSvmOriginalSize = (UINTN)LoadedImage->ImageSize;
-  ImagePages       = EFI_SIZE_TO_PAGES (mSvmOriginalSize);
+  ImageCreatedHere = FALSE;
 
   //
-  // Below 4 GiB on purpose: the identity map covers 0..4 GiB, and the exit path
-  // must be inside it.  A failure here is a refusal, not a fallback to a map
-  // that may not cover the image.
+  // The copy is normally made at the very START of the driver entry
+  // (VmxHostRelocateSelfEarly), before any other initialization, and the
+  // driver then runs from it.  Only a caller that reaches here without it
+  // needs the copy made now; keep that path self-contained.
   //
-  ImagePhys = 0xFFFFFFFFULL;
-  Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
-                               ImagePages, &ImagePhys);
-  if (EFI_ERROR (Status) ||
-      ((ImagePhys + (UINT64)ImagePages * EFI_PAGE_SIZE) > SVM_HOST_IDENTITY_LIMIT)) {
-    if (!EFI_ERROR (Status)) {
-      gBS->FreePages (ImagePhys, ImagePages);
+  if (mSvmRelocatedBase == 0) {
+    Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid,
+                                  (VOID **)&LoadedImage);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] SVM: LoadedImage locate failed: %r\n",
+              Status));
+      return Status;
     }
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: cannot allocate %lu reserved pages below 4 GiB for "
-            "the relocated image: %r\n", (UINT64)ImagePages, Status));
-    return EFI_OUT_OF_RESOURCES;
+
+    mSvmOriginalBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
+    mSvmOriginalSize = (UINTN)LoadedImage->ImageSize;
+    ImagePages       = EFI_SIZE_TO_PAGES (mSvmOriginalSize);
+
+    //
+    // Below 4 GiB on purpose: the identity map covers 0..4 GiB, and the exit
+    // path must be inside it.  A failure here is a refusal, not a fallback to
+    // a map that may not cover the image.
+    //
+    ImagePhys = 0xFFFFFFFFULL;
+    Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
+                                 ImagePages, &ImagePhys);
+    if (EFI_ERROR (Status) ||
+        ((ImagePhys + (UINT64)ImagePages * EFI_PAGE_SIZE) > SVM_HOST_IDENTITY_LIMIT)) {
+      if (!EFI_ERROR (Status)) {
+        gBS->FreePages (ImagePhys, ImagePages);
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: cannot allocate %lu reserved pages below 4 GiB for "
+              "the relocated image: %r\n", (UINT64)ImagePages, Status));
+      return EFI_OUT_OF_RESOURCES;
+    }
+
+    CopyMem ((VOID *)(UINTN)ImagePhys, (VOID *)(UINTN)mSvmOriginalBase,
+             mSvmOriginalSize);
+    Status = PeCoffApplyRelocations ((VOID *)(UINTN)mSvmOriginalBase,
+                                     (VOID *)(UINTN)ImagePhys,
+                                     mSvmOriginalSize);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: PE/COFF relocation of the launch copy failed: %r\n",
+              Status));
+      gBS->FreePages (ImagePhys, ImagePages);
+      return Status;
+    }
+    ImageCreatedHere = TRUE;
+
+    mSvmRelocatedBase = ImagePhys;
+    mSvmRelocatedSize = mSvmOriginalSize;
   }
 
-  CopyMem ((VOID *)(UINTN)ImagePhys, (VOID *)(UINTN)mSvmOriginalBase,
-           mSvmOriginalSize);
-  Status = PeCoffApplyRelocations ((VOID *)(UINTN)mSvmOriginalBase,
-                                   (VOID *)(UINTN)ImagePhys,
-                                   mSvmOriginalSize);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: PE/COFF relocation of the launch copy failed: %r\n",
-            Status));
-    gBS->FreePages (ImagePhys, ImagePages);
-    return Status;
-  }
-
-  mSvmRelocatedBase = ImagePhys;
-  mSvmRelocatedSize = mSvmOriginalSize;
-
-  Status = SvmHostBuildIdentityPageTables ();
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: identity page-table build failed: %r\n", Status));
-    gBS->FreePages (ImagePhys, ImagePages);
-    mSvmRelocatedBase = 0;
-    mSvmRelocatedSize = 0;
-    return Status;
+  //
+  // The identity page tables are built here, not at the early copy: only the
+  // AMD-V back-end needs them.  mSvmPml4Physical makes the build idempotent.
+  //
+  if (mSvmPml4Physical == 0) {
+    Status = SvmHostBuildIdentityPageTables ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: identity page-table build failed: %r\n", Status));
+      if (ImageCreatedHere) {
+        gBS->FreePages (ImagePhys, ImagePages);
+        mSvmRelocatedBase = 0;
+        mSvmRelocatedSize = 0;
+      }
+      return Status;
+    }
   }
 
   DEBUG ((DEBUG_INFO,
@@ -1752,6 +1796,18 @@ SvmHostReady (VOID) { return FALSE; }
 
 UINTN
 SvmHostRelocated (IN UINTN Address) { return Address; }
+
+VOID
+SvmHostAdoptImageCopy (IN EFI_PHYSICAL_ADDRESS OriginalBase,
+                       IN UINTN OriginalSize,
+                       IN EFI_PHYSICAL_ADDRESS CopyBase,
+                       IN UINTN CopySize)
+{
+  (VOID)OriginalBase;
+  (VOID)OriginalSize;
+  (VOID)CopyBase;
+  (VOID)CopySize;
+}
 
 VOID
 SvmHostSyncScalar (IN VOID *Variable, IN UINTN Size) { (VOID)Variable; (VOID)Size; }

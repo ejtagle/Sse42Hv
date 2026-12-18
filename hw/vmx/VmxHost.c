@@ -94,6 +94,20 @@
 #include "VmxExit.h"
 
 //
+// Implemented in SvmHost.c (stubbed there when the AMD-V back-end is not
+// built).  The image copy is vendor-neutral: VmxHostRelocateSelfEarly()
+// makes it once, at the very start of the driver entry, and tells the SVM
+// back-end the bases so both back-ends use the same copy.
+//
+extern VOID
+SvmHostAdoptImageCopy (
+  IN EFI_PHYSICAL_ADDRESS  OriginalBase,
+  IN UINTN                 OriginalSize,
+  IN EFI_PHYSICAL_ADDRESS  CopyBase,
+  IN UINTN                 CopySize
+  );
+
+//
 // BaseSynchronizationLib in this EDK II version exports only the six
 // InterlockedCompareExchange{16,32,64,Pointer} / Increment / Decrement
 // intrinsics.  InterlockedExchange32 (used below for the host-arena lock)
@@ -1349,6 +1363,131 @@ PeCoffApplyRelocations (
 }
 
 // -------------------------------------------------------------------
+// VmxHostRelocateSelfEarly
+//
+// Copy this driver's own image into EfiReservedMemoryType and apply the
+// PE/COFF base relocations as the FIRST action of the driver entry point,
+// before any other initialization.
+//
+// WHY: the driver must keep running after ExitBootServices, so it has to run
+// from memory the OS never reclaims.  The old design copied the image late
+// (after the CPU gate, the self-tests and gfx init) and then mirrored
+// individual mutable globals into the copy; any variable that had been
+// initialized to the address of an ORIGINAL-image structure (an event
+// callback, a protocol interface, the S3 dispatch hook, an AP entry, a GDT
+// or IDT gate) kept an original-image address that the OS later reclaims and
+// reuses.  Making the copy BEFORE any state is initialized, and executing
+// everything from the copy, removes that class of defect: every address
+// initialized later is a copy address and the original image is never used
+// again after the jump.
+//
+// Both back-ends run from the SAME copy.  The base/size variables of both
+// relocation mappers are set here, BEFORE the byte copy, so the copy
+// inherits them (they are plain scalars, not PE relocations) and the
+// mapping helpers are already correct on the copy's first instruction.
+//
+// The copy is placed below 4 GiB: the SVM identity map covers 0..4 GiB, the
+// VT-x identity map covers 0..64 GiB, and the S3 park/wake stubs load a
+// 32-bit CR3.
+//
+// @param[in] ImageHandle  The driver's own image handle.
+//
+// @retval EFI_SUCCESS  The copy exists; callers must execute from it.
+// @retval other        No copy; nothing else has been set up.
+// -------------------------------------------------------------------
+EFI_STATUS
+VmxHostRelocateSelfEarly (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
+  UINTN                      ImagePages;
+  EFI_PHYSICAL_ADDRESS       ImagePhys;
+
+  if (mRelocatedImageBase != 0) {
+    return EFI_SUCCESS;
+  }
+
+  Status = gBS->HandleProtocol (
+                  ImageHandle,
+                  &gEfiLoadedImageProtocolGuid,
+                  (VOID **)&LoadedImage
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] early self-copy: LoadedImage locate failed: %r\n",
+            Status));
+    return Status;
+  }
+
+  mOriginalImageBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
+  mOriginalImageSize = (UINTN)LoadedImage->ImageSize;
+  ImagePages = EFI_SIZE_TO_PAGES (mOriginalImageSize);
+
+  //
+  // Below 4 GiB: both identity maps reach it (see the header comment).
+  // EfiReservedMemoryType so the OS never hands these pages out (the note on
+  // e820/runtime memory in VmxHostPrepare is the measurement behind that).
+  //
+  ImagePhys = 0xFFFFFFFFULL;
+  Status = gBS->AllocatePages (
+                  AllocateMaxAddress,
+                  EfiReservedMemoryType,
+                  ImagePages,
+                  &ImagePhys
+                  );
+  if (EFI_ERROR (Status) ||
+      ((ImagePhys + (UINT64)ImagePages * EFI_PAGE_SIZE) > 0x100000000ULL)) {
+    if (!EFI_ERROR (Status)) {
+      gBS->FreePages (ImagePhys, ImagePages);
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] early self-copy: cannot allocate %lu reserved pages "
+            "below 4 GiB: %r\n", (UINT64)ImagePages, Status));
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  //
+  // Record the mapping BEFORE the byte copy so the copy inherits the values.
+  //
+  mRelocatedImageBase = ImagePhys;
+  mRelocatedImageSize = mOriginalImageSize;
+  SvmHostAdoptImageCopy (mOriginalImageBase, mOriginalImageSize,
+                         mRelocatedImageBase, mRelocatedImageSize);
+
+  CopyMem (
+    (VOID *)(UINTN)ImagePhys,
+    (VOID *)(UINTN)mOriginalImageBase,
+    mOriginalImageSize
+    );
+
+  Status = PeCoffApplyRelocations (
+             (VOID *)(UINTN)mOriginalImageBase,
+             (VOID *)(UINTN)ImagePhys,
+             mOriginalImageSize
+             );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] early self-copy: PE/COFF relocation failed: %r\n",
+            Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    mRelocatedImageBase = 0;
+    mRelocatedImageSize = 0;
+    SvmHostAdoptImageCopy (0, 0, 0, 0);
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] early self-copy: orig=0x%lx new=0x%lx size=0x%lx "
+          "(below 4 GiB); the driver runs from the copy from here on\n",
+          (UINT64)mOriginalImageBase, (UINT64)mRelocatedImageBase,
+          (UINT64)mRelocatedImageSize));
+
+  return EFI_SUCCESS;
+}
+
+// -------------------------------------------------------------------
 // VmxHostPrepare
 //
 //   ImageHandle   the driver's own image handle (passed to its entry
@@ -1367,6 +1506,7 @@ VmxHostPrepare (
   UINTN                      ArenaPages;
   EFI_PHYSICAL_ADDRESS       ImagePhys;
   EFI_PHYSICAL_ADDRESS       ArenaPhys;
+  BOOLEAN                    ImageCreatedHere;
 
   if (NumCpus == 0) {
     NumCpus = 1;
@@ -1375,49 +1515,65 @@ VmxHostPrepare (
     NumCpus = SSE42HV_MAX_VCPU;
   }
 
-  //
-  // Locate our own loaded image protocol to get ImageBase / ImageSize.
-  //
-  Status = gBS->HandleProtocol (
-                  ImageHandle,
-                  &gEfiLoadedImageProtocolGuid,
-                  (VOID **)&LoadedImage
-                  );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] VmxHost: LoadedImage locate failed: %r\n", Status));
-    return Status;
-  }
-
-  mOriginalImageBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
-  mOriginalImageSize = (UINTN)LoadedImage->ImageSize;
-  ImagePages = EFI_SIZE_TO_PAGES (mOriginalImageSize);
+  ImagePhys        = 0;
+  ImagePages       = 0;
+  ArenaPhys        = 0;
+  ArenaPages       = 0;
+  ImageCreatedHere = FALSE;
 
   //
-  // Allocate EfiReservedMemoryType for the relocated image copy.
+  // The relocated image copy is normally made at the very START of the
+  // driver entry, before ANY other initialization, by
+  // VmxHostRelocateSelfEarly(), and the driver then runs from that copy.
+  // Only a caller that arrives here without it needs the copy made now;
+  // that path is kept so this function remains self-contained.
   //
-  // This memory must survive ExitBootServices AND must never be handed to
-  // the OS.  EfiRuntimeServicesCode/Data survive ExitBootServices but the
-  // loader's e820 conversion (harness SelfTest.c: EfiTypeToE820) reports
-  // runtime memory as *usable RAM*, so starting with the kernel's page
-  // allocator init the OS hands out these very pages and overwrites the
-  // VMXON region, the VMCS, the MSR load/store areas and the host stacks -
-  // which shows up as "VMX LoadMSRs 1: broken msr index" + VMXABORT a few
-  // seconds into the kernel boot.  EfiReservedMemoryType is reported as
-  // e820 reserved, so nothing in the OS ever touches it.
-  //
-  ImagePhys = VMX_HOST_PHYSICAL_LIMIT - 1;
-  Status = gBS->AllocatePages (
-                  AllocateMaxAddress,
-                  EfiReservedMemoryType,
-                  ImagePages,
-                  &ImagePhys
-                  );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] VmxHost: rt-code alloc %lu pages failed: %r\n",
-            (UINT64)ImagePages, Status));
-    return Status;
+  if (mRelocatedImageBase == 0) {
+    //
+    // Locate our own loaded image protocol to get ImageBase / ImageSize.
+    //
+    Status = gBS->HandleProtocol (
+                    ImageHandle,
+                    &gEfiLoadedImageProtocolGuid,
+                    (VOID **)&LoadedImage
+                    );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VmxHost: LoadedImage locate failed: %r\n", Status));
+      return Status;
+    }
+
+    mOriginalImageBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
+    mOriginalImageSize = (UINTN)LoadedImage->ImageSize;
+    ImagePages = EFI_SIZE_TO_PAGES (mOriginalImageSize);
+
+    //
+    // Allocate EfiReservedMemoryType for the relocated image copy.
+    //
+    // This memory must survive ExitBootServices AND must never be handed to
+    // the OS.  EfiRuntimeServicesCode/Data survive ExitBootServices but the
+    // loader's e820 conversion (harness SelfTest.c: EfiTypeToE820) reports
+    // runtime memory as *usable RAM*, so starting with the kernel's page
+    // allocator init the OS hands out these very pages and overwrites the
+    // VMXON region, the VMCS, the MSR load/store areas and the host stacks -
+    // which shows up as "VMX LoadMSRs 1: broken msr index" + VMXABORT a few
+    // seconds into the kernel boot.  EfiReservedMemoryType is reported as
+    // e820 reserved, so nothing in the OS ever touches it.
+    //
+    ImagePhys = VMX_HOST_PHYSICAL_LIMIT - 1;
+    Status = gBS->AllocatePages (
+                    AllocateMaxAddress,
+                    EfiReservedMemoryType,
+                    ImagePages,
+                    &ImagePhys
+                    );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VmxHost: rt-code alloc %lu pages failed: %r\n",
+              (UINT64)ImagePages, Status));
+      return Status;
+    }
+    ImageCreatedHere = TRUE;
   }
 
   //
@@ -1458,49 +1614,54 @@ VmxHostPrepare (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VmxHost: rt-data arena alloc %lu pages failed: %r\n",
             (UINT64)ArenaPages, Status));
-    gBS->FreePages (ImagePhys, ImagePages);
+    if (ImageCreatedHere) {
+      gBS->FreePages (ImagePhys, ImagePages);
+    }
     return Status;
   }
 
   //
   // Record everything so the relocator and the arena allocator can run.
   //
-  mRelocatedImageBase = ImagePhys;
-  mRelocatedImageSize = mOriginalImageSize;
   mHostArenaBase      = ArenaPhys;
   mHostArenaSize      = ArenaPages * SIZE_4KB;
   mHostArenaNextOff   = 0;
 
-  //
-  // Byte-copy the entire image (header + code + data + BSS) into the
-  // runtime-surviving region.  After this, the copy is byte-identical
-  // to the original; every absolute address still points at the
-  // original image.
-  //
-  CopyMem (
-    (VOID *)(UINTN)ImagePhys,
-    (VOID *)(UINTN)mOriginalImageBase,
-    mOriginalImageSize
-    );
+  if (ImageCreatedHere) {
+    mRelocatedImageBase = ImagePhys;
+    mRelocatedImageSize = mOriginalImageSize;
 
-  //
-  // Walk the PE/COFF base-reloc directory and apply delta = new - old
-  // to every absolute fixup.  After this step every static absolute
-  // address inside the copy points at the copy.
-  //
-  Status = PeCoffApplyRelocations (
-             (VOID *)(UINTN)mOriginalImageBase,
-             (VOID *)(UINTN)ImagePhys,
-             mOriginalImageSize
-             );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] VmxHost: PE/COFF relocation failed: %r\n", Status));
-    gBS->FreePages (ImagePhys, ImagePages);
-    gBS->FreePages (ArenaPhys, ArenaPages);
-    mRelocatedImageBase = 0;
-    mHostArenaBase      = 0;
-    return Status;
+    //
+    // Byte-copy the entire image (header + code + data + BSS) into the
+    // runtime-surviving region.  After this, the copy is byte-identical
+    // to the original; every absolute address still points at the
+    // original image.
+    //
+    CopyMem (
+      (VOID *)(UINTN)ImagePhys,
+      (VOID *)(UINTN)mOriginalImageBase,
+      mOriginalImageSize
+      );
+
+    //
+    // Walk the PE/COFF base-reloc directory and apply delta = new - old
+    // to every absolute fixup.  After this step every static absolute
+    // address inside the copy points at the copy.
+    //
+    Status = PeCoffApplyRelocations (
+               (VOID *)(UINTN)mOriginalImageBase,
+               (VOID *)(UINTN)ImagePhys,
+               mOriginalImageSize
+               );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VmxHost: PE/COFF relocation failed: %r\n", Status));
+      gBS->FreePages (ImagePhys, ImagePages);
+      gBS->FreePages (ArenaPhys, ArenaPages);
+      mRelocatedImageBase = 0;
+      mHostArenaBase      = 0;
+      return Status;
+    }
   }
 
   DEBUG ((DEBUG_INFO,
@@ -1520,10 +1681,12 @@ VmxHostPrepare (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VmxHost: identity PT build failed: %r\n", Status));
-    gBS->FreePages (ImagePhys, ImagePages);
     gBS->FreePages (ArenaPhys, ArenaPages);
-    mRelocatedImageBase = 0;
-    mHostArenaBase      = 0;
+    mHostArenaBase = 0;
+    if (ImageCreatedHere) {
+      gBS->FreePages (ImagePhys, ImagePages);
+      mRelocatedImageBase = 0;
+    }
     return Status;
   }
 
@@ -1532,10 +1695,12 @@ VmxHostPrepare (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VmxHost: GDT/TSS build failed: %r\n", Status));
-    gBS->FreePages (ImagePhys, ImagePages);
     gBS->FreePages (ArenaPhys, ArenaPages);
-    mRelocatedImageBase = 0;
-    mHostArenaBase      = 0;
+    mHostArenaBase = 0;
+    if (ImageCreatedHere) {
+      gBS->FreePages (ImagePhys, ImagePages);
+      mRelocatedImageBase = 0;
+    }
     return Status;
   }
 
@@ -1544,10 +1709,12 @@ VmxHostPrepare (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VmxHost: private IDT build failed: %r\n", Status));
-    gBS->FreePages (ImagePhys, ImagePages);
     gBS->FreePages (ArenaPhys, ArenaPages);
-    mRelocatedImageBase = 0;
-    mHostArenaBase      = 0;
+    mHostArenaBase = 0;
+    if (ImageCreatedHere) {
+      gBS->FreePages (ImagePhys, ImagePages);
+      mRelocatedImageBase = 0;
+    }
     return Status;
   }
 
@@ -1938,30 +2105,28 @@ VmxHostNotifyExitBootServices (
 // -------------------------------------------------------------------
 // VmxHostTeardown
 //
-// Release the relocated image and the runtime arena (the legacy-PAE PDPT and
-// the AP-teardown mailbox are arena sub-allocations, so they go with it).
+// Release the runtime arena (the legacy-PAE PDPT and the AP-teardown mailbox
+// are arena sub-allocations, so they go with it).
 //
-// WHO CALLS THIS (v48 audit H-02): the driver normally never unloads, so this
-// is not a normal-path function.  It is called from exactly one place: the
-// driver-entry native-fallback path taken when NO AP was ever launched (see
-// Sse42HvFinishRefusal in DxeMain.c).  It is deliberately NOT called on a
-// refusal after APs were launched: those APs execute (or halt inside) the
-// relocated image with NMIs unmasked-by-hardware, and freeing it under them
-// would be a use-after-free.  On that path the machine POST-halts instead of
-// claiming a native fallback, so the reserved pages are dead until reset.  The
-// alternative - restating every AP's guest state natively - is deliberately
-// not attempted (see the H-01 comment in DxeMain.c).
+// The RELOCATED IMAGE COPY is deliberately NOT freed here.  Since the early
+// self-copy (VmxHostRelocateSelfEarly) the driver executes FROM that copy,
+// and the native-fallback paths that reach this function run in it too, so
+// freeing it would unmap the caller's own instructions.  The original
+// firmware-loaded image is reclaimed by the firmware at ExitBootServices;
+// the reserved copy is a few hundred KiB and stays reserved until reset on
+// the rare refusal path.
+//
+// The arena is not code and VMX is already off when this runs (VmxTeardown
+// precedes it), so releasing the arena here is safe.  It is never called
+// after APs were launched: those APs halt inside the relocated image, and
+// Sse42HvRefuseOrFailStop POST-halts instead of claiming a native fallback
+// (see the H-01/H-02 comments in DxeMain.c).
 // -------------------------------------------------------------------
 VOID
 VmxHostTeardown (
   VOID
   )
 {
-  if (mRelocatedImageBase != 0) {
-    gBS->FreePages (mRelocatedImageBase, EFI_SIZE_TO_PAGES (mRelocatedImageSize));
-    mRelocatedImageBase = 0;
-    mRelocatedImageSize = 0;
-  }
   if (mHostArenaBase != 0) {
     gBS->FreePages (mHostArenaBase, EFI_SIZE_TO_PAGES (mHostArenaSize));
     mHostArenaBase = 0;

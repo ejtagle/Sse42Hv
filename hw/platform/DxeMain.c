@@ -5098,11 +5098,17 @@ ApSelfStartProbeSipiWake (
 }
 
 /**
-  DXE driver entry point.
+  Driver entry body - runs from the RELOCATED IMAGE COPY.
+
+  Sse42HvDxeEntry() (the PE entry point) copies the image early and calls
+  this function through the copy's address.  Every initialization from here
+  on - the CPU gate, the self-tests, the back-end preparation, the AP
+  bring-up, the S3 hooks and every registered callback/protocol - happens in
+  the copy, so every address it initializes is a copy address.
 **/
 EFI_STATUS
 EFIAPI
-Sse42HvDxeEntry (
+Sse42HvDxeEntryFromCopy (
   IN EFI_HANDLE        ImageHandle,
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
@@ -5159,21 +5165,21 @@ Sse42HvDxeEntry (
     Sse42HvHwConsoleHold ();
 #if SSE42HV_SVM_LAUNCH
     //
-    // AMD-V bring-up build only.  ShouldRunHereAmd() has already built the
-    // relocated copy, allocated the VMCB and installed the gBS->ExitBootServices
-    // wrapper before it returned FALSE, so the image must stay resident:
-    // CoreStartImage() calls CoreUnloadAndCloseImage() when an entry point
-    // returns an error, which frees the code and static state the installed
-    // wrapper (and the relocated call it makes) still point at.  Returning
-    // SUCCESS keeps the image loaded; nothing is installed as a backend, the
-    // refusal record is already published, and the driver is still absent from
-    // the boot path.  A build that refused *before* arming has nothing to keep
-    // alive and unloads exactly as before.
+    // AMD-V bring-up build only.  ShouldRunHereAmd() has already armed the
+    // deferred launch and installed the gBS->ExitBootServices wrapper before
+    // it returned FALSE.  With the early self-copy (Sse42HvDxeEntry) the
+    // wrapper, the relocated launch and every installed protocol/callback live
+    // in the reserved-memory COPY, so they would survive an image unload;
+    // returning SUCCESS still keeps the original image loaded and with it the
+    // firmware's protocol/event bookkeeping for this image.  Nothing is
+    // installed as a backend, the refusal record is already published, and the
+    // driver is still absent from the boot path.  A build that refused
+    // *before* arming has nothing to keep alive and unloads exactly as before.
     //
     if (SvmDeferredLaunchArmed ()) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] SVM: staying resident - the armed deferred launch and "
-              "its ExitBootServices wrapper live in this image\n"));
+              "its ExitBootServices wrapper live in the relocated copy\n"));
       return EFI_SUCCESS;
     }
 #endif
@@ -6499,20 +6505,18 @@ Sse42HvDxeEntry (
   // bootmgfw.  Kept for firmware whose thunks are VM86-clean.
   //
   // The launch gate below stays at entry: a refused launch must not install
-  // the wrapper, and the image must stay resident (returning an error from the
-  // entry point makes EDK2 unload it, leaving the events/hook pointers dangling;
-  // EDK2 does not close the events an image created).  The deferred launch
-  // re-runs the gate on the FINAL MADT before VMLAUNCH.
+  // the wrapper, and the image must stay resident.  All callbacks/hooks point
+  // into the relocated copy (which survives an image unload), but returning an
+  // error from the entry point makes EDK2 unload the original image and tear
+  // down the protocols installed under its image handle; the honest native
+  // fallback therefore returns SUCCESS.  The deferred launch re-runs the gate
+  // on the FINAL MADT before VMLAUNCH.
   //
   //
   // V38A (H-03) / v42: final launch gate, evaluated BEFORE the root-mode
   // window.  Refusing a launch must not call boot services inside the window,
-  // and the image must stay resident: returning an error from the entry point
-  // makes EDK2 unload this image (CoreStartImage -> CoreUnloadAndCloseImage
-  // frees the pages) and EDK2 does NOT close the events an image created, so
-  // their notify functions (and any GetMemoryMap hook) would point into freed
-  // memory - a use-after-free at the next BDS attempt / loader call.  The
-  // honest native fallback therefore logs, unregisters, and returns SUCCESS.
+  // and the image must stay resident (see above).  The honest native fallback
+  // therefore logs, unregisters, and returns SUCCESS.
   //
   if (mRefuseGuestLaunch) {
     DEBUG ((DEBUG_ERROR,
@@ -6617,6 +6621,53 @@ Sse42HvDxeEntry (
           "[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the "
           "OS loader's ExitBootServices call\n"));
   return EFI_SUCCESS;
+}
+
+/**
+  DXE driver entry point.
+
+  EARLY SELF-RELOCATION.  Before any other initialization, copy the whole
+  loaded image into EfiReservedMemoryType below 4 GiB, apply the PE/COFF
+  base relocations, and continue execution in that copy through
+  Sse42HvDxeEntryFromCopy().  The relocated copy is the driver from this
+  point on: every global, event callback, protocol interface, S3 hook, AP
+  entry and IDT gate is initialized in it, so no state can point back into
+  the original DXE image whose pages the OS reclaims after ExitBootServices.
+
+  The original image executes only this wrapper (the copy and the call into
+  it) and its return to the firmware; it is never referenced for state
+  again.  The firmware still owns the original image pages and reclaims them
+  at ExitBootServices, which is safe because the copy does not refer to
+  them.
+
+  @param[in] ImageHandle  The firmware allocated handle for the EFI image.
+  @param[in] SystemTable  A pointer to the EFI System Table.
+
+  @retval EFI_SUCCESS     The driver ran from the copy (installed or refused
+                          by its CPU gate).
+  @retval other           The copy could not be made; not installed.
+**/
+EFI_STATUS
+EFIAPI
+Sse42HvDxeEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS                    Status;
+  EFI_STATUS (EFIAPI *CopyEntry) (EFI_HANDLE, EFI_SYSTEM_TABLE *);
+
+  Status = VmxHostRelocateSelfEarly (ImageHandle);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] entry: early self-copy failed: %r - driver not installed\n",
+            Status));
+    return Status;
+  }
+
+  CopyEntry = (EFI_STATUS (EFIAPI *)(EFI_HANDLE, EFI_SYSTEM_TABLE *))
+              VmxHostCopyOf ((VOID *)Sse42HvDxeEntryFromCopy);
+  return CopyEntry (ImageHandle, SystemTable);
 }
 
 /**
