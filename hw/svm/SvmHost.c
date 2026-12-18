@@ -483,9 +483,10 @@ SvmHostTakePendingNmi (
 }
 
 /**
-  Publish one scalar into the relocated copy.  The copy has its own data/BSS, so
-  anything the exit path reads that was decided after the copy was made must be
-  copied across; a forgotten publish is what SvmHostCheckCopySync() detects.
+  The old two-image copy-sync publish.  With the single-image early copy this
+  runs in the copy and SvmHostRelocated() answers the same address, so it is an
+  identity no-op; the call sites are kept as an explicit record of the fields
+  the launch depends on, paired with SvmHostCheckCopySync() below.
 **/
 VOID
 SvmHostSyncScalar (
@@ -506,10 +507,10 @@ SvmHostSyncScalar (
 }
 
 /**
-  The copy-sync manifest: every field that is a pointer or a physical address
-  and is decided in the ORIGINAL image after SvmHostPrepare() ran.  The exit
-  path (in the copy) dereferences only these, plus the per-CPU blocks whose
-  physical addresses travel in the published block.
+  The copy-sync manifest: every per-vCPU field that is a pointer or a physical
+  address the exit path dereferences.  With one image the manifest compares the
+  copy with itself (drift is always 0); it stays as the list of fields that
+  must not be forgotten if a second image ever returns.
 **/
 typedef struct {
   CONST CHAR8  *Name;
@@ -535,7 +536,8 @@ STATIC CONST SVM_COPY_SYNC_FIELD  mSvmCopySyncFields[] = {
 
 /**
   How many published fields differ between the original image's gSvmVcpu[] and
-  the copy's.  Zero is the only acceptable answer before a launch.
+  the copy's.  With the single-image early copy SvmHostRelocated() is the
+  identity, so this is 0; the check remains as a launch self-consistency guard.
 **/
 UINTN
 SvmHostCheckCopySync (
@@ -783,9 +785,9 @@ SvmArmDeferredLaunch (
   }
 
   //
-  // The AP pre-staging ran in this (original) image; SvmLaunchGuestPrepare and
-  // the exit path run in the relocated copy.  Publish the doorbell decision and
-  // the status-page physical addresses before the copy can be entered.
+  // The AP pre-staging, the launch and the exit path all run in this one image
+  // (the single-image early copy), so SvmApSyncDoorbellState() is an identity
+  // publish; it is kept as the record of the doorbell fields the launch reads.
   //
   SvmApSyncDoorbellState ();
 

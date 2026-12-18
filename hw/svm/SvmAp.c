@@ -3000,53 +3000,34 @@ SvmApVvScan (
 }
 
 /**
-  TRUE when every parked AP already carries a VV (or has no status page).  The
-  NMI doorbell must stay armed while this is FALSE: a later AP's INIT is the
-  only deterministic exit that lets its resolution run before its stub's
-  bound.  Once the last AP is resolved the doorbell is switched off again, so
-  a real NMI stops paying for a host exit.
-**/
-STATIC
-BOOLEAN
-SvmApVvAllResolved (
-  VOID
-  )
-{
-  UINTN                Cpu;
-  SVM_AP_PARK_STATUS   *Status;
+  Settle the NMI doorbell once the capture has a VV, and report the resolved
+  mask.
 
-  if ((mSvmApMachineCpus <= 1) || (mSvmApMachineCpus > SVM_MAX_VCPU)) {
-    return TRUE;
-  }
-  for (Cpu = 1; Cpu < mSvmApMachineCpus; Cpu++) {
-    if (mSvmApStatusPa[Cpu] == 0) {
-      continue;
-    }
-    Status = (SVM_AP_PARK_STATUS *)(UINTN)mSvmApStatusPa[Cpu];
-    if (Status->VvValid == 0) {
-      return FALSE;
-    }
-  }
-  return TRUE;
-}
-
-/**
-  Drop the NMI intercept once the doorbell has no work left.
+  The NMI intercept is deliberately NOT dropped here.  It is armed at launch
+  and must stay armed for the guest's whole life: an AP's ring loop can still
+  have rings in flight - and a pending NMI latched at the sender - when the
+  capture resolves, and dropping the guard at that moment delivered the
+  latched NMI straight to the Windows guest as a hardware NMI.  Measured on
+  WinPE AMD-V run 50348414996: the capture resolved on the first ring while the
+  AP kept ringing during the BSP's scan, the old `[AP-VV-DB] drop` cleared the
+  intercept, and the guest bugchecked NMI_HARDWARE_FAILURE (0x80).  Every NMI
+  is classified by the AP's DoorbellSeq != DoorbellAck flag in
+  SvmApHandleNmi(): in-flight/later rings are consumed in the host (host-take
+  + ack), and only a real NMI (Seq == Ack) is forwarded once through EVENTINJ
+  - the same shape KVM uses with INTERCEPT_NMI left set.
 **/
 STATIC
 VOID
-SvmApVvDoorbellDisarm (
+SvmApVvDoorbellSettle (
   IN OUT SVM_VMCB  *Vmcb
   )
 {
-  BOOLEAN  All;
-  UINTN    Cpu;
-  UINT32   Mask;
+  UINTN   Cpu;
+  UINT32  Mask;
 
   if (Vmcb == NULL) {
     return;
   }
-  All  = SvmApVvAllResolved ();
   Mask = 0;
   for (Cpu = 1; (Cpu < mSvmApMachineCpus) && (Cpu < 32); Cpu++) {
     if ((mSvmApStatusPa[Cpu] != 0) &&
@@ -3054,14 +3035,10 @@ SvmApVvDoorbellDisarm (
       Mask |= (UINT32)1 << Cpu;
     }
   }
-  SvmApSerialHost ("\r\n[AP-VV-DB] ");
-  SvmApSerialHost (All ? "drop" : "keep");
+  SvmApSerialHost ("\r\n[AP-VV-DB] keep");
   SvmApSerialField (" resolved=", Mask);
   SvmApSerialField (" cpus=", (UINT32)mSvmApMachineCpus);
   SvmApSerialHost ("\r\n");
-  if (All) {
-    Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_NMI;
-  }
 }
 
 /**
@@ -3071,8 +3048,9 @@ SvmApVvDoorbellDisarm (
   brought up again (an INIT while it was running, a retried CPU up).  Publishing
   the resolution to all APs - not just the one whose INIT triggered it - means a
   later INIT needs neither the ICR capture nor the NMI doorbell: the AP finds the
-  vector already stamped and starts.  That is also why the doorbell can be
-  dropped once the set is resolved, as the capture always did.
+  vector already stamped and starts.  The NMI intercept nonetheless stays armed
+  (SvmApVvDoorbellSettle): an in-flight ring is consumed in the host by the
+  DoorbellSeq flag, never delivered to the guest.
 
   The value is the one a scan or a capture produced; a boot that resolved
   nothing stamps nothing and every AP stays parked.
@@ -3220,7 +3198,7 @@ SvmApVvResolve (
              SVM_AP_VV_SRC_SCAN,
              mSvmApVvCacheSrc
              );
-      SvmApVvDoorbellDisarm (Vmcb);
+      SvmApVvDoorbellSettle (Vmcb);
       return Ok;
     }
     return FALSE;
@@ -3233,7 +3211,7 @@ SvmApVvResolve (
            SVM_AP_VV_SRC_CACHE,
            mSvmApVvCacheSrc
            );
-    SvmApVvDoorbellDisarm (Vmcb);
+    SvmApVvDoorbellSettle (Vmcb);
     return Ok;
   }
   return FALSE;
@@ -3290,9 +3268,9 @@ SvmApVvInvalidate (
 
   The NMI doorbell is NOT part of this: with the VV cascade, a later parked
   AP's INIT must still ring the sender so its cache resolution can run before
-  the stub's bound.  The doorbell is dropped separately, by
-  SvmApVvDoorbellDisarm(), once every parked AP carries a VV - and by the
-  capture's named refusal, after which no later AP can be resolved.
+  the stub's bound.  The NMI intercept is never dropped at all: it stays armed
+  for the guest's lifetime so in-flight rings are consumed in the host rather
+  than delivered to the guest as real NMIs (SvmApVvDoorbellSettle()).
 **/
 STATIC
 VOID
@@ -3337,8 +3315,8 @@ SvmApIcrArmNow (
 }
 
 /**
-  Close the window with the named refusal: disarm PAUSE/RDTSC/NMI, never
-  publish VV, and leave the AP parked (the one-CPU pin stands).  Called on the
+  Close the window with the named refusal: disarm PAUSE/RDTSC, never publish
+  VV, and leave the AP parked (the one-CPU pin stands).  Called on the
   poll/TSC bounds, on the sender's HLT, and from the capture handler when the
   sampled ICR is not a STARTUP for one of our APs.
 **/
@@ -3351,11 +3329,12 @@ SvmApIcrMiss (
 {
   SvmApIcrDisarm (Vmcb);
   //
-  // A miss decides the pin for every AP still unresolved: no cached VV exists,
-  // so a later AP's doorbell would have nothing to answer.  Drop it with the
-  // capture window.
+  // The NMI intercept (when the doorbell is armed) is NOT dropped here: a ring
+  // can still be in flight or latched, and dropping it would deliver that NMI
+  // to the guest as real.  mSvmApIcrDone stops SvmApHandleNmi() from sampling
+  // again on later rings (the pin stands); they are consumed by their
+  // DoorbellSeq flag like every other doorbell NMI.
   //
-  Vmcb->Control.Intercept &= ~(UINT64)SVM_INTERCEPT_NMI;
   mSvmApIcrDone = TRUE;
   SvmApSerialHost ("\r\n[AP-ICR-MISS] ");
   SvmApSerialHost (Why);
@@ -3712,7 +3691,7 @@ SvmApSampleIcr (
   mSvmApVvCacheValid = TRUE;
   SvmApIcrDisarm (Vmcb);
   SvmApVvStampAll (Vector);
-  SvmApVvDoorbellDisarm (Vmcb);
+  SvmApVvDoorbellSettle (Vmcb);
   SvmApSerial ("\r\n[AP-ICR-CAPTURE] source=Icr");
   SvmApSerialHex (" icr=", IcrLo | (IcrHi & 0xFF000000u));
   SvmApSerialHex (" vv=", Vector);
@@ -3831,10 +3810,12 @@ SvmApDoorbellArmAtLaunch (
 }
 
 /**
-  Publish the doorbell decision into the sender's relocated copy.  The APs are
-  pre-staged in the ORIGINAL image; the copy's SvmLaunchGuestPrepare and the
-  exit path read these scalars, so SvmArmDeferredLaunch calls this right after
-  SvmApPrepareLaunch.
+  The old doorbell publish into the sender's "relocated copy".  With the
+  single-image early copy the AP pre-stage, the launch and the exit path all run
+  in this one image, so every SvmHostSyncScalar() below is an identity no-op;
+  the calls are kept as the explicit list of fields the launch and exit path
+  read (status page, AP parameter table, APIC-ID map, doorbell scalars, park
+  masks), paired with SvmHostCheckCopySync().
 **/
 VOID
 SvmApSyncDoorbellState (
@@ -3845,25 +3826,21 @@ SvmApSyncDoorbellState (
   SvmHostSyncScalar (&mSvmApMachineCpus, sizeof (mSvmApMachineCpus));
   SvmHostSyncScalar (&mSvmApApicId, sizeof (mSvmApApicId));
   //
-  // The pin and the AP parameter table were decided in the ORIGINAL image
-  // before the copy existed, and the launch's CPU-set pin runs in the copy
-  // (SvmDeferredLaunch): without these the copy would refuse every multi-CPU
-  // set or, worse, build a start state from a zero stub address.
+  // The pin and the AP parameter table: the launch's CPU-set pin reads them
+  // (SvmDeferredLaunch); without them the set would refuse or build a start
+  // state from a zero stub address.
   //
   SvmHostSyncScalar (&mSvmApStubPa, sizeof (mSvmApStubPa));
   SvmHostSyncScalar (&mSvmApCanaryPa, sizeof (mSvmApCanaryPa));
   SvmHostSyncScalar (&mSvmApTableCount, sizeof (mSvmApTableCount));
   //
-  // The APIC-ID -> CPU-index table.  VmxInitApicIdMap() fills it in the
-  // ORIGINAL image (SvmApPrepareLaunch) *after* SvmHostPrepare() made the copy,
-  // so the copy's table is still all-INVALID.  That is invisible on the BSP -
-  // an unresolvable id makes VmxGetCurrentCpuIndexByCpuid() return the
-  // out-of-range sentinel, and the sentinel slot *is* CPU0's for the work the
-  // BSP's exits do - but it is fatal for an AP: its CPUID/MSR handlers would
-  // write their results into the sentinel GPR file, so the AP's own RAX/RDX
-  // never receive them.  Measured: the started AP's first CPUID returned
-  // nothing to the guest, Linux's verify_cpu() saw a "max basic leaf = 0" and
-  // halted the AP in no_longmode (docs/SVM_AP_START.md section 6).
+  // The APIC-ID -> CPU-index table, filled by VmxInitApicIdMap() in
+  // SvmApPrepareLaunch().  It must be valid before the first exit: an
+  // unresolvable id makes VmxGetCurrentCpuIndexByCpuid() return the
+  // out-of-range sentinel, and an AP's CPUID/MSR handlers would then write
+  // their results into the sentinel GPR file (measured: Linux's verify_cpu()
+  // saw a "max basic leaf = 0" and halted the AP in no_longmode,
+  // docs/SVM_AP_START.md section 6).
   //
   SvmHostSyncScalar (mApicIdToCpuIndex, sizeof (mApicIdToCpuIndex));
   SvmHostSyncScalar (&mSvmApDoorbellCapable, sizeof (mSvmApDoorbellCapable));
@@ -3871,9 +3848,9 @@ SvmApSyncDoorbellState (
   SvmHostSyncScalar (&mSvmApBspApicId, sizeof (mSvmApBspApicId));
   SvmHostSyncScalar (&mSvmApPrepared, sizeof (mSvmApPrepared));
   //
-  // The launch invariant runs in the copy before the park, so it must see the
-  // pre-staging this image just did.  (The park re-syncs the same fields, but
-  // that happens after the launch and cannot satisfy the invariant.)
+  // The launch invariant runs before the park, so it must see the pre-staging
+  // this image just did.  (The park re-publishes the same fields, but that
+  // happens after the launch and cannot satisfy the invariant.)
   //
   SvmHostSyncScalar (&mSvmApStagedMask, sizeof (mSvmApStagedMask));
   SvmHostSyncScalar (&mSvmApParkedMask, sizeof (mSvmApParkedMask));

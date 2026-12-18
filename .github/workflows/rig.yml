@@ -1278,7 +1278,11 @@ jobs:
           Need $a2 'AMD: APs parked'                    '\[AP-PARKED\]'
           Need $a2 'AMD: VV scan tier'                  '\[AP-VV\] source=Scan'
           Need $a2 'AMD: VV cache tier'                 '\[AP-VV\] source=Cache'
-          Need $a2 'AMD: doorbell disarmed'             '\[AP-VV-DB\] drop'
+          # The NMI intercept stays armed for the guest's lifetime: in-flight
+          # doorbell rings are consumed in the host by the DoorbellSeq flag and
+          # never reach the guest (run 50348414996 bugchecked NMI_HARDWARE_FAILURE
+          # when it was dropped).  The settle line reports the resolved mask.
+          Need $a2 'AMD: doorbell intercept stays armed' '\[AP-VV-DB\] keep'
           Need $a1 'AMD: cascade mode 1'                'CI-LAUNCHER: VV cascade mode 1'
           Need $a1 'AMD: scan tier PASS'                'scan tier - AP1 started at the scanned VV'
           Need $a1 'AMD: cache tier PASS'               'cache tier - AP2 started from the cached VV'

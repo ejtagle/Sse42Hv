@@ -267,17 +267,19 @@ if ($SvmMode) {
     # and the first #VMEXIT of the launch.  Both measured present.
     Need "AMD: guest CPU pin line"         $com2 'SVM: guest CPU pin - MADT enabled=2 of 2' | Out-Null
     Need "AMD: VMRUN entered the guest"    $com2 "SVM: launch guest's first #VMEXIT code=0x[0-9A-Fa-f]+" | Out-Null
-    # The AP park/start markers print on COM1 (the guest's UART) from
-    # SvmApSerialHost, not COM2; assert them there (measured on the rig's
-    # 2-CPU SVM arms).  Absent until the guest runs them after the handoff,
-    # so they are reported, not required, when the cell stopped at the
-    # handoff+grace boundary.
-    $apPark  = $com1 -match '\[AP-PARKED\]'
-    $apStart = $com1 -match '\[AP-START\]'
-    if ($apPark)  { Write-Output 'AMD: the AP was parked (COM1 [AP-PARKED])' }
-    else { Write-Output '::warning title=winpe-assert-svm::no [AP-PARKED] on COM1 - the AP park may not have run before the capture ended' }
-    if ($apStart) { Write-Output 'AMD: the AP started (COM1 [AP-START])' }
-    else { Write-Output '::warning title=winpe-assert-svm::no [AP-START] on COM1 - the AP may not have started before the capture ended' }
+    # The AP park/start markers come from two writers: [AP-PARKED] from the
+    # low-memory park stub (COM1) and [AP-START] from SvmApSerialHost (COM2,
+    # measured on WinPE run 50348414996, where the AP started and the marker
+    # was on COM2 while COM1 only carried [AP-PARKED]).  Accept either stream.
+    # Absent until the guest runs the AP bring-up after the handoff, so they
+    # are reported, not required, when the cell stopped at the handoff+grace
+    # boundary.
+    $apPark  = ($com1 -match '\[AP-PARKED\]') -or ($com2 -match '\[AP-PARKED\]')
+    $apStart = ($com1 -match '\[AP-START\]') -or ($com2 -match '\[AP-START\]')
+    if ($apPark)  { Write-Output 'AMD: the AP was parked ([AP-PARKED])' }
+    else { Write-Output '::warning title=winpe-assert-svm::no [AP-PARKED] on COM1/COM2 - the AP park may not have run before the capture ended' }
+    if ($apStart) { Write-Output 'AMD: the AP started ([AP-START])' }
+    else { Write-Output '::warning title=winpe-assert-svm::no [AP-START] on COM1/COM2 - the AP may not have started before the capture ended' }
     # The identity-map self-test is a required gate: PASS proves the host exit
     # path under a guest-owned CR3 with the guest page tables mapping the PDPT
     # window the guest block sits in (the fix for the 2-CPU turion64_tyler
