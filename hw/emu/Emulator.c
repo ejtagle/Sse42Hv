@@ -1652,8 +1652,6 @@ Crc32Dword (
 //
 // Sets ZF according to the result; clears CF, OF, SF, AF, PF.
 // ===========================================================================
-STATIC UINT32 mPopcntDiag;
-
 STATIC
 EFI_STATUS
 EmuPopcnt (
@@ -1665,27 +1663,6 @@ EmuPopcnt (
 
   if (!(In->Legacy.HasF3) || In->Map != 2 || In->Opcode != 0xB8) {
     return EFI_UNSUPPORTED;
-  }
-
-  //
-  // Diagnostic (WinPE AMD-V, run 50171013395): the first post-EBS POPCNT
-  // fails with EFI_NO_MAPPING in the operand walk.  Print the effective
-  // address, the segment override and the paging state the walker will use,
-  // for the first few occurrences only.
-  //
-  if (mPopcntDiag < 4) {
-    GUEST_PAGING_STATE  DiagPg;
-
-    mPopcntDiag++;
-    if (!EFI_ERROR (EmulatorGetPagingState (&DiagPg))) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] EMU POPCNT: memaddr=0x%Lx seg=%u mod=%u reg=%u "
-              "rm=%u rex=0x%x | cr3=0x%Lx cr4=0x%Lx cpl=%u efer=0x%Lx\n",
-              (UINT64)In->MemAddr, (UINT32)In->Legacy.Segment,
-              (UINT32)In->Mod, (UINT32)In->Reg, (UINT32)In->Rm,
-              (UINT32)In->Rex, DiagPg.Cr3, DiagPg.Cr4, (UINT32)DiagPg.Cpl,
-              DiagPg.Efer));
-    }
   }
 
   Src = 0;
