@@ -608,6 +608,24 @@ EmulatorTransferGuestMemory (UINT64 Address, VOID *Buffer, UINTN Length, BOOLEAN
     mPendingFault[Cpu].ErrorCode = 0;
     mPendingFault[Cpu].Cr2 = 0;
   }
+  if (EFI_ERROR (Status)) {
+    //
+    // Diagnostic for a guest-memory operand access the walker could not
+    // resolve (WinPE AMD-V POPCNT, EFI_NO_MAPPING).  `provider` tells
+    // whether the paging state came from the backend's provider (1) or
+    // from the fallback live-CR path (0); the state fields are the ones
+    // the walk actually used.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] emu: guest-memory %a failed %r at 0x%lx len=%lu; "
+            "state cr0=0x%lx cr3=0x%lx cr4=0x%lx efer=0x%lx cpl=%u "
+            "provider=%u pf=0x%x fault=0x%lx\n",
+            Write ? "write" : (Execute ? "fetch" : "read"), Status,
+            Address, (UINT64)Length, State.Cr0, State.Cr3, State.Cr4,
+            State.Efer, (UINT32)State.Cpl,
+            (UINT32)(mPagingStateProvider[EmulatorCurrentCpuIndex ()] != NULL),
+            PfError, FaultAddress));
+  }
   VMX_BENCH_STOP (Execute ? VmxBenchSlotEmuXferFetch : VmxBenchSlotEmuXferData);
   return Status;
 }
