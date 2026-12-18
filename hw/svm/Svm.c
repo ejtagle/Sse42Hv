@@ -28,6 +28,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
 #include <Library/PrintLib.h>
+#include <Library/PcdLib.h>
 #include <Protocol/MpService.h>
 
 #include "Svm.h"
@@ -3858,13 +3859,20 @@ SvmHandleMsrExit (
   //
   // PDPTR investigation: the instrumentation docs/CI.md cites for the fix.
   //
-  // Every MSR intercept is logged for the first 64 accesses, because the two
+  // Every MSR intercept was logged for the first 64 accesses, because the two
   // questions the blocker turns on - "was this access intercepted at all?" and
   // "in what order did the guest touch EFER, CR0 and CR3?" - cannot be answered
   // from the markers alone.  A native (unintercepted) access leaves no line
   // here and does leave one in the model's own log, which is the control.
   //
-  if ((Vcpu->MsrWrites + Vcpu->MsrReads) < 64) {
+  // The per-exit trace is now behind PcdSse42HvHotPathTrace (default FALSE).
+  // A COM2 line at 115200 baud costs ~9 ms inside the exit path (IF=0), and
+  // Windows has 200 us-class timeouts in its early kernel/AP bring-up, so
+  // hot-path prints can change guest behaviour.  A real diagnostic that has
+  // to be verbose belongs in a one-shot failure path or in the debug ring.
+  //
+  if (FeaturePcdGet (PcdSse42HvHotPathTrace) &&
+      ((Vcpu->MsrWrites + Vcpu->MsrReads) < 64)) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] SVM: CPU%u MSR exit #%u %a msr=0x%x at rip=0x%Lx\n",
             Vcpu->Published.CpuIndex, (UINT32)(Vcpu->MsrWrites + Vcpu->MsrReads),
@@ -3922,21 +3930,24 @@ SvmHandleMsrExit (
       // now holds.  RAX:RDX are printed separately because a guest RMW
       // (Linux: rdmsr, bts SCE/NX, xor edx, wrmsr) carries LME only if the
       // RDMSR that fed it returned LME - which is the whole question here.
+      // Hot-path trace: behind PcdSse42HvHotPathTrace (see the MSR-exit note).
       //
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: CPU%u WRMSR EFER at rip=0x%Lx rax=0x%x rdx=0x%x "
-              "written=0x%Lx lme=%u lma=%u | view 0x%Lx -> 0x%Lx | "
-              "Save.Efer 0x%Lx -> 0x%Lx | Save.Cr0=0x%Lx pg=%u cr3=0x%Lx "
-              "dispatcher=0x%Lx\n",
-              Vcpu->Published.CpuIndex, Guest->OrigRip,
-              (UINT32)X86GetGpr32 (REG_RAX), (UINT32)X86GetGpr32 (REG_RDX),
-              Written,
-              (UINT32)((Written & SVM_EFER_LME) != 0),
-              (UINT32)((Written & SVM_EFER_LMA) != 0),
-              EferViewBefore, Vcpu->MsrEferView,
-              EferSaveBefore, Vmcb->Save.Efer,
-              Vmcb->Save.Cr0, (UINT32)((Vmcb->Save.Cr0 & BIT31) != 0),
-              Vmcb->Save.Cr3, (UINT64)(UINTN)SvmExitDispatch));
+      if (FeaturePcdGet (PcdSse42HvHotPathTrace)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u WRMSR EFER at rip=0x%Lx rax=0x%x "
+                "rdx=0x%x written=0x%Lx lme=%u lma=%u | view 0x%Lx -> 0x%Lx | "
+                "Save.Efer 0x%Lx -> 0x%Lx | Save.Cr0=0x%Lx pg=%u cr3=0x%Lx "
+                "dispatcher=0x%Lx\n",
+                Vcpu->Published.CpuIndex, Guest->OrigRip,
+                (UINT32)X86GetGpr32 (REG_RAX), (UINT32)X86GetGpr32 (REG_RDX),
+                Written,
+                (UINT32)((Written & SVM_EFER_LME) != 0),
+                (UINT32)((Written & SVM_EFER_LMA) != 0),
+                EferViewBefore, Vcpu->MsrEferView,
+                EferSaveBefore, Vmcb->Save.Efer,
+                Vmcb->Save.Cr0, (UINT32)((Vmcb->Save.Cr0 & BIT31) != 0),
+                Vmcb->Save.Cr3, (UINT64)(UINTN)SvmExitDispatch));
+      }
     } else {
       //
       // The guest's own EFER is the architectural field, SVME masked off (the
@@ -3944,30 +3955,39 @@ SvmHandleMsrExit (
       //
       Value = SvmMsrEferVisible (Vmcb->Save.Efer);
       Vcpu->MsrEferView = Value;
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: CPU%u RDMSR EFER at rip=0x%Lx -> 0x%Lx "
-              "lme=%u lma=%u (from Save.Efer=0x%Lx) dispatcher=0x%Lx\n",
-              Vcpu->Published.CpuIndex, Guest->OrigRip, Value,
-              (UINT32)((Value & SVM_EFER_LME) != 0),
-              (UINT32)((Value & SVM_EFER_LMA) != 0),
-              Vmcb->Save.Efer, (UINT64)(UINTN)SvmExitDispatch));
       //
-      // Guest-state timeline for the Windows-on-SVM early crash: the boot BSP's
-      // first EFER reads and every 64th after, so the run shows when the guest's
-      // CR3, stack and descriptor tables move.  Throttled to a handful of lines.
+      // Hot-path trace, behind PcdSse42HvHotPathTrace: the RDMSR-EFER line was
+      // printed on EVERY EFER read (measured: 285 COM2 lines in one WinPE
+      // boot = ~2.7 s of exit-path stalls) and the guest-state timeline is
+      // throttled to a handful.  Both can change Windows' early timing.
       //
-      if ((Vcpu->Published.CpuIndex == 0) &&
-          ((mSvmEferRdDump < 4) || ((mSvmEferRdDump % 64) == 3))) {
+      if (FeaturePcdGet (PcdSse42HvHotPathTrace)) {
         DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] SVM: CPU0 EFER read #%u guest state: rip=0x%Lx "
-                "cr3=0x%Lx rsp=0x%Lx rflags=0x%Lx Idtr=0x%Lx/0x%x "
-                "Gdtr=0x%Lx/0x%x Ss=0x%x Tr=0x%x Cpl=%u\n",
-                mSvmEferRdDump + 1, Guest->OrigRip, Vmcb->Save.Cr3,
-                Vmcb->Save.Rsp, Vmcb->Save.Rflags,
-                Vmcb->Save.Idtr.Base, (UINT32)Vmcb->Save.Idtr.Limit,
-                Vmcb->Save.Gdtr.Base, (UINT32)Vmcb->Save.Gdtr.Limit,
-                (UINT32)Vmcb->Save.Ss.Selector, (UINT32)Vmcb->Save.Tr.Selector,
-                (UINT32)Vmcb->Save.Cpl));
+                "[Sse42Hv] SVM: CPU%u RDMSR EFER at rip=0x%Lx -> 0x%Lx "
+                "lme=%u lma=%u (from Save.Efer=0x%Lx) dispatcher=0x%Lx\n",
+                Vcpu->Published.CpuIndex, Guest->OrigRip, Value,
+                (UINT32)((Value & SVM_EFER_LME) != 0),
+                (UINT32)((Value & SVM_EFER_LMA) != 0),
+                Vmcb->Save.Efer, (UINT64)(UINTN)SvmExitDispatch));
+        //
+        // Guest-state timeline for the Windows-on-SVM early crash: the boot
+        // BSP's first EFER reads and every 64th after, so the run shows when
+        // the guest's CR3, stack and descriptor tables move.
+        //
+        if ((Vcpu->Published.CpuIndex == 0) &&
+            ((mSvmEferRdDump < 4) || ((mSvmEferRdDump % 64) == 3))) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] SVM: CPU0 EFER read #%u guest state: rip=0x%Lx "
+                  "cr3=0x%Lx rsp=0x%Lx rflags=0x%Lx Idtr=0x%Lx/0x%x "
+                  "Gdtr=0x%Lx/0x%x Ss=0x%x Tr=0x%x Cpl=%u\n",
+                  mSvmEferRdDump + 1, Guest->OrigRip, Vmcb->Save.Cr3,
+                  Vmcb->Save.Rsp, Vmcb->Save.Rflags,
+                  Vmcb->Save.Idtr.Base, (UINT32)Vmcb->Save.Idtr.Limit,
+                  Vmcb->Save.Gdtr.Base, (UINT32)Vmcb->Save.Gdtr.Limit,
+                  (UINT32)Vmcb->Save.Ss.Selector,
+                  (UINT32)Vmcb->Save.Tr.Selector,
+                  (UINT32)Vmcb->Save.Cpl));
+        }
       }
       mSvmEferRdDump++;
     }
@@ -4384,26 +4404,30 @@ SvmHandleIoExit (
   *Handled = TRUE;
   //
   // Every I/O exit is a VM exit, and this handler's DEBUG line goes to COM2 at
-  // 115200 baud.  Logging all of them makes the exit path slower than any
-  // firmware timer that dispatches work through this handler (the terminal
-  // driver's TimerEvent is 20 ms) and can keep a pending-event loop fed.  Cap
-  // the per-exit log at a fixed budget; the counters below keep counting.
-  // The payload's COM1 marker is captured by the COM1 file itself, not by this
-  // line, so nothing is lost by going quiet after the budget.
+  // 115200 baud (~9 ms a line, IF=0).  Logging them makes the exit path slower
+  // than any firmware timer that dispatches work through this handler (the
+  // terminal driver's TimerEvent is 20 ms) and can keep a pending-event loop
+  // fed; Windows' early kernel has 200 us-class timeouts.  The per-exit trace
+  // is therefore behind PcdSse42HvHotPathTrace (default FALSE), and even then
+  // capped at a fixed budget; the counters keep counting either way.  The
+  // payload's COM1 marker is captured by the COM1 file itself, not by this
+  // line, so nothing is lost by going quiet.
   //
-  if (Vcpu->IoExits <= SVM_IO_LOG_LIMIT) {
-    ShownValue = (UINT32)(Value & ((1ull << (Size * 8)) - 1u));
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] SVM: CPU%u I/O #%u %a port=0x%x size=%u value=0x%x "
-            "len=%u rip=0x%Lx exitinfo1=0x%Lx\n",
-            Vcpu->Published.CpuIndex, Vcpu->IoExits, IsIn ? "IN" : "OUT",
-            (UINT32)Port, Size, ShownValue, (UINT32)InsnLen,
-            Guest->OrigRip - InsnLen, ExitInfo1));
-  } else if (Vcpu->IoExits == SVM_IO_LOG_LIMIT + 1) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] SVM: CPU%u per-exit I/O logging capped at %u exits; "
-            "the handler keeps counting\n",
-            Vcpu->Published.CpuIndex, SVM_IO_LOG_LIMIT));
+  if (FeaturePcdGet (PcdSse42HvHotPathTrace)) {
+    if (Vcpu->IoExits <= SVM_IO_LOG_LIMIT) {
+      ShownValue = (UINT32)(Value & ((1ull << (Size * 8)) - 1u));
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM: CPU%u I/O #%u %a port=0x%x size=%u value=0x%x "
+              "len=%u rip=0x%Lx exitinfo1=0x%Lx\n",
+              Vcpu->Published.CpuIndex, Vcpu->IoExits, IsIn ? "IN" : "OUT",
+              (UINT32)Port, Size, ShownValue, (UINT32)InsnLen,
+              Guest->OrigRip - InsnLen, ExitInfo1));
+    } else if (Vcpu->IoExits == SVM_IO_LOG_LIMIT + 1) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM: CPU%u per-exit I/O logging capped at %u exits; "
+              "the handler keeps counting\n",
+              Vcpu->Published.CpuIndex, SVM_IO_LOG_LIMIT));
+    }
   }
   return EFI_SUCCESS;
 }
@@ -4777,12 +4801,14 @@ SvmExitDispatch (
       SvmApIcrSenderHalted (Vmcb);
     }
 
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: CPU%u HLT exit at rip=0x%Lx hltresumable=%u "
-            "launchactive=%u\n",
-            (UINT64)CpuIndex, Guest->OrigRip,
-            (UINT32)gSvmVcpu[CpuIndex].HltResumable,
-            (UINT32)SvmHostLaunchGuestActive ()));
+    if (FeaturePcdGet (PcdSse42HvHotPathTrace)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u HLT exit at rip=0x%Lx hltresumable=%u "
+              "launchactive=%u\n",
+              (UINT64)CpuIndex, Guest->OrigRip,
+              (UINT32)gSvmVcpu[CpuIndex].HltResumable,
+              (UINT32)SvmHostLaunchGuestActive ()));
+    }
 
     if (!gSvmVcpu[CpuIndex].HltResumable && !SvmHostLaunchGuestActive ()) {
       //

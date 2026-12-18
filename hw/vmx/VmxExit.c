@@ -4513,9 +4513,12 @@ VmxSampleRip (
 // Windows 11 25H2 boot: the log showed
 //   "LMA set while shadow paging was on: deferred CR3=0x1AB000 committed"
 // without ever showing the illusion being ARMED, so the condition that armed
-// it was invisible.  Every line below is DEBUG_ERROR (always printed) and
-// bounded; the per-CPU ring is dumped by HandleTripleFault so the sequence
-// that led to a fault survives the print budget.
+// it was invisible.  The per-CPU ring is always recorded and dumped by
+// HandleTripleFault, so the sequence that led to a fault survives any print
+// budget.  The per-event COM print itself is behind PcdSse42HvHotPathTrace
+// (default FALSE): a COM2 line at 115200 baud is ~9 ms inside the exit path
+// (IF=0), and Windows has 200 us-class timeouts in its early kernel/AP
+// bring-up, so a CR3-switch storm must not write hundreds of lines there.
 //
 // Tags, numeric in the ring dump:
 //   1 CR0w  guest `mov cr0`: A=requested CR0, B=previous CR0 read shadow, C=0
@@ -4611,13 +4614,15 @@ VmxTraceModeEvent (
     }
   }
 #endif
-  DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] MODE %a cpu%lu rip=0x%lx csb=0x%lx cr0=0x%lx sh0=0x%lx "
-          "cr3=0x%lx sh3=0x%lx sp=%u efer=0x%lx a=0x%lx b=0x%lx c=0x%lx\n",
-          Tag, (UINT64)Cpu, (UINT64)Rip, (UINT64)CsBase, (UINT64)Cr0,
-          (UINT64)Sh0, (UINT64)Cr3, gVmxContext[Cpu].ShadowCr3,
-          (UINT32)(gVmxContext[Cpu].ShadowPaging ? 1 : 0),
-          gVmxContext[Cpu].GuestEfer, A, B, C));
+  if (FeaturePcdGet (PcdSse42HvHotPathTrace)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MODE %a cpu%lu rip=0x%lx csb=0x%lx cr0=0x%lx sh0=0x%lx "
+            "cr3=0x%lx sh3=0x%lx sp=%u efer=0x%lx a=0x%lx b=0x%lx c=0x%lx\n",
+            Tag, (UINT64)Cpu, (UINT64)Rip, (UINT64)CsBase, (UINT64)Cr0,
+            (UINT64)Sh0, (UINT64)Cr3, gVmxContext[Cpu].ShadowCr3,
+            (UINT32)(gVmxContext[Cpu].ShadowPaging ? 1 : 0),
+            gVmxContext[Cpu].GuestEfer, A, B, C));
+  }
   (VOID)Sh4;
 }
 

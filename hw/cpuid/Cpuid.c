@@ -1091,8 +1091,11 @@ CpuidHandle (
   //
   //
   // v13 diagnostic: log leaf 1 results to see the APIC ID the guest receives.
+  // Hot-path trace (CPUID leaf 1 is frequent in early Windows init), so it is
+  // behind PcdSse42HvHotPathTrace (default FALSE): a COM line stalls the vCPU
+  // for ~9 ms inside the exit path.
   //
-  if (Leaf == 1) {
+  if ((Leaf == 1) && FeaturePcdGet (PcdSse42HvHotPathTrace)) {
     static UINTN  Diag = 0;
     if (Diag < 16) {
       Diag++;
