@@ -1085,6 +1085,14 @@ jobs:
             'rem WDDM display device existed besides the bound virtio-gpu.',
             'echo === ROOT\BASICDISPLAY device (Microsoft Basic Display) === >> "%JOURNAL%" 2>&1',
             'if "%HASPNP%"=="1" (pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot list BASICDISPLAY >> "%JOURNAL%" 2>&1)',
+            'rem Root-enumerated devices (ROOT\\BASICDISPLAY etc.) and the two',
+            'rem WinPE markers the power-policy / shell questions depend on: the',
+            'rem runtime Control\\MiniNT key and the Winlogon Shell value.',
+            'echo === pnputil /enum-devices /bus ROOT === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enum-devices /bus ROOT >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot list ROOT devices >> "%JOURNAL%" 2>&1)',
+            'echo === WinPE markers (MiniNT, Winlogon Shell) === >> "%JOURNAL%" 2>&1',
+            'reg query "HKLM\SYSTEM\CurrentControlSet\Control\MiniNT" 2>nul >> "%JOURNAL%" 2>&1 || (echo MiniNT key ABSENT >> "%JOURNAL%" 2>&1)',
+            'reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell 2>nul >> "%JOURNAL%" 2>&1 || (echo Winlogon Shell ABSENT >> "%JOURNAL%" 2>&1)',
             'echo === pnputil /enum-devices /problem === >> "%JOURNAL%" 2>&1',
             'if "%HASPNP%"=="1" (pnputil /enum-devices /problem >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot enumerate problems >> "%JOURNAL%" 2>&1)',
             'rem The guest driver store as the guest sees it (the offline DISM list',
@@ -1659,66 +1667,6 @@ jobs:
           $sw.Stop()
           Write-Output ("viogpudo inject wall {0:N1} s" -f $sw.Elapsed.TotalSeconds)
           "vgpu_driver_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
-
-      - name: Clear the WinPE flag in the media BCD (S3 policy experiment)
-        shell: pwsh
-        run: |
-          # Run 50394889870 (958365b) bound viogpudo (device Started, Display
-          # class, VioGpuDod service, viogpudo.sys present) and measured that
-          # the guest's powercfg /a STILL refuses S3 for two reasons:
-          #   * "Windows Preinstallation Environment does not support this
-          #     standby state."  - the kernel's WinPE power policy, keyed on
-          #     the BCD "winpe" element (winload passes WINPE in the load
-          #     options and the kernel sets InitIsWinPEMode; docs/WINPE_S3.md,
-          #     the "power-policy feature" candidate in section 6).  copype /
-          #     BCDEdit set winpe Yes on the osloader entry.
-          #   * "An internal system component has disabled this standby state.
-          #     Graphics" - measured to SURVIVE a bound, started virtio-gpu
-          #     driver, so it is the boot display (the Microsoft Basic Display
-          #     path on the Bochs VGA), not the virtio-gpu driver.
-          # This step clears the WinPE element so the kernel stops refusing the
-          # state, while the media stays WinPE: the user-mode shell is still
-          # winpeshl.exe via HKLM\SYSTEM\Setup\CmdLine (the WinPE SYSTEM hive
-          # has SystemSetupInProgress=1, SetupType=1, CmdLine=winpeshl.exe), so
-          # startnet.cmd and the ladder still run.  Measured by the ladder:
-          # powercfg /a (does the WinPE reason disappear? does "Graphics"
-          # stay? does S3 become available?), the SetSuspendState rc, and the
-          # driver's PM1a_CNT trap (SLP_EN) in COM2.
-          $ErrorActionPreference = 'Stop'
-          $media = Join-Path $env:WINPE_WORK 'media-root\media'
-          $bcd = Join-Path $media 'EFI\Microsoft\Boot\BCD'
-          if (-not (Test-Path $bcd)) { throw "the copype media has no EFI BCD at $bcd" }
-          & attrib -R $bcd 2>&1 | Out-Null
-          Write-Output "=== media BCD before the winpe-flag edit ==="
-          $before = & bcdedit /store $bcd /enum all 2>&1
-          $before | ForEach-Object { Write-Output "$_" }
-          if ($LASTEXITCODE -ne 0) { throw "bcdedit /store $bcd /enum failed rc=$LASTEXITCODE" }
-          if (-not (($before -join "`n") -match 'winpe\s+Yes')) {
-            Write-Output "::warning title=winpe-bcd::the media BCD shows no 'winpe Yes' before the edit"
-          }
-          # copype's osloader entry is {default}; edit every "Windows Boot
-          # Loader" entry the store reports so no alias can hide behind another.
-          $ids = @()
-          for ($i = 0; $i -lt $before.Count; $i++) {
-            if ($before[$i] -match '^\s*Windows Boot Loader\s*$') {
-              for ($k = $i + 1; $k -lt [Math]::Min($i + 14, $before.Count); $k++) {
-                if ($before[$k] -match '^\s*identifier\s+(\{[0-9A-Fa-f-]+\})\s*$') { $ids += $Matches[1]; break }
-              }
-            }
-          }
-          if ($ids.Count -eq 0) { $ids = @('{default}') }
-          foreach ($id in ($ids | Select-Object -Unique)) {
-            Write-Output "bcdedit /store $bcd /set $id winpe off"
-            & bcdedit /store $bcd /set $id winpe off 2>&1 | ForEach-Object { Write-Output "$_" }
-            if ($LASTEXITCODE -ne 0) { throw "bcdedit /set $id winpe off failed rc=$LASTEXITCODE" }
-          }
-          Write-Output "=== media BCD after the winpe-flag edit ==="
-          $after = & bcdedit /store $bcd /enum all 2>&1
-          $after | ForEach-Object { Write-Output "$_" }
-          if (($after -join "`n") -match 'winpe\s+Yes') {
-            throw "the winpe element is still Yes after the edit (the S3 policy experiment would be a no-op)"
-          }
-          Write-Output "::notice title=winpe-bcd::winpe flag cleared on the media BCD"
 
       - name: Build the FAT32 boot disk from the media
         shell: pwsh

@@ -1550,8 +1550,9 @@ ladder; the Linux S3 cells unchanged).  The WinPE cells still prove the ladder a
 the guest's refusal: the virtio-gpu now matches `viogpudo.inf`
 (`SUBSYS_11001AF4`) but is left at Problem 18 / `0xC0000493` (the WinPE ADK 26100+
 PnP regression), and `powercfg /a` still refuses S3 for "Windows Preinstallation
-Environment" and "Graphics".  The binding workaround and the BCD `winpe` policy
-experiment are described in "The WinPE S3 cells" -> "Update (2026-12-18 ...)".
+Environment" and "Graphics"; binding the virtio-gpu driver did not clear
+"Graphics", and clearing the BCD `winpe` flag bugchecks the ramdisk boot
+(STOP 0xF8).  Details in "The WinPE S3 cells" -> "Update (2026-12-18b/c ...)".
 
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
@@ -3064,11 +3065,19 @@ Display class key carries `InfSection=VioGpuDod_Inst` and
 still refuses S3 for "Windows Preinstallation Environment" and "Graphics";
 `powercfg /requests` is `DISPLAY: None`; the ladder writes no `SLP_EN` (COM2
 shows only the two non-sleep PM1a writes).  Binding the virtio-gpu driver did
-**not** clear "Graphics".  The BCD `winpe` off experiment step is in the
-workflow for the next run; the "Graphics" reason (the boot display: the
-Microsoft Basic Display path on the Bochs VGA, `ROOT\BASICDISPLAY` is now
-listed by the ladder) is the open question; see `docs/WINPE_VGPU_S3.md` §3.5,
-§6.
+**not** clear "Graphics".
+
+**Update (2026-12-18c, run 50403529153 / `656e5b6`): clearing the BCD `winpe`
+flag breaks the WinPE boot - red, reverted.**  With `winpe off` on the media's
+EFI BCD the guest passes stages 1-3 and then bugchecks before user mode:
+`Stop code: RAMDISK BOOT INITIALIZATION FAILED` (0xF8); no console marker and
+no journal (stages 4-5 FAIL; stage 5b has no journal).  The WinPE flag is what
+makes the ramdisk/WIM boot path valid, so the WinPE power-policy reason cannot
+be removed under a WIM boot.  The BCD step is reverted; the ladder now probes
+`pnputil /enum-devices /bus ROOT`, `Control\MiniNT` and the Winlogon `Shell`.
+The remaining paths are a flat (non-ramdisk) WinPE boot with `winpe off`, and
+the "Graphics" reason (the Basic Display boot display, not the virtio-gpu
+driver); see `docs/WINPE_VGPU_S3.md` §3.6, §6.
 
 ### What it does not prove
 

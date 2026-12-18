@@ -61,6 +61,16 @@ three were open; the answer is the second.
 > experiment clears the BCD `winpe` element; the "Graphics" reason is now
 > attributed to the boot display (Microsoft Basic Display on the Bochs VGA),
 > not the virtio-gpu driver; see [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.5, §6.
+>
+> **Update (2026-12-18c, run 50403529153): clearing the BCD `winpe` flag breaks
+> the WinPE boot.**  With `winpe off` the guest passes stages 1-3 and then
+> bugchecks before user mode: `Stop code: RAMDISK BOOT INITIALIZATION FAILED`
+> (0xF8) - no marker, no journal, no ladder.  The WinPE flag is required for the
+> ramdisk/WIM boot, so the WinPE power-policy reason cannot be removed under a
+> WIM boot; the experiment is reverted.  Remaining paths: a flat (non-ramdisk)
+> WinPE boot with `winpe off`, and the "Graphics" display-stack reason (the
+> Microsoft Basic Display boot display, not the virtio-gpu driver); see
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.6, §6.
 
 ## 1. The fixture
 

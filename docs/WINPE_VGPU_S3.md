@@ -41,6 +41,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 49842423562 (`3fcf210`), 2026-12-16 | `SUBSYS_1AF41100` (swapped) | Problem 28, no INF match | WinPE + Graphics | rc=0, no sleep |
 | 50384596883 (`71a60e0`), 2026-12-18 | `SUBSYS_11001AF4` | matched `oem0.inf`, Problem 18 / `0xC0000493` | WinPE + Graphics | rc=0, no sleep |
 | 50394889870 (`958365b`), 2026-12-18 | `SUBSYS_11001AF4` | **bound**: Red Hat VirtIO GPU DOD controller, Display class, Status Started, `oem0.inf`; `viogpudo.sys` + `VioGpuDod` service | **WinPE + Graphics** (unchanged) | rc=0, no sleep (no `SLP_EN`) |
+| 50403529153 (`656e5b6`), 2026-12-18 (BCD `winpe off`) | `SUBSYS_11001AF4` | ladder never ran: STOP 0xF8 `RAMDISK_BOOT_INITIALIZATION_FAILED` | n/a | n/a |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -72,6 +73,15 @@ Start 3, `\SystemRoot\System32\drivers\viogpudo.sys`, Owners `oem0.inf`); the
 Display class key `{4d36e968-...}\0000` carries `InfSection=VioGpuDod_Inst`
 and `MatchingDeviceId=PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`.  Both
 WinPE cells passed **stage 5b** (§4).
+
+**2026-12-18c (run 50403529153, `656e5b6`) - clearing the BCD `winpe` flag breaks the WinPE boot.**
+With `bcdedit /store EFI\Microsoft\Boot\BCD /set {default} winpe off` the guest passed stages 1-3 and then
+bugchecked before any user mode: the screen shows *"Stop code: RAMDISK BOOT INITIALIZATION FAILED"*
+(0xF8), the disk marker was never written, and no journal exists.  The `winpe` element (it
+puts the WinPE marker into the load options and sets the kernel's `InitIsWinPEMode`) is required
+for the ramdisk/WIM boot, so the WinPE power-policy reason cannot be removed under a WIM boot.
+The BCD experiment was reverted; the ladder now journals the root devices, `Control\MiniNT` and the
+Winlogon `Shell` so the remaining paths can be chosen with evidence (\u00a76).
 
 **The S3 refusal is unchanged, and viogpudo did not clear "Graphics".**
 `powercfg /a` still lists `Standby (S3)` ->
@@ -580,6 +590,41 @@ None.
 wake_armed`: `NONE`.  The Bochs VGA `1234:1111` is still Problem 28 and
 `ACPI\PNP0400` still Problem 31; neither involves the virtio-gpu.
 
+### 3.6 Run 50403529153 (`656e5b6`): `winpe off` breaks the ramdisk boot (STOP 0xF8)
+
+The experiment cleared the BCD `winpe` element on the media's EFI BCD before
+assembling the image (`bcdedit /store EFI\Microsoft\Boot\BCD /set {default}
+winpe off`; the element puts the WinPE marker into the load options and makes
+the kernel set `InitIsWinPEMode`).  Result: stages 1-3 pass (KAT 269/265, BDS,
+`exit-summary why=ebs`), and then the guest bugchecks before any user mode:
+
+* the framebuffer (`console_vtx2.png`) shows the recovery screen:
+  *"Your device ran into a problem and needs to restart."* /
+  **`Stop code: RAMDISK BOOT INITIALIZATION FAILED`** (0xF8);
+* `assert-winpe.ps1`: stage 4 screen FAIL ("0.1% desktop, 0.0% dark, 1.09%
+  bright, 0 text rows"), stage 4 marker FAIL (no marker in the 513.8 MB disk
+  image), stage 5 FAIL (no S3 journal); stage 5b reports "the journal has no
+  viogpudo binding sections";
+* COM2 shows the Windows kernel running (AP1 CR4/CR3 accesses, the driver's
+  `S3 ARMED` policy) and only the two benign PM1a writes, then the bugcheck;
+  the boot step stopped at `ebs+1500s` (29 min wall).  No `startnet.cmd`, no
+  ladder, no journal.
+
+STOP 0xF8 is `RAMDISK_BOOT_INITIALIZATION_FAILED`: the kernel's ramdisk boot
+initialization fails without `InitIsWinPEMode` (the WinPE flag is what makes
+the WIM/ramdisk boot path valid; `InitWinPEModeType` bit 0x80000000 is the
+`INRAM` form, 1 the flat form).  So the WinPE power-policy reason
+(*"Windows Preinstallation Environment does not support this standby state"*)
+cannot be removed by clearing the BCD flag while booting the WIM.
+
+The BCD step was therefore reverted.  The only way left to stop the kernel
+treating the guest as WinPE is a **non-ramdisk (flat) WinPE boot** - the image
+applied to a partition and booted from it with `winpe off` (and the user-mode
+shell arranged to run `startnet.cmd`) - a different media layout, not in this
+round.  The ladder now probes the root-enumerated devices (`pnputil
+/enum-devices /bus ROOT`), `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` and
+the Winlogon `Shell` to size that path and the "Graphics" path (§6).
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -681,28 +726,39 @@ journal - not a sleep and not a bound viogpudo.
    component has disabled this standby state. Graphics"*; `powercfg /requests`
    is `DISPLAY: None` (so "Graphics" is not a power request); the ladder writes
    no `SLP_EN`.  Two separate levers remain:
-   * **The WinPE policy reason** is the kernel's WinPE mode, keyed on the BCD
-     `winpe` element (`copype` sets `winpe Yes`; the kernel sets
-     `InitIsWinPEMode`).  The next experiment clears it on the media BCD
-     (`bcdedit /store EFI\Microsoft\Boot\BCD /set {default} winpe off`) while
-     the user-mode shell stays `winpeshl.exe` through
-     `HKLM\SYSTEM\Setup\CmdLine` (`SystemSetupInProgress=1`, `SetupType=1`), so
-     `startnet.cmd` and the ladder still run.  The workflow step is in place
-     (below); the run will show whether the WinPE reason disappears and
-     whether S3 becomes available.
+   * **The WinPE policy reason** is the kernel's WinPE mode (`InitIsWinPEMode`,
+     set from the BCD `winpe` element).  **Clearing it is a measured dead end
+     for a WIM boot**: run 50403529153 (`656e5b6`) set `winpe off` and the
+     guest bugchecked before user mode with **STOP 0xF8
+     `RAMDISK_BOOT_INITIALIZATION_FAILED`** - the WinPE flag is required for
+     the ramdisk boot (\u00a73.6).  The BCD step was reverted.  The remaining path
+     is a **flat (non-ramdisk) WinPE boot**: apply the WinPE image to a
+     partition, boot it from there with `winpe off`, and make sure the
+     user-mode shell runs `startnet.cmd` (the image's `Winlogon\Shell` is
+     `cmd.exe /k start cmd.exe`; `Setup\CmdLine=winpeshl.exe` with
+     `SystemSetupInProgress=1` may or may not be honoured outside WinPE mode).
+     That is a new media layout (apply the WIM, a larger image, a disk
+     osloader BCD entry) and was not attempted this round; the ladder now
+     journals `pnputil /enum-devices /bus ROOT`, `Control\MiniNT` and the
+     Winlogon `Shell` to size it.
    * **The "Graphics" reason** survives a bound, started virtio-gpu driver, so
      it is not "the virtio-gpu has no driver".  The boot display is the
      Microsoft Basic Display path on the Bochs VGA (`1234:1111`, still Problem
-     28, no driver); `basicdisplay.inf` in this WinPE is `Class=System` and only
-     root-enumerated (`ROOT\BASICDISPLAY`).  The ladder now also lists
-     `ROOT\BASICDISPLAY` so the next run shows whether that root device is
-     present.  If "Graphics" persists with `winpe` off, the candidates are: the
-     Basic Display root device (a KMDOD: the WDDM KMDOD sample states it does
-     not support the sleep power state; viogpudo implements `SetPowerState`
-     but is a display-only driver too), the unbound Bochs VGA, or the
-     boot-video path.  Disabling the Basic Display device or making the
-     virtio-gpu the only display are the experiments to try - both risk the
-     console framebuffer the stage-4 screen check reads.
+     28, no driver); `basicdisplay.inf` in this WinPE is `Class=System` and
+     only root-enumerated (`ROOT\BASICDISPLAY`).  The WDDM KMDOD sample
+     documentation states a display-only driver does not support the sleep
+     power state; MSBDD is a basic-display driver and is the usual "Graphics"
+     S3 blocker on real systems.  If "Graphics" is MSBDD (the ROOT bus listing
+     will show it), clearing it needs a D3-capable primary display driver -
+     not available for the Bochs VGA, and viogpudo is itself a display-only
+     driver on the secondary virtio-gpu; the experiment (disable the Basic
+     Display device and re-read `powercfg /a`) is the next diagnostic, not
+     yet run, and it risks the console framebuffer the stage-4 screen check
+     reads (a pre-sleep framebuffer snapshot would be needed).  **Conclusion
+     for this round: S3 in WinPE is blocked by the WinPE power policy under a
+     WIM boot (which requires WinPE mode) and by the "Graphics" display-stack
+     reason (which binding viogpudo does not clear).**
+
 4. **The event log is not a source of evidence in this WinPE.**  The Event Log
    service is running, but the image ships `winevt\Logs` empty and no channel
    files; `wevtutil qe System/Application` returns "The system cannot find the
@@ -721,13 +777,18 @@ journal - not a sleep and not a bound viogpudo.
 * `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`A5CF59F3...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
-  `drvload` fallback), the powercfg/pnputil/wevtutil ladder, the per-cell
-  journal read-back, `-S3Journal` + `-RequireS3`, and the BCD `winpe` off
-  experiment step (clear the WinPE flag before the image is assembled).
+  `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
+  MiniNT / Winlogon-Shell probes, the per-cell journal read-back, `-S3Journal` +
+  `-RequireS3` (the BCD `winpe` off step was tried in `656e5b6` and reverted;
+  it bugchecks the ramdisk boot, \u00a73.6).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
   Code).
+* Captured run **50403529153** (`656e5b6`, BCD `winpe` off, red):
+  `tmp\winpe-artifacts\wp-656e5b6\winpe-output\run\` (`assertion_vtx2.txt`,
+  `console_vtx2.png` - the STOP 0xF8 screen, `com1_vtx2.out`, `com2_vtx2.out`,
+  `bochs_vtx2.log`).
 * Captured run **50394889870** (`958365b`):
   `tmp\winpe-artifacts\wp-958365b\winpe-output\run\`
   (`vgpu-s3-journal_vtx2.txt`, `vgpu-s3-journal_amd2.txt`, `com1_vtx2.out`,
