@@ -1544,6 +1544,15 @@ text above remains as the history of the earlier identity-map and triple-fault
 defects; the two `EXPERIMENTAL, not required` rig arms are outside the matrix
 and remain red as before.
 
+**Update (2026-12-18, run 50384596883 / `71a60e0`): the same four cells stay
+green** (WinPE cells with the subsystem-ID fix and the new powercfg/pnputil/wevtutil
+ladder; the Linux S3 cells unchanged).  The WinPE cells still prove the ladder and
+the guest's refusal: the virtio-gpu now matches `viogpudo.inf`
+(`SUBSYS_11001AF4`) but is left at Problem 18 / `0xC0000493` (the WinPE ADK 26100+
+PnP regression), and `powercfg /a` still refuses S3 for "Windows Preinstallation
+Environment" and "Graphics".  The binding workaround and the BCD `winpe` policy
+experiment are described in "The WinPE S3 cells" -> "Update (2026-12-18 ...)".
+
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
 **The gap it closes.**  The firmware's BIOS-ROM read path has two rungs
@@ -3006,6 +3015,41 @@ the NMI doorbell).**
   patch 0003) remains the supported way to get a noisy log without COM cost.
   The one-shot failure diagnostics from `a3438fb` stay on COM2.  Measured: the
   WinPE-arm `.text` went from `0x56f18` (`a3438fb`) to `0x56a43` (`0bd941f`).
+
+**Update (2026-12-18, run 50384596883 / `71a60e0`): the virtio-gpu matches its
+INF; the WinPE PnP regression and the S3 reasons are now measured.**  Both
+WinPE cells remain green (all five stages), now with the subsystem-ID fix and
+the powercfg/pnputil/wevtutil ladder.  Evidence (`docs/WINPE_VGPU_S3.md` §3.4):
+
+* the device enumerates the INF's exact
+  `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01` (the 0x2C/0x2E swap is fixed
+  in `71a60e0`; the CI-built Bochs presents `dword[0x2C]=11001AF4`, verified
+  locally and on the artifact);
+* PnP matches `oem0.inf` / `viogpudo.inf` (Red Hat 100.100.104.26600,
+  WHCP-signed, in the guest driver store), but the device is left at Problem
+  18 (`CM_PROB_REINSTALL`) / `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`) - the
+  documented WinPE ADK 26100+ PnP regression - so `viogpudo.sys` is absent and
+  no `VioGpuDod` service key exists;
+* `powercfg /a` still refuses S3 for "Windows Preinstallation Environment" and
+  "Graphics"; `powercfg /requests` shows `DISPLAY: None` (so "Graphics" is not
+  a request); COM2 shows only the two non-sleep PM1a writes (`SLP_TYP=0`), no
+  `SLP_EN`;
+* the event log is unavailable in this WinPE: the Event Log service is running
+  (`net start` lists it), EventLog Start=2, but `winevt\Logs` is empty, so
+  `wevtutil qe System/Application` answers "The system cannot find the file
+  specified." and Kernel-Boot "The specified channel could not be found.";
+* the boot step got slower (VT-x 17:51->18:07, AMD-V 18:07->18:24; 16-17 min
+  against 12-13 before) because of the added probes; both stay well inside the
+  50-min budget.
+
+The ladder now applies the documented PnP workaround
+(`pnputil /remove-device /deviceid "PCI\VEN_1AF4&DEV_1050"` +
+`pnputil /scan-devices`, then waits for `viogpudo.sys`) and
+`assert-winpe.ps1` requires **stage 5b**: `SUBSYS_11001AF4`, `viogpudo.sys
+PRESENT`, the `VioGpuDod` service key, a Display-class binding, the device
+`Status: Started` and no Problem Code; a regression of the subsystem ID, the
+INF match or the workaround is a red cell.  The S3 policy lever (BCD `winpe`
+off) is prepared for the run after that; see `docs/WINPE_VGPU_S3.md` §6.
 
 ### What it does not prove
 

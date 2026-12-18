@@ -1,0 +1,31 @@
+winpe: apply the WinPE PnP reboot-required workaround so viogpudo can bind; require the binding in stage 5b
+
+Run 50384596883 (71a60e0) fixed the subsystem ID: the guest enumerates
+SUBSYS_11001AF4 and PnP matches oem0.inf / viogpudo.inf.  The device is then
+left at Problem 18 (CM_PROB_REINSTALL) / 0xC0000493 (STATUS_PNP_REBOOT_REQUIRED)
+- the documented WinPE ADK 26100+ PnP regression (all injected drivers, even
+Microsoft ROOT\KDNIC) - so viogpudo.sys is not installed and no service key
+exists.
+
+Ladder:
+* remove the problem-18 virtio-gpu node and rescan (the documented
+  workaround): pnputil /remove-device /deviceid "PCI\VEN_1AF4&DEV_1050",
+  pnputil /scan-devices, poll for viogpudo.sys (60 s), drvload fallback on
+  the DriverStore INF; journal the before/after device state;
+* the service key is VioGpuDod (viogpudo.inf's AddService), not "viogpudo":
+  query both; search the Display class with /d (the match is in the Service/
+  MatchingDeviceId DATA, not a key/value name);
+* journal the winevt\Logs directory (the Event Log service runs but this
+  WinPE image ships the directory empty, so the wevtutil channels cannot be
+  opened), the post-sleep System query, and pnputil /enum-drivers.
+
+assert-winpe.ps1 stage 5b (both WinPE S3 cells, -RequireS3): the guest's
+journal must show SUBSYS_11001AF4, viogpudo.sys PRESENT, the VioGpuDod
+service key, a Display-class binding, device Status: Started and no Problem
+Code - a regression of the subsystem ID, the INF match or the workaround is
+a red cell.
+
+Docs: WINPE_VGPU_S3.md gains the root cause/fix (0x2C = Subsystem Vendor ID,
+0x2E = Subsystem ID), the run 50384596883 evidence (Problem 18/0xC0000493,
+powercfg /requests DISPLAY: None, event logs empty, no SLP_EN) and the
+follow-up (PnP workaround; BCD winpe flag for the WinPE policy reason).

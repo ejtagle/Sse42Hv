@@ -26,6 +26,29 @@ three were open; the answer is the second.
 > ladder adds is the guest's own journal plus the measured `viogpudo`
 > non-binding (`SUBSYS_1AF41100` vs the INF's `SUBSYS_11001AF4`).
 
+> **Update (2026-12-18): the viogpudo non-binding is fixed in two steps, and
+> the S3 reasons are now separated.**  `SUBSYS_1AF41100` was a register-order
+> bug in patch 0018 (PCI config 0x2C is the Subsystem Vendor ID and 0x2E the
+> Subsystem ID; Windows builds `SUBSYS_<subsystem ID><subsystem vendor>`), so
+> the patch wrote the two words the wrong way round.  Fixed in `71a60e0`; in
+> run **50384596883** the guest enumerates `SUBSYS_11001AF4` and PnP matches
+> `oem0.inf` / `viogpudo.inf` - but the device is left at Problem 18
+> (`CM_PROB_REINSTALL`) / `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`), the
+> documented WinPE ADK 26100+ PnP regression (WinPE never reboots), so
+> `viogpudo.sys` still does not install.  The documented remove+rescan
+> workaround is in the ladder for the next run.
+>
+> The same run recorded what the S3 refusal is made of: `powercfg /requests`
+> shows `DISPLAY: None` (so the "Graphics" entry is a power-manager/display
+> policy reason, not a request), and the event log is unavailable in this
+> WinPE (the Event Log service runs, `winevt\Logs` is empty, so `wevtutil qe
+> System` returns "The system cannot find the file specified.").  The two
+> reasons are therefore separate: the **WinPE power policy** (`powercfg /a`:
+> *"Windows Preinstallation Environment does not support this standby state"*),
+> whose lever is the BCD `winpe` element (`copype` sets `winpe Yes`; the kernel
+> then sets `InitIsWinPEMode`), and **"Graphics"** (no WDDM display bound).
+> See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.4, §6.
+
 ## 1. The fixture
 
 * **Emulator:** Bochs 3.1.devel, the workspace's local MSVC build

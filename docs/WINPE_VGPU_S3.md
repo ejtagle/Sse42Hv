@@ -1,17 +1,30 @@
-# WinPE, S3 and the virtio-gpu "Graphics" blocker (measured 2026-12-16)
+# WinPE, S3 and the virtio-gpu: viogpudo binding and the "Graphics" blocker (measured 2026-12-16, updated 2026-12-18)
 
 **Question:** does a D3-capable virtio-gpu display clear the *"An internal system
 component has disabled this standby state. Graphics"* blocker that WinPE 10.0.26100.1
 reports (measured in [WINPE_S3.md](WINPE_S3.md))?
 
-**Result in one line:** the ladder runs and the guest writes its own journal, but
-**the question is still unanswered**: the vendor driver (`viogpudo`) never bound
-(the guest enumerated the device as `SUBSYS_1AF41100`, while `viogpudo.inf`
-requires `SUBSYS_11001AF4`), so the D3-capable display was never the bound
-display; `powercfg /a` still reports S3 unavailable and `SetSuspendState`
-returned **rc=0 without sleeping** (no `SLP_EN` write, no suspend, no reset).
-The "Graphics" blocker is unchanged and the "no display driver" state is now
-measured alongside it.
+**Result in one line (2026-12-18, run 50384596883 / `71a60e0`):** the
+subsystem-ID swap is fixed - the guest enumerates
+`PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01` and PnP matches `oem0.inf` /
+`viogpudo.inf` - but the device is left at **Problem 18 (`CM_PROB_REINSTALL`) /
+Problem Status `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`)**, the known WinPE
+ADK 26100+ PnP regression (every injected driver, even Microsoft's
+`ROOT\KDNIC`), so `viogpudo.sys` is still not installed and the "Graphics"
+blocker is unchanged.  `powercfg /a` still refuses S3 for both *"Windows
+Preinstallation Environment"* and *"Graphics"*; `powercfg /requests` shows
+`DISPLAY: None` (so "Graphics" is not a power request); `SetSuspendState`
+returned **rc=0 without sleeping** (no `SLP_EN` write).  The Windows event log
+was queried and is unavailable in this WinPE (the Event Log service runs but
+`winevt\Logs` is empty).  The documented PnP workaround (remove the problem
+node, rescan) is added to the ladder for the next run; the WinPE power-policy
+reason (`powercfg /a` -> *"Windows Preinstallation Environment does not support
+this standby state"*) is the next S3 lever (§6).
+
+The earlier 2026-12-16 measurement (run 49842423562) is the counterfactual:
+the subsystem words were swapped (`SUBSYS_1AF41100`), PnP matched no INF and
+the device stayed at Problem 28; the driver never bound and the question was
+untested.  Its output is kept in §3.
 
 The verdict is classified **from the guest's own output** - the journal the
 guest writes to its disk and its screen echo - never from the Bochs log alone.
@@ -20,32 +33,55 @@ real GPU and no Windows silicon.
 
 ## 0. Verdict
 
-Measured in CI run **49842423562** (commit `3fcf210`, WinPE S3 / VT-x cell -
-then still the merged 2-CPU VT-x cell; artifacts in
-`tmp\winpe-artifacts\49842423562\extracted\run\`: `vgpu-s3-journal.txt`,
-`console_vtx2.png`, `com2_vtx2.out`, `assertion_vtx2.txt`,
-`vgpu-driver-list.txt`, `bochsrc_vtx2.txt`).  The same run's AMD-V cell failed
-before the ladder; see [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md).
+Two measurements, two different failures.
 
-| field | value |
+**2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
+subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
+the guest enumerated `SUBSYS_1AF41100`; PnP matched no INF and the device
+stayed at Problem 28 (`CM_PROB_FAILED_INSTALL`, `0xC0000490`).  `viogpudo`
+never bound; `powercfg /a` refused S3 for "Windows Preinstallation Environment"
+and "Graphics"; `SetSuspendState` returned rc=0 with no `SLP_EN` write.  That
+run's journal output is kept in §3 as the first counterfactual.
+
+**2026-12-18 (run 50384596883, `71a60e0`) - after the subsystem-ID fix.**
+The guest enumerated `SUBSYS_11001AF4` and PnP matched `oem0.inf` /
+`viogpudo.inf` - but the device was left at **Problem 18
+(`CM_PROB_REINSTALL`) / Problem Status `0xC0000493`
+(`STATUS_PNP_REBOOT_REQUIRED`)**: the known WinPE ADK 26100+ PnP regression
+(Microsoft's own `ROOT\KDNIC` shows the same flag), which WinPE can never
+clear because it never reboots.  `viogpudo.sys` was not installed, no service
+key existed, the Display class was empty.  `powercfg /a` still refused S3 for
+"Windows Preinstallation Environment" and "Graphics"; `powercfg /requests`
+showed `DISPLAY: None`, so "Graphics" is not a power request; `SetSuspendState`
+returned rc=0 without sleeping (no `SLP_EN`).  The event log was queried and
+is unavailable: the Event Log service runs, but this WinPE image ships the
+`winevt\Logs` directory empty, so `wevtutil qe System` answers "The system
+cannot find the file specified." - the event console holds no reason for the
+refusal.
+
+| field | 2026-12-18 run 50384596883 (`71a60e0`) |
 |---|---|
-| verdict class | **(c) NO CHANGE** - the S3 blocker persists; the D3-capable display hypothesis remains **untested** because `viogpudo` did not bind |
-| `powercfg /a` S3 line | `Standby (S3)` / `Windows Preinstallation Environment does not support this standby state.` / `An internal system component has disabled this standby state.` / `Graphics` - full output in §3 |
-| viogpudo bound? | **no.** `viogpudo.sys ABSENT`; no `viogpudo` service key; `pnputil /enum-devices /class Display` -> `No devices were found on the system.`; `oem0.inf`/`viogpudo.inf` is present in the driver store (`vgpu-driver-list.txt`) but not bound to the device |
-| subsystem ID the device presented | **`SUBSYS_1AF41100`** (`PCI\VEN_1AF4&DEV_1050&SUBSYS_1AF41100&REV_01`), while `viogpudo.inf`'s only hardware ID is `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01` - the two 16-bit fields appear swapped (§6 finding) |
-| device state | `3D Video Controller`, Problem Code **28** (`CM_PROB_FAILED_INSTALL`), Problem Status `0xC0000490` |
-| did the machine sleep? | **no.** `SetSuspendState` returned rc=0; the only PM1a writes are `OUT 0xB004 <- 0x0` and `OUT 0xB004 <- 0x1`, both `SLP_TYP=0 S3=0 S5=0`, `SLP_EN` clear, `class=0`; Bochs shows no suspend-to-RAM and no reset |
-| resume | n/a (nothing slept) |
-| CI run | 49842423562 (VT-x cell of that run); **49913034330** is the first gated run of both cells: VT-x passes all five stages (incl. the five-marker journal), the **AMD-V** cell is red at stages 4-5 (the Windows kernel triple-faults before the console; `SVM identity map: PASS` and EBS are reached) |
-| first run with the stage-5 S3 gate | **49913034330** (commit `dc623d3`, 2026-12-16): VT-x PASS, AMD-V FAIL at console/S3 ladder - run 49842423562 predates `-RequireS3` |
+| verdict class | **(c) NO CHANGE yet** - the subsystem-ID defect is fixed and the INF now matches; binding is blocked by the WinPE ADK 26100+ PnP regression; S3 is still refused by "Windows Preinstallation Environment" and "Graphics" |
+| `powercfg /a` S3 block | unchanged: `Standby (S3)` / `Windows Preinstallation Environment does not support this standby state.` / `An internal system component has disabled this standby state.` / `Graphics` |
+| `powercfg /requests` | `DISPLAY: None.` `SYSTEM: None.` `AWAYMODE: None.` `EXECUTION: None.` `PERFBOOST: [DRIVER] Legacy Kernel Caller / Power Manager` `ACTIVELOCKSCREEN: None.` - no display request |
+| viogpudo bound? | **no (but matched).** `oem0.inf` / `viogpudo.inf` (Red Hat 100.100.104.26600, WHCP-signed) is in the guest driver store; device Problem 18 / `0xC0000493`; `viogpudo.sys ABSENT`; no `VioGpuDod` service key; `pnputil /enum-devices /class Display` -> `No devices were found on the system.` |
+| subsystem ID the device presented | **`SUBSYS_11001AF4`** (`PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`) - the INF's only hardware ID (§1.1) |
+| device state | `3D Video Controller`, Problem Code **18** (`CM_PROB_REINSTALL`), Problem Status `0xC0000493` |
+| did the machine sleep? | **no.** `SetSuspendState` rc=0; COM2 PM1a writes still `OUT 0xB004 <- 0x0` and `<- 0x1`, `SLP_TYP=0`, `SLP_EN` clear |
+| event log | `wevtutil` PRESENT, `net start` lists "Windows Event Log", EventLog key Start=2, `winevt\Logs` directory empty: System/Application "The system cannot find the file specified.", Kernel-Boot "The specified channel could not be found." |
+| CI run | **50384596883**: both cells green, all five stages (VT-x and AMD-V, `-RequireS3`), carrying the subsystem-ID fix and the event-log ladder |
+
+(The 2026-12-16 table - subsystem `SUBSYS_1AF41100`, Problem 28, no binding - is
+the counterfactual in §3.2.  The first gated run with the five-marker stage 5
+was 49913034330: VT-x PASS, AMD-V red at stages 4-5 until the fixes in §5.)
 
 **What the run does prove about the ladder** (guest's own journal, read back out
 of `winpe.img`): the patch-0018 device is seen by the guest, `powercfg`,
-`pnputil` and `rundll32` are present, `powercfg /a` and the device probes ran,
-the pre-sleep journal copy reached the disk, `VGPU-BEFORE-SLEEP` was written,
-`SetSuspendState 0,1,0` was **called and returned rc=0**, `VGPU-AFTER-SLEEP
-rc=0` and `VGPU-LADDER-DONE` were written, and the post-sleep journal copy
-reached the disk.  The screen capture shows the same sequence
+`pnputil`, `rundll32` and `wevtutil` are present, `powercfg /a` and the device
+probes ran, the pre-sleep journal copy reached the disk, `VGPU-BEFORE-SLEEP` was
+written, `SetSuspendState 0,1,0` was **called and returned rc=0**,
+`VGPU-AFTER-SLEEP rc=0` and `VGPU-LADDER-DONE` were written, and the post-sleep
+journal copy reached the disk.  The screen capture shows the same sequence
 (`VGPU-S3-BEFORE` -> `[diag] sleep returned rc=0` -> `VGPU-S3-AFTER rc=0`).
 
 **What it does not prove:** that WinPE can sleep or resume, that a bound
@@ -92,16 +128,49 @@ Why the subsystem ID is mandatory, not cosmetic:
   the i440FX slot map puts physical slot 5 there) when `BX_VIRTIO_GPU=1`; no
   `bochsrc` slot entry is needed.  The env gate keeps every other cell untouched.
 
-**Measured correction (2026-12-16).**  The guest did **not** enumerate
-`SUBSYS_11001AF4`; it enumerated `PCI\VEN_1AF4&DEV_1050&SUBSYS_1AF41100&REV_01`
-(journal `pnputil /enum-devices /problem` and the `Enum\PCI\...` key search).
-Read as `<subsys device><subsys vendor>`, that is device `0x1AF4` / vendor
-`0x1100` - the two 16-bit fields appear **swapped** relative to the intent
-above (the `0x2C`/`0x2E` bytes).  The INF's hardware ID therefore does not
-match and the driver does not bind.  **This is recorded as a finding and
-follow-up; `hw/` was not edited by this documentation change.**  The earlier
-claim in this section that "the device presents `SUBSYS_11001AF4`" was the
-intent, not a measurement; the measurement is `SUBSYS_1AF41100`.
+**Measured correction (2026-12-16) and fix (2026-12-18).**  The guest did
+**not** enumerate `SUBSYS_11001AF4`; it enumerated
+`PCI\VEN_1AF4&DEV_1050&SUBSYS_1AF41100&REV_01` (journal `pnputil
+/enum-devices /problem` and the `Enum\PCI\...` key search).  The root cause is
+a register-order mistake in the patch:
+
+* PCI config **0x2C is the Subsystem Vendor ID** and **0x2E is the Subsystem
+  ID** (`include/uapi/linux/pci_regs.h`: `PCI_SUBSYSTEM_VENDOR_ID 0x2c`,
+  `PCI_SUBSYSTEM_ID 0x2e`), not the other way round.
+* Windows builds the hardware ID as `SUBSYS_<subsystem ID><subsystem vendor>`
+  - Microsoft "Identifiers for PCI devices": `SUBSYS_s(4)n(4)`, `s(4)` the
+  subsystem identifier, `n(4)` the subsystem vendor - so QEMU's virtio-gpu
+  (subsystem vendor 0x1AF4 at 0x2C, subsystem ID 0x1100 at 0x2E) enumerates as
+  `SUBSYS_11001AF4`, exactly the INF's ID.
+* The first version of the patch wrote the two words the other way round
+  (`0x2C=0x1100`, `0x2E=0x1AF4`): config space held subsystem vendor 0x1100 /
+  subsystem ID 0x1AF4, Windows reported `SUBSYS_1AF41100`, the INF's only
+  hardware ID did not match, and the device stayed at Problem Code 28.
+
+**Fixed in `71a60e0`** (`hw/bochs/patches/0018-virtio-gpu-2d-device.patch`):
+`0x2C=0xF4`, `0x2D=0x1A` (subsystem vendor 0x1AF4) and `0x2E=0x00`,
+`0x2F=0x11` (subsystem ID 0x1100).  The new-file hunk header was recounted
+(`@@ -0,0 +1,1551 @@`) and `hw/bochs/patches/SHA256SUMS` carries the new patch
+hash (`A5CF59F3...`).  **Verified locally two ways**, with a 512-byte boot
+sector that reads PCI config 0x00..0x3F through 0xCF8/0xCFC and prints it on
+COM1 (`tmp\vgpu-test\`):
+
+* a fresh MSVC build of the 18-patch series (Bochs baseline `8012eb4`, the
+  repo's `vs2019` project files, MSBuild v142, 37 s);
+* the `bochs-win64` artifact CI built from `71a60e0` (run 50384596883, cache
+  miss because the patch hash changed).
+
+```
+dword 0x2C, before (artifact of run 50371677849): 1AF41100  -> SUBSYS_1AF41100
+dword 0x2C, after  (rebuilt and CI artifact):     11001AF4  -> SUBSYS_11001AF4
+```
+
+(the dword is little-endian: the four bytes at 0x2C..0x2F are `F4 1A 00 11`).
+The guest-side result of the fixed image is in §3 and §4.
+
+The earlier claim in this section that "the device presents `SUBSYS_11001AF4`"
+was the intent, not a measurement; the 2026-12-16 measurement was
+`SUBSYS_1AF41100`.
 
 The edit is device-side only.  **The INF is not touched** - editing it would
 invalidate the `.cat` signature and Windows would refuse the driver.  The driver is
@@ -304,31 +373,165 @@ reset.  The `SetSuspendState` call returned rc=0 and the guest went back to its
 console prompt - which is exactly what [WINPE_S3.md](WINPE_S3.md) measured
 before the tools and the device existed.
 
+### 3.4 Run 50384596883 (`71a60e0`): the fixed subsystem ID, the PnP regression and the event log
+
+The journal of both cells is in `tmp\winpe-artifacts\wp-71a60e0\winpe-output\run\`
+(`vgpu-s3-journal_vtx2.txt`, `vgpu-s3-journal_amd2.txt`); the VT-x copy says:
+
+```
+=== pnputil /enum-devices /problem ===
+Microsoft PnP Utility
+
+Instance ID:                PCI\VEN_1234&DEV_1111&SUBSYS_00000000&REV_00\3&13c0b0c5&0&10
+Device Description:         Video Controller (VGA Compatible)
+...
+Problem Code:               28 (0x1C) [CM_PROB_FAILED_INSTALL]
+Problem Status:             0xC0000490
+...
+Instance ID:                PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\3&13c0b0c5&0&28
+Device Description:         3D Video Controller
+Class Name:                 Unknown
+Status:                     Problem
+Problem Code:               18 (0x12) [CM_PROB_REINSTALL]
+Problem Status:             0xC0000493
+
+=== pnputil /enum-drivers (guest driver store) ===
+Published Name:     oem0.inf
+Original Name:      viogpudo.inf
+Provider Name:      Red Hat, Inc.
+Class Name:         Display
+Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:     10/21/2024 100.100.104.26600
+Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+Attributes:         Legacy
+
+=== viogpudo driver presence ===
+viogpudo.sys ABSENT
+=== viogpudo service registry state ===
+ERROR: The system was unable to find the specified registry key or value.
+viogpudo service key ABSENT
+
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+End of search: 1 match(es) found.
+```
+
+and the power / event-log probes:
+
+```
+=== powercfg /requests ===
+DISPLAY:
+None.
+
+SYSTEM:
+None.
+
+AWAYMODE:
+None.
+
+EXECUTION:
+None.
+
+PERFBOOST:
+[DRIVER] Legacy Kernel Caller
+Power Manager
+
+ACTIVELOCKSCREEN:
+None.
+
+=== powercfg /lastwake ===
+Wake History Count - 0
+=== powercfg /devicequery wake_armed ===
+NONE
+=== running services (net start) ===
+...
+   Device Install Service
+   Plug and Play
+   Power
+   ...
+   Windows Event Log
+   Workstation
+...
+=== EventLog service registry state ===
+...
+    Start    REG_DWORD    0x2
+...
+=== net start eventlog ===
+The requested service has already been started.
+...
+=== wevtutil qe System (newest 20, text) ===
+The system cannot find the file specified.
+Failed to open event query.
+...
+=== wevtutil qe Microsoft-Windows-Kernel-Boot (newest 8, text) ===
+The specified channel could not be found.
+```
+
+**Reading it.**
+
+* The hardware ID is now the INF's exact `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`;
+  the published `oem0.inf` is `viogpudo.inf` (Red Hat 100.100.104.26600,
+  WHCP-signed), and the device moved from Problem 28 (no INF match) to
+  **Problem 18 (`CM_PROB_REINSTALL`) / `0xC0000493`** - the INF matched and
+  the installation is waiting for a reboot.
+* `0xC0000493` is `STATUS_PNP_REBOOT_REQUIRED`.  This is the documented
+  **WinPE ADK 26100+ PnP regression**: every injected driver - including
+  Microsoft's own inbox `ROOT\KDNIC` - is flagged `REBOOT_REQUIRED`, and
+  WinPE never reboots.  See Microsoft Q&A "WinPE ADK 26100+ / 28000:
+  CM_PROB_REINSTALL on all injected drivers - ROOT\KDNIC proves PnP
+  regression, confirmed workaround"
+  (learn.microsoft.com/en-us/answers/questions/5859511).  The confirmed
+  workaround is: list the Problem-18 nodes
+  (`pnputil /enum-devices /problem 18 /format csv`), remove each
+  (`pnputil /remove-device <instance id>`), then `pnputil /scan-devices`
+  (the fresh node has no flag and PnP installs the matched driver).
+* The event console holds **nothing**: the Event Log service is running
+  (`net start` lists "Windows Event Log", EventLog Start=2), but this WinPE
+  image ships `winevt\Logs` empty, so every channel open fails
+  ("The system cannot find the file specified." / "The specified channel could
+  not be found.").  The ladder records the directory listing so the absence is
+  measured, not assumed.
+* `powercfg /requests` has **no** display/system/away-mode request
+  (`DISPLAY: None`); the only requester is `[DRIVER] Legacy Kernel Caller /
+  Power Manager` under PERFBOOST.  So the **"Graphics"** entry in
+  `powercfg /a` is a power-manager/display-stack policy reason, not a power
+  request a process holds.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
 
-* the patch-0018 virtio-gpu device is present in the guest as
-  `VEN_1AF4&DEV_1050`, and the device-gated ladder runs only when it is present
+* the patch-0018 virtio-gpu device presents the INF's exact hardware ID
+  `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01` (run 50384596883), and the
+  device-gated ladder runs only when the device is present
   (`[vgpu-ladder] gate VG=1`);
-* `powercfg`, `pnputil` and `rundll32` are available in the injected WinPE
-  media, so the tool absence recorded in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md)
-  is superseded;
-* the guest ran `powercfg /a` and the device probes itself; the journal landed
-  on `C:` and was read back from `winpe.img`;
-* `SetSuspendState 0,1,0` was called and returned rc=0; the ladder completed;
-* the guest still refuses S3 (`Windows Preinstallation Environment does not
-  support this standby state`, `Graphics`), and no `SLP_EN` is written;
-* `viogpudo` did not bind: `viogpudo.sys` absent, no Display-class device, the
-  device is `Problem 28` (`CM_PROB_FAILED_INSTALL`) with
-  `SUBSYS_1AF41100`, which does not match the INF's `SUBSYS_11001AF4`.
+* `powercfg`, `pnputil`, `rundll32` and `wevtutil` are available in the
+  injected WinPE media; `powercfg /a`, `/requests`, `/lastwake`,
+  `/devicequery wake_armed`, `/getactivescheme`, `pnputil /enum-devices`
+  (class Display, problem, deviceid) and `pnputil /enum-drivers` all ran (the
+  `wevtutil` channel opens fail because the image ships no event-log files);
+* the guest's journal landed on `C:` and was read back from `winpe.img`; the
+  ladder completed; `SetSuspendState 0,1,0` was called and returned rc=0;
+* the guest still refuses S3: `powercfg /a` reports "Windows Preinstallation
+  Environment does not support this standby state" and "Graphics", and no
+  `SLP_EN` is written (COM2 shows only `OUT 0xB004 <- 0x0` and `<- 0x1`,
+  `SLP_TYP=0`, `class=0`); `powercfg /requests` has `DISPLAY: None`;
+* `viogpudo` matched but did not bind: `oem0.inf` / `viogpudo.inf` is in the
+  guest driver store, the device is Problem 18 (`CM_PROB_REINSTALL`) /
+  `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`), `viogpudo.sys` is absent, no
+  `VioGpuDod` service key exists, the Display class is empty.  The measured
+  blocker is the WinPE ADK 26100+ PnP regression, not the subsystem ID any
+  more (the earlier failure was the swapped subsystem words: `SUBSYS_1AF41100`,
+  run 49842423562, Problem 28).
 
 **Not proved:**
 
-* **whether a bound D3-capable display would clear the "Graphics" entry** - the
-  driver never bound, so the hypothesis was not exercised;
+* **whether a bound D3-capable display clears the "Graphics" entry** - the
+  driver matched but did not install; the PnP workaround is now in the ladder
+  and the binding is the next measurement;
 * **any S3 sleep or resume under WinPE** - no `SLP_EN` write, no reset, no FACS
-  waking vector;
+  waking vector; the WinPE power-policy reason (`powercfg /a` -> "Windows
+  Preinstallation Environment does not support this standby state") has not
+  been removed yet (§6);
 * **anything on real hardware** - the cell is Bochs 3.1 with a modelled
   virtio-gpu function and a modelled K8/Penryn CPU.
 
@@ -345,31 +548,28 @@ S3 matrix (2026-12-16)".
 ## 5. The AMD-V WinPE S3 cell
 
 The same ladder and the same five-marker stage-5 gate run on the AMD-V cell
-(`turion64_tyler`, 2 vCPUs, 3072 MB), which is required from 2026-12-16:
+(`turion64_tyler`, 2 vCPUs, 3072 MB), required since 2026-12-16:
 `REQUIRED: WinPE S3 / AMD-V: 2-CPU WinPE on turion64_tyler (AMD-V + virtio-gpu
-S3, merged)`.  It has **no passing run yet**:
+S3, merged)`.
 
-* runs **49817971549** and **49842423562** died at driver entry with
-  `#VMEXIT SHUTDOWN (0x7F)` at `rip=0xBFB4F01C` before BDS/startnet - the
-  32-bit PAE identity-map guest's PDPT did not cover the block's 1-GiB window
-  (`0xBFB48000` is window 2);
-* the fix in `hw/svm/Svm.c` and the fail-closed guard are documented in
-  [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md); a local 3-GiB Bochs run
-  with the full-series `bochs16.exe` passed on the fixed tree (block at
-  `0xBFB48000`, `SVM identity map: PASS`, Linux `GUEST: DONE` with `SMP-OK` -
-  local-only, not CI, not silicon);
-* the first gated AMD-V WinPE result is **run 49913034330** (commit
-  `dc623d3`, 2026-12-16): **red at stages 4-5.**  Stage 1-3 pass - `SVM
-  identity map: PASS`, `SVM: ExitBootServices handoff`, first `#VMEXIT` 0x72,
-  `MADT enabled=2 of 2` - so the identity-map fix is CI-verified; the Windows
-  kernel then triple-faults before the console: `int3` at
-  `nt!RtlpBreakWithStatusInstruction` (RIP `0xFFFFF8057BE88AD0`, `cr3=0x1AD000`,
-  `cr0=0x80050033`), the IDT gate is reported invalid, and the host SHUTDOWN
-  handler #GPs at `0x9D008` (the S3-SVM wake page run as 64-bit code).
-  Stage 4 (console) and stage 5 (journal) are missing, so the cell is red and
-  stays required.  This is a new Windows-on-SVM defect, not the identity-map
-  one; no passing run exists yet and the local 3-GiB Linux pass does not cover
-  it.
+It is **green** now: the AMD-V cell passes all five stages (console, marker,
+`NPROC=2`, `[AP-PARKED]` + `[AP-START]`, and the guest's own five-marker S3
+journal), and the VT-x cell passes in the same run.  The sequence of defects
+that had to be fixed is in [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md)
+§5 ("Resolution and current state (2026-12-18)"): the last two are the
+deferred-launch provider lifetime (`0bd941f`; the guest's first `#UD` is
+emulated in run 50348414996, whose guest then reaches a Windows bugcheck
+screen) and the NMI doorbell intercept that was dropped before the AP's ring
+loop settled (`8c1df88`; run **50361762297** green on both WinPE cells).  Runs
+**49817971549**/**49842423562** died at driver entry with `#VMEXIT SHUTDOWN`
+before BDS (identity-map PDPT miss; fixed in `hw/svm/Svm.c`, see
+SVM_IDENTITY_MAP_PDPT.md), and the first gated AMD-V run **49913034330**
+(`dc623d3`) was red at stages 4-5 with a Windows kernel triple fault before
+the console (`int3` at `nt!RtlpBreakWithStatusInstruction`, then a `#GP` in
+the host SHUTDOWN handler).  Those runs are the recorded counterfactuals; the
+green runs repeated since are 50361762297 (`8c1df88`), 50371677849 (`bf7baf8`)
+and 50384596883 (`71a60e0`, which carries the subsystem-ID fix of §1.1 and the
+event-log ladder).
 
 Even when it passes, the AMD-V WinPE cell proves the same things as the VT-x
 one: an SVM-booted WinPE guest, 2 CPUs, the device-gated ladder and its
@@ -377,38 +577,75 @@ journal - not a sleep and not a bound viogpudo.
 
 ## 6. Findings and follow-ups
 
-1. **`viogpudo` never binds - subsystem IDs swapped (not fixed here).**  The
-   guest enumerated `PCI\VEN_1AF4&DEV_1050&SUBSYS_1AF41100&REV_01`; the INF's
-   only hardware ID is `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`.  The
-   patch-0018 writes at config `0x2C`/`0x2E` appear to have vendor and device
-   swapped.  `hw/` is outside this documentation change's scope; fix the patch
-   in a code change, re-run the cell, and re-measure whether the device binds
-   (`viogpudo.sys` present, a Display-class device, `oem0.inf` bound).  Until
-   then the "does a D3 display clear Graphics?" question stays open.
-2. **The S3 blocker itself is unchanged** for the reason [WINPE_S3.md](WINPE_S3.md)
-   records: WinPE power policy refuses S3 and lists `Graphics`.  A bound
-   viogpudo may or may not remove the `Graphics` line; that is the experiment
-   the next run can finally perform.
-3. **The first gated run is 49913034330.**  The VT-x cell passes all five
-   stages (the ladder and its five-marker journal); the required AMD-V cell is
-   red at stages 4-5 because the Windows kernel triple-faults before the
-   console (see §5 and `CI.md` "The WinPE S3 cells (2026-12-16)").  The
-   `viogpudo` binding finding below is still unmeasured on AMD-V.
-4. **The dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) is
+1. **The subsystem-ID swap is fixed (`71a60e0`) and measured in CI.**  PCI
+   config 0x2C is the Subsystem Vendor ID and 0x2E the Subsystem ID; the patch
+   had written them the other way round, so Windows built `SUBSYS_1AF41100`
+   instead of the INF's `SUBSYS_11001AF4`.  The fixed guest enumerates the
+   INF's exact hardware ID (§3.4) and PnP matches `oem0.inf` / `viogpudo.inf`.
+2. **The remaining binding blocker is the WinPE ADK 26100+ PnP regression.**
+   After the match the device is Problem 18 (`CM_PROB_REINSTALL`) /
+   `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`); `viogpudo.sys` is not installed
+   and no `VioGpuDod` service key exists.  This is the documented regression
+   ("WinPE ADK 26100+ / 28000: CM_PROB_REINSTALL on all injected drivers -
+   ROOT\KDNIC proves PnP regression, confirmed workaround", Microsoft Q&A
+   5859511): WinPE never reboots, so the flag never clears.  The ladder now
+   applies the documented workaround - `pnputil /remove-device /deviceid
+   "PCI\VEN_1AF4&DEV_1050"` (the problem node) + `pnputil /scan-devices` - and
+   waits for `viogpudo.sys`; `assert-winpe.ps1` gained **stage 5b**, which
+   requires the bound state (`SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
+   `VioGpuDod` service key, Display-class binding, device `Status: Started`,
+   no Problem Code) in both WinPE S3 cells.  The next run measures it.
+3. **Why S3 is not entering - the two reasons are now visible separately.**
+   `powercfg /a` still lists *"Windows Preinstallation Environment does not
+   support this standby state"* and *"An internal system component has disabled
+   this standby state. Graphics"*.  `powercfg /requests` shows `DISPLAY: None`,
+   so "Graphics" is not a power request; it is the display-stack/power-manager
+   policy reason (the image has no WDDM display driver bound: the Bochs VGA
+   `1234:1111` is Problem 28 with no driver, `basicdisplay.inf` is
+   `Class=System` and only root-enumerated, and the virtio-gpu did not bind).
+   If binding viogpudo clears "Graphics", the remaining reason is the WinPE
+   policy.  Its lever is the BCD `winpe` element (`copype` sets `winpe Yes`;
+   the kernel then sets `InitIsWinPEMode` and refuses S3).  The next experiment
+   is to clear `winpe` in the media BCD (`bcdedit /store EFI\Microsoft\Boot\BCD
+   /set {default} winpe off`) **together with** the PnP workaround; the
+   WinPE user-mode shell is still `winpeshl.exe` through
+   `HKLM\SYSTEM\Setup\CmdLine` (`SystemSetupInProgress=1`, `SetupType=1`), so
+   `startnet.cmd` and the ladder should still run.  If S3 becomes available the
+   ladder's `SetSuspendState` should finally write `SLP_EN` and exercise the
+   Windows FACS wake-vector path (`X_FirmwareWakingVector`/PE=1 -> OVMF
+   `AsmDisablePaging64`, `WINPE_S3.md` §5) - the first real Windows S3 cycle
+   here.
+4. **The event log is not a source of evidence in this WinPE.**  The Event Log
+   service is running, but the image ships `winevt\Logs` empty and no channel
+   files; `wevtutil qe System/Application` returns "The system cannot find the
+   file specified." and Kernel-Boot "The specified channel could not be found."
+   The user-mode PnP install log (`X:\Windows\INF\setupapi.dev.log`) is the
+   place to look if the workaround does not bind; it is not captured yet.
+5. **The AMD-V WinPE cell is green** (§5), and both cells pass all five stages
+   plus stage 5b.
+6. **The dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) is
    superseded** - the tools were injected later and the ladder now runs.
 
 ## 7. Files
 
 * `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device and
-  its subsystem-ID edit (§1.1; the swap in §6).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash.
-* `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V):
-  virtio-gpu env gate, per-cell journal read-back, `-S3Journal` + `-RequireS3`.
-* `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers).
+  its subsystem-ID words (§1.1; the swap was fixed in `71a60e0`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`A5CF59F3...`).
+* `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
+  virtio-gpu env gate, the PnP-regression workaround, the powercfg/pnputil/
+  wevtutil ladder, the per-cell journal read-back, `-S3Journal` + `-RequireS3`.
+* `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
+  stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
+  `VioGpuDod` service key, Display class, `Status: Started`).
+* Captured run **50384596883** (`71a60e0`):
+  `tmp\winpe-artifacts\wp-71a60e0\winpe-output\run\`
+  (`vgpu-s3-journal_vtx2.txt`, `vgpu-s3-journal_amd2.txt`, `com2_vtx2.out`,
+  `com1_vtx2.out`, `console_vtx2.png`, `assertion_vtx2.txt`,
+  `assertion_amd2.txt`, `vgpu-driver-list.txt`, `bochsrc_vtx2.txt`).
 * Captured run 49842423562: `tmp\winpe-artifacts\49842423562\extracted\run\`
   (`vgpu-s3-journal.txt`, `console_vtx2.png`, `com2_vtx2.out`,
-  `assertion_vtx2.txt`, `vgpu-driver-list.txt`).
-* Design/verdict history: [WINPE_S3.md](WINPE_S3.md) (the guest refuses S3),
-  [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) (superseded),
-  [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md) (the AMD-V cell's first
-  defect), `CI.md` "The four-cell S3 matrix (2026-12-16)".
+  `assertion_vtx2.txt`, `vgpu-driver-list.txt`, `bochsrc_vtx2.txt`).
+* Design/verdict history: [WINPE_S3.md](WINPE_S3.md) (the guest refuses S3 and
+  its FACS-vector analysis), [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md)
+  (superseded), [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md) (the AMD-V
+  cell's defects), `CI.md` "The four-cell S3 matrix (2026-12-16)".

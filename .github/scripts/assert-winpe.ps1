@@ -546,6 +546,62 @@ if ($s3Measured) {
 }
 
 # ---------------------------------------------------------------------------
+# stage 5b: the virtio-gpu bound to viogpudo (added 2026-12-18).
+#
+# The INF match is not enough: run 50384596883 (71a60e0) fixed the subsystem
+# ID (the guest enumerated SUBSYS_11001AF4 and PnP matched oem0.inf /
+# viogpudo.inf), but the device was left at Problem 18 (CM_PROB_REINSTALL) /
+# 0xC0000493 (STATUS_PNP_REBOOT_REQUIRED) - the WinPE ADK 26100+ PnP
+# regression - so viogpudo.sys was never installed.  The ladder applies the
+# documented workaround (remove the problem node, rescan) before its probes.
+# These checks read the guest's own journal and require the binding, so a
+# regression of the subsystem ID, the INF match or the workaround is a red
+# cell.  Only the virtio-gpu ladder journals carry these sections.
+# ---------------------------------------------------------------------------
+$stage5b = $null
+$s3BindingWhy = @()
+if ($s3Measured -and $s3JournalText.Contains('=== viogpudo driver presence ===')) {
+    $stage5b = $true
+    if ($s3JournalText.Contains('SUBSYS_1AF41100')) {
+        $stage5b = $false; $s3BindingWhy += 'the device enumerates SUBSYS_1AF41100 (the old swapped subsystem words)'
+    }
+    if (-not $s3JournalText.Contains('SUBSYS_11001AF4')) {
+        $stage5b = $false; $s3BindingWhy += 'the device does not enumerate SUBSYS_11001AF4'
+    }
+    if ($s3JournalText -notmatch '(?m)^viogpudo\.sys PRESENT') {
+        $stage5b = $false; $s3BindingWhy += 'viogpudo.sys is not in System32\drivers'
+    }
+    if ($s3JournalText -match 'no VioGpuDod binding under the Display class') {
+        $stage5b = $false; $s3BindingWhy += 'no VioGpuDod binding under the Display class'
+    }
+    if ($s3JournalText -match 'VioGpuDod service key ABSENT') {
+        $stage5b = $false; $s3BindingWhy += 'the VioGpuDod service key is absent'
+    }
+    $afterNeedle = '=== virtio-gpu device state after the PnP workaround ==='
+    $afterIdx = $s3JournalText.IndexOf($afterNeedle)
+    if ($afterIdx -lt 0) {
+        $stage5b = $false; $s3BindingWhy += 'the journal has no post-workaround device listing'
+    } else {
+        $after = $s3JournalText.Substring($afterIdx + $afterNeedle.Length)
+        $nextSec = $after.IndexOf("`n=== ")
+        if ($nextSec -ge 0) { $after = $after.Substring(0, $nextSec) }
+        if ($after -notmatch '(?m)^Status:\s+Started\s*$') {
+            $stage5b = $false; $s3BindingWhy += 'the virtio-gpu does not report Status: Started after the PnP workaround'
+        }
+        if ($after -match 'Problem Code:') {
+            $stage5b = $false; $s3BindingWhy += 'the virtio-gpu still reports a problem after the PnP workaround'
+        }
+    }
+}
+if ($null -ne $stage5b) {
+    Write-Output ("stage 5 viogpudo  : {0}  ({1})" -f $(if ($stage5b) { "PASS" } else { "FAIL" }),
+        $(if ($stage5b) { "SUBSYS_11001AF4, viogpudo.sys present, VioGpuDod bound to the Display class, device Status: Started" }
+          else { $s3BindingWhy -join '; ' }))
+} elseif ($RequireS3) {
+    $stage5b = $false
+}
+
+# ---------------------------------------------------------------------------
 # Forbidden: every marker the project treats as a failed boot, plus the failure
 # modes this arm exists to catch.
 # ---------------------------------------------------------------------------
@@ -609,6 +665,12 @@ if ($RequireS3 -and -not $stage5) {
     $errors.Add("MISSING: stage 5 (S3 ladder) - -RequireS3 was passed, " + ($why -join "; "))
     $gateFailed = $true
 }
+if ($RequireS3 -and ($stage5b -eq $false)) {
+    $why5b = if ($s3BindingWhy.Count -gt 0) { $s3BindingWhy -join '; ' }
+              else { 'the journal has no viogpudo binding sections' }
+    $errors.Add("MISSING: stage 5b (viogpudo binding) - the virtio-gpu did not bind: " + $why5b)
+    $gateFailed = $true
+}
 
 $cpuText = if ($detectedCpus -gt 0) { "$detectedCpus vCPU(s)" } else { "no CPU line" }
 $bootMgrText = if ($stage2) { $bootMgrMatch.Groups[1].Value.Trim() } else { '-' }
@@ -634,8 +696,8 @@ Write-Output ("stage 4 console   : {0}  ({1})" -f `
 Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f `
     $(if ($stage5) { "PASS" } else { "FAIL" }), `
     $(if ($stage5) { "the guest's own S3 journal has LADDER-START, BEFORE-SLEEP, AFTER-SLEEP rc=0, LADDER-DONE and powercfg /a" } else { "the guest's S3 ladder evidence is missing or incomplete" }))
-Write-Output ("required now      : stage 1-2{0}{1}{2}" -f `
-    $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }), $(if ($RequireS3) { ", stage 5" } else { "" }))
+Write-Output ("required now      : stage 1-2{0}{1}{2}{3}" -f `
+    $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }), $(if ($RequireS3) { ", stage 5" } else { "" }), $(if ($RequireS3) { ", stage 5b (viogpudo bound)" } else { "" }))
 if ($BudgetSeconds -gt 0) { Write-Output ("boot budget       : {0} s" -f $BudgetSeconds) }
 Write-Output ("capture sizes     : com1={0} B com2={1} B bochs.log={2} B" -f $com1.Length, $com2.Length, $log.Length)
 if ($boots -gt 1) { Write-Output ("WARNING: {0} 'Booting from' lines in the Bochs log - the guest reset" -f $boots) }
@@ -657,5 +719,8 @@ $kathText = if ($SvmMode) { "SVM backend installed and the guest launched via VM
 $s3Pass = if ($stage5) {
     "; the guest's own S3 ladder journal is complete (VGPU-LADDER-START, VGPU-BEFORE-SLEEP, VGPU-AFTER-SLEEP rc=0, VGPU-LADDER-DONE, powercfg /a)"
 } else { "" }
+if ($stage5b) {
+    $s3Pass += "; viogpudo bound (SUBSYS_11001AF4, viogpudo.sys present, VioGpuDod Display-class device, Status: Started)"
+}
 Write-Output "WINPE ASSERTION: PASS - $kathText; $deepest; no crash, panic or reset marker$s3Pass"
 exit 0
