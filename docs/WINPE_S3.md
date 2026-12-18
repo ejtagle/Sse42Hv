@@ -49,6 +49,19 @@ three were open; the answer is the second.
 > then sets `InitIsWinPEMode`), and **"Graphics"** (no WDDM display bound).
 > See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.4, §6.
 
+> **Update (2026-12-18b, run 50394889870): viogpudo binds; S3 is still
+> refused.**  After the PnP workaround (remove the Problem-18 node + rescan)
+> the virtio-gpu is the *Red Hat VirtIO GPU DOD controller*, Display class,
+> `Status: Started`, `oem0.inf`, with `viogpudo.sys` present and the
+> `VioGpuDod` service (CI stage 5b now requires it; both WinPE cells pass).
+> But `powercfg /a` is unchanged - `Standby (S3)` still lists *"Windows
+> Preinstallation Environment does not support this standby state"* and
+> *"Graphics"* - and `SetSuspendState` still returns rc=0 without `SLP_EN`.
+> Binding the virtio-gpu driver did **not** clear "Graphics".  The next
+> experiment clears the BCD `winpe` element; the "Graphics" reason is now
+> attributed to the boot display (Microsoft Basic Display on the Bochs VGA),
+> not the virtio-gpu driver; see [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.5, §6.
+
 ## 1. The fixture
 
 * **Emulator:** Bochs 3.1.devel, the workspace's local MSVC build

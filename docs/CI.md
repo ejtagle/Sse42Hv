@@ -3051,6 +3051,25 @@ PRESENT`, the `VioGpuDod` service key, a Display-class binding, the device
 INF match or the workaround is a red cell.  The S3 policy lever (BCD `winpe`
 off) is prepared for the run after that; see `docs/WINPE_VGPU_S3.md` §6.
 
+**Update (2026-12-18b, run 50394889870 / `958365b`): the PnP workaround binds
+viogpudo; the S3 refusal is unchanged.**  Both WinPE cells pass all five stages
+and the new **stage 5b** (the binding is required): the ladder removes the
+Problem-18 virtio-gpu node (`pnputil /remove-device /deviceid
+"PCI\VEN_1AF4&DEV_1050"`), rescans (`pnputil /scan-devices`), and the device
+becomes *Red Hat VirtIO GPU DOD controller*, Display class, `Status: Started`,
+`oem0.inf`, with `viogpudo.sys PRESENT` and the `VioGpuDod` service
+(`ImagePath=\SystemRoot\System32\drivers\viogpudo.sys`, Owners `oem0.inf`); the
+Display class key carries `InfSection=VioGpuDod_Inst` and
+`MatchingDeviceId=PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`.  `powercfg /a`
+still refuses S3 for "Windows Preinstallation Environment" and "Graphics";
+`powercfg /requests` is `DISPLAY: None`; the ladder writes no `SLP_EN` (COM2
+shows only the two non-sleep PM1a writes).  Binding the virtio-gpu driver did
+**not** clear "Graphics".  The BCD `winpe` off experiment step is in the
+workflow for the next run; the "Graphics" reason (the boot display: the
+Microsoft Basic Display path on the Bochs VGA, `ROOT\BASICDISPLAY` is now
+listed by the ladder) is the open question; see `docs/WINPE_VGPU_S3.md` §3.5,
+§6.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

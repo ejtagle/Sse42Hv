@@ -33,7 +33,14 @@ real GPU and no Windows silicon.
 
 ## 0. Verdict
 
-Two measurements, two different failures.
+Three measurements: the binding defect was a subsystem-ID swap, then the WinPE
+PnP regression, and the binding is now fixed - the S3 refusal is not.
+
+| run (commit) | subsystem ID | PnP state | `powercfg /a` S3 | `SetSuspendState` |
+|---|---|---|---|---|
+| 49842423562 (`3fcf210`), 2026-12-16 | `SUBSYS_1AF41100` (swapped) | Problem 28, no INF match | WinPE + Graphics | rc=0, no sleep |
+| 50384596883 (`71a60e0`), 2026-12-18 | `SUBSYS_11001AF4` | matched `oem0.inf`, Problem 18 / `0xC0000493` | WinPE + Graphics | rc=0, no sleep |
+| 50394889870 (`958365b`), 2026-12-18 | `SUBSYS_11001AF4` | **bound**: Red Hat VirtIO GPU DOD controller, Display class, Status Started, `oem0.inf`; `viogpudo.sys` + `VioGpuDod` service | **WinPE + Graphics** (unchanged) | rc=0, no sleep (no `SLP_EN`) |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -41,51 +48,55 @@ the guest enumerated `SUBSYS_1AF41100`; PnP matched no INF and the device
 stayed at Problem 28 (`CM_PROB_FAILED_INSTALL`, `0xC0000490`).  `viogpudo`
 never bound; `powercfg /a` refused S3 for "Windows Preinstallation Environment"
 and "Graphics"; `SetSuspendState` returned rc=0 with no `SLP_EN` write.  That
-run's journal output is kept in §3 as the first counterfactual.
+run's journal output is kept in §3.2/§3.3 as the first counterfactual.
 
-**2026-12-18 (run 50384596883, `71a60e0`) - after the subsystem-ID fix.**
-The guest enumerated `SUBSYS_11001AF4` and PnP matched `oem0.inf` /
-`viogpudo.inf` - but the device was left at **Problem 18
-(`CM_PROB_REINSTALL`) / Problem Status `0xC0000493`
-(`STATUS_PNP_REBOOT_REQUIRED`)**: the known WinPE ADK 26100+ PnP regression
-(Microsoft's own `ROOT\KDNIC` shows the same flag), which WinPE can never
-clear because it never reboots.  `viogpudo.sys` was not installed, no service
-key existed, the Display class was empty.  `powercfg /a` still refused S3 for
-"Windows Preinstallation Environment" and "Graphics"; `powercfg /requests`
-showed `DISPLAY: None`, so "Graphics" is not a power request; `SetSuspendState`
-returned rc=0 without sleeping (no `SLP_EN`).  The event log was queried and
-is unavailable: the Event Log service runs, but this WinPE image ships the
-`winevt\Logs` directory empty, so `wevtutil qe System` answers "The system
-cannot find the file specified." - the event console holds no reason for the
-refusal.
+**2026-12-18a (run 50384596883, `71a60e0`) - the subsystem-ID fix.**  The guest
+enumerated `SUBSYS_11001AF4` and PnP matched `oem0.inf` / `viogpudo.inf` - but
+the device was left at **Problem 18 (`CM_PROB_REINSTALL`) / Problem Status
+`0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`)**: the known WinPE ADK 26100+ PnP
+regression (Microsoft's own `ROOT\KDNIC` shows the same flag), which WinPE can
+never clear because it never reboots.  `viogpudo.sys` was not installed, no
+service key existed, the Display class was empty.  `powercfg /a` still refused
+S3 for "Windows Preinstallation Environment" and "Graphics"; `powercfg
+/requests` showed `DISPLAY: None`; `SetSuspendState` returned rc=0 without
+sleeping.  The event log was queried and is unavailable in this WinPE (the
+Event Log service runs, the `winevt\Logs` directory is empty).  The documented
+PnP workaround - remove the problem node, rescan - was added to the ladder.
 
-| field | 2026-12-18 run 50384596883 (`71a60e0`) |
-|---|---|
-| verdict class | **(c) NO CHANGE yet** - the subsystem-ID defect is fixed and the INF now matches; binding is blocked by the WinPE ADK 26100+ PnP regression; S3 is still refused by "Windows Preinstallation Environment" and "Graphics" |
-| `powercfg /a` S3 block | unchanged: `Standby (S3)` / `Windows Preinstallation Environment does not support this standby state.` / `An internal system component has disabled this standby state.` / `Graphics` |
-| `powercfg /requests` | `DISPLAY: None.` `SYSTEM: None.` `AWAYMODE: None.` `EXECUTION: None.` `PERFBOOST: [DRIVER] Legacy Kernel Caller / Power Manager` `ACTIVELOCKSCREEN: None.` - no display request |
-| viogpudo bound? | **no (but matched).** `oem0.inf` / `viogpudo.inf` (Red Hat 100.100.104.26600, WHCP-signed) is in the guest driver store; device Problem 18 / `0xC0000493`; `viogpudo.sys ABSENT`; no `VioGpuDod` service key; `pnputil /enum-devices /class Display` -> `No devices were found on the system.` |
-| subsystem ID the device presented | **`SUBSYS_11001AF4`** (`PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`) - the INF's only hardware ID (§1.1) |
-| device state | `3D Video Controller`, Problem Code **18** (`CM_PROB_REINSTALL`), Problem Status `0xC0000493` |
-| did the machine sleep? | **no.** `SetSuspendState` rc=0; COM2 PM1a writes still `OUT 0xB004 <- 0x0` and `<- 0x1`, `SLP_TYP=0`, `SLP_EN` clear |
-| event log | `wevtutil` PRESENT, `net start` lists "Windows Event Log", EventLog key Start=2, `winevt\Logs` directory empty: System/Application "The system cannot find the file specified.", Kernel-Boot "The specified channel could not be found." |
-| CI run | **50384596883**: both cells green, all five stages (VT-x and AMD-V, `-RequireS3`), carrying the subsystem-ID fix and the event-log ladder |
+**2026-12-18b (run 50394889870, `958365b`) - the workaround binds viogpudo.**
+`pnputil /remove-device /deviceid "PCI\VEN_1AF4&DEV_1050"` + `pnputil
+/scan-devices` made PnP install the matched driver: the device is **Red Hat
+VirtIO GPU DOD controller**, Class Display, `Status: Started`, `Driver Name:
+oem0.inf`; `viogpudo.sys PRESENT`; the `VioGpuDod` service exists (Type 1,
+Start 3, `\SystemRoot\System32\drivers\viogpudo.sys`, Owners `oem0.inf`); the
+Display class key `{4d36e968-...}\0000` carries `InfSection=VioGpuDod_Inst`
+and `MatchingDeviceId=PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`.  Both
+WinPE cells passed **stage 5b** (§4).
 
-(The 2026-12-16 table - subsystem `SUBSYS_1AF41100`, Problem 28, no binding - is
-the counterfactual in §3.2.  The first gated run with the five-marker stage 5
-was 49913034330: VT-x PASS, AMD-V red at stages 4-5 until the fixes in §5.)
+**The S3 refusal is unchanged, and viogpudo did not clear "Graphics".**
+`powercfg /a` still lists `Standby (S3)` ->
+`Windows Preinstallation Environment does not support this standby state.`
+and `An internal system component has disabled this standby state.` /
+`Graphics`; `powercfg /requests` is still all `None` for DISPLAY/SYSTEM/
+AWAYMODE/EXECUTION; the ladder's `SetSuspendState 0,1,0` returned rc=0 and
+COM2 still shows only the two non-sleep PM1a writes (`SLP_TYP=0`, no
+`SLP_EN`).  The "Graphics" reason is therefore not about the virtio-gpu
+driver being absent or unbound (it is bound and started) - it is the
+display-stack/power-manager policy reason (the boot display is the Microsoft
+Basic Display path on the Bochs VGA, not a D3-capable full WDDM driver; §6).
+The WinPE policy reason has a clear lever: the BCD `winpe` element (§6).
 
-**What the run does prove about the ladder** (guest's own journal, read back out
-of `winpe.img`): the patch-0018 device is seen by the guest, `powercfg`,
+**What the ladder proves** (guest's own journal, read back out of
+`winpe.img`): the patch-0018 device is seen by the guest, `powercfg`,
 `pnputil`, `rundll32` and `wevtutil` are present, `powercfg /a` and the device
-probes ran, the pre-sleep journal copy reached the disk, `VGPU-BEFORE-SLEEP` was
-written, `SetSuspendState 0,1,0` was **called and returned rc=0**,
-`VGPU-AFTER-SLEEP rc=0` and `VGPU-LADDER-DONE` were written, and the post-sleep
-journal copy reached the disk.  The screen capture shows the same sequence
-(`VGPU-S3-BEFORE` -> `[diag] sleep returned rc=0` -> `VGPU-S3-AFTER rc=0`).
+probes ran, the PnP workaround removed and re-enumerated the device, the
+pre-sleep journal copy reached the disk, `VGPU-BEFORE-SLEEP` was written,
+`SetSuspendState 0,1,0` was **called and returned rc=0**, `VGPU-AFTER-SLEEP
+rc=0` and `VGPU-LADDER-DONE` were written, and the post-sleep journal copy
+reached the disk.
 
-**What it does not prove:** that WinPE can sleep or resume, that a bound
-D3-capable display would clear the "Graphics" entry, or anything about
+**What it does not prove:** that WinPE can sleep or resume, that a different
+display configuration would clear the "Graphics" entry, or anything about
 hardware.  The actual S3 cycle (`SLP_EN` trap -> package reset -> resume ->
 `S3-OK`) is proved by the Linux arms `boot-linux-s3` / `boot-linux-amd-s3` and
 the synthetic `boot-ovmf-s3` arm; see `CI.md` "The four-cell S3 matrix
@@ -496,42 +507,114 @@ The specified channel could not be found.
   `powercfg /a` is a power-manager/display-stack policy reason, not a power
   request a process holds.
 
+### 3.5 Run 50394889870 (`958365b`): the PnP workaround binds viogpudo
+
+The journal (`tmp\winpe-artifacts\wp-958365b\winpe-output\run\vgpu-s3-journal_vtx2.txt`;
+both cells show the same binding state) records the whole sequence:
+
+```
+=== virtio-gpu device state before the PnP workaround ===
+Instance ID:                PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\3&13c0b0c5&0&28
+Device Description:         3D Video Controller
+Class Name:                 Unknown
+Status:                     Problem
+Problem Code:               18 (0x12) [CM_PROB_REINSTALL]
+Problem Status:             0xC0000493
+
+=== pnputil /remove-device /deviceid "PCI\VEN_1AF4&DEV_1050" ===
+Removing device:          PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\3&13c0b0c5&0&28
+Device removed successfully.
+
+=== pnputil /scan-devices ===
+Scanning for device hardware changes.
+Scan complete.
+
+=== virtio-gpu device state after the PnP workaround ===
+Instance ID:                PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\3&13c0b0c5&0&28
+Device Description:         Red Hat VirtIO GPU DOD controller
+Class Name:                 Display
+Class GUID:                 {4d36e968-e325-11ce-bfc1-08002be10318}
+Manufacturer Name:          Red Hat, Inc.
+Status:                     Started
+Driver Name:                oem0.inf
+
+=== viogpudo driver presence ===
+viogpudo.sys PRESENT
+=== viogpudo service registry state (INF service name is VioGpuDod) ===
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\VioGpuDod
+    Type    REG_DWORD    0x1
+    Start   REG_DWORD    0x3
+    ErrorControl    REG_DWORD    0x0
+    ImagePath    REG_EXPAND_SZ    \SystemRoot\System32\drivers\viogpudo.sys
+    Owners    REG_MULTI_SZ    oem0.inf
+...
+=== display class registry state (after wpeinit and the PnP workaround) ===
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000
+    InfSection    REG_SZ    VioGpuDod_Inst
+...
+    MatchingDeviceId    REG_SZ    PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+```
+
+`VioGpuDod` is the INF's `AddService` name (the ServiceBinary is
+`viogpudo.sys`), so the service-key check queries both names.  The `/d` in the
+Display-class `reg query` is required: `VioGpuDod` and `VEN_1AF4` appear in
+value DATA (`Service`, `MatchingDeviceId`), not in key or value names.
+
+The `powercfg` probes are unchanged from run 50384596883:
+
+```
+=== powercfg /a ===
+...
+    Standby (S3)
+	Windows Preinstallation Environment does not support this standby state.
+	An internal system component has disabled this standby state.
+		Graphics
+...
+=== powercfg /requests ===
+DISPLAY:
+None.
+...
+```
+
+`powercfg /lastwake`: `Wake History Count - 0`; `powercfg /devicequery
+wake_armed`: `NONE`.  The Bochs VGA `1234:1111` is still Problem 28 and
+`ACPI\PNP0400` still Problem 31; neither involves the virtio-gpu.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
 
 * the patch-0018 virtio-gpu device presents the INF's exact hardware ID
-  `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01` (run 50384596883), and the
-  device-gated ladder runs only when the device is present
-  (`[vgpu-ladder] gate VG=1`);
+  `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`, and the device-gated ladder
+  runs only when the device is present (`[vgpu-ladder] gate VG=1`);
 * `powercfg`, `pnputil`, `rundll32` and `wevtutil` are available in the
   injected WinPE media; `powercfg /a`, `/requests`, `/lastwake`,
   `/devicequery wake_armed`, `/getactivescheme`, `pnputil /enum-devices`
   (class Display, problem, deviceid) and `pnputil /enum-drivers` all ran (the
   `wevtutil` channel opens fail because the image ships no event-log files);
+* **`viogpudo` binds** (run 50394889870): after `pnputil /remove-device
+  /deviceid "PCI\VEN_1AF4&DEV_1050"` + `pnputil /scan-devices` the device is
+  the *Red Hat VirtIO GPU DOD controller*, Display class, `Status: Started`,
+  `Driver Name: oem0.inf`; `viogpudo.sys PRESENT`; the `VioGpuDod` service
+  exists (Start=3, `ImagePath=\SystemRoot\System32\drivers\viogpudo.sys`,
+  Owners `oem0.inf`); the Display class key carries `InfSection=VioGpuDod_Inst`
+  and `MatchingDeviceId=PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`;
 * the guest's journal landed on `C:` and was read back from `winpe.img`; the
   ladder completed; `SetSuspendState 0,1,0` was called and returned rc=0;
-* the guest still refuses S3: `powercfg /a` reports "Windows Preinstallation
-  Environment does not support this standby state" and "Graphics", and no
-  `SLP_EN` is written (COM2 shows only `OUT 0xB004 <- 0x0` and `<- 0x1`,
-  `SLP_TYP=0`, `class=0`); `powercfg /requests` has `DISPLAY: None`;
-* `viogpudo` matched but did not bind: `oem0.inf` / `viogpudo.inf` is in the
-  guest driver store, the device is Problem 18 (`CM_PROB_REINSTALL`) /
-  `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`), `viogpudo.sys` is absent, no
-  `VioGpuDod` service key exists, the Display class is empty.  The measured
-  blocker is the WinPE ADK 26100+ PnP regression, not the subsystem ID any
-  more (the earlier failure was the swapped subsystem words: `SUBSYS_1AF41100`,
-  run 49842423562, Problem 28).
+* **the S3 refusal is unchanged by the binding**: `powercfg /a` reports
+  "Windows Preinstallation Environment does not support this standby state"
+  and "Graphics"; `powercfg /requests` has `DISPLAY: None`; no `SLP_EN` is
+  written (COM2 shows only `OUT 0xB004 <- 0x0` and `<- 0x1`, `SLP_TYP=0`,
+  `class=0`).
 
 **Not proved:**
 
-* **whether a bound D3-capable display clears the "Graphics" entry** - the
-  driver matched but did not install; the PnP workaround is now in the ladder
-  and the binding is the next measurement;
 * **any S3 sleep or resume under WinPE** - no `SLP_EN` write, no reset, no FACS
-  waking vector; the WinPE power-policy reason (`powercfg /a` -> "Windows
-  Preinstallation Environment does not support this standby state") has not
-  been removed yet (§6);
+  waking vector; the WinPE power-policy reason and the "Graphics" reason are
+  both still present (§6);
+* **what clears "Graphics"** - binding the virtio-gpu driver did **not** clear
+  it, so the remaining candidate is the boot display stack (the Microsoft
+  Basic Display path on the Bochs VGA), not the virtio-gpu driver (§6);
 * **anything on real hardware** - the cell is Bochs 3.1 with a modelled
   virtio-gpu function and a modelled K8/Penryn CPU.
 
@@ -542,8 +625,8 @@ resets, the firmware/backend rebuilds and re-parks the AP, the guest resumes at
 its own waking vector and brings CPU1 back (`S3INIT: WAKE-OK`,
 `GUEST: S3-OK cpu1_online=1 online=[0-1]`, `GUEST: DONE`).  They are the
 `Linux` half of the four-cell matrix in `CI.md`; the WinPE cells prove the
-ladder and the guest's refusal (the `WinPE` half).  See `CI.md` "The four-cell
-S3 matrix (2026-12-16)".
+ladder, the bound virtio-gpu driver and the guest's refusal (the `WinPE` half).
+See `CI.md` "The four-cell S3 matrix (2026-12-16)".
 
 ## 5. The AMD-V WinPE S3 cell
 
@@ -581,48 +664,53 @@ journal - not a sleep and not a bound viogpudo.
    config 0x2C is the Subsystem Vendor ID and 0x2E the Subsystem ID; the patch
    had written them the other way round, so Windows built `SUBSYS_1AF41100`
    instead of the INF's `SUBSYS_11001AF4`.  The fixed guest enumerates the
-   INF's exact hardware ID (§3.4) and PnP matches `oem0.inf` / `viogpudo.inf`.
-2. **The remaining binding blocker is the WinPE ADK 26100+ PnP regression.**
-   After the match the device is Problem 18 (`CM_PROB_REINSTALL`) /
-   `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`); `viogpudo.sys` is not installed
-   and no `VioGpuDod` service key exists.  This is the documented regression
-   ("WinPE ADK 26100+ / 28000: CM_PROB_REINSTALL on all injected drivers -
-   ROOT\KDNIC proves PnP regression, confirmed workaround", Microsoft Q&A
-   5859511): WinPE never reboots, so the flag never clears.  The ladder now
-   applies the documented workaround - `pnputil /remove-device /deviceid
-   "PCI\VEN_1AF4&DEV_1050"` (the problem node) + `pnputil /scan-devices` - and
-   waits for `viogpudo.sys`; `assert-winpe.ps1` gained **stage 5b**, which
-   requires the bound state (`SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
-   `VioGpuDod` service key, Display-class binding, device `Status: Started`,
-   no Problem Code) in both WinPE S3 cells.  The next run measures it.
-3. **Why S3 is not entering - the two reasons are now visible separately.**
-   `powercfg /a` still lists *"Windows Preinstallation Environment does not
-   support this standby state"* and *"An internal system component has disabled
-   this standby state. Graphics"*.  `powercfg /requests` shows `DISPLAY: None`,
-   so "Graphics" is not a power request; it is the display-stack/power-manager
-   policy reason (the image has no WDDM display driver bound: the Bochs VGA
-   `1234:1111` is Problem 28 with no driver, `basicdisplay.inf` is
-   `Class=System` and only root-enumerated, and the virtio-gpu did not bind).
-   If binding viogpudo clears "Graphics", the remaining reason is the WinPE
-   policy.  Its lever is the BCD `winpe` element (`copype` sets `winpe Yes`;
-   the kernel then sets `InitIsWinPEMode` and refuses S3).  The next experiment
-   is to clear `winpe` in the media BCD (`bcdedit /store EFI\Microsoft\Boot\BCD
-   /set {default} winpe off`) **together with** the PnP workaround; the
-   WinPE user-mode shell is still `winpeshl.exe` through
-   `HKLM\SYSTEM\Setup\CmdLine` (`SystemSetupInProgress=1`, `SetupType=1`), so
-   `startnet.cmd` and the ladder should still run.  If S3 becomes available the
-   ladder's `SetSuspendState` should finally write `SLP_EN` and exercise the
-   Windows FACS wake-vector path (`X_FirmwareWakingVector`/PE=1 -> OVMF
-   `AsmDisablePaging64`, `WINPE_S3.md` §5) - the first real Windows S3 cycle
-   here.
+   INF's exact hardware ID and PnP matches `oem0.inf` / `viogpudo.inf`.
+2. **The WinPE ADK 26100+ PnP regression is measured, and its workaround binds
+   viogpudo (`958365b`, run 50394889870).**  After the INF match the device was
+   Problem 18 (`CM_PROB_REINSTALL`) / `0xC0000493`
+   (`STATUS_PNP_REBOOT_REQUIRED`) - the documented regression (WinPE never
+   reboots, so the flag never clears).  `pnputil /remove-device /deviceid
+   "PCI\VEN_1AF4&DEV_1050"` + `pnputil /scan-devices` (and a 60 s poll for
+   `viogpudo.sys`, with a `drvload` fallback) installs the driver: the device
+   is *Red Hat VirtIO GPU DOD controller*, Display class, `Status: Started`,
+   `oem0.inf`, `viogpudo.sys PRESENT`, service `VioGpuDod`.  `assert-winpe.ps1`
+   **stage 5b** requires it in both WinPE S3 cells; both passed.
+3. **The S3 refusal is unchanged, and binding viogpudo did not clear
+   "Graphics".**  `powercfg /a` still lists *"Windows Preinstallation
+   Environment does not support this standby state"* and *"An internal system
+   component has disabled this standby state. Graphics"*; `powercfg /requests`
+   is `DISPLAY: None` (so "Graphics" is not a power request); the ladder writes
+   no `SLP_EN`.  Two separate levers remain:
+   * **The WinPE policy reason** is the kernel's WinPE mode, keyed on the BCD
+     `winpe` element (`copype` sets `winpe Yes`; the kernel sets
+     `InitIsWinPEMode`).  The next experiment clears it on the media BCD
+     (`bcdedit /store EFI\Microsoft\Boot\BCD /set {default} winpe off`) while
+     the user-mode shell stays `winpeshl.exe` through
+     `HKLM\SYSTEM\Setup\CmdLine` (`SystemSetupInProgress=1`, `SetupType=1`), so
+     `startnet.cmd` and the ladder still run.  The workflow step is in place
+     (below); the run will show whether the WinPE reason disappears and
+     whether S3 becomes available.
+   * **The "Graphics" reason** survives a bound, started virtio-gpu driver, so
+     it is not "the virtio-gpu has no driver".  The boot display is the
+     Microsoft Basic Display path on the Bochs VGA (`1234:1111`, still Problem
+     28, no driver); `basicdisplay.inf` in this WinPE is `Class=System` and only
+     root-enumerated (`ROOT\BASICDISPLAY`).  The ladder now also lists
+     `ROOT\BASICDISPLAY` so the next run shows whether that root device is
+     present.  If "Graphics" persists with `winpe` off, the candidates are: the
+     Basic Display root device (a KMDOD: the WDDM KMDOD sample states it does
+     not support the sleep power state; viogpudo implements `SetPowerState`
+     but is a display-only driver too), the unbound Bochs VGA, or the
+     boot-video path.  Disabling the Basic Display device or making the
+     virtio-gpu the only display are the experiments to try - both risk the
+     console framebuffer the stage-4 screen check reads.
 4. **The event log is not a source of evidence in this WinPE.**  The Event Log
    service is running, but the image ships `winevt\Logs` empty and no channel
    files; `wevtutil qe System/Application` returns "The system cannot find the
    file specified." and Kernel-Boot "The specified channel could not be found."
    The user-mode PnP install log (`X:\Windows\INF\setupapi.dev.log`) is the
-   place to look if the workaround does not bind; it is not captured yet.
-5. **The AMD-V WinPE cell is green** (§5), and both cells pass all five stages
-   plus stage 5b.
+   place to look for future PnP failures; it is not captured yet.
+5. **The AMD-V WinPE cell is green** (§5), and both cells pass stages 1-5 plus
+   stage 5b.
 6. **The dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) is
    superseded** - the tools were injected later and the ladder now runs.
 
@@ -632,19 +720,22 @@ journal - not a sleep and not a bound viogpudo.
   its subsystem-ID words (§1.1; the swap was fixed in `71a60e0`).
 * `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`A5CF59F3...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
-  virtio-gpu env gate, the PnP-regression workaround, the powercfg/pnputil/
-  wevtutil ladder, the per-cell journal read-back, `-S3Journal` + `-RequireS3`.
+  virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
+  `drvload` fallback), the powercfg/pnputil/wevtutil ladder, the per-cell
+  journal read-back, `-S3Journal` + `-RequireS3`, and the BCD `winpe` off
+  experiment step (clear the WinPE flag before the image is assembled).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
-  `VioGpuDod` service key, Display class, `Status: Started`).
-* Captured run **50384596883** (`71a60e0`):
-  `tmp\winpe-artifacts\wp-71a60e0\winpe-output\run\`
-  (`vgpu-s3-journal_vtx2.txt`, `vgpu-s3-journal_amd2.txt`, `com2_vtx2.out`,
-  `com1_vtx2.out`, `console_vtx2.png`, `assertion_vtx2.txt`,
+  `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
+  Code).
+* Captured run **50394889870** (`958365b`):
+  `tmp\winpe-artifacts\wp-958365b\winpe-output\run\`
+  (`vgpu-s3-journal_vtx2.txt`, `vgpu-s3-journal_amd2.txt`, `com1_vtx2.out`,
+  `com2_vtx2.out`, `console_vtx2.png`, `assertion_vtx2.txt`,
   `assertion_amd2.txt`, `vgpu-driver-list.txt`, `bochsrc_vtx2.txt`).
-* Captured run 49842423562: `tmp\winpe-artifacts\49842423562\extracted\run\`
-  (`vgpu-s3-journal.txt`, `console_vtx2.png`, `com2_vtx2.out`,
-  `assertion_vtx2.txt`, `vgpu-driver-list.txt`, `bochsrc_vtx2.txt`).
+* Captured run **50384596883** (`71a60e0`):
+  `tmp\winpe-artifacts\wp-71a60e0\winpe-output\run\`.
+* Captured run 49842423562: `tmp\winpe-artifacts\49842423562\extracted\run\`.
 * Design/verdict history: [WINPE_S3.md](WINPE_S3.md) (the guest refuses S3 and
   its FACS-vector analysis), [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md)
   (superseded), [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md) (the AMD-V
