@@ -13,6 +13,7 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
 #include "GuestMemory.h"
 
 #define CR0_WP       BIT16
@@ -715,6 +716,18 @@ GuestMemoryTransferLinear (
       if (Status == EFI_NO_MAPPING) {
         *PageFaultError = PfError;
         if (FaultLinearAddress != NULL) *FaultLinearAddress = CurrentLinear;
+        //
+        // Diagnostic (WinPE AMD-V, run 50216898425): the POPCNT operand
+        // [rdx+0x10] at MmGetControlAreaPartition+0x68 fails the walk while
+        // the dispatcher's own read of the code page succeeds.  Print the
+        // failing linear, the PFEC bits and the paging state the walker used.
+        //
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] GMEM: NO_MAPPING lin=0x%Lx pf=0x%x cr3=0x%Lx cr4=0x%Lx "
+                "cpl=%u efer=0x%Lx bits=%u\n",
+                (UINT64)CurrentLinear, (UINT32)PfError, State->Cr3, State->Cr4,
+                (UINT32)State->Cpl, State->Efer,
+                (UINT32)State->PhysicalAddressBits));
       }
       return Status;
     }
