@@ -1719,6 +1719,34 @@ SvmGetGuestPagingState (
   return EFI_SUCCESS;
 }
 
+//
+// The #UD exit is dispatched from the RELOCATED image copy, whose
+// mPagingStateProvider[] is a separate copy that was never synced (it is
+// not in mSvmCopySyncFields): EmulatorGetPagingState() therefore falls
+// back to the live HOST CR3 and the emulated operand walk fails with
+// EFI_NO_MAPPING (measured: the POPCNT at MmGetControlAreaPartition+0x68,
+// operand [rdx+0x10], WinPE AMD-V runs).  Publish a VMCB-context provider
+// for the duration of the emulation instead of relying on the per-CPU
+// global, and clear it afterwards.
+//
+STATIC
+EFI_STATUS
+EFIAPI
+SvmGetGuestPagingStateFromVmcb (
+  IN  VOID               *Context,
+  OUT GUEST_PAGING_STATE *State
+  )
+{
+  SVM_VMCB  *Vmcb;
+
+  Vmcb = (SVM_VMCB *)Context;
+  if ((Vmcb == NULL) || (State == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  SvmPagingStateFromVmcb (Vmcb, State);
+  return EFI_SUCCESS;
+}
+
 /**
   Publish the AMD-V guest-paging provider for an OS-facing run.
 
@@ -3672,7 +3700,14 @@ SvmEmulateAtRip (
     SavedGsBase = AsmReadMsr64 (0xC0000101u);   // IA32_GS_BASE
     AsmWriteMsr64 (0xC0000100u, Vmcb->Save.Fs.Base);
     AsmWriteMsr64 (0xC0000101u, Vmcb->Save.Gs.Base);
+    //
+    // The relocated copy's mPagingStateProvider[] is unsynced (NULL), so the
+    // emulator would walk the host's page tables.  Publish a VMCB-context
+    // provider for this emulation and clear it afterwards.
+    //
+    EmulatorSetPagingStateProvider (SvmGetGuestPagingStateFromVmcb, Vmcb);
     EmuStatus = EmulatorEmulateStream (Bytes, sizeof (Bytes));
+    EmulatorClearPagingStateProvider ();
     AsmWriteMsr64 (0xC0000100u, SavedFsBase);
     AsmWriteMsr64 (0xC0000101u, SavedGsBase);
     return EmuStatus;
@@ -4928,7 +4963,7 @@ SvmExitDispatch (
     Stats->UdExits++;
     Stats->LastUdRip = Guest->OrigRip;
     if (Stats->UdExits == 1) {
-      UINT8   UdBytes[4];
+      UINT8   UdBytes[16];
       UINT64  UdLinear;
 
       Stats->FirstUdRip = Guest->OrigRip;
@@ -4948,9 +4983,15 @@ SvmExitDispatch (
                                 TRUE, NULL, NULL);
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: CPU%u first #UD after the launch at rip=0x%Lx "
-              "bytes=%02x %02x %02x %02x launchactive=%u rdx=0x%Lx rsp=0x%Lx\n",
+              "bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+              "%02x %02x %02x %02x %02x %02x launchactive=%u rdx=0x%Lx "
+              "rsp=0x%Lx\n",
               (UINT64)CpuIndex, Guest->OrigRip, (UINT32)UdBytes[0],
               (UINT32)UdBytes[1], (UINT32)UdBytes[2], (UINT32)UdBytes[3],
+              (UINT32)UdBytes[4], (UINT32)UdBytes[5], (UINT32)UdBytes[6],
+              (UINT32)UdBytes[7], (UINT32)UdBytes[8], (UINT32)UdBytes[9],
+              (UINT32)UdBytes[10], (UINT32)UdBytes[11], (UINT32)UdBytes[12],
+              (UINT32)UdBytes[13], (UINT32)UdBytes[14], (UINT32)UdBytes[15],
               (UINT32)SvmHostLaunchGuestActive (),
               Guest->Rdx, Guest->OrigRsp));
     } else if (Stats->UdExits == 2) {
