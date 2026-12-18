@@ -4948,10 +4948,11 @@ SvmExitDispatch (
                                 TRUE, NULL, NULL);
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] SVM: CPU%u first #UD after the launch at rip=0x%Lx "
-              "bytes=%02x %02x %02x %02x launchactive=%u\n",
+              "bytes=%02x %02x %02x %02x launchactive=%u rdx=0x%Lx rsp=0x%Lx\n",
               (UINT64)CpuIndex, Guest->OrigRip, (UINT32)UdBytes[0],
               (UINT32)UdBytes[1], (UINT32)UdBytes[2], (UINT32)UdBytes[3],
-              (UINT32)SvmHostLaunchGuestActive ()));
+              (UINT32)SvmHostLaunchGuestActive (),
+              Guest->Rdx, Guest->OrigRsp));
     } else if (Stats->UdExits == 2) {
       Stats->SecondUdRip = Guest->OrigRip;
     }
