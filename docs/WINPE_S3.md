@@ -86,6 +86,17 @@ three were open; the answer is the second.
 > (class 0x030000, Bochs VBE DISPI + linear framebuffer, no pcivga) so OVMF's
 > QemuVideoDxe drives it and viogpudo (VGA-class) can take the POST display over
 > from BasicDisplay.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §1.4, §6.
+>
+> **Update (2026-12-19, run 50431021911): the virtio-vga handoff clears "Graphics";
+> the WinPE policy alone refuses S3.**  The virtio-vga run bound viogpudo as the
+> VGA-class primary display and `powercfg /a` now lists `Standby (S3)` with only
+> "Windows Preinstallation Environment does not support this standby state" (the
+> "Graphics" reason is gone).  The sleep attempt still writes no `SLP_EN`: the
+> remaining lever is the WinPE mode itself (a flat non-ramdisk WinPE boot with
+> `winpe off`; `winpe off` on the WIM boot bugchecks, run 50403529153).  The same
+> run's black console frame exposed a broken virtio-gpu emulation (queue_size,
+> backing, transfer, capture), fixed in that commit.  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.8, §6.
 
 ## 1. The fixture
 

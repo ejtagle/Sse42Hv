@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..2ba8fc4
+index 0000000..2f73afe
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1854 @@
+@@ -0,0 +1,1895 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -245,6 +245,8 @@ index 0000000..2ba8fc4
 +  num_resources = 0;
 +  memset(resp, 0, sizeof(resp));
 +  resp_len = 0;
++  device_feature_select = 0;
++  device_feature_select = 0;
 +  guest_feature_select = 0;
 +  guest_feature = 0;
 +  scanout_resource_id = 0;
@@ -705,23 +707,27 @@ index 0000000..2ba8fc4
 +  if ((gw == 0) || (gh == 0) || (vram == NULL)) {
 +    return;
 +  }
-+  // 1) The driver's scanout resource (after viogpudo takes the display over).
-+  if (scanout_resource_id != 0) {
-+    bx_virtio_gpu_resource_c *res = find_resource(scanout_resource_id);
-+    if ((res != NULL) && res->has_image && (res->image != NULL) &&
-+        (res->width == gw) && (res->height == gh) &&
-+        (res->stride >= gw * 4) && (VG_FMT_BPP(res->format) == 4)) {
-+      f = fopen(path, "wb");
-+      if (f != NULL) {
-+        for (unsigned y = 0; y < gh; y++) {
-+          fwrite(res->image + (size_t)y * res->stride, 1, (size_t)gw * 4, f);
++  // Two independent captures: the virtio-gpu scanout resource (the display
++  // once viogpudo owns it) to BX_VIRTIO_GPU_SCANOUT_RGB, and the VBE linear
++  // framebuffer (the boot display MSBDD uses) to BX_VIRTIO_GPU_RGB.  The
++  // consumer picks whichever holds the console.
++  {
++    const char *spath = getenv("BX_VIRTIO_GPU_SCANOUT_RGB");
++    if ((spath != NULL) && (scanout_resource_id != 0)) {
++      bx_virtio_gpu_resource_c *res = find_resource(scanout_resource_id);
++      if ((res != NULL) && res->has_image && (res->image != NULL) &&
++          (res->width == gw) && (res->height == gh) &&
++          (res->stride >= gw * 4) && (VG_FMT_BPP(res->format) == 4)) {
++        f = fopen(spath, "wb");
++        if (f != NULL) {
++          for (unsigned y = 0; y < gh; y++) {
++            fwrite(res->image + (size_t)y * res->stride, 1, (size_t)gw * 4, f);
++          }
++          fclose(f);
 +        }
-+        fclose(f);
 +      }
-+      return;
 +    }
 +  }
-+  // 2) The VBE linear framebuffer (firmware, boot manager, MSBDD).
 +  if ((vbe_enable & VG_VBE_ENABLED) && (vbe_bpp == 32) &&
 +      (vbe_xres == gw) && (vbe_yres == gh) &&
 +      (vbe_virt_width >= gw) && (vbe_virt_height >= gh)) {
@@ -755,14 +761,11 @@ index 0000000..2ba8fc4
 +    Bit8u common[56];
 +    memset(common, 0, sizeof(common));
 +
-+    // device_feature (RO): word 0 bit 0 = VIRTIO_F_VERSION_1.  The driver
-+    // reads this after setting device_feature_select; we only support one
-+    // feature word, so select values other than 0 read zero.
-+    if (guest_feature_select == 0) {
-+      // device_feature is read via the same select as guest_feature_select
-+      // in the simplified model; the driver sets select then reads.
-+    }
-+    vg_wr32(&common[VC_DEVICE_FEATURE], 0x00000001);  // VIRTIO_F_VERSION_1
++    // device_feature (RO): a 64-bit feature set; only VIRTIO_F_VERSION_1
++    // (bit 32) is offered, so word 0 (select 0) reads 0 and word 1
++    // (select 1) reads bit 0 = 1.
++    vg_wr32(&common[VC_DEVICE_FEATURE],
++            (device_feature_select == 0) ? 0x00000000u : 0x00000001u);
 +
 +    // guest_feature (RW): what the driver wrote.
 +    vg_wr32(&common[VC_GUEST_FEATURE], guest_feature);
@@ -779,9 +782,15 @@ index 0000000..2ba8fc4
 +    // config_generation (RO).
 +    common[VC_CONFIG_GENERATION] = config_generation;
 +
-+    // queue_size (RW): the configured size of the selected queue.
++    // queue_size: the device maximum until the driver writes the size it
++    // allocated (virtio 1.x: the driver reads QueueSize for the maximum,
++    // then writes the actual size).  Reporting 0 here made viogpudo's
++    // vio_modern_query_vq_alloc() fail with STATUS_NOT_FOUND (measured run
++    // 50431021911: no queue_enable / DRIVER_OK in the log, no scanout).
 +    if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
-+      vg_wr16(&common[VC_QUEUE_SIZE], q[queue_select].size);
++      vg_wr16(&common[VC_QUEUE_SIZE],
++              (q[queue_select].size != 0) ? q[queue_select].size
++                                          : BX_VIRTIO_GPU_QUEUE_MAX);
 +    }
 +
 +    // queue_msix_vector (RW): 0xffff = no vector.
@@ -856,8 +865,16 @@ index 0000000..2ba8fc4
 +      Bit8u v = src[i];
 +      switch (o) {
 +        case VC_DEVICE_FEATURE_SELECT:
-+          // The driver sets this to 0 to read device_feature word 0.
-+          // We only offer one word, so any value is fine.
++          device_feature_select = (device_feature_select & ~0xff) | v;
++          break;
++        case VC_DEVICE_FEATURE_SELECT + 1:
++          device_feature_select = (device_feature_select & ~0xff00) | ((Bit32u)v << 8);
++          break;
++        case VC_DEVICE_FEATURE_SELECT + 2:
++          device_feature_select = (device_feature_select & ~0xff0000) | ((Bit32u)v << 16);
++          break;
++        case VC_DEVICE_FEATURE_SELECT + 3:
++          device_feature_select = (device_feature_select & ~0xff000000) | ((Bit32u)v << 24);
 +          break;
 +        case VC_GUEST_FEATURE_SELECT:
 +          guest_feature_select = (guest_feature_select & ~0xff) | v;
@@ -1616,6 +1633,33 @@ index 0000000..2ba8fc4
 +  resp_len = 24;
 +}
 +
++// Read from the resource backing entries (the guest physical pages the
++// driver attached) at a byte offset relative to the start of the backing.
++bool bx_virtio_gpu_c::backing_read(bx_virtio_gpu_resource_c *res, Bit64u offset,
++                                   Bit8u *dst, Bit64u len)
++{
++  Bit64u done = 0;
++  Bit64u entry_start = 0;
++  for (Bit32u i = 0; (i < res->nr_entries) && (done < len); i++) {
++    Bit64u entry_end = entry_start + res->lengths[i];
++    if (offset + done < entry_end) {
++      Bit64u in_entry = offset + done - entry_start;
++      Bit64u n = entry_end - (offset + done);
++      if (n > len - done) {
++        n = len - done;
++      }
++      if (n > 0x100000u) {
++        n = 0x100000u;
++      }
++      DEV_MEM_READ_PHYSICAL((bx_phy_address)(res->addrs[i] + in_entry),
++                            (unsigned)n, dst + done);
++      done += n;
++    }
++    entry_start = entry_end;
++  }
++  return done == len;
++}
++
 +void bx_virtio_gpu_c::cmd_transfer_to_host_2d(const Bit8u *cmd, unsigned cmd_len)
 +{
 +  // hdr(24) + rect(16) + offset(8) + resource_id(4) + padding(4) = 56 bytes.
@@ -1654,32 +1698,29 @@ index 0000000..2ba8fc4
 +    return;
 +  }
 +
-+  // Copy guest backing -> device shadow.  For simplicity, we only handle
-+  // the full-width fast path (QEMU does this too when the rect covers the
-+  // full width).  For partial rects, we copy row by row.
++  // Copy guest backing -> device shadow (QEMU virtio_gpu_transfer_to_host_2d
++  // semantics).  `offset` is the byte offset in the resource backing of the
++  // transfer source; the destination is the rect at (r_x, r_y) in the image.
++  // The backing is a list of (gpa, len) pages (viogpudo attaches the whole
++  // framebuffer one page per entry), so read through that list rather than
++  // assuming one contiguous physical range.
 +  Bit32u bpp = VG_FMT_BPP(res->format);
-+  if (r_x == 0 && r_w == res->width) {
-+    // Full-width fast path.
-+    Bit64u src_offset = offset + (Bit64u)r_y * res->stride;
-+    Bit64u dst_offset = (Bit64u)r_y * res->stride;
-+    Bit64u len = (Bit64u)res->stride * r_h;
-+    // Read from guest, write to shadow.
-+    Bit8u *tmp = new Bit8u[len];
-+    DEV_MEM_READ_PHYSICAL(src_offset, len, tmp);
-+    memcpy(res->image + dst_offset, tmp, len);
-+    delete[] tmp;
-+  } else {
-+    // Row by row.
++  if ((r_x != 0) || (r_w != res->width)) {
 +    for (Bit32u h = 0; h < r_h; h++) {
-+      Bit64u src_offset = offset + (Bit64u)r_y * res->stride +
-+                           (Bit64u)r_x * bpp + (Bit64u)h * res->stride;
-+      Bit64u dst_offset = (Bit64u)(r_y + h) * res->stride + (Bit64u)r_x * bpp;
-+      Bit64u len = (Bit64u)r_w * bpp;
-+      Bit8u *tmp = new Bit8u[len];
-+      DEV_MEM_READ_PHYSICAL(src_offset, len, tmp);
-+      memcpy(res->image + dst_offset, tmp, len);
-+      delete[] tmp;
++      Bit64u src_offset = offset + (Bit64u)res->stride * h;
++      Bit64u dst_offset = (Bit64u)(r_y + h) * res->stride +
++                           (Bit64u)r_x * bpp;
++      backing_read(res, src_offset, res->image + dst_offset,
++                   (Bit64u)r_w * bpp);
 +    }
++  } else {
++    Bit64u src_offset = offset;
++    Bit64u dst_offset = (Bit64u)r_y * res->stride + (Bit64u)r_x * bpp;
++    Bit64u len = (Bit64u)res->stride * r_h;
++    if (dst_offset + len > res->image_size) {
++      len = res->image_size - dst_offset;
++    }
++    backing_read(res, src_offset, res->image + dst_offset, len);
 +  }
 +
 +  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
@@ -1930,10 +1971,10 @@ index 0000000..2ba8fc4
 +#endif // BX_SUPPORT_PCI
 diff --git a/bochs/iodev/virtio_gpu.h b/bochs/iodev/virtio_gpu.h
 new file mode 100644
-index 0000000..3629817
+index 0000000..32dfcc6
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.h
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,266 @@
 +#ifndef BX_IODEV_VIRTIO_GPU_H
 +#define BX_IODEV_VIRTIO_GPU_H
 +
@@ -1952,9 +1993,9 @@ index 0000000..3629817
 +#define BX_VIRTIO_GPU_CAP_NEXT    0x5c   // 0x40 + 16*2 + 20
 +#define BX_VIRTIO_GPU_CAP_LEN     16     // virtio_pci_cap without the multiplier
 +#define BX_VIRTIO_GPU_MAX_RESOURCES 64
-+#define BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES 16
-+#define BX_VIRTIO_GPU_MAX_CMD_BYTES 4096
-+#define BX_VIRTIO_GPU_MAX_DESCS 8      // max descriptors per chain we follow
++#define BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES 4096
++#define BX_VIRTIO_GPU_MAX_CMD_BYTES 131072
++#define BX_VIRTIO_GPU_MAX_DESCS 64     // max descriptors per chain we follow
 +// virtio-vga: the boot display.  QEMU's virtio-vga is a virtio-gpu PCI
 +// function that also exposes the Bochs VBE DISPI at BAR2 and a linear
 +// framebuffer at BAR0.  OVMF's QemuVideoDxe keys on (class VGA, 1AF4:1050)
@@ -2099,6 +2140,8 @@ index 0000000..3629817
 +private:
 +  bool mem_read(bx_phy_address addr, unsigned len, void *data);
 +  bool mem_write(bx_phy_address addr, unsigned len, void *data);
++  bool backing_read(bx_virtio_gpu_resource_c *res, Bit64u offset,
++                   Bit8u *dst, Bit64u len);
 +  bool lfb_read(bx_phy_address addr, unsigned len, void *data);
 +  bool lfb_write(bx_phy_address addr, unsigned len, void *data);
 +  bool vbe_read(bx_phy_address addr, unsigned len, void *data);
@@ -2161,6 +2204,7 @@ index 0000000..3629817
 +  Bit8u  config[20];        // virtio_gpu_config (device cfg region)
 +  Bit32u events;            // events_read contents
 +  Bit16u queue_select;      // common-cfg queue_select mirror
++  Bit32u device_feature_select;
 +  Bit32u guest_feature_select;
 +  Bit32u guest_feature;
 +  Bit32u scanout_resource_id; // resource attached to scanout 0 (0 = none)

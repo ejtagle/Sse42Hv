@@ -3115,6 +3115,33 @@ journals `ROOT\BASICDISPLAY` before and after it, and captures through the
 new `BX_VIRTIO_GPU_RGB` hook (VBE framebuffer, then the virtio-gpu scanout
 resource).  See `docs/WINPE_VGPU_S3.md` §1.4, §6.
 
+**Update (2026-12-19, run 50431021911 / `dc9449b`): the virtio-vga handoff
+clears "Graphics"; the black console frame exposed a broken virtio-gpu
+emulation.**  OVMF bound the virtio-vga ("QEMU VirtIO VGA", BAR0 0xc0000000,
+BAR2 0xc1004000, VBE 640x480 then 1280x800), viogpudo bound it as the
+VGA-class primary display (Red Hat VirtIO GPU DOD controller, Display,
+Started, `oem0.inf`), and `powercfg /a` now lists `Standby (S3)` with **only**
+"Windows Preinstallation Environment does not support this standby state" -
+the "Graphics" reason is gone (so are S1/S2's).  `ROOT\BasicDisplay\0000`
+still shows `Status: Started`; the sleep attempt still writes no `SLP_EN`, so
+the remaining blocker is the WinPE power policy under the WIM boot (BCD
+`winpe`, which `winpe off` breaks for the ramdisk boot, run 50403529153).  The
+stage-4 screen frame was solid black: the Bochs log has no `virtio-gpu: queue
+N enabled` / `DRIVER_OK` in any run, because the device's `queue_size` read
+returned 0 before the driver wrote it (viogpudo's
+`vio_modern_query_vq_alloc` -> `STATUS_NOT_FOUND`), and the presentation path
+was also wrong (`ATTACH_BACKING` capped at 16 entries vs viogpudo's 4096
+pages; `TRANSFER_TO_HOST_2D` read guest physical `offset` instead of the
+attached pages; the capture preferred the scanout resource while the driver,
+with `UsePhysicalMemory=0` in the INF, renders into its own memory and only
+presents through the scanout, leaving the VBE LFB black).  Fixed in the same
+commit: QueueSize maximum 128, select-aware feature word, 64 descriptors /
+128 KiB commands / 4096 attach entries, `backing_read()` transfer, dual
+`BX_VIRTIO_GPU_RGB` (VBE LFB) + `BX_VIRTIO_GPU_SCANOUT_RGB` (scanout)
+capture, journal-driven snapshots (COM2 carries no guest cmd echoes), frame
+selection by content, and stage 5b requiring the queues and `DRIVER_OK`.
+See `docs/WINPE_VGPU_S3.md` §3.8, §6 item 7.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

@@ -42,6 +42,9 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50384596883 (`71a60e0`), 2026-12-18 | `SUBSYS_11001AF4` | matched `oem0.inf`, Problem 18 / `0xC0000493` | WinPE + Graphics | rc=0, no sleep |
 | 50394889870 (`958365b`), 2026-12-18 | `SUBSYS_11001AF4` | **bound**: Red Hat VirtIO GPU DOD controller, Display class, Status Started, `oem0.inf`; `viogpudo.sys` + `VioGpuDod` service | **WinPE + Graphics** (unchanged) | rc=0, no sleep (no `SLP_EN`) |
 | 50403529153 (`656e5b6`), 2026-12-18 (BCD `winpe off`) | `SUBSYS_11001AF4` | ladder never ran: STOP 0xF8 `RAMDISK_BOOT_INITIALIZATION_FAILED` | n/a | n/a |
+| 50409122606 (`52cb41c`), 2026-12-18 | `SUBSYS_11001AF4` | bound, Started; MSBDD Started alongside | WinPE + Graphics | rc=0, no sleep |
+| 50420990579 (`00538b9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; runtime MSBDD disable needs a reboot | WinPE + Graphics | rc=0, no sleep |
+| 50431021911 (`dc9449b`), 2026-12-19 (virtio-vga) | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; MSBDD node still Started | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -91,6 +94,35 @@ on the virtio-gpu, the runtime `Control\MiniNT` key present (empty) and the
 Winlogon `Shell` = `cmd.exe /k start cmd.exe` (§3.7).  So "Graphics"
 coexists with both display drivers started; it is not cleared by binding
 viogpudo.
+
+**2026-12-18e (run 50431021911, `dc9449b`) - the virtio-vga handoff clears "Graphics".**
+The WinPE cells now drop `slot1=pcivga`; patch 0018 is a virtio-vga (class
+0x030000, BAR0 16 MiB linear framebuffer, BAR1 virtio MMIO, BAR2 Bochs VBE
+DISPI) and OVMF's `QemuVideoDxe` binds it as "QEMU VirtIO VGA".  In the
+guest viogpudo binds as the VGA-class primary display and takes the POST
+display over: `powercfg /a` now lists **Standby (S3) -> "Windows
+Preinstallation Environment does not support this standby state." only** -
+the "An internal system component has disabled this standby state.
+Graphics" reason is **gone** (S1/S2 too).  `ROOT\BasicDisplay\0000` still
+shows `Status: Started`, but it no longer counts as a blocking display path.
+The sleep attempt still writes no `SLP_EN`: with "Graphics" cleared, the
+**WinPE power policy alone** refuses S3 under the WIM boot (the `winpe` BCD
+flag, `InitIsWinPEMode`; `winpe off` bugchecks the ramdisk boot, 50403529153).
+The stage-4 screen frame was **black**, which exposed a real defect in the
+virtio-gpu emulation: the driver's virtio stack never came up (the device
+read `QueueSize` 0 before the driver wrote it, so
+`vio_modern_query_vq_alloc` returned `STATUS_NOT_FOUND`; no `queue_enable`,
+no `DRIVER_OK`, no scanout) - and had it come up, the resource backing
+(4096 pages) and `TRANSFER_TO_HOST_2D` (read from guest physical `offset`
+instead of the attached pages) were wrong, and the capture preferred the
+scanout resource over the VBE framebuffer (`UsePhysicalMemory=0` in the
+viogpudo INF: the driver renders into its own memory, so the VBE
+framebuffer the capture read was black).  This commit fixes the emulation
+(queue size maximum, feature-word select, 64-descriptor/128 KiB commands,
+4096 attach entries, backing-list transfer, dual LFB/scanout capture), makes
+the host snapshots journal-driven (COM2 does not carry the guest's cmd
+echoes) and makes stage 5b require the virtio queues and `DRIVER_OK`
+(`§3.8`).
 
 **The S3 refusal is unchanged, and viogpudo did not clear "Graphics".**
 `powercfg /a` still lists `Standby (S3)` ->
@@ -294,6 +326,58 @@ questions are: does viogpudo (now VGA-class) take the POST display over and
 does `ROOT\BasicDisplay` leave `Started`; does "Graphics" leave `powercfg /a`;
 does the sleep attempt then write `SLP_EN` (or does the WinPE policy alone
 still refuse - the WinPE policy is the other, separate reason, §6).
+
+**Run 50431021911 (`dc9449b`): the handoff works; the driver's virtio stack
+did not.**  OVMF bound the device (`QemuVideo: QEMU VirtIO VGA detected`,
+BAR0 0xc0000000 / BAR1 0xc1000000 / BAR2 0xc1004000, `BochsID accepted`, VBE
+640x480 then 1280x800, `FrameBufferBase: 0xC0000000`), viogpudo bound as
+*Red Hat VirtIO GPU DOD controller* (Display, Started, `oem0.inf`), the VGA
+handoff ran, `ROOT\BasicDisplay\0000` stayed `Started`, and `powercfg /a`
+lost the "Graphics" reason (only the WinPE policy remains; §3.8).
+The console frame was **black** because the driver's virtio init had failed
+before it ever set a scanout: the Bochs log had no `virtio-gpu: queue N
+enabled` and no `virtio-gpu: DRIVER_OK` line.  Root causes, all in patch
+0018: (1) the common config read of `queue_size` returned the driver-written
+value (0 before the driver writes it) instead of the device maximum, so
+`vio_modern_query_vq_alloc` answered `STATUS_NOT_FOUND` and
+`VioGpuAdapterInit` bailed out; (2) the device offered `VIRTIO_F_VERSION_1`
+in feature word 0 instead of word 1 (masked only because the select was
+ignored); (3) `RESOURCE_ATTACH_BACKING` capped at 16 entries while viogpudo
+attaches the whole framebuffer as 4096 pages, and chains were capped at 8
+descriptors / 4 KiB commands; (4) `TRANSFER_TO_HOST_2D` read guest physical
+`offset` instead of walking the attached pages and double-counted the rect
+origin on partial presents; (5) the capture preferred the scanout resource,
+but `UsePhysicalMemory=0` in the viogpudo INF means the driver renders into
+its own memory and only presents through the scanout - the VBE framebuffer
+the old capture fell back to is black, and the resource had neither backing
+nor transfer.
+
+**The fix in this commit.**  Patch 0018: `QueueSize` reports the device
+maximum (128) until the driver writes the allocated size; `device_feature`
+honours `device_feature_select` (word 0 = 0, word 1 = `VIRTIO_F_VERSION_1`);
+up to 64 descriptors, 128 KiB commands and 4096 attach entries; a
+`backing_read()` walks the attached page list for `TRANSFER_TO_HOST_2D`
+(QEMU's per-row/full-width offset semantics); and the capture has two
+independent outputs: `BX_VIRTIO_GPU_RGB` = the VBE linear framebuffer,
+`BX_VIRTIO_GPU_SCANOUT_RGB` = the virtio-gpu scanout resource.  Workflow:
+the host snapshots off the **disk journal** (COM2 carries only the driver's
+debug lines, never the guest's `echo ... 1>>COM2`; measured in this run), so
+the early snapshot lands inside the ladder's ~15 s wait before the PnP
+workaround, and the MSBDD marker is journaled; the frame is chosen by
+non-black pixel fraction among `pre` (LFB before the handoff), `late_scan` /
+`srgb` (scanout after it) and the final captures, and the best non-chosen
+frame is rendered as `console_*_late.png`.  `assert-winpe.ps1` stage 5b now
+also requires `virtio-gpu: queue 0 enabled`, `queue 1 enabled` and
+`virtio-gpu: DRIVER_OK` in the Bochs log: a bound device whose virtio stack
+is dead is a red cell.
+
+**What the next run must show.**  `virtio-gpu: queue 0/1 enabled` and
+`virtio-gpu: DRIVER_OK` in the Bochs log; a scanout resource with the WinPE
+console; stage 4 screen PASS from the pre-handoff LFB frame and/or the
+post-handoff scanout frame; stage 5b PASS with both cells green.  S3 itself
+is expected to stay refused by the WinPE policy under the WIM boot; the
+remaining lever for S3 in WinPE is the WinPE mode itself (a flat non-ramdisk
+boot with `winpe off`, §6).
 
 ## 2. The ladder the guest runs (gated on the device)
 
@@ -764,6 +848,112 @@ moves to the viogpudo adapter (not visible in the Bochs VGA LFB the stage-4
 screen check reads, unless a pre-sleep framebuffer snapshot is taken), and
 viogpudo is a display-only driver itself, so S3 is not guaranteed.
 
+### 3.8 Run 50431021911 (`dc9449b`): the virtio-vga handoff, the cleared "Graphics" reason and the black console frame
+
+The first run of the virtio-vga change (the run started at 02:20 UTC; the
+VT-x cell booted 02:28-02:44, the AMD-V cell was skipped because the VT-x
+assertion failed; the run is red on stage 4 only).
+
+**Firmware and display.**  `com1_vtx2.out`: `QemuVideo: QEMU VirtIO VGA
+detected`, `Using mmio bar @ 0xC1004000`, `QemuVideoBochsModeSetup:
+AvailableFbSize=0x1000000`, `QemuVideoBochsEdid: magic check failed` (the
+EDID region reads 0xff, so QemuVideoDxe uses its built-in mode list),
+`InitializeBochsGraphicsMode: 640x480 @ 32`, `FrameBufferBase: 0xC0000000,
+FrameBufferSize: 0x12C000`, then `InitializeBochsGraphicsMode: 1280x800 @
+32`, `FrameBufferBase: 0xC0000000, FrameBufferSize: 0x3E8000`.  The Bochs
+log: `virtio-vga: BAR0 LFB at 0xc0000000 (16 MiB)`, `BAR1 virtio MMIO at
+0xc1000000 (16 KiB)`, `BAR2 VBE MMIO at 0xc1004000 (4 KiB)`, `virtio-vga:
+VBE mode 640x480 @ 32 bpp, pitch 2560` and `virtio-vga: VBE mode 1280x800 @
+32 bpp, pitch 5120` (no later mode set: the Windows boot kept the OVMF
+mode).
+
+**The guest: the device and the handoff.**  Stage 1 (KAT), 2 (bootmgr),
+3 (EBS) PASS.  The journal (`vgpu-s3-journal_vtx2.txt`): before the PnP
+workaround the device is `PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01`,
+Class Unknown, Problem 18 / `0xC0000493`, and `ROOT\BasicDisplay\0000`
+(Microsoft Basic Display Driver, Class System, `basicdisplay.inf`) is
+`Status: Started`.  After `pnputil /remove-device` + `/scan-devices` the
+device is **Red Hat VirtIO GPU DOD controller**, Class Display, `Status:
+Started`, `Driver Name: oem0.inf` (stage 5b PASS).  `ROOT\BasicDisplay\0000`
+still reports `Status: Started` after the bind.
+
+**`powercfg /a` after the handoff (the point of the change):**
+
+```
+    Standby (S3)
+	Windows Preinstallation Environment does not support this standby state.
+```
+
+No "An internal system component has disabled this standby state.
+Graphics" line - not for S3 and not for S1/S2.  The "Graphics" blocker is
+cleared by the virtio-vga handoff.  `powercfg /requests` is still
+`DISPLAY: None`, `SYSTEM: None`, PERFBOOST `[DRIVER] Legacy Kernel Caller`.
+The ladder's `SetSuspendState` attempt still writes no `SLP_EN`: COM2 shows
+only the two non-sleep PM1a writes (`SLP_TYP=0`, `0x0`/`0x1`; the same as
+50420990579).  With "Graphics" cleared, the **WinPE power policy alone**
+refuses S3: `powercfg /a`'s "Windows Preinstallation Environment does not
+support this standby state", i.e. the kernel's WinPE mode from the BCD
+`winpe` element (§6).
+
+**The black console frame.**  Stage 4 screen FAIL: 0.0% desktop, 100.0%
+dark, 0.00% bright, 0 text rows - the frame (`console_vtx2.png`) is solid
+black.  The marker, NPROC, ladder and stage 5/5b all PASS.  What the host
+observed:
+
+* **COM2 has no guest cmd echoes.**  `com2_vtx2.out` holds only the driver's
+`[Sse42Hv]` debug lines; none of `VGPU-LADDER-START` / `VGPU-CONSOLE-SNAPSHOT`
+/ `VGPU-MSDD-SNAPSHOT` / `VGPU-AFTER-SLEEP` reaches it (the `echo %MARK% ...
+2>nul 1>>COM2` lines do not work on this media).  The host's COM2-triggered
+early and late snapshots therefore never fired; the run stopped on the disk
+journal (`ladder-done-disk` at +990 s).  The ladder's journal does show the
+15 s ping wait working: `console snapshot wait start 2:30:17.48` / `end
+2:30:32.61`.
+* **The driver's virtio stack never came up.**  The Bochs log has no
+`virtio-gpu: queue N enabled` and no `virtio-gpu: DRIVER_OK` line (in any
+run to date, including the earlier non-VGA ones).  `viogpudo`'s modern
+virtio layer (`VirtIOPCIModern.c`) reads the selected queue's `queue_size`
+and treats 0 as `STATUS_NOT_FOUND`; patch 0018 returned the driver-written
+size, which is 0 at that point, so `vio_modern_query_vq_alloc` failed,
+`VioGpuAdapterInit` bailed out before `DRIVER_OK`, and no resource, scanout
+or transfer command ever reached the device.  (The 0.1.266 `StartDevice`
+still reported success and the VGA handoff ran, which is why the device was
+`Status: Started` and "Graphics" cleared while the console stayed black.)
+* **Even with the queue up, the presentation path was broken.**  The
+viogpudo INF sets `UsePhysicalMemory = 0`, so the driver allocates its own
+framebuffer segment (`VioGpuAdapterInit`: `fb_pa` zeroed -> system memory),
+renders the desktop there and presents through the scanout resource: it
+attaches the framebuffer as **4096 page entries** (16 MiB / 4 KiB) and calls
+`TRANSFER_TO_HOST_2D` with QEMU's offset semantics.  Patch 0018 rejected
+`RESOURCE_ATTACH_BACKING` above 16 entries (and truncated chains to 8
+descriptors / 4 KiB commands), and its `TRANSFER_TO_HOST_2D` read guest
+physical `offset` instead of walking the attached page list (and
+double-counted the rect origin on partial presents).  The VBE framebuffer
+the capture read is never written by viogpudo, so the fallback frame was
+black.
+
+**Fix in this commit.**  Patch 0018: `QueueSize` reads the device maximum
+(128) until the driver writes the size; `device_feature` honours
+`device_feature_select` (word 0 = 0, word 1 = `VIRTIO_F_VERSION_1`); 64
+descriptors, 128 KiB commands, 4096 attach entries; `backing_read()` walks
+the attached page list for `TRANSFER_TO_HOST_2D`; capture writes the scanout
+resource to `BX_VIRTIO_GPU_SCANOUT_RGB` and the VBE LFB to
+`BX_VIRTIO_GPU_RGB`.  Workflow: journal-driven early snapshot (the ladder
+writes `console snapshot wait start` before the PnP workaround and waits
+~15 s), journaled `VGPU-MSDD-SNAPSHOT` late snapshot, both LFB and scanout
+frames kept, and the stage-4 frame picked by non-black pixel fraction
+(`pre` LFB -> `late_scan`/`srgb` scanout -> `pre_scan` -> `late` LFB ->
+`rgb`), with the best other frame rendered as `console_*_late.png`.
+`assert-winpe.ps1` stage 5b now also requires `virtio-gpu: queue 0 enabled`,
+`queue 1 enabled` and `virtio-gpu: DRIVER_OK` in the Bochs log.  Local
+rebuild + OVMF smoke test re-validated the LFB capture (`vga.rgb` 4,096,000
+bytes from the OVMF BDS console).
+
+**What the next run must show.**  `queue 0/1 enabled` and `DRIVER_OK` in the
+Bochs log; a scanout resource holding the console; `console_*_pre.png` (the
+console on the VBE framebuffer before the handoff) and/or the post-handoff
+scanout frame; stage 4 PASS, stage 5b PASS, both cells green.  S3 is
+expected to remain refused by the WinPE policy under the WIM boot.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -859,8 +1049,8 @@ journal - not a sleep and not a bound viogpudo.
    is *Red Hat VirtIO GPU DOD controller*, Display class, `Status: Started`,
    `oem0.inf`, `viogpudo.sys PRESENT`, service `VioGpuDod`.  `assert-winpe.ps1`
    **stage 5b** requires it in both WinPE S3 cells; both passed.
-3. **The S3 refusal is unchanged, and binding viogpudo did not clear
-   "Graphics".**  `powercfg /a` still lists *"Windows Preinstallation
+3. **The S3 refusal: the virtio-vga handoff clears "Graphics"; binding viogpudo
+   alone did not.**  `powercfg /a` still lists *"Windows Preinstallation
    Environment does not support this standby state"* and *"An internal system
    component has disabled this standby state. Graphics"*; `powercfg /requests`
    is `DISPLAY: None` (so "Graphics" is not a power request); the ladder writes
@@ -893,19 +1083,30 @@ journal - not a sleep and not a bound viogpudo.
      unchanged (WinPE + Graphics), the sleep attempt writes no `SLP_EN`, and
      `pnputil /enable-device` then says "Device is already enabled".  WinPE's
      PnP will not stop the boot display without a reboot.  The "Graphics"
-     blocker is therefore addressed in the display stack instead (§1.4):
-     patch 0018 is now a virtio-vga (class 0x030000 + Bochs VBE DISPI +
-     linear framebuffer), the Bochs pcivga is gone, and viogpudo (VGA-class)
-     is in a position to take the POST display over from MSBDD via
-     `DxgkCbAcquirePostDisplayOwnership` and
-     `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`; the next run's
-     `ROOT\BASICDISPLAY` status and `powercfg /a` tell whether "Graphics"
-     clears, and the sleep attempt tells whether the kernel then sleeps or
-     the WinPE policy alone still refuses.
-     **Conclusion at this point: S3 in WinPE is blocked by the WinPE power
-     policy under a WIM boot (which requires WinPE mode) and by the "Graphics"
-     display-stack reason; the runtime MSBDD disable does not work, so the
-     display-stack change (virtio-vga handoff) is the path being tried.**
+     **Run 50431021911 (`dc9449b`) measured the handoff and settled the
+     question: the "Graphics" reason is cleared.**  With patch 0018 as a
+     virtio-vga (class 0x030000 + Bochs VBE DISPI at BAR2 + 16 MiB linear
+     framebuffer at BAR0, no pcivga), OVMF's QemuVideoDxe binds it, viogpudo
+     binds it as the VGA-class primary display and takes the POST display
+     over: `powercfg /a` lists S3 with **only** "Windows Preinstallation
+     Environment does not support this standby state" (no "Graphics"; S1/S2
+     too; §3.8).  `ROOT\BasicDisplay\0000` still reports `Status:
+     Started`; it no longer counts as a blocking display path.  The sleep
+     attempt still writes no `SLP_EN`, so the **remaining S3 blocker is the
+     WinPE power policy under the WIM boot**: `InitIsWinPEMode` from the BCD
+     `winpe` element, and `winpe off` bugchecks the ramdisk boot (50403529153).
+     The lever left for S3 in WinPE is therefore the WinPE mode itself - a
+     flat (non-ramdisk) WinPE boot with `winpe off` (apply the WIM to a
+     partition, boot it with `winpe off`, make `startnet.cmd` run via
+     `Setup\CmdLine` / `Winlogon\Shell`); the ladder already journals the
+     probes (`pnputil /enum-devices /bus ROOT`, `Control\MiniNT`, the Winlogon
+     `Shell`) needed to size that.  The virtio-gpu emulation defects that the
+     same run exposed (queue size, backing, transfer, capture) are fixed in
+     the same commit (item 7).
+     **Conclusion at this point: the "Graphics" display-stack blocker is
+     removed by the virtio-vga handoff (measured); S3 in WinPE is blocked by
+     the WinPE power policy alone, whose lever is a non-ramdisk WinPE boot
+     with `winpe off`.**
 
 4. **The event log is not a source of evidence in this WinPE.**  The Event Log
    service is running, but the image ships `winevt\Logs` empty and no channel
@@ -918,30 +1119,63 @@ journal - not a sleep and not a bound viogpudo.
 6. **The dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) is
    superseded** - the tools were injected later and the ladder now runs.
 
+7. **The virtio-gpu emulation defects exposed by the black console frame (run
+   50431021911) are fixed in this commit.**  (a) `queue_size` returned 0 to
+   the driver's first read, so `vio_modern_query_vq_alloc` failed with
+   `STATUS_NOT_FOUND`, `VioGpuAdapterInit` bailed out before `DRIVER_OK` and
+   the device never saw a resource, scanout or transfer (the Bochs log had no
+   `queue N enabled` / `DRIVER_OK` in any run); (b) `RESOURCE_ATTACH_BACKING`
+   was capped at 16 entries while viogpudo attaches the framebuffer as 4096
+   pages, and chains were capped at 8 descriptors / 4 KiB; (c)
+   `TRANSFER_TO_HOST_2D` read guest physical `offset` rather than the
+   attached pages and double-counted the rect origin on partial presents;
+   (d) `device_feature` put `VIRTIO_F_VERSION_1` in word 0 (select was
+   ignored); (e) the capture preferred the scanout resource even though
+   `UsePhysicalMemory=0` in the INF means viogpudo renders into its own
+   memory and only presents through the scanout, so the VBE fallback was
+   black.  Fixed in patch 0018 (QueueSize maximum 128, select-aware feature
+   word, 64 descriptors / 128 KiB / 4096 attach entries, `backing_read()`
+   transfer with QEMU's offset semantics, `BX_VIRTIO_GPU_RGB` = VBE LFB +
+   `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource), the workflow (journal-
+   driven snapshots because COM2 does not carry the guest cmd echoes, frame
+   selection by non-black pixel fraction) and the assertion (stage 5b
+   requires `queue 0/1 enabled` and `DRIVER_OK`).
+
 ## 7. Files
 
 * `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device
   as a **virtio-vga** (1AF4:1050 class 0x030000; BAR0 16 MiB linear
   framebuffer, BAR1 virtio MMIO, BAR2 Bochs VBE DISPI; `BX_VIRTIO_GPU_RGB`
-  capture; §1.4) and its subsystem-ID words (§1.1).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`126E2AF3...`).
+  = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
+  its subsystem-ID words (§1.1), with the queue-size / backing /
+  transfer fixes (§3.8, §6 item 7).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`78BFE1DA...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
   MiniNT / Winlogon-Shell probes, the **virtio-vga display-stack experiment**
-  (no pcivga; `BX_VIRTIO_GPU_RGB` capture; `VGPU-CONSOLE-SNAPSHOT` early frame;
-  `ROOT\BASICDISPLAY` before/after the PnP workaround; the MSBDD
-  disable/re-enable probe and its late frame), the per-cell journal
-  read-back, `-S3Journal` + `-RequireS3` (the BCD `winpe` off step was tried in
-  `656e5b6` and reverted; it bugchecks the ramdisk boot, §3.6).
+  (no pcivga; `BX_VIRTIO_GPU_RGB` + `BX_VIRTIO_GPU_SCANOUT_RGB` captures;
+  journal-driven `VGPU-CONSOLE-SNAPSHOT` early frame inside its 15 s wait and
+  journaled `VGPU-MSDD-SNAPSHOT` late frame; `ROOT\BASICDISPLAY` before/after
+  the PnP workaround; the MSBDD disable/re-enable probe; frame selection by
+  non-black pixel fraction; `console_*_late.png` as the other source), the
+  per-cell journal read-back, `-S3Journal` + `-RequireS3` (the BCD `winpe` off
+  step was tried in `656e5b6` and reverted; it bugchecks the ramdisk boot,
+  §3.6).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
-  Code).
+  Code, and the virtio stack up: `virtio-gpu: queue 0 enabled`,
+  `queue 1 enabled`, `virtio-gpu: DRIVER_OK` in the Bochs log).
 * Captured run **50420990579** (`00538b9`, green, MSBDD disable experiment):
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50431021911** (`dc9449b`, red on stage 4, virtio-vga):
+  `tmp\winpe-artifacts\wp-dc9449b\winpe-output\run\` - `powercfg /a`
+  S3 without "Graphics"; `ROOT\BasicDisplay` Started; the black
+  `console_vtx2.png`; the Bochs log without `queue N enabled` /
+  `DRIVER_OK` (§3.8).
 * Captured run **50409122606** (`52cb41c`, green, display-stack probes):
   `tmp\winpe-artifacts\wp-52cb41c\winpe-output\run\` (`vgpu-s3-journal_vtx2.txt`,
   `assertion_vtx2.txt` - stage 5b PASS, `console_vtx2.png`).

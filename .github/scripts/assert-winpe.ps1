@@ -592,10 +592,26 @@ if ($s3Measured -and $s3JournalText.Contains('=== viogpudo driver presence ===')
             $stage5b = $false; $s3BindingWhy += 'the virtio-gpu still reports a problem after the PnP workaround'
         }
     }
+    # The binding alone is not enough: the driver must also bring its virtio
+    # queues up.  Run 50431021911 (dc9449b) measured a device that bound
+    # (Status: Started, the VGA handoff cleared the Graphics blocker) while
+    # the guest's virtio init had failed: no queue_enable and no DRIVER_OK
+    # in the Bochs log (the device reported QueueSize 0), so no resource,
+    # scanout or transfer reached it and the WinPE console stayed in the
+    # driver's own memory.  Require the queues and DRIVER_OK.
+    if ($log -notmatch 'virtio-gpu: queue 0 enabled') {
+        $stage5b = $false; $s3BindingWhy += 'the driver never enabled the virtio-gpu ctrl queue'
+    }
+    if ($log -notmatch 'virtio-gpu: queue 1 enabled') {
+        $stage5b = $false; $s3BindingWhy += 'the driver never enabled the virtio-gpu cursor queue'
+    }
+    if ($log -notmatch 'virtio-gpu: DRIVER_OK') {
+        $stage5b = $false; $s3BindingWhy += 'the driver never set DRIVER_OK on the virtio-gpu (its virtio queues did not come up)'
+    }
 }
 if ($null -ne $stage5b) {
     Write-Output ("stage 5 viogpudo  : {0}  ({1})" -f $(if ($stage5b) { "PASS" } else { "FAIL" }),
-        $(if ($stage5b) { "SUBSYS_11001AF4, viogpudo.sys present, VioGpuDod bound to the Display class, device Status: Started" }
+        $(if ($stage5b) { "SUBSYS_11001AF4, viogpudo.sys present, VioGpuDod bound to the Display class, device Status: Started, virtio queues enabled and DRIVER_OK" }
           else { $s3BindingWhy -join '; ' }))
 } elseif ($RequireS3) {
     $stage5b = $false
