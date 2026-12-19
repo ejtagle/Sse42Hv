@@ -97,6 +97,14 @@ three were open; the answer is the second.
 > run's black console frame exposed a broken virtio-gpu emulation (queue_size,
 > backing, transfer, capture), fixed in that commit.  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.8, §6.
+>
+> **Update (2026-12-19, run 50435039825 / `31fb78d`): stage 4 screen passes (console from
+> the pre-handoff VBE framebuffer); the PCI status Capabilities List bit was missing.**
+> The driver's modern virtio layer requires `PCI_STATUS_CAPABILITIES_LIST`; without it
+> viogpudo fell back to the legacy path and no queue/`DRIVER_OK`/scanout ever reached the
+> device.  Fixed (`pci_conf[0x06] = 0x10`); the virtio queue/backing/transfer/capture
+> fixes stay.  `powercfg /a` still lists S3 with only the WinPE reason.
+> See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.9, §6.
 
 ## 1. The fixture
 

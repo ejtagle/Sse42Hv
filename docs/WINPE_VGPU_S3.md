@@ -45,6 +45,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50409122606 (`52cb41c`), 2026-12-18 | `SUBSYS_11001AF4` | bound, Started; MSBDD Started alongside | WinPE + Graphics | rc=0, no sleep |
 | 50420990579 (`00538b9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; runtime MSBDD disable needs a reboot | WinPE + Graphics | rc=0, no sleep |
 | 50431021911 (`dc9449b`), 2026-12-19 (virtio-vga) | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; MSBDD node still Started | **WinPE only** (Graphics cleared) | rc=0, no sleep |
+| 50435039825 (`31fb78d`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; stage 4 screen **PASS**; stage 5b **FAIL** (no queue/DRIVER_OK: PCI status lacked Capabilities List) | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -378,6 +379,33 @@ post-handoff scanout frame; stage 5b PASS with both cells green.  S3 itself
 is expected to stay refused by the WinPE policy under the WIM boot; the
 remaining lever for S3 in WinPE is the WinPE mode itself (a flat non-ramdisk
 boot with `winpe off`, §6).
+
+**Run 50435039825 (`31fb78d`): the console frame is captured from the boot
+framebuffer; the virtio stack still did not come up.**  The journal-driven
+early snapshot fired inside the 15 s wait (`+512 s: early console snapshot
+taken`) and the stage-4 screen **passed** with the pre-handoff frame:
+`console frame scores: console_vtx2_pre.rgb=58% -> chosen:
+console_vtx2_pre.rgb`, *WinPE desktop with a console window: 49.9% desktop,
+42.8% console client, 1.22% text, 94 text rows* - the console on the VBE
+linear framebuffer (MSBDD).  The late snapshot failed (no scanout resource:
+`$srgb` never appeared), the stop came from the ladder's own disk journal at
++614 s, and `powercfg /a` again listed S3 with only the WinPE reason.  The
+new stage-5b check did its job: **FAIL** - no `virtio-gpu: queue N enabled`
+and no `virtio-gpu: DRIVER_OK` in the Bochs log, i.e. the driver's modern
+virtio layer still never reached its queues.  Root cause: **the PCI status
+register had no Capabilities List bit**.  `init_pci_conf()` memsets config
+space to 0 and Bochs devices with a capability list set status bit 4
+themselves; viogpudo's `find_first_pci_vendor_capability()`
+(`VirtIOPCIModern.c`) returns 0 unless `PCI_STATUS_CAPABILITIES_LIST` is set,
+so `vio_modern_initialize()` answered `STATUS_DEVICE_NOT_CONNECTED`, the
+driver fell back to the legacy path with BAR0 (the framebuffer) as the
+legacy register block, and no modern queue, `DRIVER_OK` or scanout ever
+reached the device - while the device still bound/started and the VGA
+handoff ran.  The fix is one register write: `pci_conf[0x06] = 0x10` after
+`init_pci_conf()` (this commit).  **What the next run must show:**
+`virtio-gpu: queue 0/1 enabled` and `DRIVER_OK`; a scanout resource with the
+console (`late_scan`/`srgb` frames); stage 4 and stage 5b PASS; both WinPE
+cells green.
 
 ## 2. The ladder the guest runs (gated on the device)
 
@@ -954,6 +982,48 @@ console on the VBE framebuffer before the handoff) and/or the post-handoff
 scanout frame; stage 4 PASS, stage 5b PASS, both cells green.  S3 is
 expected to remain refused by the WinPE policy under the WIM boot.
 
+### 3.9 Run 50435039825 (`31fb78d`): the console frame passes; the PCI Capabilities List bit was missing
+
+**Stage 4 screen: PASS** for the first time with the virtio-vga: the frame
+chosen was `console_vtx2_pre.rgb` (the pre-handoff VBE-LFB frame, content
+score 58%; the only candidate with content - no scanout resource existed),
+and the assertion reports *WinPE desktop with a console window: 49.9%
+desktop, 42.8% console client, 1.22% text, 94 text rows*.  The journal-driven
+early snapshot was taken at +512 s inside the ladder's 15 s wait; the
+`VGPU-MSDD-SNAPSHOT` late snapshot failed (no `$srgb`); the run stopped on
+the disk journal at +614 s (`ladder-done-disk`, 10.2 min boot wall - the
+every-poll journal scan also cut ~6 min off the previous 990 s).
+
+**Stage 5b: FAIL** (the check added in `31fb78d` caught it): the Bochs log
+had no `virtio-gpu: queue 0 enabled`, `queue 1 enabled` or `DRIVER_OK`; the
+journal shows the device bound, `Status: Started`; `powercfg /a` again had
+only the WinPE reason for S3.
+
+**Root cause: the PCI status register did not set the Capabilities List
+bit.**  `init_pci_conf()` zeroes the config space; Bochs devices that carry
+a capability list set status bit 4 (`0x10`) themselves (e.g. the i440BX AGP
+device next to its `pci_conf[0x34] = 0xa0`).  viogpudo's
+`find_first_pci_vendor_capability()` (`VirtIOPCIModern.c`) reads the status
+and returns 0 when `PCI_STATUS_CAPABILITIES_LIST` is clear, so
+`find_pci_vendor_capabilities()` found none of COMMON/NOTIFY/ISR/DEVICE and
+`vio_modern_initialize()` returned `STATUS_DEVICE_NOT_CONNECTED`.  The
+driver's `virtio_device_initialize()` then tried `vio_legacy_initialize()`
+with BAR0 (the framebuffer) as the legacy register block: no modern queue
+was ever enabled, no `DRIVER_OK`, no resource or scanout; the driver still
+reported success enough for `StartDevice` to run the VGA handoff (`Status:
+Started`, "Graphics" cleared) - which is exactly the state measured in
+50431021911 and earlier.
+
+**Fix (this commit).**  Patch 0018 sets `pci_conf[0x06] = 0x10`
+(CAPABILITIES_LIST) right after `init_pci_conf()`; local MSVC rebuild OK
+(`bochs.exe` rebuilt, 5.8 s).  The queue-size/backing/transfer/capture fixes
+from `31fb78d` are unchanged and remain needed for the scanout path.
+
+**What the next run must show.**  `virtio-gpu: queue 0/1 enabled` and
+`DRIVER_OK` in the Bochs log; a scanout resource holding the WinPE console
+(`late_scan`/`srgb` after the handoff, with the `pre` LFB frame as the
+before-handoff pair); stage 4 PASS, stage 5b PASS, both WinPE cells green.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -1140,6 +1210,12 @@ journal - not a sleep and not a bound viogpudo.
    driven snapshots because COM2 does not carry the guest cmd echoes, frame
    selection by non-black pixel fraction) and the assertion (stage 5b
    requires `queue 0/1 enabled` and `DRIVER_OK`).
+   (f) the PCI **status** register never set the Capabilities List bit, so
+   viogpudo's modern virtio layer found no vendor capabilities, fell back to
+   the legacy path (BAR0 = the framebuffer) and never touched a modern queue
+   (run 50435039825: stage 5b FAIL with no `queue N enabled`/`DRIVER_OK`,
+   while the device bound and the VGA handoff ran); fixed with
+   `pci_conf[0x06] = 0x10` (§3.9).
 
 ## 7. Files
 
@@ -1149,7 +1225,7 @@ journal - not a sleep and not a bound viogpudo.
   = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
   its subsystem-ID words (§1.1), with the queue-size / backing /
   transfer fixes (§3.8, §6 item 7).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`78BFE1DA...`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`0F137122...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
@@ -1171,6 +1247,10 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50435039825** (`31fb78d`, red on stage 5b, virtio-vga):
+  `tmp\winpe-artifacts\wp-31fb78d\winpe-output\run\` - stage 4 screen PASS
+  from `console_vtx2_pre.rgb` (58%), no `queue N enabled`/`DRIVER_OK`, the
+  PCI status Capabilities List root cause (§3.9).
 * Captured run **50431021911** (`dc9449b`, red on stage 4, virtio-vga):
   `tmp\winpe-artifacts\wp-dc9449b\winpe-output\run\` - `powercfg /a`
   S3 without "Graphics"; `ROOT\BasicDisplay` Started; the black

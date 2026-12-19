@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..2f73afe
+index 0000000..9f69c42
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1895 @@
+@@ -0,0 +1,1921 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -98,18 +98,28 @@ index 0000000..2f73afe
 +//
 +//  What it implements (virtio 1.x spec, section 4.2):
 +//
-+//    PCI      one function, vendor 1AF4:1050, class 0x030200, BAR0 64-bit
-+//             memory, 16 KiB.  No MSI-X, no PCIe capability, no PM cap.
++//    PCI      one function, vendor 1AF4:1050, class 0x030000 (VGA, so
++//             viogpudo treats it as the primary display and takes the POST
++//             display over from MSBDD), SUBSYS_11001AF4 rev 01.  BAR0 =
++//             16 MiB linear framebuffer, BAR1 = 16 KiB modern virtio MMIO,
++//             BAR2 = 4 KiB Bochs VBE DISPI MMIO (regs at 0x500) for OVMF's
++//             QemuVideoDxe.  Status has CAPABILITIES_LIST (0x10); no
++//             MSI-X, no PCIe capability, no PM cap.
 +//    Cap list vendor-specific caps at 0x40: COMMON(0x00) NOTIFY(0x3000,
-+//             mult 4) ISR(0x1000) DEVICE(0x2000).  Cap ptr 0x34 = 0x40.
++//             mult 4) ISR(0x1000) DEVICE(0x2000), all in BAR1.
 +//    Features VIRTIO_F_VERSION_1 only.  VIRTIO_F_ACCESS_PLATFORM is NOT
 +//             offered (the device does DMA through the Bochs memory
 +//             handlers, which work with or without it).
-+//    Queues   two split rings: ctrl (queue 0) and cursor (queue 1).
++//    Queues   two split rings: ctrl (queue 0) and cursor (queue 1).  QueueSize
++//             reads the device maximum (128) until the driver writes the
++//             allocated size; chains up to 64 descriptors and 128 KiB
++//             commands (viogpudo attaches the whole 16 MiB framebuffer as
++//             4096 page entries).
 +//    Cmds     GET_DISPLAY_INFO, GET_EDID (minimal 128-byte EDID),
 +//             RESOURCE_CREATE_2D, RESOURCE_UNREF, SET_SCANOUT,
 +//             RESOURCE_FLUSH (no-op), TRANSFER_TO_HOST_2D (guest backing
-+//             -> device shadow copy), RESOURCE_ATTACH_BACKING,
++//             -> device shadow copy, walking the attached page list with
++//             QEMU's offset semantics), RESOURCE_ATTACH_BACKING,
 +//             RESOURCE_DETACH_BACKING.  Blob/3D commands -> ERR_UNSPEC.
 +//    Power    status-write-0 tears everything down (queues, resources,
 +//             ISR, INTx) and is idempotent; repeated DRIVER_OK cycles work.
@@ -119,8 +129,11 @@ index 0000000..2f73afe
 +//  Deliberately absent (and therefore untested by this model)
 +//  ----------------------------------------------------------
 +//    * MSI/MSI-X interrupts.  The driver must use INTx.
-+//    * Display output.  The device is a command processor only; the
-+//      framebuffer is not rendered to the Bochs GUI.
++//    * Display output to the Bochs GUI.  The device is a command
++//      processor; the scanout resource and the VBE framebuffer are only
++//      dumped to raw files for the CI screen evidence: BX_VIRTIO_GPU_RGB
++//      (VBE LFB) and BX_VIRTIO_GPU_SCANOUT_RGB (scanout resource), when
++//      BX_VGA_GEOM selects the 1280x800x32 capture.
 +//    * Cursor image updates (resource_id in UPDATE_CURSOR is ignored).
 +//    * Blob resources (num_capsets=0; the driver's blob path is unused).
 +//    * Multiple scanouts (num_scanouts=1).
@@ -314,6 +327,19 @@ index 0000000..2f73afe
 +  // OVMF's Virtio10Dxe deliberately leaves VGA-class 0x1050 to
 +  // QemuVideoDxe.  INTx on INTA.
 +  init_pci_conf(0x1AF4, 0x1050, 0x01, 0x030000, 0x00, BX_PCI_INTA);
++
++  // PCI status: Capabilities List (bit 4).  init_pci_conf() memsets the
++  // config space, so the status register is 0.  viogpudo's modern virtio
++  // layer walks the capability list only when this bit is set
++  // (VirtIOPCIModern.c: find_first_pci_vendor_capability checks
++  // PCI_STATUS_CAPABILITIES_LIST), so without it the driver never finds
++  // COMMON/NOTIFY/ISR/DEVICE: it fell back to the legacy path with BAR0 as
++  // the legacy register block (the LFB), never enabled a queue, never set
++  // DRIVER_OK and never created a scanout resource - measured run
++  // 50435039825: no 'virtio-gpu: queue N enabled' / 'DRIVER_OK' in the
++  // Bochs log and stage 5b red, while the device still bound, did the VGA
++  // handoff and the console was captured from the VBE framebuffer.
++  pci_conf[0x06] = 0x10;                       // status: CAPABILITIES_LIST
 +
 +  // Subsystem identity.  init_pci_conf() memsets config space to 0 and only
 +  // fills vid/did/rev/class/header/irq, so without these writes the device

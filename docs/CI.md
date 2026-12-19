@@ -3142,6 +3142,22 @@ capture, journal-driven snapshots (COM2 carries no guest cmd echoes), frame
 selection by content, and stage 5b requiring the queues and `DRIVER_OK`.
 See `docs/WINPE_VGPU_S3.md` §3.8, §6 item 7.
 
+**Update (2026-12-19, run 50435039825 / `31fb78d`): the console frame passes;
+the PCI status Capabilities List bit was missing.**  The journal-driven early
+snapshot landed inside the ladder's 15 s wait, the stage-4 frame was taken
+from the pre-handoff VBE framebuffer (`console_vtx2_pre.rgb`, 58% content:
+49.9% desktop, 42.8% console client, 1.22% text, 94 text rows) and stage 4
+**passed**; `powercfg /a` again listed S3 with only the WinPE reason.  The
+new stage-5b check failed and caught the real defect: the Bochs log still had
+no `virtio-gpu: queue N enabled` / `DRIVER_OK`.  Root cause: the device's PCI
+status register (0x06) was 0 - `init_pci_conf()` memsets it and devices with
+a capability list set the Capabilities List bit (0x10) themselves; viogpudo's
+`find_first_pci_vendor_capability()` needs it, so it found no vendor caps,
+`vio_modern_initialize()` answered `STATUS_DEVICE_NOT_CONNECTED` and the
+driver fell back to the legacy path (BAR0 = the framebuffer), never setting a
+modern queue, `DRIVER_OK` or a scanout.  Fixed with `pci_conf[0x06] = 0x10`.
+See `docs/WINPE_VGPU_S3.md` §3.9, §6 item 7(f).
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
