@@ -3317,6 +3317,18 @@ flat journal's text stops after ~380 B; `powercfg /a` is still unmeasured);
 the flat marker's NPROC and a FAIL-CLOSED pattern are also open.  See
 `docs/WINPE_VGPU_S3.md` §3.19.
 
+**Update (2026-12-19, run 50548118050 / `23d23d4`): the flat WinPE S3 cycle
+passes (VT-x); the flat AMD-V cell is added.**  Flat `winpe off` + MiniNT:
+`powercfg /a` offers **Standby (S3)** (no WinPE line); `SetSuspendState`
+writes `SLP_EN`+`SLP_TYP=1` (`OUT 0xB004 <- 0x2401`); the AP parks; the
+hypervisor resumes (rebuilt + VMCLEARed 1 park VMCS: `S3RebuildParkVmcs`;
+`1/1 AP(s) parked`, `BSP re-launched`); the guest resumes and the ladder
+reaches `AFTER-SLEEP rc=0` / `LADDER-DONE`; `assertion_flat.txt`:
+`WINPE ASSERTION: PASS` (stage 4/5/5b).  The flat journal now lands on the ESP
+at `S:` (`39eb04e`).  `winpe` and `rig` success: four-cell matrix holds.  The
+flat AMD-V cell (pristine `winpe-flat-amd.img` on `turion64_tyler`, `_flatamd`
+evidence, own assert) runs next.  See `docs/WINPE_VGPU_S3.md` §3.20.
+
 **Update (2026-12-19, run 50522226672 / `9bdd775`): the flat boot reaches the
 desktop with the `Control\MiniNT` marker; the flat powercfg evidence was
 lost, so the "S3 still refused" lines are the VT-X ramdisk cell's.**  The

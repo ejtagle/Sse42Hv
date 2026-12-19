@@ -181,6 +181,14 @@ three were open; the answer is the second.
 > flat journal's text stops after ~380 B, so `powercfg /a` is still unmeasured; the flat marker's NPROC and a
 > FAIL-CLOSED match are open.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.19.
 >
+> **Update (2026-12-19, run 50548118050 / `23d23d4`): the flat WinPE S3 cycle PASSES (VT-x).**
+> `powercfg /a` offers Standby (S3) (no WinPE line); `SetSuspendState` writes `SLP_EN`+`SLP_TYP=1`
+> (`OUT 0xB004 <- 0x2401`); the AP parks; the hypervisor resumes (the AP park VMCS rebuilt + VMCLEARed:
+> `S3RebuildParkVmcs`), `1/1 AP(s) parked`, the BSP re-launched, the guest resumes; the ladder reaches
+> `AFTER-SLEEP rc=0` / `LADDER-DONE`; flat assert `WINPE ASSERTION: PASS`.  Four-cell matrix holds
+> (`winpe` + `rig` success).  The flat AMD-V cell is added for the next run.  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.20.
+>
 > **Update (2026-12-19, run 50522226672): the flat `winpe off` boot reaches the desktop with the
 > offline `Control\MiniNT` marker (the SCM/WUDF bugcheck is gone, the ladder runs).**  The
 > `powercfg /a` "Windows Preinstallation Environment" lines and `VGPU-LADDER-DONE` first
