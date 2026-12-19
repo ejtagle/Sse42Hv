@@ -124,6 +124,12 @@ three were open; the answer is the second.
 > markers; `powercfg /a` S3 with only the WinPE reason; no SLP_EN).  The AMD-V boot step failed
 > on a PowerShell self-copy in the alt-frame code (fixed); the DOD scanout bring-up is racy
 > between the two runs and is being traced.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.12, §6.
+>
+> **Update (2026-12-19, run 50446117702 / `bed0483`): the stall root cause is the vring_desc
+> flags/next offsets.**  `ring_pop` read them 2 bytes early: chains stopped at the head, responses
+> were never written, AttachBacking entries were ignored (no scanout image) and the driver's
+> response commands retried in a loop (5.4M used pushes, 1 GB log, guest stalled).  Fixed
+> (flags +12, next +14).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.13.
 
 ## 1. The fixture
 

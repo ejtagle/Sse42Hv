@@ -49,6 +49,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50437537090 (`2960fe9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; stage 4 **PASS**; stage 5b **FAIL** (virtual stack reached the modern path: reset then FAILED; no queue: msix_config read-back 0xffff, num_scanouts zeroed) | **WinPE only** | rc=0, no sleep |
 | 50439536429 (`e320212`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; **virtio-gpu works**: queues, `DRIVER_OK`, handoff, scanout shows the console; stage 4 **PASS**; ladder **stalls after the PnP workaround** (journal stops at `Scan complete.`; stage 5/5b FAIL) | **WinPE only** | n/a (ladder did not reach it) |
 | 50443489227 (`a7baabf`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x cell **GREEN** (stages 1-5, 5b; queues + `DRIVER_OK`; no scanout this run); AMD-V: ladder done, boot step failed on a PowerShell self-copy in the alt-frame code | **WinPE only** (Graphics cleared) | rc=0, no sleep |
+| 50446117702 (`bed0483`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **stall + 1 GB log flood** (5,478,166 `used push q=0 head=0 len=0` at one emulated timestamp): the **vring_desc flags/next offsets** were 2 bytes off, so command chains stopped at the head, the responses were never written and the driver retried; stage 5/5b FAIL | **WinPE only** | n/a |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1141,6 +1142,52 @@ post-`DRIVER_OK` path).  The device now logs every ctrl/cursor command, used
 push and ISR read; the next run's trace decides.  Until that is understood
 the VT-x green may be flaky.
 
+### 3.13 Run 50446117702 (`bed0483`): the vring_desc offsets; the real root cause of the stall
+
+**The log flood and the stall.**  The VT-x boot ran 30 min and ended at
+`ebs+1500s` (the ladder stalled again after the handoff); the
+`winpe-output` artifact is **1,033 MB** because `bochs_vtx2.log` is ~1 GB.
+A partial read of the log (15 MB of the artifact zip -> 375 MB of text):
+**5,478,166** lines of `virtio-gpu: used push q=0 head=0 len=0 idx=N` at a
+single emulated timestamp (`148905401680i`), no `ctrl cmd` line at all, and
+the first two used pushes with `head=33992`/`head=35652` (>= queue size).
+
+**Root cause: the descriptor flags/next offsets in `ring_pop`.**  The driver's
+`struct vring_desc` (`VirtIORing.c`) is addr(0) len(8) **flags(12) next(14)**;
+our `ring_pop` read flags at `+10` and next at `+12` - 2 bytes early, so the
+flags came from the high half of `len` (0 for every command) and the chain
+walk always stopped after the head descriptor:
+
+* `out_dir` was never the WRITE flag -> the response descriptors were treated
+  as command data and `write_response()` never wrote a response;
+* the 16 data descriptors of `RESOURCE_ATTACH_BACKING` (the 4096 pages) were
+  never read -> the attach always failed, so no resource image existed and
+  the scanout capture `$srgb` was never produced (the `late` snapshots
+  "FAILED" in every run);
+* the driver's response commands (`AskDisplayInfo`/`AskEdidInfo`, from
+  `GetDisplayInfo`/`GetEdids`) read garbage responses and retried in a tight
+  loop, filling the used ring while the emulated time stood still: the
+  5.4M used pushes and the ~1 GB log, i.e. the **stall** measured in
+  `e320212` and `bed0483` (the run without any ctrl command, `a7baabf`,
+  never entered that loop and completed).
+
+**Correction to §3.11/3.12:** the `console_vtx2_late.png` seen in
+`e320212` was the `late` candidate (the LFB at the VGPU-MSDD-SNAPSHOT
+marker, copied by the late snapshot), not the scanout resource: the scanout
+capture never existed because the attach failed.  The virtio-gpu's init
+(`DRIVER_OK`, queues) was real; its command/resource data path was not.
+
+**Fix (this commit):** read the flags at `desc_buf + 12` and the next at
+`desc_buf + 14` in `ring_pop` (comment names the driver struct and the
+measured symptom).  Local MSVC rebuild OK; SHA256SUMS 0018 ->
+`31F164BF...`.
+
+**What the next run must show.**  ctrl commands (`RESOURCE_CREATE_2D`,
+`RESOURCE_ATTACH_BACKING` 4096 entries, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`,
+`RESOURCE_FLUSH`) each with a response; a real scanout resource image; the
+`late_scan`/`srgb` frame (the console painted by viogpudo on the scanout);
+both cells green and no flood.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -1348,6 +1395,13 @@ journal - not a sleep and not a bound viogpudo.
    workaround** (journal stops at `Scan complete.`; boot step burns
    `ebs+1500s`); the device command/used-push/ISR trace added in this commit
    is the next measurement (§3.11).
+   (j) `ring_pop` read `desc.flags`/`desc.next` at +10/+12 instead of
+   +12/+14: command chains stopped at the head descriptor, responses were
+   never written, `ATTACH_BACKING`'s data descriptors were ignored (the
+   scanout never had an image) and the driver's response commands retried
+   in a loop, producing the 5.4M used pushes / 1 GB log / stall of run
+   50446117702.  Fixed; the `console_vtx2_late.png` of e320212 was the LFB
+   `late` candidate, not the scanout (§3.13).
    (i) the alt-frame copy: when the `late` candidate (`console_*_late.rgb`)
    is chosen as the alt frame, `Copy-Item` copied it onto itself and failed
    the AMD-V boot step (run 50443489227); fixed by skipping the copy when the
@@ -1397,6 +1451,16 @@ journal - not a sleep and not a bound viogpudo.
     used-push/ISR trace (and the follow-up fix) is needed for a reliably
     green cell and for the flat-boot S3 experiment.
 
+10. **Root cause of the stall and the missing scanout (run 50446117702):**
+    `ring_pop` read the vring descriptor flags/next 2 bytes early (+10/+12
+    instead of +12/+14).  Command chains stopped at the head descriptor:
+    responses were never written, the AttachBacking data descriptors were
+    ignored, the scanout capture never existed, and the driver's response
+    commands retried in a tight loop (5,478,166 used pushes at one emulated
+    timestamp, ~1 GB log, guest stalled).  Fixed in this commit (§3.13);
+    the next run must show the real resource/scanout path and a clean dual-cell
+    green.
+
 ## 7. Files
 
 * `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device
@@ -1405,7 +1469,7 @@ journal - not a sleep and not a bound viogpudo.
   = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
   its subsystem-ID words (§1.1), with the queue-size / backing /
   transfer fixes (§3.8, §6 item 7).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`1937D774...`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`31F164BF...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
@@ -1427,6 +1491,9 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50446117702** (`bed0483`, stalled; 1 GB log):
+  `tmp\winpe-artifacts\wp-bed0483\part\run\bochs_vtx2.log` (a 15 MB zip prefix)
+  - the used-push flood (§3.13).
 * Captured run **50443489227** (`a7baabf`, VT-x green, AMD-V boot step failed on the
   alt copy): `tmp\winpe-artifacts\wp-a7baabf\winpe-output\run\` - the VT-x
   assertion PASS, the command trace (no ctrl commands), the 60 MB AMD-V Bochs log.

@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..ac135ce
+index 0000000..dbfb1d8
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1949 @@
+@@ -0,0 +1,1960 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -1232,16 +1232,27 @@ index 0000000..ac135ce
 +    Bit8u desc_buf[16];
 +    DEV_MEM_READ_PHYSICAL(desc_addr, 16, desc_buf);
 +
-+    out_addr[count] = vg_rd64(desc_buf);          // desc.addr
-+    out_len[count] = vg_rd32(desc_buf + 8);       // desc.len
-+    out_dir[count] = (vg_rd16(desc_buf + 10) & VIRTQ_DESC_F_WRITE) ? 1 : 0;
++    out_addr[count] = vg_rd64(desc_buf);          // desc.addr  (offset 0)
++    out_len[count] = vg_rd32(desc_buf + 8);       // desc.len   (offset 8)
++    // struct vring_desc: addr 0, len 8, flags 12, next 14.  The first
++    // version read flags/next at +10/+12 (2 bytes early), so flags came
++    // from the high half of len: the chain walk stopped after the head
++    // descriptor, every data descriptor (AttachBacking's 16 pages) was
++    // ignored, the WRITE flag was never seen and no response was written
++    // back; the driver's response commands (AskDisplayInfo/AskEdidInfo)
++    // retried in a tight loop, the used ring filled at one emulated
++    // timestamp and the guest stalled (run 50446117702: 1 GB log of
++    // 'used push q=0 head=0 len=0', 5478166 lines).  Measured with the
++    // driver's struct vring_desc (VirtIORing.c).
++    Bit16u dflags = vg_rd16(desc_buf + 12);      // desc.flags (offset 12)
++    Bit16u dnext = vg_rd16(desc_buf + 14);       // desc.next  (offset 14)
++    out_dir[count] = (dflags & VIRTQ_DESC_F_WRITE) ? 1 : 0;
 +    count++;
 +
-+    Bit16u flags = vg_rd16(desc_buf + 10);
-+    if (!(flags & VIRTQ_DESC_F_NEXT)) {
++    if (!(dflags & VIRTQ_DESC_F_NEXT)) {
 +      break;
 +    }
-+    desc_idx = vg_rd16(desc_buf + 12);            // desc.next
++    desc_idx = dnext;
 +  }
 +
 +  qq->last_avail = avail_idx;

@@ -3200,6 +3200,18 @@ skipping the copy when source == destination.  The AMD-V Bochs log is 60 MB
 of Bochs SVM debug lines (every #UD/I-O exit), a nuisance only.  See
 `docs/WINPE_VGPU_S3.md` §3.12, §6 items 10.
 
+**Update (2026-12-19, run 50446117702 / `bed0483`): the stall root cause is
+the vring_desc flags/next offsets.**  The VT-x boot ran 30 min (ebs+1500s)
+and produced a 1 GB Bochs log: a partial read shows 5,478,166
+`used push q=0 head=0 len=0` lines at one emulated timestamp and no
+`ctrl cmd`.  `ring_pop` read the descriptor flags/next at +10/+12 instead of
++12/+14: chains stopped at the head, responses were never written, the
+AttachBacking data descriptors were ignored (so the scanout capture never
+existed - the earlier `console_vtx2_late.png` was the late LFB candidate)
+and the driver's response commands retried in a loop (the stall).  Fixed
+(flags +12, next +14); next run must show the real resource/scanout path
+and a clean dual-cell green.  See `docs/WINPE_VGPU_S3.md` §3.13.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
