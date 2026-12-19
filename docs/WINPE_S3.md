@@ -159,11 +159,19 @@ three were open; the answer is the second.
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
 >
 > **Update (2026-12-19, run 50522226672): the flat `winpe off` boot reaches the desktop with the
-> offline `Control\MiniNT` marker (the SCM/WUDF bugcheck is gone, the ladder runs), but
-> `powercfg /a` STILL refuses S3 for "Windows Preinstallation Environment": `winpe off` + the
-> marker does not remove the kernel's WinPE power policy; `SetSuspendState` returned rc=0 with no
-> SLP_EN.  The gate is being identified.  Two CI wiring bugs fixed (assert marker `[int64]`, flat
-> vs VT-x `S3Journal` paths).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
+> offline `Control\MiniNT` marker (the SCM/WUDF bugcheck is gone, the ladder runs).**  The
+> `powercfg /a` "Windows Preinstallation Environment" lines and `VGPU-LADDER-DONE` first
+> attributed to this flat cell are the **VT-X ramdisk (`winpe on`)** cell's journal
+> (`vgpu-s3-journal.txt` and `vgpu-s3-journal_vtx2.txt` are byte-identical; no `_flat` journal):
+> the flat boot's OS volume is `X:` and the ladder's `JOURNAL=C:` does not exist, so the flat
+> journal was never written.  The flat gate is therefore unmeasured; the kernel code says
+> `winpe off` removes `InitIsWinPEMode`, and the WinPE sleep reason is `PoInitSystem` ->
+> `PopLogSleepDisabled(0x10, 0xF)` **iff `InitIsWinPEMode`** (not the MiniNT key).  The flat
+> ladder's `SetSuspendState` did return rc=0 with no `SLP_EN`; why is unmeasured.  Fix this
+> commit: the ladder journal falls back to `%SystemDrive%` when `C:` is absent, and the journal
+> records `SystemStartOptions`/`SystemSetupInProgress`.  Two CI wiring bugs also fixed (assert
+> marker `[int64]`, flat vs VT-x `S3Journal` paths).  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17 (follow-up).
 >
 > **Update (2026-12-19, run 50508833570): the flat disk and BCD are valid, but the `winpe off`
 > flat boot BSODs `CRITICAL_PROCESS_DIED` before the userland.**  The image builds (3,024 MB),

@@ -1395,7 +1395,8 @@ Windows 32-bit FACS vector branch (`X_FirmwareWakingVector`, PE=1) is
 inferred, not yet measured, and this cell is where it would be measured.
 
 **Second run (50522226672 / `9bdd775`): the `Control\MiniNT` marker makes the
-flat `winpe off` boot reach userland; the S3 policy refusal is STILL there.**
+flat `winpe off` boot reach userland; the flat S3 evidence was lost (see the
+follow-up below).**
 
 * The flat build restored `ControlSet001\Control\MiniNT` offline in the flat
   image's SYSTEM hive (reg load/add/unload/reload/query) before `bcdboot`.
@@ -1403,12 +1404,15 @@ flat `winpe off` boot reach userland; the S3 policy refusal is STILL there.**
   screen PASS (49.9% desktop, 41.6% console client, 97 text rows) and the
   ladder ran (`VGPU-LADDER-START` ... `VGPU-LADDER-DONE`, the MSBDD snapshot,
   the PnP workaround sections).  The SCM/WUDF bugcheck is gone.
-* BUT `powercfg /a` still lists `Standby (S3)` with
-  "Windows Preinstallation Environment does not support this standby state."
-  The ladder's `SetSuspendState` returned rc=0 with no `SLP_EN` (same as the
-  ramdisk refusal).  So `winpe off` + the MiniNT key does not remove the
-  kernel's WinPE power refusal; the gate is being identified (the flat-bsod
-  follow-up).
+* **Correction (see the follow-up below):** the `powercfg /a` lines and
+  `VGPU-LADDER-DONE` attributed to the flat cell here are the VT-X **ramdisk**
+  cell's journal.  The flat cell's own journal was never written to disk (the
+  flat boot's OS volume is `X:` and `JOURNAL=C:` does not exist), so the flat
+  cell's `powercfg /a` is unmeasured.  The flat ladder did run and its
+  `SetSuspendState` also returned rc=0 with no `SLP_EN`; the gate analysis
+  below says `winpe off` already clears `InitIsWinPEMode`, so the flat's
+  refusal reason has to come from the next run's flat journal, not from the
+  ramdisk's.
 * Two CI wiring bugs from `d784673` showed up in the same run and are fixed
   here: (1) `assert-winpe.ps1`'s `Find-DiskMarker` still had `[int]$fs.Length`
   (the earlier `[int64]` edit had hit the framebuffer copy at line 335, not
@@ -1419,6 +1423,78 @@ flat `winpe off` boot reach userland; the S3 policy refusal is STILL there.**
   `_flat` journal).  Both are corrected: VT-x -> `vgpu-s3-journal.txt`,
   AMD-V -> `_amd2`, flat -> `_flat`; both `[int64]`.
 * The AMD-V cell was skipped (the VT-x assert failure comes before it).
+
+**Follow-up (2026-12-19b): the second run's "flat" `powercfg /a` is the VT-X
+ramdisk journal; the WinPE reason is `InitIsWinPEMode`, which `winpe off`
+already clears; the flat journal path is the bug that hid the measurement.**
+
+* The 50522226672 artifact's `vgpu-s3-journal.txt` and
+  `vgpu-s3-journal_vtx2.txt` are **byte-identical** (65,538 B, same SHA-256),
+  and there is no `vgpu-s3-journal_flat.txt`; the job log's flat cell prints
+  `no S3 journal in the disk image` and `stop=ebs+1500s ladder_done=False`.
+  The flat cell's own journal was never written: the ladder sets
+  `JOURNAL=C:\vgpu-s3-journal.txt`, but the flat (non-ramdisk) boot's OS
+  partition is **X:** (flat console: `Administrator:
+  X:\Windows\system32\cmd.exe - startnet.cmd`, prompt `X:\Windows\System32>`)
+  and **C: does not exist** (console: `[diag] journal MISSING on disk`, many
+  "The system cannot find the path specified.").  The flat ladder did run
+  (`[diag] MSBDD disabled, sleep attempt follows`, `sleep returned rc=0`,
+  `VGPU-S3-BEFORE`/`VGPU-S3-AFTER rc=0`, final copy), but every journal write
+  failed.  So the quoted `powercfg /a` lines and `VGPU-LADDER-DONE` were the
+  **VT-X ramdisk (`winpe on`)** cell's journal.
+* **The gate, read off the WIM's `ntoskrnl` (10.0.26100.1).**
+  `PoInitSystem` (`0xbfa42d`) logs the WinPE sleep-disabled reason **iff
+  `InitIsWinPEMode`**: `PopLogSleepDisabled(0x10, 0x0F, NULL, 0)` at
+  `0xbfa443` (state mask 0xF = S1/S2/S3/S4).  The reason records are the
+  nodes `PopLogSleepDisabled` (`0x9d2138`) links into `0x140f0aa80`;
+  `NtPowerInformation(23)` returns them via `PopLoggingInformation`
+  (`0xa3d610`); `PopCheckDisabledState` (`0x9d3648`) clears the capability
+  flags, and `powercfg /a` maps each record to a MUI string (on the host's
+  26H2 `powercfg` the MUI id is `code + 0x450` for standby / `code + 0x3ED`
+  for hibernate, i.e. code 0x10 -> 1120/1021 = "Windows Preinstallation
+  Environment does not support this standby state"/"... Hibernate", code
+  0x0F -> 1020 = "Windows does not support Hibernate during the upgrade
+  process"; the guest's 26100 `powercfg` produces the same strings for the
+  same kernel record; the kernel reason code is 0x10 either way).  The 0x0F
+  record comes from `PopUpdateUpgradeInProgress` (`0x6fbc36`) via
+  `HKLM\SYSTEM\Setup\SystemSetupInProgress`; 0x12/0x13 from
+  `PopInitPlatformSettings`; 0x07 from `PopFilterCapabilities` (S4 firmware
+  only); 0x0D from `PopLogDisabledSleepReason`.  No Pop code reads
+  `Control\MiniNT`, `SystemStartOptions` or the WinPE version key.
+  `InitIsWinPEMode` has one writer: `Phase1InitializationDiscard` `0xba7282`,
+  from `strstr(LoadOptions, "MININT")`.  `winload` emits `/MININT` only when
+  BCD `BcdOSLoaderBoolean_WinPEMode` (0x26000022) is true: the option
+  serializer's `/MININT` case at `0x1801753b3` is element 0x26000022 (its
+  neighbours are `/NOLOWMEM` = 0x26000030 and `/VSMLAUNCHTYPE` = 0x25000142).
+  The flat build's job log shows `{default}` `winpe No`
+  (`18:35:32.729`), so no `/MININT`, `InitIsWinPEMode=0`, and `PoInitSystem`
+  does **not** log the WinPE reason in the flat boot.  (`NtPowerInformation`
+  (24), the only other reason-logging site, has no caller in this image's
+  System32 or drivers; every `NtPowerInformation`/`ZwPowerInformation` user
+  was scanned.)
+* The flat sleep attempt still produced no S3 entry: `com2_flat.out` ends with
+  `S3 IO: OUT 0xB004 <- 0x1` (`SLP_TYP=0, S3=0, S5=0`, i.e. `SLP_EN` clear),
+  as the ramdisk cell did.  **Why is unmeasured**: the flat cell's
+  `powercfg /a` - the only place the reason list is visible - was lost with
+  the journal.  A non-WinPE blocker may still be present; the next run's flat
+  journal decides.
+* **Fix (this commit, userland only).**  The ladder's journal path now falls
+  back to `%SystemDrive%` when `C:` is absent: `set
+  "JOURNAL=C:\vgpu-s3-journal.txt"` / `if not exist C:\ set
+  "JOURNAL=%SystemDrive%\vgpu-s3-journal.txt"` (flat: `X:\...`; ramdisk: `C:`
+  as before; the copy loop still seeds every volume).  The WinPE-marker
+  section also records `SystemStartOptions` (MININT there ==
+  `InitIsWinPEMode=1`) and `HKLM\SYSTEM\Setup\SystemSetupInProgress`.  No
+  BCD/registry/kernel change; the offline `Control\MiniNT` key stays
+  (SCM/winlogon/startnet need it).
+* **What the next flat run must show.**  `vgpu-s3-journal_flat.txt` present
+  (flat read-back), the flat `powercfg /a`, and the `SystemStartOptions` line.
+  If `powercfg /a` offers S3 (expected: only Hibernate blocked by the upgrade
+  reason) and `SetSuspendState` still does not write `SLP_EN`, the WinPE gate
+  is cleared and the remaining failure is in the sleep-action/S3-entry path,
+  not the key; if the flat `powercfg /a` still shows the WinPE line, the
+  `SystemStartOptions` line shows whether MININT leaked into the load options
+  (a loader/BCD issue, not the key).
 
 **First run (50508833570 / `807aa67`): the flat disk and BCD are right; the
 flat boot reaches the kernel and BSODs `CRITICAL_PROCESS_DIED`.**

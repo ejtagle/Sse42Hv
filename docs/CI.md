@@ -3275,13 +3275,28 @@ flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
 See `docs/WINPE_VGPU_S3.md` §3.17.
 
 **Update (2026-12-19, run 50522226672 / `9bdd775`): the flat boot reaches the
-desktop with the `Control\MiniNT` marker; `powercfg /a` STILL refuses S3 for
-"Windows Preinstallation Environment", so the WinPE power policy is not
-removed by `winpe off` + the marker.**  The flat cell booted to userland and
-ran the ladder (stage 4 screen PASS, ladder done, no SLP_EN).  Two wiring bugs
-from `d784673` are fixed: `assert-winpe.ps1`'s marker scan still had an
-`[int]$fs.Length` (3.17 GB image), and the flat/VT-x `S3Journal` paths were
-swapped.  AMD-V was skipped this run.  See `docs/WINPE_VGPU_S3.md` §3.17.
+desktop with the `Control\MiniNT` marker; the flat powercfg evidence was
+lost, so the "S3 still refused" lines are the VT-X ramdisk cell's.**  The
+flat cell booted to userland and ran the ladder (stage 4 screen PASS).  Its
+journal was never written: the ladder sets `JOURNAL=C:\vgpu-s3-journal.txt`,
+the flat boot's OS volume is `X:` and `C:` does not exist (flat console:
+`[diag] journal MISSING on disk`); the job log says `no S3 journal in the
+disk image`, and `vgpu-s3-journal.txt` is byte-identical to
+`vgpu-s3-journal_vtx2.txt`.  So the WinPE `powercfg /a` lines and
+`VGPU-LADDER-DONE` came from the ramdisk (`winpe on`) cell.  Gate read from
+the WIM kernel: `PoInitSystem` (`0xbfa42d`/`0xbfa443`) logs
+`PopLogSleepDisabled(0x10, 0xF)` only when `InitIsWinPEMode`; that flag is
+set only from `strstr(LoadOptions, "MININT")` (`0xba7282`), and `winload`
+emits `/MININT` only for BCD `BcdOSLoaderBoolean_WinPEMode` (0x26000022),
+which the flat build sets to `winpe No`.  `winpe off` therefore clears the
+WinPE sleep reason; the MiniNT key is not read by the power path.  The flat
+ladder's `SetSuspendState` still did not write `SLP_EN`; why is unmeasured
+until the flat `powercfg /a` is captured.  Fix: the ladder journal falls back
+to `%SystemDrive%` when `C:` is absent, and records `SystemStartOptions` +
+`SystemSetupInProgress`.  Two wiring bugs from `d784673` are also fixed:
+`assert-winpe.ps1`'s marker scan still had an `[int]$fs.Length` (3.17 GB
+image), and the flat/VT-x `S3Journal` paths were swapped.  AMD-V was skipped
+this run.  See `docs/WINPE_VGPU_S3.md` §3.17 (follow-up).
 
 **Update (2026-12-19): the flat BSOD is `services.exe` (SCM) terminating
 itself; the fix restores the offline `Control\MiniNT` marker.**  The WIM's
