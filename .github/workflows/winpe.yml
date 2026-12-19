@@ -1833,7 +1833,7 @@ jobs:
               $buf = New-Object byte[] (4MB)
               $left = $want
               while ($left -gt 0) {
-                $n = $src.Read($buf, 0, [int][Math]::Min($buf.Length, $left))
+                $n = $src.Read($buf, 0, [int][Math]::Min([int64]$buf.Length, $left))
                 if ($n -le 0) { break }
                 $dst.Write($buf, 0, $n)
                 $left -= $n
