@@ -3274,6 +3274,17 @@ and armed S3, but the guest screen is the bugcheck
 flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
 See `docs/WINPE_VGPU_S3.md` §3.17.
 
+**Update (2026-12-19, runs 50529649035 / `cd53c86` and 50538223229 /
+`c544186`): the four-cell matrix is green; the AMD-V virtio-vga passes; the
+flat boot reaches the ladder.**  The AMD-V cell's first real virtio-vga test
+is green (stage 5b: queues enabled, DRIVER_OK; the pristine `winpe-amd.img`
+and this-cell markers fixed the stale-journal stop).  The flat cell boots to
+the desktop/console and runs the ladder with `JOURNAL=X:\...`; its stage 4
+screen + marker pass.  Flat stage 5 fails only on the journal read-back (the
+flat journal's text stops after ~380 B; `powercfg /a` is still unmeasured);
+the flat marker's NPROC and a FAIL-CLOSED pattern are also open.  See
+`docs/WINPE_VGPU_S3.md` §3.19.
+
 **Update (2026-12-19, run 50522226672 / `9bdd775`): the flat boot reaches the
 desktop with the `Control\MiniNT` marker; the flat powercfg evidence was
 lost, so the "S3 still refused" lines are the VT-X ramdisk cell's.**  The

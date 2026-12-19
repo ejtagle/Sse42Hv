@@ -1700,6 +1700,40 @@ diagnostic would be the `DxgkCbReadDeviceSpace`/`DxgkCbMapMemory` path - kernel
 debug or a device-visible config-write/first-BAR-access trace - not the
 virtio-gpu registers).
 
+### 3.19 Runs 50529649035 (`cd53c86`) and 50538223229 (`c544186`): the four-cell matrix is green; the AMD-V virtio-vga passes; the flat boot reaches the ladder
+
+**The AMD-V cell's first real virtio-vga test passes.**  Run 50529649035
+(`cd53c86`) and 50538223229 (`c544186`): `REQUIRED: WinPE S3 / AMD-V` and its
+assert are green.  `assertion_amd2.txt`: stage 4 screen PASS, marker
+`WINPE-CONSOLE-REACHED-...-AMD2-...`, NPROC=2, stage 5 s3 ladder PASS (the
+guest's own journal carries all five markers), stage 5 viogpudo PASS
+(`SUBSYS_11001AF4`, `viogpudo.sys` present, `VioGpuDod` bound to the Display
+class, `Status: Started`, virtio queues enabled and `DRIVER_OK`); the winpe
+job and the rig run (Linux S3 VT-x + AMD-V) are `success`.  The pristine
+`winpe-amd.img`, the this-cell-only markers and the AMD-V journal are what
+made the difference - the earlier AMD-V "no device access" was the stale
+VT-X journal stopping the guest 2 s into the ladder (§3.18).
+
+**The flat `winpe off` cell reaches the desktop, the console and the ladder.**
+`c544186` added the `JOURNAL=%SystemDrive%` fallback (the flat OS volume is
+`X:`, there is no `C:`); the console shows `X:\Windows\system32\cmd.exe`,
+`[diag] ladder start, JOURNAL=X:\vgpu-s3-journal.txt`, `[diag] C: MISSING`,
+`[vgpu-ladder] gate VG=1 after 0 tries`, `MARK=WINPE-CONSOLE-REACHED-...-VTX2-
+... NPROC=2`.  Flat assert stage 4 screen PASS and stage 4 marker PASS.
+
+**Flat stage 5 still FAILS, but only because of the journal read-back.**  The
+flat journal file exists (`vgpu-s3-journal_flat.txt`, 65,538 B) but its TEXT
+stops after ~380 bytes (`VGPU-LADDER-START`, `[diag] console snapshot wait
+start/end`, `ROOT\BASICDISPLAY (BEFORE the PnP workaround)` and the first
+pnputil lines); everything after is non-text, and the `BEFORE-SLEEP`,
+`powercfg /a`, `AFTER-SLEEP` and `LADDER-DONE` lines are not in the 64 KiB
+window the host reads.  So the flat's `powercfg /a` is STILL unmeasured.  The
+same run's flat assert also reports `CPU COUNT: the guest marker carries no
+'NPROC=<n>'` (the WINPE-MARK.TXT the scan found lacks the suffix) and
+`FORBIDDEN: fail-closed refusal (pattern: FAIL-CLOSED)`.  These three
+read-back/marker items are the next fix (flat-bsod follow-up); the flat
+boot and ladder themselves work.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**

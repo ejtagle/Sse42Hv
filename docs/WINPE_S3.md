@@ -158,6 +158,12 @@ three were open; the answer is the second.
 > cell with the same ladder, and its assert (`continue-on-error`).  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
 >
+> **Update (2026-12-19, runs 50529649035 / `cd53c86` and 50538223229 / `c544186`): the four-cell matrix is
+> green; the AMD-V virtio-vga passes; the flat `winpe off` boot reaches the desktop and runs the ladder with
+> `JOURNAL=X:\vgpu-s3-journal.txt`.**  Flat stage 4 passes (screen + marker); stage 5 fails only because the
+> flat journal's text stops after ~380 B, so `powercfg /a` is still unmeasured; the flat marker's NPROC and a
+> FAIL-CLOSED match are open.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.19.
+>
 > **Update (2026-12-19, run 50522226672): the flat `winpe off` boot reaches the desktop with the
 > offline `Control\MiniNT` marker (the SCM/WUDF bugcheck is gone, the ladder runs).**  The
 > `powercfg /a` "Windows Preinstallation Environment" lines and `VGPU-LADDER-DONE` first
