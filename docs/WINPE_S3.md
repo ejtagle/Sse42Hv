@@ -112,6 +112,12 @@ three were open; the answer is the second.
 > `build_config()` in `full_reset()`).  Direction for S3 in WinPE: a flat (non-ramdisk) WinPE
 > boot with `winpe off` so the kernel and drivers stay genuine Windows (§6 item 8).
 > See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.10, §6.
+>
+> **Update (2026-12-19, run 50439536429 / `e320212`): the virtio-gpu works; the guest stalls
+> after the display handoff.**  Both queues, DRIVER_OK and the VGA handoff happen; the scanout
+> paints the desktop and console (`console_vtx2_late.png`).  The ladder then stops right after
+> the PnP workaround (journal ends at `Scan complete.`).  Device command/IRQ logging is
+> committed to locate the stall.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.11, §6.
 
 ## 1. The fixture
 

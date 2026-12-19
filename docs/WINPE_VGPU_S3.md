@@ -47,6 +47,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50431021911 (`dc9449b`), 2026-12-19 (virtio-vga) | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; MSBDD node still Started | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 | 50435039825 (`31fb78d`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; stage 4 screen **PASS**; stage 5b **FAIL** (no queue/DRIVER_OK: PCI status lacked Capabilities List) | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 | 50437537090 (`2960fe9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; stage 4 **PASS**; stage 5b **FAIL** (virtual stack reached the modern path: reset then FAILED; no queue: msix_config read-back 0xffff, num_scanouts zeroed) | **WinPE only** | rc=0, no sleep |
+| 50439536429 (`e320212`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; **virtio-gpu works**: queues, `DRIVER_OK`, handoff, scanout shows the console; stage 4 **PASS**; ladder **stalls after the PnP workaround** (journal stops at `Scan complete.`; stage 5/5b FAIL) | **WinPE only** | n/a (ladder did not reach it) |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1064,6 +1065,42 @@ hot path) so the next init step is visible in the Bochs log.
 scanout resource with the console (`late_scan` / `srgb` frames) and stage 4
 + 5b PASS, both cells green.
 
+### 3.11 Run 50439536429 (`e320212`): the virtio-gpu works; the ladder stalls after the PnP workaround
+
+**The virtio-gpu is alive end to end.**  The Bochs log shows the whole modern
+init: status writes `0x01`/`0x03`/`0x0b`/`0x0f`, features word 0 = 0 and word
+1 = 1, `msix_config` write 0 / read 0, `queue 0 enabled (size=128)`,
+`queue 1 enabled (size=128)`, `DRIVER_OK, status=0x0f`, `num_scanouts` = 1.
+The VGA handoff then runs and the scanout resource is created, backed and
+painted: **`console_vtx2_late.png`** (the `BX_VIRTIO_GPU_SCANOUT_RGB` capture
+= the post-handoff display) shows the WinPE desktop with the console window
+and the ladder's output (`[startnet] ... [vgpu-ladder] gate VG=1 ... [diag]
+ladder start ...`).  Stage 4 screen PASS (chosen `console_vtx2_pre.rgb`,
+58%, the pre-handoff LFB frame; 49.9% desktop / 42.8% console / 1.22% text /
+94 rows) and the pre-handoff frame is unchanged.  So the display stack now
+really is one virtio-vga with viogpudo driving the scanout.
+
+**The new failure: the guest stalls after the PnP workaround.**  The journal
+stops at `Scan complete.` (the `pnputil /scan-devices` output): no `after`
+device listing, no `powercfg /a`, no `VGPU-BEFORE-SLEEP`, no `VGPU-LADDER-DONE`
+- the ladder stopped right after the scan installed and started viogpudo and
+the display moved to the scanout.  The boot step ran out the `ebs+1500s`
+grace (boot wall 1867 s; EBS at +362 s; early snapshot +794 s).  Stage 5 and
+5b are red because the journal never reached the sections they read.  The
+COM2 AP1 CR3 lines are normal (they are in the 2960fe9 run too; only the
+kernel addresses differ); no Bochs panic/reset and no virtio-gpu error.
+
+**Diagnosis committed here:** device-side logging of every ctrl and cursor
+command (`type`, `len`, response, `resp_len`), every used-ring push (queue,
+head, len, idx) and every non-zero ISR read, to see whether the driver's
+commands continue after the handoff (OS alive, ladder/cmd stalled) or stop
+(driver/OS hung), whether the responses reach the used ring and the driver
+reads the ISR, and where in the sequence it ends (e.g. the cursor commands,
+or the 256-slot `VioGpuBuf` pool filling up if responses are never
+dequeued).  The run is `head`+1; next step after the trace: fix the
+device/handoff interaction, or confirm an OS-side WinPE display-handoff
+stall.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -1264,6 +1301,13 @@ journal - not a sleep and not a bound viogpudo.
    device now stores the config vector; `full_reset()` rebuilds the device
    config (`num_scanouts` had been zeroed by the reset).  Init logging (status
    writes, common/device-config reads and writes) was added; §3.10.
+   (h) the init now completes: `msix_config` stored, `build_config()` on
+   reset - and the virtio-gpu works: both queues, `DRIVER_OK`, the VGA
+   handoff, a scanout resource painted with the desktop/console
+   (`console_vtx2_late.png`).  The guest then **stalls after the PnP
+   workaround** (journal stops at `Scan complete.`; boot step burns
+   `ebs+1500s`); the device command/used-push/ISR trace added in this commit
+   is the next measurement (§3.11).
 
 8. **Direction for S3 in WinPE (user decision, 2026-12-19): a flat
    (non-ramdisk) WinPE boot with `winpe off`.**  The Windows kernel and its
@@ -1288,6 +1332,17 @@ journal - not a sleep and not a bound viogpudo.
    firmware's private wake-chain PCD is off (`OVMF-winpe`); with the FACS
    path that firmware change is not needed.
 
+9. **Open: the guest stalls after the display handoff (run 50439536429).**
+   With the virtio-gpu working, the ladder stops right after
+   `pnputil /scan-devices` installs/starts viogpudo and the desktop moves to
+   the scanout (`console_vtx2_late.png` is painted, so the first presents
+   worked).  The journal has no `after` section, no `powercfg /a`, no
+   `VGPU-BEFORE-SLEEP`/`LADDER-DONE`; the boot step ends at `ebs+1500s`.
+   The device-side command/used-push/ISR log (this commit) is the next
+   measurement; candidates: the driver's 256-slot `VioGpuBuf` pool / used-ring
+   response handling, the cursor path, or an OS-side WinPE display-handoff
+   stall.  It determines whether the flat-boot S3 experiment can run next.
+
 ## 7. Files
 
 * `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device
@@ -1296,7 +1351,7 @@ journal - not a sleep and not a bound viogpudo.
   = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
   its subsystem-ID words (§1.1), with the queue-size / backing /
   transfer fixes (§3.8, §6 item 7).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`34A683FD...`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`1937D774...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
@@ -1318,6 +1373,10 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50439536429** (`e320212`, red on stage 5):
+  `tmp\winpe-artifacts\wp-e320212\winpe-output\run\` - the virtio-gpu init
+  trace, `console_vtx2_pre.png` (LFB) and `console_vtx2_late.png` (the
+  scanout: desktop + console), the truncated journal (§3.11).
 * Captured run **50437537090** (`2960fe9`, red on stage 5b):
   `tmp\winpe-artifacts\wp-2960fe9\winpe-output\run\` - `status=0` reset then
   `FAILED` (no queue), the config-vector/num_scanouts defects (§3.10).

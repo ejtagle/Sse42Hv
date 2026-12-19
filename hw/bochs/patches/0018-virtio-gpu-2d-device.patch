@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..b355bd6
+index 0000000..ac135ce
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1942 @@
+@@ -0,0 +1,1949 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -856,6 +856,9 @@ index 0000000..b355bd6
 +
 +  // ISR (0x1000): read-and-clear.
 +  if (offset == BX_VIRTIO_GPU_ISR_OFF) {
++    if (isr != 0) {
++      BX_INFO(("virtio-gpu: ISR read 0x%02x (cleared)", isr));
++    }
 +    dst[0] = isr;
 +    isr = 0;
 +    update_irq();
@@ -1270,6 +1273,7 @@ index 0000000..b355bd6
 +  DEV_MEM_WRITE_PHYSICAL(qq->used_addr + 2, 2, idx_buf);
 +
 +  // Raise the interrupt (ISR bit0, level INTx).
++  BX_INFO(("virtio-gpu: used push q=%u head=%u len=%u idx=%u", qidx, head_idx, len, qq->next_used));
 +  isr |= 0x01;
 +  update_irq();
 +
@@ -1345,7 +1349,9 @@ index 0000000..b355bd6
 +    // Dispatch the command, write the response back into the writable
 +    // descriptors, then push the used entry and raise the interrupt
 +    // (ring_push_used sets ISR bit0 + INTx level).
-+    ctrl_dispatch(cmd_buf, copied);
++    { Bit32u ct = vg_rd32(cmd_buf);
++      ctrl_dispatch(cmd_buf, copied);
++      BX_INFO(("virtio-gpu: ctrl cmd 0x%04x len=%u -> resp 0x%04x resp_len=%u", ct, copied, vg_rd32(resp), resp_len)); }
 +    write_response(out_addr, out_len, out_dir, count);
 +    ring_push_used(0, head_idx, (Bit16u)resp_len);
 +  }
@@ -1418,6 +1424,7 @@ index 0000000..b355bd6
 +
 +    // Push a zero-length used entry; cursor commands are accepted but have
 +    // no visible effect (no display output).
++    BX_INFO(("virtio-gpu: cursor cmd 0x%04x len=%u", vg_rd32(cmd_buf), copied));
 +    ring_push_used(1, head_idx, 0);
 +  }
 +}

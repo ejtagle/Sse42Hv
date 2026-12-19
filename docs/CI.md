@@ -3173,6 +3173,18 @@ driver's status=0 at init) zeroed `config[]` and did not rebuild
 (non-ramdisk) WinPE boot with `winpe off` - the kernel and drivers stay
 genuine Windows; userland is free to adapt (§6 item 8).
 
+**Update (2026-12-19, run 50439536429 / `e320212`): the virtio-gpu works; the
+guest stalls after the display handoff.**  The msix_config/build_config fix
+completed the driver's init: status 0x01/0x03/0x0b/0x0f, both queues enabled,
+`DRIVER_OK`, `num_scanouts` = 1; the VGA handoff ran and the scanout resource
+was painted - `console_vtx2_late.png` shows the WinPE desktop with the console
+window.  But the ladder then stops right after `pnputil /scan-devices` (the
+PnP workaround that installs viogpudo): the journal ends at `Scan complete.`,
+no `powercfg /a`, no `VGPU-BEFORE-SLEEP`/`LADDER-DONE`, and the boot step runs
+out `ebs+1500s` (stage 5/5b red).  Device-side logging of ctrl/cursor
+commands, used-ring pushes and ISR reads is committed to see where the
+driver/OS stops.  See `docs/WINPE_VGPU_S3.md` §3.11, §6 item 9.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
