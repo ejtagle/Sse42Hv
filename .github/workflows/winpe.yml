@@ -1774,6 +1774,7 @@ jobs:
             "create vdisk file=`"$vhd`" maximum=$mb type=fixed",
             "select vdisk file=`"$vhd`"",
             "attach vdisk",
+            "convert gpt",
             "create partition efi size=100",
             "format quick fs=fat32 label=ESP",
             "assign letter=S",
