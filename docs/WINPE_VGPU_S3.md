@@ -81,7 +81,16 @@ bugchecked before any user mode: the screen shows *"Stop code: RAMDISK BOOT INIT
 puts the WinPE marker into the load options and sets the kernel's `InitIsWinPEMode`) is required
 for the ramdisk/WIM boot, so the WinPE power-policy reason cannot be removed under a WIM boot.
 The BCD experiment was reverted; the ladder now journals the root devices, `Control\MiniNT` and the
-Winlogon `Shell` so the remaining paths can be chosen with evidence (\u00a76).
+Winlogon `Shell` so the remaining paths can be chosen with evidence (§6).
+
+**2026-12-18d (run 50409122606, `52cb41c`) - green, with the display-stack probes.**
+The BCD experiment is reverted; both WinPE cells pass stages 1-5 and stage 5b.
+The new probes show **MSBDD started** (`ROOT\BasicDisplay\0000`, Microsoft
+Basic Display Driver, Class System, `basicdisplay.inf`), **viogpudo started**
+on the virtio-gpu, the runtime `Control\MiniNT` key present (empty) and the
+Winlogon `Shell` = `cmd.exe /k start cmd.exe` (§3.7).  So "Graphics"
+coexists with both display drivers started; it is not cleared by binding
+viogpudo.
 
 **The S3 refusal is unchanged, and viogpudo did not clear "Graphics".**
 `powercfg /a` still lists `Standby (S3)` ->
@@ -394,6 +403,20 @@ reset.  The `SetSuspendState` call returned rc=0 and the guest went back to its
 console prompt - which is exactly what [WINPE_S3.md](WINPE_S3.md) measured
 before the tools and the device existed.
 
+**Note (2026-12-18): `rc=0` is rundll32's exit code, not `SetSuspendState`'s
+return value.**  On the host's `powrprof.dll` (Server 2025 - the same binary
+the WinPE media gets injected) `SetSuspendState(Hibernate, Force,
+WakeupEventsDisabled)` at RVA 0x4480 calls
+`NtInitiatePowerAction(PowerActionSleep=2, PowerSystemSleeping1=2,
+Flags=0x80000003, FALSE)` (0x1800044d8-0x180004502) and returns TRUE only when
+that returns 0; otherwise it converts the NTSTATUS to a Win32 error, calls
+SetLastError and returns FALSE (0x18000451a-0x18000453e).  `rundll32` does not
+propagate the BOOLEAN - its process exit code is 0 either way - so
+`VGPU-AFTER-SLEEP rc=0` says the rundll32 call returned, not that the sleep
+succeeded.  The refusal evidence is the absence of an `SLP_EN` PM1a write (and
+the kernel's own `powercfg /a` reasons); the ladder's rc is a completion
+marker only.
+
 ### 3.4 Run 50384596883 (`71a60e0`): the fixed subsystem ID, the PnP regression and the event log
 
 The journal of both cells is in `tmp\winpe-artifacts\wp-71a60e0\winpe-output\run\`
@@ -625,6 +648,59 @@ round.  The ladder now probes the root-enumerated devices (`pnputil
 /enum-devices /bus ROOT`), `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` and
 the Winlogon `Shell` to size that path and the "Graphics" path (§6).
 
+### 3.7 Run 50409122606 (`52cb41c`): green, and the display-stack probes
+
+The BCD step was reverted; this run is the `958365b` ladder plus the new probes.
+Both WinPE cells pass stages 1-5 and **stage 5b**:
+
+```
+stage 5 viogpudo  : PASS  (SUBSYS_11001AF4, viogpudo.sys present, VioGpuDod bound to the Display class, device Status: Started)
+```
+
+The probes answer the display-stack question:
+
+```
+=== ROOT\BASICDISPLAY device (Microsoft Basic Display) ===
+Instance ID:                ROOT\BasicDisplay\0000
+Device Description:         Microsoft Basic Display Driver
+Class Name:                 System
+Class GUID:                 {4d36e97d-e325-11ce-bfc1-08002be10318}
+Manufacturer Name:          (Standard display types)
+Status:                     Started
+Driver Name:                basicdisplay.inf
+
+=== pnputil /enum-devices /bus ROOT ===
+ROOT\volmgr\0000, ROOT\BasicDisplay\0000 (Started, basicdisplay.inf),
+ROOT\vdrvroot\0000, ROOT\spaceport\0000, ROOT\KDNIC\0000,
+ROOT\Ramdisk\0000 (Windows RAM Disk Controller, Started),
+ROOT\UMBUS\0000, ROOT\ACPI_HAL\0000, ROOT\BasicRender\0000
+(Microsoft Basic Render Driver), ...
+
+=== WinPE markers (MiniNT, Winlogon Shell) ===
+(nothing printed for the MiniNT query - reg query returns 0 with a blank line
+for an existing empty key, so HKLM\SYSTEM\CurrentControlSet\Control\MiniNT
+EXISTS at runtime; it is absent from the pristine WIM hive)
+HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon
+    Shell    REG_SZ    cmd.exe /k start cmd.exe
+```
+
+So at the moment the S3 probes run, the guest has:
+
+* **MSBDD started** as the boot-display driver (`ROOT\BasicDisplay\0000`,
+  `basicdisplay.inf`, Class System) plus the Basic Render Driver;
+* **viogpudo started** on the virtio-gpu (`Red Hat VirtIO GPU DOD controller`,
+  Display class, `Status: Started`);
+* the runtime WinPE `MiniNT` key and the WinPE `Setup` values
+  (`CmdLine=winpeshl.exe`, `SystemSetupInProgress=1`, `SetupType=1`).
+
+The "Graphics" reason therefore coexists with both a started MSBDD and a
+started viogpudo: binding the virtio-gpu driver is not what clears it.  The
+next diagnostic (not run) is to disable the Basic Display device and re-read
+`powercfg /a`; if "Graphics" is MSBDD, it may disappear, but the console then
+moves to the viogpudo adapter (not visible in the Bochs VGA LFB the stage-4
+screen check reads, unless a pre-sleep framebuffer snapshot is taken), and
+viogpudo is a display-only driver itself, so S3 is not guaranteed.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -731,7 +807,7 @@ journal - not a sleep and not a bound viogpudo.
      for a WIM boot**: run 50403529153 (`656e5b6`) set `winpe off` and the
      guest bugchecked before user mode with **STOP 0xF8
      `RAMDISK_BOOT_INITIALIZATION_FAILED`** - the WinPE flag is required for
-     the ramdisk boot (\u00a73.6).  The BCD step was reverted.  The remaining path
+     the ramdisk boot (§3.6).  The BCD step was reverted.  The remaining path
      is a **flat (non-ramdisk) WinPE boot**: apply the WinPE image to a
      partition, boot it from there with `winpe off`, and make sure the
      user-mode shell runs `startnet.cmd` (the image's `Winlogon\Shell` is
@@ -748,16 +824,19 @@ journal - not a sleep and not a bound viogpudo.
      only root-enumerated (`ROOT\BASICDISPLAY`).  The WDDM KMDOD sample
      documentation states a display-only driver does not support the sleep
      power state; MSBDD is a basic-display driver and is the usual "Graphics"
-     S3 blocker on real systems.  If "Graphics" is MSBDD (the ROOT bus listing
-     will show it), clearing it needs a D3-capable primary display driver -
-     not available for the Bochs VGA, and viogpudo is itself a display-only
-     driver on the secondary virtio-gpu; the experiment (disable the Basic
-     Display device and re-read `powercfg /a`) is the next diagnostic, not
-     yet run, and it risks the console framebuffer the stage-4 screen check
-     reads (a pre-sleep framebuffer snapshot would be needed).  **Conclusion
-     for this round: S3 in WinPE is blocked by the WinPE power policy under a
-     WIM boot (which requires WinPE mode) and by the "Graphics" display-stack
-     reason (which binding viogpudo does not clear).**
+     S3 blocker on real systems.  Run 50409122606 (`52cb41c`) confirms it: the
+     ROOT bus listing shows `ROOT\BasicDisplay\0000` (Microsoft Basic Display
+     Driver, `basicdisplay.inf`) **Started**, alongside the started viogpudo
+     device (§3.7).  Clearing "Graphics" therefore needs a D3-capable
+     primary display driver - not available for the Bochs VGA, and viogpudo is
+     itself a display-only driver on the secondary virtio-gpu; the experiment
+     (disable the Basic Display device and re-read `powercfg /a`) is the next
+     diagnostic, not yet run, and it risks the console framebuffer the stage-4
+     screen check reads (a pre-sleep framebuffer snapshot would be needed).
+     **Conclusion for this round: S3 in WinPE is blocked by the WinPE power
+     policy under a WIM boot (which requires WinPE mode) and by the "Graphics"
+     display-stack reason (MSBDD started on the boot display; binding viogpudo
+     does not clear it).**
 
 4. **The event log is not a source of evidence in this WinPE.**  The Event Log
    service is running, but the image ships `winevt\Logs` empty and no channel
@@ -780,11 +859,14 @@ journal - not a sleep and not a bound viogpudo.
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
   MiniNT / Winlogon-Shell probes, the per-cell journal read-back, `-S3Journal` +
   `-RequireS3` (the BCD `winpe` off step was tried in `656e5b6` and reverted;
-  it bugchecks the ramdisk boot, \u00a73.6).
+  it bugchecks the ramdisk boot, §3.6).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
   Code).
+* Captured run **50409122606** (`52cb41c`, green, display-stack probes):
+  `tmp\winpe-artifacts\wp-52cb41c\winpe-output\run\` (`vgpu-s3-journal_vtx2.txt`,
+  `assertion_vtx2.txt` - stage 5b PASS, `console_vtx2.png`).
 * Captured run **50403529153** (`656e5b6`, BCD `winpe` off, red):
   `tmp\winpe-artifacts\wp-656e5b6\winpe-output\run\` (`assertion_vtx2.txt`,
   `console_vtx2.png` - the STOP 0xF8 screen, `com1_vtx2.out`, `com2_vtx2.out`,

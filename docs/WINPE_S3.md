@@ -71,6 +71,15 @@ three were open; the answer is the second.
 > WinPE boot with `winpe off`, and the "Graphics" display-stack reason (the
 > Microsoft Basic Display boot display, not the virtio-gpu driver); see
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.6, §6.
+>
+> **Update (2026-12-18d, run 50409122606): green; the display-stack probes.**
+> The BCD step is reverted and both WinPE cells pass stage 5b (viogpudo bound).
+> The probes show `ROOT\BasicDisplay\0000` (Microsoft Basic Display Driver)
+> **Started** alongside the started viogpudo device, and the runtime
+> `Control\MiniNT` key present (empty).  "Graphics" therefore coexists with
+> both display drivers started; the remaining paths are a flat (non-ramdisk)
+> WinPE boot with `winpe off` and a D3-capable primary display; see
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.7, §6.
 
 ## 1. The fixture
 

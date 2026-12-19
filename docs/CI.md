@@ -3079,6 +3079,21 @@ The remaining paths are a flat (non-ramdisk) WinPE boot with `winpe off`, and
 the "Graphics" reason (the Basic Display boot display, not the virtio-gpu
 driver); see `docs/WINPE_VGPU_S3.md` §3.6, §6.
 
+**Update (2026-12-18d, run 50409122606 / `52cb41c`): green, with the
+display-stack probes.**  The BCD step is reverted; both WinPE cells pass
+stages 1-5 and **stage 5b** (stage 5b PASS: `SUBSYS_11001AF4`, `viogpudo.sys
+present`, `VioGpuDod` bound to the Display class, device `Status: Started`).
+The probes show `ROOT\BasicDisplay\0000` (Microsoft Basic Display Driver,
+`basicdisplay.inf`) **Started** alongside the started viogpudo device, the
+runtime `Control\MiniNT` key present (empty) and the Winlogon `Shell` =
+`cmd.exe /k start cmd.exe`.  So "Graphics" coexists with both display drivers
+started and is not cleared by binding viogpudo; the remaining paths are a flat
+(non-ramdisk) WinPE boot with `winpe off` (to remove the WinPE policy reason)
+and a D3-capable primary display / the Basic Display question; see
+`docs/WINPE_VGPU_S3.md` §3.7, §6.  The four-cell matrix is 4 green / 0 red on
+`52cb41c` (rig **50409122399**, winpe **50409122606**; build 50409122404, verify
+50409122465).
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
