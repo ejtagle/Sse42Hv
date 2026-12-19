@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..120ae2e
+index 0000000..058042e
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,2016 @@
+@@ -0,0 +1,2023 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -968,6 +968,13 @@ index 0000000..120ae2e
 +            }
 +          }
 +          break;
++        // Each case clears and sets exactly its byte lane.  The +2 masks
++        // used to read 0xffff00ff00000000ULL (clearing bytes 0-2 and 4), so
++        // a 32-bit address write kept only bytes 2-3: desc/avail/used all
++        // collapsed to 0xbfee0000, the device read an unrelated guest page
++        // as the ring and its used-ring writes landed in the same page as
++        // the "avail" fields, making the used-push loop self-sustaining
++        // (runs 50446117702/50452014013: 5.48M pushes at one timestamp).
 +        case VC_QUEUE_DESC_LO:
 +          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
 +            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0xffffffff00000000ULL) | v;
@@ -980,7 +987,7 @@ index 0000000..120ae2e
 +          break;
 +        case VC_QUEUE_DESC_LO + 2:
 +          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
-+            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0xffff00ff00000000ULL) | ((Bit64u)v << 16);
++            q[queue_select].desc_addr = (q[queue_select].desc_addr & 0xffffffff00ffffffULL) | ((Bit64u)v << 16);
 +          }
 +          break;
 +        case VC_QUEUE_DESC_LO + 3:
@@ -1005,7 +1012,7 @@ index 0000000..120ae2e
 +          break;
 +        case VC_QUEUE_AVAIL_LO + 2:
 +          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
-+            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0xffff00ff00000000ULL) | ((Bit64u)v << 16);
++            q[queue_select].avail_addr = (q[queue_select].avail_addr & 0xffffffff00ffffffULL) | ((Bit64u)v << 16);
 +          }
 +          break;
 +        case VC_QUEUE_AVAIL_LO + 3:
@@ -1030,7 +1037,7 @@ index 0000000..120ae2e
 +          break;
 +        case VC_QUEUE_USED_LO + 2:
 +          if (queue_select < BX_VIRTIO_GPU_MAX_QUEUES) {
-+            q[queue_select].used_addr = (q[queue_select].used_addr & 0xffff00ff00000000ULL) | ((Bit64u)v << 16);
++            q[queue_select].used_addr = (q[queue_select].used_addr & 0xffffffff00ffffffULL) | ((Bit64u)v << 16);
 +          }
 +          break;
 +        case VC_QUEUE_USED_LO + 3:

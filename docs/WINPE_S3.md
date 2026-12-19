@@ -136,6 +136,13 @@ three were open; the answer is the second.
 > ctrl command: the device is spinning inside the notify handler reading avail bytes that are not
 > the driver's ring.  This commit dumps the q0/q1 state and raw ring bytes, logs the first 24 pops,
 > caps the drain at 16 and skips malformed heads.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.14.
+>
+> **Update (2026-12-19, run 50456890810 / `0a32b37`): the root cause is a byte-mask typo in the
+> queue-address registers.**  The dump shows q0 `desc=avail=used=0xbfee0000`: the `_LO + 2` cases
+> cleared bytes 0-2 instead of byte 2, so the low 16 bits of every queue address were lost; the
+> device read a random guest page as the ring and its used writes kept that page's "avail->idx"
+> changing (the loop, the 1 GB log, no commands).  Fixed.  The VT-x cell passed hollow; the AMD-V
+> cell's driver never touches the device (open).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.15.
 
 ## 1. The fixture
 

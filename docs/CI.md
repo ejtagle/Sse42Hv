@@ -3222,6 +3222,20 @@ the q0/q1 state and the raw avail/desc/used bytes, logs the first 24 pops,
 caps the ctrl drain at 16 per kick and skips malformed heads without a used
 push.  See `docs/WINPE_VGPU_S3.md` §3.14.
 
+**Update (2026-12-19, run 50456890810 / `0a32b37`): the root cause - the
+queue-address byte masks.**  With the bounded drain the VT-x cell finished
+and passed (stages 1-5, 5b) - hollow: the new dump shows q0 `desc=avail=
+used=0xbfee0000`, all three addresses collapsed because the `_LO + 2` byte
+cases masked with `0xffff00ff00000000ULL` (clearing bytes 0-2) instead of
+`0xffffffff00ffffffULL`: the low 16 bits of every queue address were lost,
+so the device read an unrelated guest page as the ring and its used writes
+landed on the same page's "avail" fields - the self-sustaining loop, the
+1 GB log, the never-processed commands and the missing scanout.  Fixed.
+The AMD-V cell (run 50456890810) booted green but stage 5b failed: the
+AMD-V log has **no virtio-gpu register access at all** - the driver never
+touches the device on AMD-V; that is a separate open issue.  See
+`docs/WINPE_VGPU_S3.md` §3.15, §6 item 11.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
