@@ -3248,6 +3248,18 @@ display.  `SET_SCANOUT` now raises the display event (previously unraised).
 AMD-V: still no virtio-gpu register access at all; BAR0 low-offset (legacy
 window) and VBE access logs added.  See `docs/WINPE_VGPU_S3.md` §3.16.
 
+**Update (2026-12-19, flat WinPE experiment added): the `winpe off` S3 route.**
+The BCD `winpe` flag is what makes the ramdisk/WIM boot valid (`winpe off`
+on it = STOP 0xF8, run 50403529153), so the WinPE power-policy reason cannot
+be removed under a WIM boot.  This commit adds the **flat** route: an
+`EXPERIMENT` step builds a fixed 3024 MiB VHD (ESP + MSR + NTFS), applies
+the same injected `boot.wim` with `dism /Apply-Image`, runs `bcdboot` for a
+real flat BCD, sets `winpe off` with `bcdedit`, strips the VHD footer and
+pads to 6144*16*63*512; a second `EXPERIMENT` cell boots it (2-CPU VT-x,
+OVMF-winpe + virtio-vga, the same ladder) and a third asserts it
+(`continue-on-error`).  The ramdisk cells are untouched.  First run pending;
+see `docs/WINPE_VGPU_S3.md` §3.17.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

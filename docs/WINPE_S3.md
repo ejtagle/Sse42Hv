@@ -150,6 +150,13 @@ three were open; the answer is the second.
 > display.  The display-info response was 20-byte entries/324 bytes instead of 24/408 (fixed);
 > SET_SCANOUT now raises the display event.  AMD-V: the driver still never touches the device (BAR0
 > low-offset/VBE logs added).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.16.
+>
+> **Update (2026-12-19): the flat (non-ramdisk) WinPE route is now an experiment in CI.**  The BCD
+> `winpe` flag is what makes the ramdisk/WIM boot valid (`winpe off` there = STOP 0xF8), so the
+> WinPE S3 reason cannot be removed under a WIM boot.  Added: a flat disk build (VHD -> dism apply
+> of the injected boot.wim -> bcdboot -> `bcdedit winpe off` -> footer strip), a flat 2-CPU VT-x
+> cell with the same ladder, and its assert (`continue-on-error`).  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
 
 ## 1. The fixture
 

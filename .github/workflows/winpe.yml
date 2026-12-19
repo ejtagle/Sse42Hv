@@ -1736,6 +1736,112 @@ jobs:
           "winpe_img_mb=$([math]::Round($img.Length/1MB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "winpe_img_build_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
+      - name: Build the flat WinPE disk (real BCD, winpe off)
+        shell: pwsh
+        run: |
+          # The ramdisk boot needs the BCD `winpe` flag (run 50403529153: winpe
+          # off on the WIM boot = STOP 0xF8 RAMDISK BOOT INITIALIZATION
+          # FAILED).  A flat (non-ramdisk) WinPE boot does not: the same
+          # injected boot.wim is applied to an NTFS partition with a real flat
+          # BCD (`device`/`osdevice` partition, `\Windows\System32\boot\
+          # winload.efi`) and `winpe off`, so the kernel and the drivers stay
+          # genuine Windows while the kernel's WinPE power policy reason
+          # ("Windows Preinstallation Environment does not support this
+          # standby state") can disappear.  Built the plain Windows way: a
+          # fixed VHD via diskpart, dism /Apply-Image of the injected WIM,
+          # bcdboot for the ESP + BCD, bcdedit for winpe off; the VHD is then
+          # detached, its 512-byte footer stripped and the raw disk padded to
+          # exactly the CHS geometry the bochsrc declares.
+          $ErrorActionPreference = 'Stop'
+          $work  = $env:WINPE_WORK
+          $media = Join-Path $work 'media-root\media'
+          $wim   = Join-Path $media 'sources\boot.wim'
+          if (-not (Test-Path $wim)) { throw "no injected boot.wim at $wim" }
+          $vhd  = Join-Path $work 'winpe-flat.vhd'
+          $flat = Join-Path $work 'winpe-flat.img'
+          $mb   = [int]$env:WINPE_FLAT_MB
+          $chs  = $env:WINPE_FLAT_CHS.Split(',')
+          $want = [int64]$chs[0] * [int64]$chs[1] * [int64]$chs[2] * 512
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          foreach ($p in @($vhd, $flat, (Join-Path $work 'flat-diskpart.txt'), (Join-Path $work 'flat-detach.txt'))) {
+            if (Test-Path $p) { Remove-Item $p -Force }
+          }
+          $dp = @(
+            "create vdisk file=`"$vhd`" maximum=$mb type=fixed",
+            "select vdisk file=`"$vhd`"",
+            "attach vdisk",
+            "create partition efi size=100",
+            "format quick fs=fat32 label=ESP",
+            "assign letter=S",
+            "create partition msr size=16",
+            "create partition primary",
+            "format quick fs=ntfs label=WINPE",
+            "assign letter=W",
+            "exit"
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $work 'flat-diskpart.txt'), $dp + "`r`n")
+          $dpOut = & diskpart.exe /s (Join-Path $work 'flat-diskpart.txt') 2>&1 | Out-String
+          $dpOut | Write-Output
+          if ($LASTEXITCODE -ne 0) { throw "diskpart create/attach failed rc=$LASTEXITCODE" }
+          Start-Sleep -Seconds 3
+          $applyOut = & dism.exe /Apply-Image /ImageFile:"$wim" /Index:1 /ApplyDir:W:\ 2>&1 | Out-String
+          $applyOut | Write-Output
+          if ($LASTEXITCODE -ne 0) { throw "dism /Apply-Image failed rc=$LASTEXITCODE" }
+          $bcdOut = & bcdboot.exe W:\Windows /s S: /f UEFI 2>&1 | Out-String
+          $bcdOut | Write-Output
+          if ($LASTEXITCODE -ne 0) { throw "bcdboot failed rc=$LASTEXITCODE" }
+          $bcd = 'S:\EFI\Microsoft\Boot\BCD'
+          Write-Output "=== flat BCD before the winpe-off edit ==="
+          $before = & bcdedit.exe /store $bcd /enum all 2>&1
+          $before | ForEach-Object { Write-Output "$_" }
+          if ($LASTEXITCODE -ne 0) { throw "bcdedit /enum all failed rc=$LASTEXITCODE" }
+          $ids = @()
+          for ($i = 0; $i -lt $before.Count; $i++) {
+            if ($before[$i] -match '^\s*Windows Boot Loader\s*$') {
+              for ($k = $i + 1; $k -lt [Math]::Min($i + 14, $before.Count); $k++) {
+                if ($before[$k] -match '^\s*identifier\s+(\{[0-9A-Fa-f-]+\})\s*$') { $ids += $Matches[1]; break }
+              }
+            }
+          }
+          if ($ids.Count -eq 0) { $ids = @('{default}') }
+          foreach ($id in ($ids | Select-Object -Unique)) {
+            Write-Output "bcdedit /store $bcd /set $id winpe off"
+            & bcdedit.exe /store $bcd /set $id winpe off 2>&1 | ForEach-Object { Write-Output "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "bcdedit /set $id winpe off failed rc=$LASTEXITCODE" }
+          }
+          Write-Output "=== flat BCD after the winpe-off edit ==="
+          & bcdedit.exe /store $bcd /enum all 2>&1 | ForEach-Object { Write-Output "$_" }
+          $det = @(
+            "select vdisk file=`"$vhd`"",
+            "detach vdisk",
+            "exit"
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $work 'flat-detach.txt'), $det + "`r`n")
+          $detOut = & diskpart.exe /s (Join-Path $work 'flat-detach.txt') 2>&1 | Out-String
+          $detOut | Write-Output
+          if ($LASTEXITCODE -ne 0) { throw "diskpart detach failed rc=$LASTEXITCODE" }
+          Start-Sleep -Seconds 3
+          $src = [System.IO.File]::OpenRead($vhd)
+          try {
+            $dst = [System.IO.File]::Create($flat)
+            try {
+              $buf = New-Object byte[] (4MB)
+              $left = $want
+              while ($left -gt 0) {
+                $n = $src.Read($buf, 0, [int][Math]::Min($buf.Length, $left))
+                if ($n -le 0) { break }
+                $dst.Write($buf, 0, $n)
+                $left -= $n
+              }
+              if ($left -gt 0) { throw "the VHD is shorter than the CHS geometry ($left bytes short)" }
+            } finally { $dst.Close() }
+          } finally { $src.Close() }
+          $img = Get-Item $flat
+          if ($img.Length -ne $want) { throw "flat image is $($img.Length) B, geometry wants $want B" }
+          Write-Output ("flat disk image: {0:N1} MB  sha256={1}  wall {2:N1} s" -f ($img.Length/1MB), (Get-FileHash $flat -Algorithm SHA256).Hash, $sw.Elapsed.TotalSeconds)
+          "winpe_flat_img_mb=$([math]::Round($img.Length/1MB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_flat_img_build_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
       - name: Write the headless bochsrc
         shell: pwsh
         run: |
@@ -3134,6 +3240,453 @@ jobs:
       # a reference; re-enable it only if the S3 experiment ever needs its own
       # dedicated 1-CPU cell again.
       # -----------------------------------------------------------------------
+
+      - name: "EXPERIMENT: WinPE S3 / flat (non-ramdisk, winpe off): 2-CPU VT-x on core2_penryn_t9600"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $bochs = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
+          $img   = Join-Path $env:WINPE_WORK 'winpe-flat.img'
+          $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
+          $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
+          if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
+          $com1  = Join-Path $root 'com1_flat.out'
+          $com2  = Join-Path $root 'com2_flat.out'
+          $log   = Join-Path $root 'bochs_flat.log'
+          $rgb   = Join-Path $root 'vga_flat.rgb'
+          $srgb  = Join-Path $root 'vgpu_scanout_flat.rgb'
+          $rip   = Join-Path $root 'rip_flat.txt'
+          $cfgPath = Join-Path $root 'bochsrc_flat.txt'
+          # The merged cell carries the S3 ladder on top of the 2-CPU boot, so
+          # its budget is the 2-CPU boot plus the ladder's minutes (the old
+          # separate arm budgeted 20 min for the ladder alone).
+          $budget = ([int]$env:WINPE_2CPU_BUDGET_MINUTES + [int]$env:WINPE_VGPU_BUDGET_MINUTES) * 60
+          # The per-cell suffix (-VTX2) is picked by the guest from its own
+          # CPUID vendor string AND processor count (see the startnet.cmd
+          # injection): any AMD cell's -AMD2 marker must not be mistaken for
+          # this guest's.  The marker is the ASSERTION's evidence (NPROC=2),
+          # read back out of the disk by the assert step below - not a stop
+          # condition here: the marker is written BEFORE the ladder, so
+          # stopping on it would cut the S3 experiment off.
+          $markerPrefix = "$($env:WINPE_MARKER_PREFIX)-VTX2"
+          $chs = $env:WINPE_FLAT_CHS.Split(',')
+          $cfg = @(
+            '# CI-only REQUIRED: the single boot cell of this job - one image,',
+            '# one guest run.  The Penryn model with a second vCPU; the gate',
+            '# must select VT-x, the guest must report 2 CPUs online and reach',
+            '# the console, AND BX_VIRTIO_GPU=1 (set below) adds the patch-0018',
+            '# virtio-gpu 2D device so the device-gated startnet ladder runs a',
+            '# real S3 attempt in this same guest run.  Stop at the ladder''s',
+            '# own evidence or the budget.',
+            'megs: 3072',
+            "romimage: file=`"$fw`", address=0xffc00000",
+            "vgaromimage: file=`"$vga`"",
+            'cpu: count=2, model=core2_penryn_t9600, ips=1000000000',
+            'display_library: nogui',
+            'vga: extension=vbe',
+            '# No slot1=pcivga: the patch-0018 device is the virtio-vga',
+            '# (1AF4:1050, class 0x030000).  OVMF QemuVideoDxe drives it as',
+            '# "QEMU VirtIO VGA" (Bochs VBE DISPI at BAR2 + the BAR0 linear',
+            '# framebuffer), so it is the boot display, and viogpudo binds the',
+            '# same PCI function as a VGA adapter and can take the POST display',
+            '# over from BasicDisplay.',
+            'pci: enabled=1, chipset=i440fx',
+            'fw_cfg: enabled=1',
+            'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
+            "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
+            "com1: enabled=1, mode=file, dev=`"$com1`"",
+            "com2: enabled=1, mode=file, dev=`"$com2`"",
+            "log: `"$log`"",
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText($cfgPath, $cfg + "`r`n")
+          Get-Content $cfgPath
+          # Clear any stale serial logs so the assertion sees only this guest.
+          foreach ($f in @($com1, $com2, $log, $rgb, $srgb, $rip)) { Remove-Item -Force $f -ErrorAction SilentlyContinue }
+          # virtio-vga: two independent captures from the patch-0018 device.
+          # BX_VIRTIO_GPU_RGB is the VBE linear framebuffer (the boot display
+          # MSBDD draws on before the handoff); BX_VIRTIO_GPU_SCANOUT_RGB is
+          # the virtio-gpu scanout resource (the display once viogpudo owns it
+          # - viogpudo renders into its own memory because the INF sets
+          # UsePhysicalMemory=0).  There is no pcivga; BX_VGA_GEOM is still
+          # the geometry.
+          Remove-Item Env:BX_VGA_RGB -ErrorAction SilentlyContinue
+          $env:BX_VIRTIO_GPU_RGB = $rgb
+          $env:BX_VIRTIO_GPU_SCANOUT_RGB = $srgb
+          $env:BX_VGA_GEOM = '1280x800x32,0xC0000000'
+          Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
+          Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
+          $env:BX_TRACE = $rip
+          # The device gate, merged in from the old virtio-gpu arm: patch 0018
+          # registers the virtio-gpu 2D function only when BX_VIRTIO_GPU=1 at
+          # run time (virtio_gpu.cc init()).  With it this guest sees a
+          # PCI\VEN_1AF4&DEV_1050 device, the device-gated startnet ladder runs,
+          # and the S3 journal lands on the disk and COM2 for this same run.
+          $env:BX_VIRTIO_GPU = '1'
+          function Read-Shared([string]$Path) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $len = [int]$fs.Length
+                $buf = New-Object byte[] $len
+                $n = $fs.Read($buf, 0, $len)
+                return [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+              } finally { $fs.Close() }
+            } catch { return "" }
+          }
+          # The guest's S3 journal, read back out of the disk image bytes while
+          # the run is still going: COM2 is best-effort on this media (measured:
+          # the guest reached the console and COM2 stayed empty), so the disk
+          # journal is the primary stop channel for the ladder - if the COM2
+          # echo of VGPU-LADDER-DONE is lost, the journal still ends the run
+          # instead of burning the whole budget.
+          function Find-DiskJournal([string]$Path, [string]$Marker) {
+            if (-not [System.IO.File]::Exists($Path)) { return "" }
+            $chunk = 4MB; $overlap = 256
+            try {
+              $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                           [System.IO.FileAccess]::Read,
+                                           [System.IO.FileShare]::ReadWrite)
+              try {
+                $buf = New-Object byte[] ($chunk + $overlap)
+                $carry = 0
+                $found = $false; $startIdx = -1; $filePos = 0
+                while ($true) {
+                  $n = $fs.Read($buf, $carry, $chunk)
+                  if ($n -le 0) { break }
+                  $len = $carry + $n
+                  $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
+                  if (-not $found) {
+                    # Anchor on THIS cell's expanded marker ($Marker is
+                    # "...-VTX2" or "...-AMD2"): the shared winpe-flat.img already
+                    # holds the VT-x journal when the AMD-V cell boots, so a
+                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
+                  }
+                  # The overlap copied to buf[0] came from file offset
+                  # $filePos + $len - $overlap; that is the next's window file
+                  # position.  WITHOUT this the match offset was taken
+                  # relative to a base of 0, so any match in window 2+
+                  # was sought at $m.Index - missing the window's file
+                  # position - and the 64 KiB re-read landed in sector
+                  # filler (runs 49764253565 / 49798653317 / 49817971549).
+                  $filePos = $filePos + $len - $overlap
+                  if ($len -gt $overlap) {
+                    [Array]::Copy($buf, $len - $overlap, $buf, 0, $overlap)
+                    $carry = $overlap
+                  } else { $carry = $len }
+                }
+                if ($found) {
+                  $fs.Seek($startIdx, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $out = New-Object byte[] (65536)
+                  $got = $fs.Read($out, 0, 65536)
+                  $s = [System.Text.Encoding]::ASCII.GetString($out, 0, $got)
+                  if ($s -match 'VGPU-LADDER-START') { return $s }
+                  # The anchor hit was not a real journal - refuse, so the
+                  # caller reports "no journal" instead of shipping filler.
+                  return ""
+                }
+              } finally { $fs.Close() }
+            } catch { return "" }
+            return ""
+          }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfgPath) `
+               -RedirectStandardOutput (Join-Path $root 'bochs_flat.stdout') `
+               -RedirectStandardError  (Join-Path $root 'bochs_flat.stderr') `
+               -PassThru -WindowStyle Hidden
+          $stopWhy = 'budget'
+          $lastBeat = Get-Date
+          $poll = 0
+          # The driver's EBS/handoff line is launch evidence, NOT a stop
+          # condition: the guest keeps running for minutes after EBS, and the
+          # ladder needs the whole post-EBS window for its S3 attempt.  Stop at
+          # the ladder's own evidence - its COM2 markers OR the disk journal
+          # (the primary channel; COM2 is best-effort on this media) - a
+          # definitive boot death, the widened post-EBS grace, or the budget.
+          # Measured on run 49235504966: the guest reached the console and
+          # wrote its marker, but the COM2 echo never arrived and the old loop
+          # stopped only on COM2, so the cell burned its whole budget and read
+          # as a guest failure.
+          $ebsAt   = $null
+          $ebsWhy  = $null
+          $ladderDone = $false
+          $snapPre = $false
+          $snapEarly = $false
+          while ($true) {
+            Start-Sleep -Seconds 10
+            $poll++
+            if ($p.HasExited) { $stopWhy = "exited rc=$($p.ExitCode)"; break }
+            $elapsed = [int]$sw.Elapsed.TotalSeconds
+            if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
+            $c2 = Read-Shared $com2
+            if ($null -eq $ebsAt -and $c2 -match 'exit-summary why=ebs') {
+              $ebsAt  = $sw.Elapsed.TotalSeconds
+              $ebsWhy = 'ebs'
+              Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
+            }
+            # The ladder's own progress is recorded as evidence, never as a
+            # reason to stop the run before the S3 attempt completes: the disk
+            # marker is written BEFORE the ladder, so stopping on it would cut
+            # the S3 experiment off.  Only the ladder's END stops the run.
+            if (-not $snapEarly -and ($c2 -match 'VGPU-CONSOLE-SNAPSHOT')) {
+              # Early console snapshot: the ladder echoes this ~15 s before the
+              # PnP workaround binds viogpudo, so the copy is taken while the
+              # console is still on the VBE linear framebuffer.
+              $earlyRgb = Join-Path $root 'console_flat_pre.rgb'
+              for ($sTry = 0; $sTry -lt 6; $sTry++) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb $earlyRgb -Force
+                  if ((Get-Item $earlyRgb).Length -eq 1280 * 800 * 4) { $snapEarly = $true; break }
+                }
+                Start-Sleep -Milliseconds 600
+              }
+              Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
+            }
+            if ($c2 -match 'VGPU-DEVICE-FOUND') {
+
+              Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
+              # Fallback snapshot when the VGPU-CONSOLE-SNAPSHOT marker/frame was
+              # missed: the console is up; the PnP handoff may already be close.
+              $early = Join-Path $root 'console_flat_pre.rgb'
+              if (-not (Test-Path $early)) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb $early -Force
+                  if ((Get-Item $early).Length -ne 1280 * 800 * 4) { Remove-Item $early -Force -ErrorAction SilentlyContinue }
+                }
+              }
+            }
+            # Late framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT to
+            # COM2 ~15 s before disabling the Basic Display device; save the
+            # frame as evidence of the post-handoff display (the stage-4 screen
+            # evidence is the earlier early console snapshot).
+            if (-not $snapPre -and ($c2 -match 'VGPU-MSDD-SNAPSHOT')) {
+              for ($sTry = 0; $sTry -lt 4; $sTry++) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb (Join-Path $root 'console_flat_late.rgb') -Force
+                  if ((Get-Item (Join-Path $root 'console_flat_late.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
+                }
+                Start-Sleep -Milliseconds 600
+              }
+              Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
+            }
+            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
+            # The disk journal is the ladder's primary channel: COM2 does not
+            # carry the guest's cmd echoes on this media (measured run
+            # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
+            # debug lines), so the snapshot markers and stop conditions come
+            # from the journal read back out of the winpe-flat.img bytes.  Scanned
+            # every poll: the early snapshot must beat the PnP workaround.
+            $dj = Find-DiskJournal $img $markerPrefix
+            if ($dj -ne '') {
+              if (-not $snapEarly -and ($dj -match 'console snapshot wait start')) {
+                # Early snapshot: the ladder writes this before the PnP
+                # workaround and waits ~15 s, so the copy is the console on the
+                # VBE framebuffer (MSBDD), before the display handoff.
+                for ($sTry = 0; $sTry -lt 6; $sTry++) {
+                  if (Test-Path $rgb) {
+                    Copy-Item $rgb (Join-Path $root 'console_flat_pre.rgb') -Force
+                    if ((Get-Item (Join-Path $root 'console_flat_pre.rgb')).Length -eq 1280 * 800 * 4) { $snapEarly = $true; break }
+                  }
+                  Start-Sleep -Milliseconds 500
+                }
+                if (Test-Path $srgb) { Copy-Item $srgb (Join-Path $root 'console_flat_pre_scan.rgb') -Force }
+                Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
+              }
+              if (-not $snapPre -and ($dj -match 'VGPU-MSDD-SNAPSHOT')) {
+                # Late snapshot: after the handoff the console is on the
+                # virtio-gpu scanout resource; keep both frames.
+                for ($sTry = 0; $sTry -lt 4; $sTry++) {
+                  if (Test-Path $srgb) {
+                    Copy-Item $srgb (Join-Path $root 'console_flat_late_scan.rgb') -Force
+                    if ((Get-Item (Join-Path $root 'console_flat_late_scan.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
+                  }
+                  Start-Sleep -Milliseconds 500
+                }
+                if (Test-Path $rgb) { Copy-Item $rgb (Join-Path $root 'console_flat_late.rgb') -Force }
+                Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
+              }
+              if ($dj -match 'VGPU-LADDER-DONE') {
+                $ladderDone = $true
+                $stopWhy = 'ladder-done-disk'
+                Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+                break
+              }
+              if ($dj -match 'VGPU-AFTER-SLEEP') {
+                $stopWhy = 'after-sleep-disk'
+                Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+                break
+              }
+            }
+            # A definitive boot death is evidence, not a reason to wait: if the
+            # driver refuses or the kernel dies under the hypervisor the guest
+            # cannot reach startnet, so stop where the evidence is recorded.
+            if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
+            # Post-handoff grace, widened for the ladder (a real SetSuspendState
+            # needs minutes; the old separate arm budgeted 20 min for it alone).
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 1500)) { $stopWhy = "ebs+1500s"; break }
+            if ((($poll % 12) -eq 0)) {
+              Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
+                $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
+            }
+          }
+          $sw.Stop()
+          if (-not $p.HasExited) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 2 }
+          Write-Output ("2-CPU VT-x boot wall: {0:N1} s (stop: {1})" -f $sw.Elapsed.TotalSeconds, $stopWhy)
+          # Render the frame so the console observation is a picture, not just
+          # the marker; a missing frame is reported, never fatal (the marker is
+          # the guest's own proof it ran).
+          # Pick the frame that holds the console.  The display moves with
+          # the handoff: before it, MSBDD draws the console on the VBE linear
+          # framebuffer (${rgb} / console_flat_pre.rgb); after it, viogpudo
+          # renders into its own memory (UsePhysicalMemory=0) and presents
+          # through the virtio-gpu scanout resource (${srgb} /
+          # console_flat_late_scan.rgb) while the VBE framebuffer stays black.
+          # Score each candidate by its non-black pixel fraction and take the
+          # first with content.
+          function Get-FrameContent([string]$Path) {
+            if (-not (Test-Path $Path)) { return 0.0 }
+            if ((Get-Item $Path).Length -ne 1280 * 800 * 4) { return 0.0 }
+            try {
+              $b = [System.IO.File]::ReadAllBytes($Path)
+              $n = 0; $tot = 0
+              for ($i = 0; $i -lt $b.Length; $i += 128) {
+                $tot++
+                if (([int]$b[$i] + [int]$b[$i + 1] + [int]$b[$i + 2]) -gt 60) { $n++ }
+              }
+              if ($tot -eq 0) { return 0.0 }
+              return ($n / $tot)
+            } catch { return 0.0 }
+          }
+          $candidates = @(
+            (Join-Path $root 'console_flat_pre.rgb'),
+            (Join-Path $root 'console_flat_late_scan.rgb'),
+            (Join-Path $root 'console_flat_pre_scan.rgb'),
+            $srgb,
+            (Join-Path $root 'console_flat_late.rgb'),
+            $rgb
+          )
+          $frameSrc = $null
+          $scores = @()
+          foreach ($cand in $candidates) {
+            $sc = Get-FrameContent $cand
+            $scores += ("{0}={1:P0}" -f (Split-Path $cand -Leaf), $sc)
+            if ($sc -ge 0.10) { $frameSrc = $cand; break }
+          }
+          Write-Output ("console frame scores: {0} -> chosen: {1}" -f ($scores -join ' '), $(if ($frameSrc) { Split-Path $frameSrc -Leaf } else { 'none' }))
+          if ($frameSrc) {
+            Copy-Item $frameSrc (Join-Path $root 'console_flat.rgb') -Force
+            python tools/raw2png.py (Join-Path $root 'console_flat.rgb') (Join-Path $root 'console_flat.png') 1280 800 32
+            if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
+          }
+          # Render the best non-chosen frame (if it has content) as evidence.
+          $altSrc = $null
+          foreach ($cand in $candidates) {
+            if ($cand -eq $frameSrc) { continue }
+            if ((Get-FrameContent $cand) -ge 0.10) { $altSrc = $cand; break }
+          }
+          if ($altSrc) {
+            $altDest = Join-Path $root 'console_flat_late.rgb'
+            # The late snapshot already writes console_flat_late.rgb; copying a
+            # candidate onto itself fails ("Cannot overwrite the item ... with
+            # itself", run 50443489227 AMD-V cell).
+            if ($altSrc -ne $altDest) { Copy-Item $altSrc $altDest -Force }
+            python tools/raw2png.py $altDest (Join-Path $root 'console_flat_late.png') 1280 800 32
+          }
+          # The guest's OWN S3 evidence, read back out of the disk image bytes
+          # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
+          $journal = Find-DiskJournal $img $markerPrefix
+          if ($journal -ne '') {
+            # Per-cell host copy: the AMD-V cell boots the same winpe-flat.img after
+            # this cell and its read-back must not overwrite the VT-x journal in
+            # the artifact set.  The shared name is kept for the assert step
+            # that runs next (VT-x cell only so far).
+            $journal | Set-Content (Join-Path $root 'vgpu-s3-journal_flat.txt')
+            Copy-Item (Join-Path $root 'vgpu-s3-journal_flat.txt') (Join-Path $root 'vgpu-s3-journal.txt') -Force
+            Write-Output ("S3 journal read back: {0} B (stop={1})" -f $journal.Length, $stopWhy)
+          } else {
+            Write-Output "no S3 journal in the disk image - the ladder never ran or the device was absent"
+          }
+          $panic = $false
+          if (Test-Path $log) { try { $panic = ((Read-Shared $log) -match '>>PANIC<<') } catch { } }
+          $com2Tail = ''
+          try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
+          Write-Output "::notice title=winpe-2cpu-vtx::stop=$stopWhy ladder_done=$ladderDone panic=$panic com2_tail=$com2Tail"
+          foreach ($f in @($com1, $com2, $log, 'rip_flat.txt', 'console_flat.png', 'console_flat_late.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_flat.txt')) {
+            $path = Join-Path $root $f
+            if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
+          }
+          "winpe_2cpu_vtx_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_2cpu_vtx_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_2cpu_vtx_ladder_done=$ladderDone" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      # The hypervisor gate of the merged cell: KAT + EBS + console + marker +
+      # NPROC + the guest's own S3 ladder journal in one assertion.  A failure
+      # here aborts the job - every later cell boots the same image in the same
+      # firmware.  The S3 journal (read back out of winpe-flat.img by the boot step)
+      # is now a REQUIRED stage 5 (-RequireS3): the 4-cell S3 matrix's
+      # WinPE / VT-x leg is this cell, so a ladder that never runs or never
+      # records the sleep return must make it red.
+
+      - name: "EXPERIMENT: WinPE S3 / flat: assert (console, marker, NPROC, S3 ladder, virtio-gpu)"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $assertArgs = @{
+            Com1          = (Join-Path $root 'com1_flat.out')
+            Com2          = (Join-Path $root 'com2_flat.out')
+            BochsLog      = (Join-Path $root 'bochs_flat.log')
+            KatAudit      = (Join-Path $root 'kat-audit.txt')
+            ExpectedCpus  = 2
+            BudgetSeconds = ([int]$env:WINPE_2CPU_BUDGET_MINUTES + [int]$env:WINPE_VGPU_BUDGET_MINUTES) * 60
+            Framebuffer   = (Join-Path $root 'console_flat.rgb')
+            ScreenGeom    = '1280x800x32'
+            Png           = (Join-Path $root 'console_flat.png')
+            DiskImage     = (Join-Path $env:WINPE_WORK 'winpe-flat.img')
+            MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-VTX2"
+            S3Journal     = (Join-Path $root 'vgpu-s3-journal.txt')
+            RequireLoader = $true
+            RequireConsole = $true
+            RequireS3     = $true
+          }
+          $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $report | ForEach-Object { Write-Output $_ }
+          $report | Set-Content (Join-Path $root 'assertion_flat.txt')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
+          $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
+          Write-Output "::notice title=winpe-merged-assert::$verdict"
+          # The S3 evidence is gated by assert-winpe.ps1's stage 5
+          # (-RequireS3, passed in $assertArgs); repeated here for the summary.
+          $journalPath = Join-Path $root 'vgpu-s3-journal.txt'
+          if (Test-Path $journalPath) {
+            $j = Get-Content $journalPath -Raw
+            $done = if ($j -match 'VGPU-LADDER-DONE') { 'yes' } else { 'no' }
+            $after = if ($j -match 'VGPU-AFTER-SLEEP rc=(\d+)') { "rc=$($Matches[1])" } else { 'absent' }
+            Write-Output "::notice title=winpe-s3-journal::ladder_done=$done after_sleep=$after"
+            "winpe_s3_ladder_done=$done" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            "winpe_s3_after_sleep=$after" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          } else {
+            Write-Output "::notice title=winpe-s3-journal::the ladder wrote no journal - device absent or ladder never ran"
+          }
+          if ($rc -ne 0) {
+            $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^WINPE ASSERTION|^\s*KAT|^\s*CPU COUNT' }) -join ' || '
+            Write-Output "::error title=WINPE MERGED ASSERT::$why"
+          }
+          exit $rc
+
+
       - name: "[COMMENTED OUT] virtio-gpu S3 arm - boot and run the ladder"
         if: false
         continue-on-error: true
@@ -3644,6 +4197,16 @@ jobs:
             ${{ github.workspace }}/_winpe/run/console_amd2.png
             ${{ github.workspace }}/_winpe/run/console_amd2_late.png
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_amd2.txt
+            # WinPE S3 / flat (non-ramdisk, winpe off) experiment: the
+            # same evidence shape under its own (_flat) names.
+            ${{ github.workspace }}/_winpe/run/com1_flat.out
+            ${{ github.workspace }}/_winpe/run/com2_flat.out
+            ${{ github.workspace }}/_winpe/run/bochs_flat.log
+            ${{ github.workspace }}/_winpe/run/bochsrc_flat.txt
+            ${{ github.workspace }}/_winpe/run/assertion_flat.txt
+            ${{ github.workspace }}/_winpe/run/console_flat.png
+            ${{ github.workspace }}/_winpe/run/console_flat_late.png
+            ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_flat.txt
             # The boot-menu cell: its serials, log, bochsrc, result and PNG.
             ${{ github.workspace }}/_winpe/run/com1_bootmenu.out
             ${{ github.workspace }}/_winpe/run/com2_bootmenu.out

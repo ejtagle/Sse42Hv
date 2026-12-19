@@ -1340,6 +1340,57 @@ lines.  That separates the three possibilities: legacy fallback (LFB
 low-offset access), modern init failing before the first status write
 (neither), or the DOD never calling HWInit.
 
+### 3.17 Flat (non-ramdisk) WinPE with `winpe off`: the S3 route (experiment in CI)
+
+**Why.**  `powercfg /a` refuses S3 for "Windows Preinstallation
+Environment does not support this standby state": that is the kernel's WinPE
+power policy, keyed on the BCD `winpe` element (winload passes WINPE in the
+load options; the kernel sets `InitIsWinPEMode`).  Clearing it on the
+*ramdisk* boot breaks that boot (`winpe off` -> STOP 0xF8 RAMDISK BOOT
+INITIALIZATION FAILED, run 50403529153): the WinPE flag is what makes the
+ramdisk/WIM boot valid.  A **flat** (non-ramdisk) WinPE boot does not need
+it: the same injected `boot.wim` is applied to an NTFS partition with a real
+flat BCD and `winpe off`, so the kernel and the drivers stay genuine Windows
+while the WinPE power-policy reason can disappear.  The userland is free to
+adapt (the WinPE image's `Setup\CmdLine = winpeshl.exe` and the ladder stay
+the same).  This is the route agreed for "S3 works in WinPE".
+
+**What was added to `winpe.yml` this commit** (the ramdisk cells are
+untouched):
+
+* **Build the flat WinPE disk** (after the FAT32 image build): a fixed
+  3024 MiB VHD via `diskpart` (ESP 100 MB FAT32 S:, MSR 16 MB, the NTFS OS
+  partition W:), `dism /Apply-Image` of the same injected
+  `media-root\media\sources\boot.wim` (index 1), `bcdboot W:\Windows /s S:
+  /f UEFI` (the real flat BCD: `device`/`osdevice` partition,
+  `\Windows\System32\boot\winload.efi`), `bcdedit /store
+  S:\EFI\Microsoft\Boot\BCD /set <loader-id> winpe off` on every Windows
+  Boot Loader entry (the BCD before/after is printed), then the VHD is
+  detached, its 512-byte VHD footer stripped and the raw disk written to
+  `winpe-flat.img` at exactly 6144*16*63*512 B (`WINPE_FLAT_MB` 3024,
+  `WINPE_FLAT_CHS` 6144,16,63).
+* **EXPERIMENT: WinPE S3 / flat** (2-CPU VT-x): a copy of the VT-x boot
+  cell's bochsrc/loop/snapshots with the flat disk, the same OVMF-winpe +
+  virtio-vga + `BX_VIRTIO_GPU=1`, the same ladder, the disk journal read
+  back from the flat image (`Find-DiskJournal` raw scan; the journal is now
+  on the NTFS OS partition), the same `_flat` output names.
+* **EXPERIMENT: WinPE S3 / flat: assert** (`continue-on-error: true`):
+  `assert-winpe.ps1` on the flat cell's files (console frame, marker,
+  NPROC, five S3 markers, virtio-gpu queues/DRIVER_OK).
+* The upload list carries the `_flat` evidence files; the flat image stays
+  in `_winpe` and is deleted with it (licence boundary unchanged: no
+  image in the artifact set).
+
+**What the first run has to show**: that the flat image boots (stages 1-3),
+that `winpeshl`/`startnet.cmd` still run the ladder under `winpe off` (the
+flat image has no ramdisk), the console frame (stage 4), `powercfg /a` (does
+the WinPE S3 reason disappear? is S3 available now?), the real sleep attempt
+(`SetSuspendState` -> `SLP_EN` in the device's PM1a trap -> the hypervisor's
+S3 entry -> the FACS wake vector -> resume), and the virtio-gpu state
+(stage 5b).  The `s3legacy` rig arm proves the FACS wake chain on Linux; the
+Windows 32-bit FACS vector branch (`X_FirmwareWakingVector`, PE=1) is
+inferred, not yet measured, and this cell is where it would be measured.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -1652,6 +1703,13 @@ journal - not a sleep and not a bound viogpudo.
     calls HWInit there.  The VT-x cell's log shows the whole init; the
     difference has to be found (PCI config access? resource list? class
     read? something the AMD-V guest's PnP/ACPI path returns differently).
+
+12. **In progress: the flat (non-ramdisk) WinPE boot with `winpe off`**
+    (this commit, `EXPERIMENT` steps in `winpe.yml`).  The flat image build
+    (fixed VHD -> dism apply -> bcdboot -> bcdedit winpe off -> footer
+    strip), the flat VT-x cell and its assert are in; the first run is
+    pending.  Target: `powercfg /a` S3 available, a real `SLP_EN` and a
+    resume through the Windows FACS wake vector.  See §3.17.
 
 ## 7. Files
 
