@@ -1092,11 +1092,24 @@ VmxSetupVmcsHost (
   // With the gate closed the same rig is green (2 CPUs, /init at 15.6 s,
   // 0 VM-entry failures).
   //
-  if (!mVmxPlatformHasSelfStartAps && !mVmxHostStackPoolTried) {
+  //
+  // S3 re-arm calls this function AGAIN from the RELOCATED image: the park
+  // VMCS is rebuilt from the reset state on every resume (S3RebuildParkVmcs ->
+  // VmxSetupVmcsHost).  The "tried" latch is a plain static in the ORIGINAL
+  // image unless published: a copy that read 0 here would allocate a SECOND
+  // pool and move mVmxHostStackPoolBase away from the stacks the BSP and the
+  // other CPUs are already using.  Publish the latch into the copy and treat
+  // an already-published pool base as "tried" as well, so only the first call
+  // (on the original image, before any guest runs) allocates.
+  //
+  if (!mVmxPlatformHasSelfStartAps && !mVmxHostStackPoolTried &&
+      mVmxHostStackPoolBase == 0) {
     UINTN  Slots;
     VOID   *Pool;
 
     mVmxHostStackPoolTried = TRUE;
+    *(volatile BOOLEAN *)VmxHostGetRelocatedSymbol (
+                            (UINTN)&mVmxHostStackPoolTried) = TRUE;
     Slots = mVmxDetectedCpus;
     if (Slots == 0) {
       Slots = 1;

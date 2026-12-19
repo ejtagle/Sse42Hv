@@ -321,10 +321,16 @@ STATIC CONST UINT8  mParkGuestCode[] = {
 //      instruction in 16-bit compatibility mode with #UD.  Measured: the
 //      `vmxon` at RIP 0x43 raised #UD -> #GP -> triple fault and reset the
 //      machine exactly 37 us after the SIPI.
-//   4. in 64-bit mode: publish the park flag, then VMXON / VMPTRLD / VMLAUNCH
-//      the park VMCS (built by S3BuildParkSlots for this AP).  Success enters
-//      the park guest; on any VMX failure (ZF=VMfailValid, CF=VMfailInvalid)
-//      the flag is retracted and the CPU halts in root mode.
+//   4. in 64-bit mode: publish the park flag, then VMXON / VMCLEAR / VMPTRLD /
+//      VMLAUNCH the park VMCS (built by S3BuildParkSlots for this AP).  The
+//      VMCLEAR is what makes the launch independent of the VMCS memory's
+//      previous life: the launch state is stored IN the VMCS, so a park VMCS
+//      that was current on this AP when an earlier S3 entry parked it is still
+//      "launched" in RAM after the reset (the CPU's own state is cleared, the
+//      memory is not).  Without it VMLAUNCH VMfailsValid ("VMLAUNCH with
+//      non-clear VMCS") - measured on the second flat-WinPE S3 cycle.  Success
+//      enters the park guest; on any VMX failure (ZF=VMfailValid,
+//      CF=VMfailInvalid) the flag is retracted and the CPU halts in root mode.
 //
 // The park VMCS enters in the WAIT_FOR_SIPI activity state (see
 // VmxSetupVmcsParkGuest), so on this CPU class the guest never executes and the
@@ -412,6 +418,19 @@ __asm__ (
   //
   "  movb $0x01, S3ParkFlag(%rip)\n"    // park flag
   "  vmxon S3ParkVmxonPtr(%rip)\n"      // VMXON region phys (64-bit)
+  "  jz   2f\n"
+  "  jc   2f\n"
+  //
+  // VMCLEAR before VMPTRLD: the launch state lives in the VMCS MEMORY, which
+  // S3 preserves, while the S3 reset clears only the CPU's own state.  A park
+  // VMCS that was current on this AP when the previous S3 entry parked it (the
+  // AP runs on it after a resume - see S3RebuildParkVmcs) is therefore still
+  // LAUNCHED in RAM, and VMLAUNCH on it VMfailsValid ("VMLAUNCH with non-clear
+  // VMCS"; measured on the second flat-WinPE S3 cycle).  The S3 re-arm rebuilds
+  // and clears the VMCS from the BSP too; this makes the stub itself never
+  // assume its launch state, whatever path started it.
+  //
+  "  vmclear S3ParkVmcsPtr(%rip)\n"     // launch state must be CLEAR
   "  jz   2f\n"
   "  jc   2f\n"
   "  vmptrld S3ParkVmcsPtr(%rip)\n"     // park VMCS phys (64-bit)
@@ -2476,23 +2495,147 @@ S3FillParkSlot (
 }
 
 /**
-  RE-PUBLISH every AP's park slot page after the platform reset.
+  Build or rebuild ONE AP's park VMCS and leave it CLEAR.
 
-  WHY THIS IS NEEDED (PI S3 path, measured): a SIPI vector starts the AP at
-  `vector << 12` in the first MiB, so the park page has to live there.  OVMF's
-  S3 resume re-runs PEI, and PeiMpLib's GetWakeupBuffer() takes the HIGHEST free
-  page below 1 MiB for its own AP wakeup buffer.  A DXE EfiReservedMemoryType
-  page is not in the PEI HOB allocation list, so the firmware cannot see the
-  park page: with it at 0x9F000 the firmware's buffer landed on top of it and the
-  AP's SIPI ran firmware code (measured: `CPU1 failed to report alive state`,
-  then the fail-closed AP containment halted the BSP).  The allocation above
-  therefore caps the PI path at 0x9EFFF, and this rewrite is the second guard.
+  Shared by the arm-time build (S3BuildParkVmcs) and the post-reset re-publish
+  (S3RepublishParkSlots), so the two cannot diverge - the same reason
+  S3FillParkSlot is shared.
 
-  The slot content is position-independent and its parameters live in the CPU
-  context, so the repair is a rewrite: same template, same offsets, same
-  physical addresses.  Called at the start of S3ReArmApsForOs, i.e. on both S3
-  resume chains, so a firmware that reuses the page cannot leave a stale stub
-  behind on either.
+  THE RE-PUBLISH NEEDS THE WHOLE REBUILD, NOT JUST A VMCLEAR.  The launch state
+  and the guest/control fields live in VMCS memory and survive S3, while the
+  CPU's own "launched" state does not.  After a resume the AP's OS bring-up runs
+  on THIS VMCS: the park stub VMPTRLDed it and neither HandleSipi nor the SIPI
+  trampoline ever switches back to the AP's cold-boot VMCS, so at the NEXT S3
+  entry the AP is parked on it and the platform reset leaves it LAUNCHED in RAM.
+  The next resume re-published the slot page but VMPTRLDed that stale VMCS and
+  VMLAUNCH failed: Bochs `VMFAIL: VMLAUNCH with non-clear VMCS!` at
+  0xbedb0000, then `AP1 (APIC 1) did not park` / `S3-REARM-FAIL step=6`
+  (measured on the second flat-WinPE S3 cycle).  Even a VMCLEAR alone would
+  leave the OS guest state in the page, not the cold-boot park shape.
+
+  Rebuilding with the same VmxSetupVmcs* calls the arm path uses, then VMCLEARing
+  it, restores BOTH the cold-boot park state and the CLEAR launch state.  The
+  AMD-V re-park does the same with SvmApBuildParkVmcb (hw/svm/SvmAp.c).
+
+  VMX operation must be active on the calling CPU and the BSP's VMCS must be
+  present in gVmxContext[0] (true at arming and on both resume chains).  The
+  BSP's VMCS is current again on return; a failure still VMCLEARs the park VMCS
+  and restores the BSP VMCS so the caller fails closed with a clean root state.
+
+  @param[in] CpuIndex  AP whose park VMCS is (re)built (1..NumCpus-1).
+  @param[in] SlotPa    Physical address of its 4 KiB SIPI slot page.
+
+  @retval EFI_SUCCESS  the park VMCS holds the cold-boot park shape and is
+                       CLEAR; the BSP's VMCS is current again.
+**/
+STATIC
+EFI_STATUS
+S3RebuildParkVmcs (
+  IN UINTN  CpuIndex,
+  IN UINTN  SlotPa
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINT64            ParkVmcsPhys;
+  UINT32            Err;
+  EFI_STATUS        Status;
+
+  if (CpuIndex == 0 || CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+  ParkVmcsPhys = Ctx->ParkVmcsPhys;
+  if (ParkVmcsPhys == 0 || SlotPa == 0) {
+    return EFI_NOT_STARTED;
+  }
+
+  Err = AsmVmptrld (ParkVmcsPhys);
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: VMPTRLD park VMCS for AP%lu (0x%lx) err=%u\n",
+            (UINT64)CpuIndex, ParkVmcsPhys, Err));
+    //
+    // The park VMCS could not be made current, so it cannot be rebuilt or
+    // cleared.  Leave the BSP's VMCS current for the caller and fail closed.
+    //
+    (VOID)AsmVmptrld (gVmxContext[0].VmcsPhys);
+    return EFI_DEVICE_ERROR;
+  }
+
+  Status = VmxSetupVmcsHost (Ctx);
+  if (!EFI_ERROR (Status)) {
+    Status = VmxSetupVmcsControls (Ctx);
+  }
+  if (!EFI_ERROR (Status)) {
+    Status = VmxSetupVmcsParkGuest (Ctx, SlotPa);
+  }
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: park VMCS build for AP%lu failed: %r\n",
+            (UINT64)CpuIndex, Status));
+  }
+
+  //
+  // VMCLEAR is what resets the launch state in the VMCS memory, and a
+  // partially configured VMCS must never be launched, so it runs on both the
+  // success and the failure path.  (On the current VMCS VMCLEAR is legal: it
+  // clears the VMCS and leaves no current VMCS.)  Failure here means the next
+  // VMLAUNCH on this VMCS would VMfailValid with a non-clear VMCS.
+  //
+  Err = AsmVmclear (ParkVmcsPhys);
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: VMCLEAR park VMCS for AP%lu err=%u - the park "
+            "VMLAUNCH would fail on a non-clear VMCS\n",
+            (UINT64)CpuIndex, Err));
+    if (!EFI_ERROR (Status)) {
+      Status = EFI_DEVICE_ERROR;
+    }
+  }
+
+  //
+  // Back to the BSP's own VMCS whatever happened above: the next VMX work on
+  // this CPU (the BSP relaunch on the PI chain, or the wake-guest setup on the
+  // legacy chain) must not run against the park VMCS.
+  //
+  Err = AsmVmptrld (gVmxContext[0].VmcsPhys);
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: VMPTRLD BSP VMCS back err=%u after the AP%lu park "
+            "VMCS rebuild\n", Err, (UINT64)CpuIndex));
+    if (!EFI_ERROR (Status)) {
+      Status = EFI_DEVICE_ERROR;
+    }
+  }
+  return Status;
+}
+
+/**
+  RE-PUBLISH every AP's park slot page after the platform reset, and REBUILD +
+  CLEAR its park VMCS.
+
+  WHY THE SLOT PAGE IS NEEDED (PI S3 path, measured): a SIPI vector starts the
+  AP at `vector << 12` in the first MiB, so the park page has to live there.
+  OVMF's S3 resume re-runs PEI, and PeiMpLib's GetWakeupBuffer() takes the
+  HIGHEST free page below 1 MiB for its own AP wakeup buffer.  A DXE
+  EfiReservedMemoryType page is not in the PEI HOB allocation list, so the
+  firmware cannot see the park page: with it at 0x9F000 the firmware's buffer
+  landed on top of it and the AP's SIPI ran firmware code (measured: `CPU1
+  failed to report alive state`, then the fail-closed AP containment halted the
+  BSP).  The allocation above therefore caps the PI path at 0x9EFFF, and this
+  rewrite is the second guard.
+
+  WHY THE PARK VMCS IS REBUILT TOO: see S3RebuildParkVmcs.  A resume rebuilds
+  both from the same parameters the arm path used: the slot page is rewritten
+  position-independently, and the VMCS is rebuilt and VMCLEARed so it holds the
+  cold-boot park state and the CLEAR launch state even when the AP ran on that
+  VMCS before the sleep (the second flat-WinPE S3 cycle).
+
+  Called at the start of S3ReArmApsForOs, i.e. on both S3 resume chains, so a
+  firmware that reuses the page, or an AP that left the VMCS launched, cannot
+  leave a stale stub or a stale launch state behind on either.
+
+  VMX operation must be active on the calling CPU.
 **/
 STATIC
 VOID
@@ -2508,6 +2651,8 @@ S3RepublishParkSlots (
   UINT32  SlotCr0;
   UINT32  SlotCr4;
   UINTN   Republished = 0;
+  UINTN   Rebuilt = 0;
+  UINTN   RebuildFailed = 0;
 
   Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
   Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
@@ -2523,12 +2668,27 @@ S3RepublishParkSlots (
     S3FillParkSlot ((UINTN)gVmxContext[i].ParkSlotAddr, (UINT32)i, SlotCr0, SlotCr4);
     gVmxContext[i].ParkFlagAddr = gVmxContext[i].ParkSlotAddr + PARK_SLOT_FLAG_OFF;
     Republished++;
+
+    //
+    // Rebuild + VMCLEAR the VMCS FROM THE SAME COLD-BOOT BUILDER.  This is the
+    // part that fixes the "VMLAUNCH with non-clear VMCS" on the second S3
+    // cycle: the AP parked on its park VMCS at S3 entry (it was launched under
+    // it during the previous resume), so that VMCS is still LAUNCHED in RAM
+    // after the reset.  Rebuilding also restores the park guest state, which
+    // the previous OS run overwrote.
+    //
+    if (EFI_ERROR (S3RebuildParkVmcs (i, (UINTN)gVmxContext[i].ParkSlotAddr))) {
+      RebuildFailed++;
+    } else {
+      Rebuilt++;
+    }
   }
   if (Republished != 0) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3 park: re-published %lu AP slot(s) after the reset - "
             "a SIPI now lands on our stub, not on firmware code that reused "
-            "the page\n", (UINT64)Republished));
+            "the page; rebuilt and VMCLEARed %lu park VMCS(es) (%lu failed)\n",
+            (UINT64)Republished, (UINT64)Rebuilt, (UINT64)RebuildFailed));
   }
 }
 
@@ -2550,6 +2710,13 @@ S3RepublishParkSlots (
   one that does the work, because an AP in WAIT_FOR_SIPI does not take an INIT
   exit).  The stub rebuilds the whole VMX environment from the reset state and
   leaves the AP halted inside VMX non-root.
+
+  The park VMCS the stub launches is rebuilt from the cold-boot builder and
+  VMCLEARed first (S3RepublishParkSlots -> S3RebuildParkVmcs).  The launch state
+  lives in the VMCS memory, not in the reset CPU: after a previous resume the
+  AP runs its OS bring-up ON that VMCS, so the next S3 entry leaves it LAUNCHED
+  in RAM and an un-cleared VMLAUNCH VMfailsValid with "VMLAUNCH with non-clear
+  VMCS" (measured: the second flat-WinPE S3 cycle, AP1 did not park, step=6).
 
   Runs in VMX root from the relocated image, after the platform reset: raw LAPIC
   MMIO only, no boot services.
@@ -3308,7 +3475,6 @@ S3BuildParkVmcs (
   )
 {
   EFI_STATUS  Status;
-  UINT32      Err;
   UINT8      *Slot;
   UINTN       i;
   UINT64      Cr0Fixed0;
@@ -3317,16 +3483,10 @@ S3BuildParkVmcs (
   UINT64      Cr4Fixed1;
   UINT32      SlotCr0;
   UINT32      SlotCr4;
-  BOOLEAN     ParkVmcsLoaded;
-  UINTN       ParkVmcsLoadedPhys;
 
   if ((Pages == NULL) || (ApCount == 0)) {
     return EFI_SUCCESS;
   }
-
-  Status = EFI_SUCCESS;
-  ParkVmcsLoaded     = FALSE;
-  ParkVmcsLoadedPhys = 0;
 
   //
   // The park stub has to re-create the whole VMX environment from a cold CPU
@@ -3404,50 +3564,32 @@ S3BuildParkVmcs (
       (UINT32)(AsmReadMsr64 (MSR_IA32_VMX_BASIC) & 0x7FFFFFFF);
     ParkVmcsPhys = VmxHostVaToPa (ParkVmcs);
 
-    Err = AsmVmptrld ((UINT64)ParkVmcsPhys);
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD park VMCS err=%u\n", Err));
-      Status = EFI_DEVICE_ERROR;
-      goto RestoreBspVmcs;
-    }
-    ParkVmcsLoaded     = TRUE;
-    ParkVmcsLoadedPhys = ParkVmcsPhys;
-
-    Status = VmxSetupVmcsHost (&gVmxContext[i]);
-    if (EFI_ERROR (Status)) {
-      goto RestoreBspVmcs;
-    }
-    Status = VmxSetupVmcsControls (&gVmxContext[i]);
-    if (EFI_ERROR (Status)) {
-      goto RestoreBspVmcs;
-    }
-    Status = VmxSetupVmcsParkGuest (&gVmxContext[i], (UINTN)Slot);
-    if (EFI_ERROR (Status)) {
-      goto RestoreBspVmcs;
-    }
-
-    Err = AsmVmclear ((UINT64)ParkVmcsPhys);
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMCLEAR park VMCS err=%u\n", Err));
-      Status = EFI_DEVICE_ERROR;
-      goto RestoreBspVmcs;
-    }
-    ParkVmcsLoaded = FALSE;
-
     //
-    // Back to the BSP's own (still-CLEAR) VMCS and record the slot.
+    // Publish the addresses BEFORE the build: S3RebuildParkVmcs reads
+    // ParkVmcsPhys from the context and issues VMPTRLD / setup / VMCLEAR, the
+    // same helper the post-reset re-publish uses (see S3RebuildParkVmcs), and
+    // leaves the BSP's own VMCS current again on both success and failure.
     //
-    Err = AsmVmptrld (gVmxContext[0].VmcsPhys);
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD BSP VMCS back err=%u\n", Err));
-      return EFI_DEVICE_ERROR;
+    gVmxContext[i].ParkVmcsPhys  = (UINT64)ParkVmcsPhys;
+    gVmxContext[i].ParkSlotAddr  = (UINT32)(UINTN)Slot;
+    gVmxContext[i].ParkFlagAddr  = (UINT32)(UINTN)(Slot + PARK_SLOT_FLAG_OFF);
+
+    Status = S3RebuildParkVmcs (i, (UINTN)Slot);
+    if (EFI_ERROR (Status)) {
+      //
+      // v53 (audit F-06): a failed park build must NOT leave the AP's partially
+      // configured park VMCS as the current VMCS.  S3RebuildParkVmcs VMCLEARs
+      // it and reloads the BSP VMCS before returning, so the caller's BSP
+      // VMLAUNCH cannot run on the park VMCS with AP host state.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: park VMCS setup failed for AP%lu: %r; BSP VMCS "
+              "restored (S3 stays REFUSED)\n", (UINT64)i, Status));
+      return Status;
     }
 
     *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF) = (UINT64)ParkVmcsPhys;
 
-    gVmxContext[i].ParkVmcsPhys  = (UINT64)ParkVmcsPhys;
-    gVmxContext[i].ParkSlotAddr  = (UINT32)(UINTN)Slot;
-    gVmxContext[i].ParkFlagAddr  = (UINT32)(UINTN)(Slot + PARK_SLOT_FLAG_OFF);
     //
     // Build the slot CONTENT through the same helper the post-reset re-publish
     // uses, so the two can never drift (see S3RepublishParkSlots).
@@ -3459,27 +3601,6 @@ S3BuildParkVmcs (
     // A mid-loop failure must not leave a half-armed state where the entry
     // path lets the machine sleep but nothing re-arms it on resume.
     //
-  }
-
-  if (EFI_ERROR (Status)) {
-    //
-    // v53 (audit F-06): a failed park build must NOT leave the AP's partially
-    // configured park VMCS as the current VMCS.  S3ResumeArm logs the failure
-    // and the entry path then continues toward the BSP VMLAUNCH; without this
-    // reload that VMLAUNCH would run on the park VMCS with AP host state.
-    //
-RestoreBspVmcs:
-    if (ParkVmcsLoaded) {
-      (VOID)AsmVmclear ((UINT64)ParkVmcsLoadedPhys);
-      ParkVmcsLoaded = FALSE;
-    }
-    Err = AsmVmptrld (gVmxContext[0].VmcsPhys);
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3: park VMCS setup failed: %r; BSP VMCS %a\n",
-            Status,
-            (Err == 0) ? "restored (S3 stays REFUSED)"
-                       : "could NOT be restored - VMX state is unsafe"));
-    return Status;
   }
 
   DEBUG ((DEBUG_INFO,
