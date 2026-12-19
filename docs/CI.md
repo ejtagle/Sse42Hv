@@ -3274,6 +3274,38 @@ and armed S3, but the guest screen is the bugcheck
 flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
 See `docs/WINPE_VGPU_S3.md` §3.17.
 
+**Update (2026-12-19, run 50538223229 / `c544186`, flat follow-up): the flat
+`winpe off` S3 gate is gone - S3 entry works (`OUT 0xB004 <- 0x2401`,
+`SLP_TYP=1`, `SLP_EN=1`) and the resume fails in the hypervisor's AP1 park;
+the flat journal read-back only saw a 575-byte prefix.**  The flat cell
+reached the desktop and ladder with `JOURNAL=X:\vgpu-s3-journal.txt`; its
+`com2_flat.out` shows the real S3 entry (`S3 IO ... SLP_TYP=1 S3=1 ...
+class=1`, `S3 ENTRY: parking 1 AP(s)`, `BSP VMX off, issuing real sleep OUT
+0x2401`) and `S3 RESUME: boot-script dispatch - re-arming the hypervisor`;
+then `S3 resume: AP1 (APIC 1) did not park`, `0/1 AP(s) parked`,
+`S3-REARM-FAIL step=6 detail=0x1 ... halting (fail-closed, marker in the S3
+wake block at +0x260)`, `Gfx panic painted`; the cell stopped on `boot-death`
+at 1,123.3 s.  So `winpe off` + the offline MiniNT key no longer refuses S3 at
+the kernel; the assert's `FORBIDDEN: fail-closed refusal (pattern:
+FAIL-CLOSED)` is a **real** hypervisor refusal, not a false positive, and
+`AFTER-SLEEP`/`LADDER-DONE` were never written because the guest never
+resumed.  The 64 KiB read-back text stops after a 575-byte prefix (`Status:
+Started`; `Driver Name: basicdisplay.inf` absent) because the flat OS volume
+`X:` is NTFS and the raw window only covers the file's first cluster;
+`powercfg /a` and `VGPU-BEFORE-SLEEP` are beyond it.  Fix: mount the FAT32 ESP
+at `S:` in the flat boot (startnet entry + ladder; no-op when `C:` exists), use
+`JOURNAL=S:\vgpu-s3-journal.txt` (fallback `%SystemDrive%`) so the journal and
+marker are on FAT; include `X:` in every `for %%d in (...)` marker/copy/S3
+loop and the `[vols]` scans (the flat wrote **no** `WINPE-MARK.TXT`: the loops
+omitted `X:`, its only lettered volume, so the marker the assert found was the
+journal's first line); `assert-winpe.ps1`'s `Find-DiskMarker` now scans for the
+`marker NPROC=<n>` occurrence (falling back to the first hit).  Next flat run
+must show `[diag] S: mounted`, `[vols] X: PRESENT` and `S: PRESENT`, the full
+journal with `=== powercfg /a ===` (S3 offered, no WinPE line) and
+`VGPU-BEFORE-SLEEP`; stage 5 will still fail on `AFTER-SLEEP`/`LADDER-DONE` +
+FAIL-CLOSED until the hypervisor AP1 resume park is fixed.  See
+`docs/WINPE_VGPU_S3.md` §3.19.
+
 **Update (2026-12-19, runs 50529649035 / `cd53c86` and 50538223229 /
 `c544186`): the four-cell matrix is green; the AMD-V virtio-vga passes; the
 flat boot reaches the ladder.**  The AMD-V cell's first real virtio-vga test

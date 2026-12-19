@@ -843,7 +843,16 @@ jobs:
           # cannot find the file specified." lines on screen are the
           # unsuppressed 2>nul failures of the wmic lines, whose COM1 echo that
           # follows never ran - com1_vgpu.out carries no guest text at all).
-          $markerLine = 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>%%d:\WINPE-MARK.TXT 2>nul'
+          # X: is in every volume list: in the ramdisk cells X: is the RAM disk
+          # (writing the marker/copies there is harmless - the host scans the
+          # disk image, not the RAM disk), but in the flat (winpe off) cell X:
+          # is the NTFS OS volume and the ONLY lettered volume.  Run 50538223229
+          # skipped the marker write entirely because the list omitted X: (no
+          # WINPE-MARK.TXT existed; the assert's first raw marker hit was the
+          # journal's "<marker> VGPU-LADDER-START" line, which has no NPROC).
+          # With X: (and the mounted ESP at S:) the flat marker file carries
+          # NPROC=2, and the journal/S3 copies land on the flat OS volume too.
+          $markerLine = 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ echo %MARK% NPROC=%NUMBER_OF_PROCESSORS% 1>%%d:\WINPE-MARK.TXT 2>nul'
           # The screen is the one guest-visible channel this media always has:
           # COM1/COM2 carry no guest text (measured on master's passing run:
           # com1.out/com2.out hold only the driver's own serial lines) and the
@@ -914,6 +923,20 @@ jobs:
             'if defined SUFFIX set "MARK=%MARK%-%SUFFIX%"',
             'set "MARK=%MARK%-%RANDOM%-%RANDOM%"',
             'echo [startnet] MARK=%MARK% NPROC=%NUMBER_OF_PROCESSORS%',
+            'rem Flat (non-ramdisk, winpe off) layout: the ESP is NOT lettered',
+            'rem (run 50538223229 console: only X: present; X: is the NTFS OS',
+            'rem volume labelled WINPE).  The flat cell''s 64 KiB raw journal',
+            'rem read-back therefore could not follow the NTFS file: the text',
+            'rem stopped after ~575 bytes and the rest was other disk data.',
+            'rem Mount the FAT32 ESP (the system volume) as S: here, before the',
+            'rem marker write, so WINPE-MARK.TXT and the ladder journal can land',
+            'rem on a FAT volume the host raw window follows contiguously.',
+            'rem No-op in the ramdisk cells, where C: is the FAT32 boot disk.',
+            'if exist C:\ goto esp-mount-done',
+            'echo [diag] flat boot: mounting the ESP at S: with mountvol',
+            'mountvol S: /s >nul 2>nul',
+            'if exist S:\ (echo [diag] S: mounted - WINPE-MARK.TXT also goes there) else (echo [diag] S: mount FAILED - marker/journal stay on %SystemDrive%)',
+            ':esp-mount-done',
             'rem Defect-2 evidence (run 49626846293): the guest reached',
             'rem startnet and echoed its MARK to the screen, but no marker',
             'rem ever landed on a lettered volume.  The screen (framebuffer',
@@ -924,7 +947,7 @@ jobs:
             'rem no pipe, no external tool - the same constraints as every',
             'rem other probe here.',
             'echo [vols] pre-wpeinit letter scan:',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo [vols] %%d: PRESENT',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ echo [vols] %%d: PRESENT',
             'echo [vols] pre-wpeinit vol:',
             'vol 2>&1',
             $markerLine,
@@ -938,7 +961,7 @@ jobs:
             'rem this guest and the defect is in the disk/PnP path, not in',
             'rem the marker line.',
             'echo [vols] post-wpeinit letter scan:',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo [vols] %%d: PRESENT',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ echo [vols] %%d: PRESENT',
             'echo [vols] post-wpeinit vol:',
             'vol 2>&1',
             $markerLine,
@@ -1005,15 +1028,18 @@ jobs:
             'rem journal lives there directly; the copy loops below keep every',
             'rem other volume in sync for the guest-side readers.',
             'set "JOURNAL=C:\vgpu-s3-journal.txt"',
-            'rem Flat (non-ramdisk, winpe off) layout: the OS partition is X: and',
-            'rem there is no C: at all.  Measured run 50522226672: the flat console',
-            'rem shows X:\Windows and "[diag] journal MISSING on disk", so the flat',
-            'rem cell left no powercfg/journal evidence and the host stop loop never',
-            'rem saw VGPU-LADDER-DONE (stop=ebs+1500s).  Fall back to the system',
-            'rem volume so the journal is written on the disk the host scans; the',
-            'rem copy loop below still seeds every other volume (C: in the',
-            'rem ramdisk cells, the flat image''s ESP if it is lettered).',
-            'if not exist C:\ set "JOURNAL=%SystemDrive%\vgpu-s3-journal.txt"',
+            'rem Flat layout (run 50538223229): the OS partition is X: (NTFS),',
+            'rem C: does not exist, and the host reads the journal as a RAW 64 KiB',
+            'rem window from the anchor - which covered only a 575-byte prefix of',
+            'rem the NTFS file (the rest was other disk data; powercfg /a and',
+            'rem BEFORE-SLEEP were beyond it).  Prefer the FAT32 ESP, mounted at',
+            'rem S: by startnet (or mounted here if wpeinit dropped it): a FAT',
+            'rem file is contiguous, so the raw window follows it.  Fall back to',
+            'rem the system volume (X:) only when the ESP cannot be mounted.',
+            'if exist C:\ goto journal-ready',
+            'if not exist S:\ mountvol S: /s >nul 2>nul',
+            'if exist S:\ (set "JOURNAL=S:\vgpu-s3-journal.txt") else (set "JOURNAL=%SystemDrive%\vgpu-s3-journal.txt")',
+            ':journal-ready',
             'rem Start a fresh journal so a cell never appends to a previous',
             'rem cell''s journal.  The AMD-V cell also boots a pristine',
             'rem winpe-amd.img copy (the host read-back is a raw 64 KiB window',
@@ -1237,7 +1263,7 @@ jobs:
             'rem attempt: if SetSuspendState hangs (a real possibility in an S3',
             'rem test) the end-of-ladder copy never runs, and the host reads the',
             'rem journal back out of winpe.img bytes, so it must already be there.',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
             'echo [diag] after pre-sleep journal copy',
             'if exist "%JOURNAL%" (echo [diag] journal exists on disk) else (echo [diag] journal MISSING on disk)',
             'echo %MARK% VGPU-BEFORE-SLEEP >> "%JOURNAL%" 2>&1',
@@ -1254,7 +1280,7 @@ jobs:
             'rem with a plain `if exist` scan (no where.exe, no pipes).',
             'echo [diag] before S3-BEFORE marker',
             'echo %MARK% VGPU-S3-BEFORE',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ echo %MARK% VGPU-S3-BEFORE 1>%%d:\VGPU-S3-BEFORE.TXT 2>nul',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ echo %MARK% VGPU-S3-BEFORE 1>%%d:\VGPU-S3-BEFORE.TXT 2>nul',
             'echo [diag] before sleep attempt',
             'rem The sleep attempt itself: guarded on rundll32 (probed above).',
             'if exist "%WINDIR%\System32\rundll32.exe" (rundll32 powrprof.dll,SetSuspendState 0,1,0) else (echo rundll32 ABSENT - sleep not attempted >> "%JOURNAL%" 2>&1)',
@@ -1288,10 +1314,10 @@ jobs:
             'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-LADDER-DONE 2>nul 1>>COM2',
             'echo %MARK% VGPU-S3-AFTER rc=%S3RC%',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ (echo %MARK% VGPU-S3-AFTER rc=%S3RC% 1>%%d:\VGPU-S3-AFTER.TXT 2>nul & echo %MARK% VGPU-LADDER-DONE 1>%%d:\VGPU-LADDER-DONE.TXT 2>nul)',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ (echo %MARK% VGPU-S3-AFTER rc=%S3RC% 1>%%d:\VGPU-S3-AFTER.TXT 2>nul & echo %MARK% VGPU-LADDER-DONE 1>%%d:\VGPU-LADDER-DONE.TXT 2>nul)',
             'echo [diag] before final journal copy',
             'rem copy the journal to every volume so the host can read it back',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
             ':vgpu-ladder-end'
           )
           # Insert the ladder AFTER wpeinit (the device and the driver stack must

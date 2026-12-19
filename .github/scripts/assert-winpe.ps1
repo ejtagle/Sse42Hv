@@ -432,6 +432,16 @@ function Find-DiskMarker {
     if ($Prefix -eq "") { $res.Why = "no -MarkerPrefix given"; return $res }
     if (-not [System.IO.File]::Exists($Path)) { $res.Why = "no disk image at '$Path'"; return $res }
     $pattern = [regex]::Escape($Prefix) + '-\d{1,5}-\d{1,5}'
+    # The marker file that carries the CPU count is the startnet line
+    # "<marker> NPROC=<n>" (WINPE-MARK.TXT); the ladder journal starts with
+    # "<marker> VGPU-LADDER-START" and has no NPROC.  The raw scan's FIRST
+    # marker hit is not necessarily the marker file: run 50538223229 (flat
+    # NTFS X: layout) wrote no WINPE-MARK.TXT at all (the volume loop omitted
+    # X:) and the scan hit the journal's first line, so the 256-byte tail had
+    # no NPROC and the stage-4 CPU count failed even though the console showed
+    # "[startnet] MARK=... NPROC=2".  Keep scanning for the NPROC form and
+    # return that occurrence; fall back to the first hit.
+    $nprocPattern = '(' + $pattern + ') NPROC=(\d+)'
     $chunk = 4MB
     $overlap = 128
     $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
@@ -441,20 +451,29 @@ function Find-DiskMarker {
         $res.Bytes = [int64]$fs.Length
         $buf = New-Object byte[] ($chunk + $overlap)
         $carry = 0
+        $firstFound = $false
+        $firstMarker = ""
+        $firstText = ""
         while ($true) {
             $n = $fs.Read($buf, $carry, $chunk)
             if ($n -le 0) { break }
             $len = $carry + $n
             $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
-            $m = [regex]::Match($text, $pattern)
-            if ($m.Success) {
+            if (-not $firstFound) {
+                $m = [regex]::Match($text, $pattern)
+                if ($m.Success) {
+                    $firstFound = $true
+                    $firstMarker = $m.Value
+                    $tail = [Math]::Min($len, $m.Index + 256)
+                    $firstText = $text.Substring($m.Index, $tail - $m.Index)
+                }
+            }
+            $nm = [regex]::Match($text, $nprocPattern)
+            if ($nm.Success) {
                 $res.Found = $true
-                $res.Marker = $m.Value
-                # The 2-CPU cells read the guest's NPROC out of the same bytes;
-                # the marker line carries it ("NPROC=<n>").  The chunk that
-                # matched, plus a little after it, is the text to search.
-                $tail = [Math]::Min($len, $m.Index + 256)
-                $res.DiskText = $text.Substring($m.Index, $tail - $m.Index)
+                $res.Marker = $nm.Groups[1].Value
+                $tail = [Math]::Min($len, $nm.Index + 256)
+                $res.DiskText = $text.Substring($nm.Index, $tail - $nm.Index)
                 return $res
             }
             # Keep the tail in case the marker straddles a chunk boundary.
@@ -464,6 +483,12 @@ function Find-DiskMarker {
             } else {
                 $carry = $len
             }
+        }
+        if ($firstFound) {
+            $res.Found = $true
+            $res.Marker = $firstMarker
+            $res.DiskText = $firstText
+            return $res
         }
     } finally {
         $fs.Close()

@@ -1721,18 +1721,79 @@ VT-X journal stopping the guest 2 s into the ladder (§3.18).
 `[vgpu-ladder] gate VG=1 after 0 tries`, `MARK=WINPE-CONSOLE-REACHED-...-VTX2-
 ... NPROC=2`.  Flat assert stage 4 screen PASS and stage 4 marker PASS.
 
-**Flat stage 5 still FAILS, but only because of the journal read-back.**  The
-flat journal file exists (`vgpu-s3-journal_flat.txt`, 65,538 B) but its TEXT
-stops after ~380 bytes (`VGPU-LADDER-START`, `[diag] console snapshot wait
-start/end`, `ROOT\BASICDISPLAY (BEFORE the PnP workaround)` and the first
-pnputil lines); everything after is non-text, and the `BEFORE-SLEEP`,
-`powercfg /a`, `AFTER-SLEEP` and `LADDER-DONE` lines are not in the 64 KiB
-window the host reads.  So the flat's `powercfg /a` is STILL unmeasured.  The
-same run's flat assert also reports `CPU COUNT: the guest marker carries no
-'NPROC=<n>'` (the WINPE-MARK.TXT the scan found lacks the suffix) and
-`FORBIDDEN: fail-closed refusal (pattern: FAIL-CLOSED)`.  These three
-read-back/marker items are the next fix (flat-bsod follow-up); the flat
-boot and ladder themselves work.
+**Flat stage 5 still FAILS: the read-back saw only a 575-byte prefix, and the
+guest halted in the hypervisor's S3 resume.**  The flat journal file exists
+(`vgpu-s3-journal_flat.txt`, 65,538 B) but its TEXT stops after a 575-byte
+prefix (`VGPU-LADDER-START`, `[diag] console snapshot wait start/end`,
+`ROOT\BASICDISPLAY (BEFORE the PnP workaround)` and the first pnputil lines,
+ending `Status: Started`; `Driver Name: basicdisplay.inf` is already absent);
+everything after is other disk data, and `BEFORE-SLEEP`, `powercfg /a`,
+`AFTER-SLEEP` and `LADDER-DONE` are not in the 64 KiB window the host reads.
+The same run's flat assert also reports `CPU COUNT: the guest marker carries
+no 'NPROC=<n>'` and `FORBIDDEN: fail-closed refusal (pattern: FAIL-CLOSED)`.
+The three causes and the fixes are in the follow-up below.
+
+**Flat follow-up (flat-bsod, `c544186`): the flat S3 gate is gone - S3 entry
+works and the resume fails in the hypervisor's AP1 park; the read-back and
+NPROC fixes are userland-only.**
+
+* **The WinPE power refusal is gone in the flat boot.**  `com2_flat.out` shows
+  a real S3 entry: `S3 IO: OUT 0xB004 <- 0x2401 (size 2) SLP_TYP=1 S3=1 S5=0
+  armed=1 chain=0 slptyp=1/1 class=1` (`SLP_EN=1`), `S3 ENTRY: parking 1 AP(s)
+  before BSP teardown`, `S3 entry: BSP VMX off, issuing real sleep OUT 0x2401
+  -> port 0xB004`, then `S3 RESUME: boot-script dispatch - re-arming the
+  hypervisor`.  So the flat `powercfg /a` offered S3 and `SetSuspendState`
+  wrote `SLP_EN`; `winpe off` + the MiniNT key is not refused by the kernel.
+* **The remaining failure is the hypervisor's S3 resume AP park, not the
+  guest:** `S3 park: re-published 1 AP slot(s) after the reset`, `S3 resume:
+  AP1 park slot=0x9E000 (SIPI vector 0x9E) vmcs=0xBEDB0000 flag=0x9E110 -
+  sending the park SIPI`, then `S3 resume: AP1 (APIC 1) did not park`,
+  `S3 resume: 0/1 AP(s) parked under the hypervisor`, `S3-REARM-FAIL step=6
+  detail=0x1 - refusing to resume bare; halting (fail-closed, marker in the S3
+  wake block at +0x260)`, `[Gfx] panic painted ...`; the flat cell stopped on
+  `boot-death` at 1,123.3 s.  The assert's `FORBIDDEN` is therefore a **real**
+  hypervisor refusal (not a false positive), and `AFTER-SLEEP`/`LADDER-DONE`
+  were never written because the guest never resumed.  Do not silence the
+  pattern; the AP1 park on S3 resume is the next (hypervisor-side) item.
+* **Why the read-back saw only 575 bytes:** the flat OS volume `X:` is NTFS
+  (label `WINPE`); `Find-DiskJournal` reads a raw 64 KiB contiguous window
+  from the first anchor, which held only the journal's 575-byte prefix and
+  then stale/other disk data.  The ladder did append to `X:\...` (no
+  redirect/handle bug); `powercfg /a` and `VGPU-BEFORE-SLEEP` were appended
+  but are outside the window (later NTFS clusters, or dirty pages lost at the
+  S3 halt - the raw window cannot tell).  `AFTER-SLEEP`/`LADDER-DONE` were
+  never written (the halt above).  The journal also had no second copy: the
+  copy/S3-marker loops omitted `X:` and no other lettered volume existed.  The
+  two "The system cannot find the file specified." lines after `[diag] C:
+  MISSING` are the `VGPU-LADDER-START` and `VGPU-CONSOLE-SNAPSHOT` `1>>COM2`
+  echoes failing (COM1/COM2 carry no guest text on this media), not the
+  journal redirects.
+* **Why NPROC failed:** the flat boot wrote **no `WINPE-MARK.TXT`**: the
+  marker-write loop (like the S3-marker and journal-copy loops and the
+  `[vols]` scans) listed `C..W,Y,Z` and omitted `X:` - in the ramdisk cells
+  `X:` is the RAM disk, in the flat boot `X:` is the NTFS OS volume and the
+  only lettered volume.  The marker the assert found was the journal's first
+  line (`<marker> VGPU-LADDER-START`, no NPROC); `$markerLine` itself writes
+  `NPROC=%NUMBER_OF_PROCESSORS%` (console `... NPROC=2`).
+* **Fix (userland/read-back only).**  When `C:` is absent (flat), startnet
+  mounts the FAT32 ESP as `S:` with `mountvol S: /s` before the marker write;
+  the ladder mounts it again if wpeinit dropped it and sets `JOURNAL` =
+  `S:\vgpu-s3-journal.txt` (fallback `%SystemDrive%`).  The ESP is at the start
+  of the flat image, so the raw window finds the contiguous FAT journal first.
+  Every `for %%d in (...)` marker/copy/S3-marker loop and the `[vols]` scans
+  now include `X:` (ramdisk: harmless RAM-disk writes; flat: `WINPE-MARK.TXT`
+  with `NPROC=2`, the journal copies and the S3 marker files on the OS volume).
+  `assert-winpe.ps1`'s `Find-DiskMarker` keeps scanning for the
+  `marker NPROC=<n>` form and returns that occurrence (falling back to the
+  first hit).
+* **What the next flat run must show.**  Console `[diag] S: mounted`,
+  `[vols] X: PRESENT` and `[vols] S: PRESENT`; `vgpu-s3-journal_flat.txt` full
+  text with `=== powercfg /a ===` (S3 offered; expected no WinPE line;
+  Hibernate may still carry the upgrade reason; S1/S2 firmware lines; S0
+  idle), `VGPU-BEFORE-SLEEP`, and the `SystemStartOptions` line (no MININT);
+  stage 4 NPROC PASS.  Stage 5 will still fail on `AFTER-SLEEP`/`LADDER-DONE`
+  and `FORBIDDEN: FAIL-CLOSED` until the hypervisor S3-resume AP1 park is
+  fixed; stage 5b (viogpudo binding) should pass with the full journal.
 
 ## 4. What this proves, and what it does not
 

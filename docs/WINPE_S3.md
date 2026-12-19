@@ -158,6 +158,23 @@ three were open; the answer is the second.
 > cell with the same ladder, and its assert (`continue-on-error`).  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
 >
+> **Update (2026-12-19, run 50538223229 / `c544186`, flat follow-up): the flat `winpe off` S3 gate is
+> gone; S3 entry works and the resume fails in the hypervisor's AP1 park.**  `com2_flat.out` shows
+> `S3 IO: OUT 0xB004 <- 0x2401` (`SLP_TYP=1, S3=1`, `SLP_EN=1`), `S3 ENTRY`, real sleep, `S3 RESUME`,
+> then `S3 resume: AP1 (APIC 1) did not park` -> `S3-REARM-FAIL step=6 detail=0x1 ... halting
+> (fail-closed ...)`; the assert's `FORBIDDEN: FAIL-CLOSED` is a real hypervisor refusal, not a
+> false positive; `AFTER-SLEEP`/`LADDER-DONE` were never written.  The flat journal is on the
+> NTFS `X:` volume and the raw 64 KiB read-back only covered a 575-byte prefix (through `Status:
+> Started`; `Driver Name` absent): `powercfg /a`/`BEFORE-SLEEP` are beyond it.  Fix: mount the
+> FAT32 ESP at `S:` (startnet + ladder) and write `JOURNAL=S:\vgpu-s3-journal.txt`; include `X:`
+> in the marker/copy/S3 loops and `[vols]` scans (the flat wrote no `WINPE-MARK.TXT` - the loops
+> omitted `X:`, its only lettered volume - so the marker the assert found was the journal's first
+> line); read the `marker NPROC=<n>` occurrence in `Find-DiskMarker`.  Next flat run must show
+> `[diag] S: mounted`, `[vols] X: PRESENT` and `S: PRESENT`, the full journal
+> (`=== powercfg /a ===` with S3 offered and no WinPE line, `VGPU-BEFORE-SLEEP`), NPROC PASS;
+> `AFTER-SLEEP`/`LADDER-DONE` still need the hypervisor AP1 resume park.  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.19.
+>
 > **Update (2026-12-19, runs 50529649035 / `cd53c86` and 50538223229 / `c544186`): the four-cell matrix is
 > green; the AMD-V virtio-vga passes; the flat `winpe off` boot reaches the desktop and runs the ladder with
 > `JOURNAL=X:\vgpu-s3-journal.txt`.**  Flat stage 4 passes (screen + marker); stage 5 fails only because the
