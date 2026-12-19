@@ -801,8 +801,10 @@ jobs:
           # is the environment's KeNumberProcessors-derived count, wmic's
           # NumberOfCores is what the kernel reports for the CPU itself.
           #
-          # Attribution on the shared winpe.img.  Every cell boots the SAME
-          # WIM, so a single startnet.cmd cannot bake a different literal
+          # Attribution on the winpe.img media.  Every cell boots the SAME
+          # WIM (the VT-x and flat cells boot winpe.img / winpe-flat.img; the
+          # AMD-V cell boots a pristine pre-VT-x copy, winpe-amd.img - doc
+          # §3.18), so a single startnet.cmd cannot bake a different literal
           # prefix per cell.  The guest therefore picks the suffix from its OWN
           # CPUID leaf 0 vendor string AND its processor count: a 2-vCPU AMD
           # guest -> AMD2, a 2-vCPU Intel guest -> VTX2, every other guest keeps
@@ -1003,9 +1005,12 @@ jobs:
             'rem journal lives there directly; the copy loops below keep every',
             'rem other volume in sync for the guest-side readers.',
             'set "JOURNAL=C:\vgpu-s3-journal.txt"',
-            'rem Each cell boots the SAME winpe.img: start a fresh journal so the',
-            'rem AMD-V cell does not append to the VT-x cell''s journal (and the',
-            'rem host read-back from the -AMD2 anchor stays contiguous).',
+            'rem Start a fresh journal so a cell never appends to a previous',
+            'rem cell''s journal.  The AMD-V cell also boots a pristine',
+            'rem winpe-amd.img copy (the host read-back is a raw 64 KiB window',
+            'rem from the -AMD2 anchor, not a FAT walk - docs/WINPE_VGPU_S3.md',
+            'rem §3.18: the shared image''s freed clusters still held the VT-x',
+            'rem journal and stopped the AMD-V guest 2 s after the ladder began).',
             'if exist "%JOURNAL%" del "%JOURNAL%"',
             'echo [diag] ladder start, JOURNAL=%JOURNAL%',
             'if exist C:\ (echo [diag] C: exists) else (echo [diag] C: MISSING)',
@@ -1739,6 +1744,23 @@ jobs:
           Write-Output ("disk image: {0:N1} MB  sha256={1}  wall {2:N1} s" -f ($img.Length/1MB), (Get-FileHash $out -Algorithm SHA256).Hash, $sw.Elapsed.TotalSeconds)
           "winpe_img_mb=$([math]::Round($img.Length/1MB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "winpe_img_build_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          # A pristine copy for the AMD-V cell.  The VT-x merged cell boots
+          # winpe.img first and its guest writes C:\vgpu-s3-journal.txt (and the
+          # per-volume copies) to the FAT32 volume; the AMD-V cell must not boot
+          # those mutated bytes.  The journal read-back is a RAW 64 KiB window
+          # from the cell's anchor, not a FAT walk: run 50508833570 (807aa67)
+          # showed that after the AMD-V guest deleted the VT-x journal and
+          # wrote its own, the freed FAT clusters still held the VT-x journal.
+          # The host read its own -AMD2 anchor, found the stale
+          # "-VTX2-... VGPU-LADDER-DONE" inside the same 64 KiB window and
+          # stopped the AMD-V guest 2 s after the ladder started (early
+          # snapshot +827 s, stop=ladder-done-disk at +829 s) - before the PnP
+          # workaround, before viogpudo.sys existed and before the driver could
+          # touch the virtio-gpu.  The VT-x cell keeps winpe.img; the AMD-V
+          # boot and assert steps use this copy.
+          $amdImg = Join-Path $env:WINPE_WORK 'winpe-amd.img'
+          Copy-Item $out $amdImg -Force
+          Write-Output ("AMD-V pristine image copy: {0} ({1:N1} MB)" -f $amdImg, ((Get-Item $amdImg).Length/1MB))
 
       - name: Build the flat WinPE disk (real BCD, winpe off)
         shell: pwsh
@@ -2456,9 +2478,16 @@ jobs:
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
                     # Anchor on THIS cell's expanded marker ($Marker is
-                    # "...-VTX2" or "...-AMD2"): the shared winpe.img already
-                    # holds the VT-x journal when the AMD-V cell boots, so a
-                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    # "...-VTX2" or "...-AMD2").  The anchor only chooses where
+                    # the RAW 64 KiB window starts; it does not make the window
+                    # this cell's journal.  Run 50508833570 (807aa67): the
+                    # shared winpe.img's freed FAT clusters still held the
+                    # VT-x journal, so the AMD-V window carried the stale
+                    # "-VTX2-... VGPU-LADDER-DONE" and the host stopped the
+                    # AMD-V guest 2 s after its first journal write.  The AMD-V
+                    # cell now boots a pristine winpe-amd.img and every marker
+                    # match in the stop conditions carries this cell's expanded
+                    # marker (see below and docs/WINPE_VGPU_S3.md §3.18).
                     $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
@@ -2579,7 +2608,12 @@ jobs:
             # every poll: the early snapshot must beat the PnP workaround.
             $dj = Find-DiskJournal $img $markerPrefix
             if ($dj -ne '') {
-              if (-not $snapEarly -and ($dj -match 'console snapshot wait start')) {
+              # This cell's expanded marker, "<prefix>-VTX2-<n>-<n>".  The
+              # window is RAW disk bytes, so match only this cell's marker (the
+              # AMD-V cell had the mirror-image failure: its window carried this
+              # cell's stale "VGPU-LADDER-DONE"; docs/WINPE_VGPU_S3.md §3.18).
+              $cellMark = [regex]::Escape($markerPrefix) + '-\d{1,5}-\d{1,5}'
+              if (-not $snapEarly -and ($dj -match ($cellMark + ' VGPU-LADDER-START[\s\S]{0,400}\[diag\] console snapshot wait start'))) {
                 # Early snapshot: the ladder writes this before the PnP
                 # workaround and waits ~15 s, so the copy is the console on the
                 # VBE framebuffer (MSBDD), before the display handoff.
@@ -2593,7 +2627,7 @@ jobs:
                 if (Test-Path $srgb) { Copy-Item $srgb (Join-Path $root 'console_vtx2_pre_scan.rgb') -Force }
                 Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
               }
-              if (-not $snapPre -and ($dj -match 'VGPU-MSDD-SNAPSHOT')) {
+              if (-not $snapPre -and ($dj -match ($cellMark + ' VGPU-MSDD-SNAPSHOT'))) {
                 # Late snapshot: after the handoff the console is on the
                 # virtio-gpu scanout resource; keep both frames.
                 for ($sTry = 0; $sTry -lt 4; $sTry++) {
@@ -2606,13 +2640,13 @@ jobs:
                 if (Test-Path $rgb) { Copy-Item $rgb (Join-Path $root 'console_vtx2_late.rgb') -Force }
                 Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
               }
-              if ($dj -match 'VGPU-LADDER-DONE') {
+              if ($dj -match ($cellMark + ' VGPU-LADDER-DONE')) {
                 $ladderDone = $true
                 $stopWhy = 'ladder-done-disk'
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match 'VGPU-AFTER-SLEEP') {
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
                 $stopWhy = 'after-sleep-disk'
                 Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
@@ -2697,14 +2731,21 @@ jobs:
           # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
           $journal = Find-DiskJournal $img $markerPrefix
           if ($journal -ne '') {
-            # Per-cell host copy: the AMD-V cell boots the same winpe.img after
-            # this cell and its read-back must not overwrite the VT-x journal in
-            # the artifact set.  The shared name is kept for the assert step
-            # that runs next (VT-x cell only so far).
+            # Per-cell host copy: the AMD-V cell boots a pristine winpe-amd.img
+            # copy of this image (doc §3.18) and its read-back must not
+            # overwrite the VT-x journal in the artifact set.  The shared name
+            # is kept for the assert step that runs next.
             $journal | Set-Content (Join-Path $root 'vgpu-s3-journal_vtx2.txt')
             Copy-Item (Join-Path $root 'vgpu-s3-journal_vtx2.txt') (Join-Path $root 'vgpu-s3-journal.txt') -Force
             Write-Output ("S3 journal read back: {0} B (stop={1})" -f $journal.Length, $stopWhy)
           } else {
+            # Write the cell's journal file unconditionally (empty here): the
+            # flat assert reads vgpu-s3-journal_flat.txt, never the shared
+            # vgpu-s3-journal.txt, so a stale journal from another cell can
+            # never satisfy the flat stage 5 (run 807aa67: the flat step found
+            # no journal yet vgpu-s3-journal.txt still held the AMD-V capture).
+            '' | Set-Content (Join-Path $root 'vgpu-s3-journal_flat.txt')
+            Copy-Item (Join-Path $root 'vgpu-s3-journal_flat.txt') (Join-Path $root 'vgpu-s3-journal.txt') -Force
             Write-Output "no S3 journal in the disk image - the ladder never ran or the device was absent"
           }
           $panic = $false
@@ -2744,7 +2785,7 @@ jobs:
             Png           = (Join-Path $root 'console_vtx2.png')
             DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
             MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-VTX2"
-            S3Journal     = (Join-Path $root 'vgpu-s3-journal.txt')
+            S3Journal     = (Join-Path $root 'vgpu-s3-journal_flat.txt')
             RequireLoader = $true
             RequireConsole = $true
             RequireS3     = $true
@@ -2758,11 +2799,14 @@ jobs:
           Write-Output "::notice title=winpe-merged-assert::$verdict"
           # The S3 evidence is gated by assert-winpe.ps1's stage 5
           # (-RequireS3, passed in $assertArgs); repeated here for the summary.
-          $journalPath = Join-Path $root 'vgpu-s3-journal.txt'
+          $journalPath = Join-Path $root 'vgpu-s3-journal_flat.txt'
           if (Test-Path $journalPath) {
             $j = Get-Content $journalPath -Raw
-            $done = if ($j -match 'VGPU-LADDER-DONE') { 'yes' } else { 'no' }
-            $after = if ($j -match 'VGPU-AFTER-SLEEP rc=(\d+)') { "rc=$($Matches[1])" } else { 'absent' }
+            # Match THIS cell's expanded marker, not a bare "VGPU-...": the
+            # read-back window is raw disk bytes (docs/WINPE_VGPU_S3.md §3.18).
+            $jMark = [regex]::Escape("$($env:WINPE_MARKER_PREFIX)-VTX2") + '-\d{1,5}-\d{1,5}'
+            $done = if ($j -match ($jMark + ' VGPU-LADDER-DONE')) { 'yes' } else { 'no' }
+            $after = if ($j -match ($jMark + ' VGPU-AFTER-SLEEP rc=(\d+)')) { "rc=$($Matches[1])" } else { 'absent' }
             Write-Output "::notice title=winpe-s3-journal::ladder_done=$done after_sleep=$after"
             "winpe_s3_ladder_done=$done" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
             "winpe_s3_after_sleep=$after" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -2781,10 +2825,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:WINPE_WORK 'run'
           $bochs = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
-          $img   = Join-Path $env:WINPE_WORK 'winpe.img'
+          # Pristine copy made before the VT-x cell booted winpe.img: the AMD-V
+          # journal read-back is a raw 64 KiB window from its anchor, and the
+          # shared image's freed clusters still held the VT-x journal (run
+          # 50508833570: the AMD-V guest was stopped 2 s after the ladder
+          # started on the stale VTX "VGPU-LADDER-DONE"; see §3.18 of
+          # docs/WINPE_VGPU_S3.md).
+          $img   = Join-Path $env:WINPE_WORK 'winpe-amd.img'
           $fw    = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
           $vga   = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
-          if (-not (Test-Path $img)) { throw "the WinPE disk is missing - the media build failed" }
+          if (-not (Test-Path $img)) { throw "the pristine AMD-V WinPE disk is missing - the media build failed" }
           if (-not (Test-Path $bochs)) { throw "bochs-win64 is missing" }
           $com1  = Join-Path $root 'com1_amd2.out'
           $com2  = Join-Path $root 'com2_amd2.out'
@@ -2873,7 +2923,7 @@ jobs:
           }
           # The guest's marker, read back out of the disk image bytes: same
           # shape as the VT-x arm's scan; only this cell's -AMD2 suffix is
-          # searched, so a bare or -VTX2 marker on the shared image is never
+          # searched, so a bare or -VTX2 marker on winpe-amd.img is never
           # attributed to this guest.
           function Find-DiskMarker([string]$Path, [string]$Prefix) {
             if (-not [System.IO.File]::Exists($Path)) { return "" }
@@ -2926,9 +2976,16 @@ jobs:
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
                     # Anchor on THIS cell's expanded marker ($Marker is
-                    # "...-VTX2" or "...-AMD2"): the shared winpe.img already
-                    # holds the VT-x journal when the AMD-V cell boots, so a
-                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    # "...-VTX2" or "...-AMD2").  The anchor only chooses where
+                    # the RAW 64 KiB window starts; it does not make the window
+                    # this cell's journal.  Run 50508833570 (807aa67): the
+                    # shared winpe.img's freed FAT clusters still held the
+                    # VT-x journal, so the AMD-V window carried the stale
+                    # "-VTX2-... VGPU-LADDER-DONE" and the host stopped the
+                    # AMD-V guest 2 s after its first journal write.  The AMD-V
+                    # cell now boots a pristine winpe-amd.img and every marker
+                    # match in the stop conditions carries this cell's expanded
+                    # marker (see below and docs/WINPE_VGPU_S3.md §3.18).
                     $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
@@ -3028,11 +3085,21 @@ jobs:
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
             # debug lines), so the snapshot markers and stop conditions come
-            # from the journal read back out of the winpe.img bytes.  Scanned
-            # every poll: the early snapshot must beat the PnP workaround.
+            # from the journal read back out of the winpe-amd.img bytes.
+            # Scanned every poll: the early snapshot must beat the PnP
+            # workaround.
             $dj = Find-DiskJournal $img $markerPrefix
             if ($dj -ne '') {
-              if (-not $snapEarly -and ($dj -match 'console snapshot wait start')) {
+              # This cell's expanded marker, "<prefix>-AMD2-<n>-<n>".  The
+              # window is RAW disk bytes (not a FAT walk), so a bare "VGPU-..."
+              # could come from the other cell's stale clusters and stop this
+              # cell early (run 50508833570: the host killed the AMD-V guest
+              # 2 s after its first journal write on the stale VTX
+              # "VGPU-LADDER-DONE").  Every match below must carry THIS cell's
+              # marker; the early snapshot additionally requires this cell's
+              # VGPU-LADDER-START right before the wait line.
+              $cellMark = [regex]::Escape($markerPrefix) + '-\d{1,5}-\d{1,5}'
+              if (-not $snapEarly -and ($dj -match ($cellMark + ' VGPU-LADDER-START[\s\S]{0,400}\[diag\] console snapshot wait start'))) {
                 # Early snapshot: the ladder writes this before the PnP
                 # workaround and waits ~15 s, so the copy is the console on the
                 # VBE framebuffer (MSBDD), before the display handoff.
@@ -3046,7 +3113,7 @@ jobs:
                 if (Test-Path $srgb) { Copy-Item $srgb (Join-Path $root 'console_amd2_pre_scan.rgb') -Force }
                 Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
               }
-              if (-not $snapPre -and ($dj -match 'VGPU-MSDD-SNAPSHOT')) {
+              if (-not $snapPre -and ($dj -match ($cellMark + ' VGPU-MSDD-SNAPSHOT'))) {
                 # Late snapshot: after the handoff the console is on the
                 # virtio-gpu scanout resource; keep both frames.
                 for ($sTry = 0; $sTry -lt 4; $sTry++) {
@@ -3059,13 +3126,13 @@ jobs:
                 if (Test-Path $rgb) { Copy-Item $rgb (Join-Path $root 'console_amd2_late.rgb') -Force }
                 Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
               }
-              if ($dj -match 'VGPU-LADDER-DONE') {
+              if ($dj -match ($cellMark + ' VGPU-LADDER-DONE')) {
                 $ladderDone = $true
                 $stopWhy = 'ladder-done-disk'
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match 'VGPU-AFTER-SLEEP') {
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
                 $stopWhy = 'after-sleep-disk'
                 Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
@@ -3188,7 +3255,10 @@ jobs:
             Framebuffer   = (Join-Path $root 'console_amd2.rgb')
             ScreenGeom    = '1280x800x32'
             Png           = (Join-Path $root 'console_amd2.png')
-            DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
+            # The same pristine copy the AMD-V boot step used (doc §3.18):
+            # the shared winpe.img carries the VT-x cell's journal in its freed
+            # clusters and the raw 64 KiB read-back would see it.
+            DiskImage     = (Join-Path $env:WINPE_WORK 'winpe-amd.img')
             MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-AMD2"
             S3Journal     = (Join-Path $root 'vgpu-s3-journal_amd2.txt')
             RequireLoader = $true
@@ -3208,8 +3278,11 @@ jobs:
           $journalPath = Join-Path $root 'vgpu-s3-journal_amd2.txt'
           if (Test-Path $journalPath) {
             $j = Get-Content $journalPath -Raw
-            $done = if ($j -match 'VGPU-LADDER-DONE') { 'yes' } else { 'no' }
-            $after = if ($j -match 'VGPU-AFTER-SLEEP rc=(\d+)') { "rc=$($Matches[1])" } else { 'absent' }
+            # Match THIS cell's expanded marker, not a bare "VGPU-...": the
+            # read-back window is raw disk bytes (docs/WINPE_VGPU_S3.md §3.18).
+            $jMark = [regex]::Escape("$($env:WINPE_MARKER_PREFIX)-AMD2") + '-\d{1,5}-\d{1,5}'
+            $done = if ($j -match ($jMark + ' VGPU-LADDER-DONE')) { 'yes' } else { 'no' }
+            $after = if ($j -match ($jMark + ' VGPU-AFTER-SLEEP rc=(\d+)')) { "rc=$($Matches[1])" } else { 'absent' }
             Write-Output "::notice title=winpe-s3-journal-amd::ladder_done=$done after_sleep=$after"
             "winpe_s3_amd_ladder_done=$done" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
             "winpe_s3_amd_after_sleep=$after" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -3494,7 +3567,11 @@ jobs:
             # every poll: the early snapshot must beat the PnP workaround.
             $dj = Find-DiskJournal $img $markerPrefix
             if ($dj -ne '') {
-              if (-not $snapEarly -and ($dj -match 'console snapshot wait start')) {
+              # This cell's expanded marker, "<prefix>-VTX2-<n>-<n>"; the
+              # window is RAW disk bytes, so match only this cell's marker
+              # (docs/WINPE_VGPU_S3.md §3.18).
+              $cellMark = [regex]::Escape($markerPrefix) + '-\d{1,5}-\d{1,5}'
+              if (-not $snapEarly -and ($dj -match ($cellMark + ' VGPU-LADDER-START[\s\S]{0,400}\[diag\] console snapshot wait start'))) {
                 # Early snapshot: the ladder writes this before the PnP
                 # workaround and waits ~15 s, so the copy is the console on the
                 # VBE framebuffer (MSBDD), before the display handoff.
@@ -3508,7 +3585,7 @@ jobs:
                 if (Test-Path $srgb) { Copy-Item $srgb (Join-Path $root 'console_flat_pre_scan.rgb') -Force }
                 Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
               }
-              if (-not $snapPre -and ($dj -match 'VGPU-MSDD-SNAPSHOT')) {
+              if (-not $snapPre -and ($dj -match ($cellMark + ' VGPU-MSDD-SNAPSHOT'))) {
                 # Late snapshot: after the handoff the console is on the
                 # virtio-gpu scanout resource; keep both frames.
                 for ($sTry = 0; $sTry -lt 4; $sTry++) {
@@ -3521,13 +3598,13 @@ jobs:
                 if (Test-Path $rgb) { Copy-Item $rgb (Join-Path $root 'console_flat_late.rgb') -Force }
                 Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
               }
-              if ($dj -match 'VGPU-LADDER-DONE') {
+              if ($dj -match ($cellMark + ' VGPU-LADDER-DONE')) {
                 $ladderDone = $true
                 $stopWhy = 'ladder-done-disk'
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match 'VGPU-AFTER-SLEEP') {
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
                 $stopWhy = 'after-sleep-disk'
                 Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
@@ -3679,8 +3756,11 @@ jobs:
           $journalPath = Join-Path $root 'vgpu-s3-journal.txt'
           if (Test-Path $journalPath) {
             $j = Get-Content $journalPath -Raw
-            $done = if ($j -match 'VGPU-LADDER-DONE') { 'yes' } else { 'no' }
-            $after = if ($j -match 'VGPU-AFTER-SLEEP rc=(\d+)') { "rc=$($Matches[1])" } else { 'absent' }
+            # Match THIS cell's expanded marker, not a bare "VGPU-...": the
+            # read-back window is raw disk bytes (docs/WINPE_VGPU_S3.md §3.18).
+            $jMark = [regex]::Escape("$($env:WINPE_MARKER_PREFIX)-VTX2") + '-\d{1,5}-\d{1,5}'
+            $done = if ($j -match ($jMark + ' VGPU-LADDER-DONE')) { 'yes' } else { 'no' }
+            $after = if ($j -match ($jMark + ' VGPU-AFTER-SLEEP rc=(\d+)')) { "rc=$($Matches[1])" } else { 'absent' }
             Write-Output "::notice title=winpe-s3-journal::ladder_done=$done after_sleep=$after"
             "winpe_s3_ladder_done=$done" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
             "winpe_s3_after_sleep=$after" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -3796,9 +3876,16 @@ jobs:
                   $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $len)
                   if (-not $found) {
                     # Anchor on THIS cell's expanded marker ($Marker is
-                    # "...-VTX2" or "...-AMD2"): the shared winpe.img already
-                    # holds the VT-x journal when the AMD-V cell boots, so a
-                    # generic anchor would stop the AMD-V scan on VT-x evidence.
+                    # "...-VTX2" or "...-AMD2").  The anchor only chooses where
+                    # the RAW 64 KiB window starts; it does not make the window
+                    # this cell's journal.  Run 50508833570 (807aa67): the
+                    # shared winpe.img's freed FAT clusters still held the
+                    # VT-x journal, so the AMD-V window carried the stale
+                    # "-VTX2-... VGPU-LADDER-DONE" and the host stopped the
+                    # AMD-V guest 2 s after its first journal write.  The AMD-V
+                    # cell now boots a pristine winpe-amd.img and every marker
+                    # match in the stop conditions carries this cell's expanded
+                    # marker (see below and docs/WINPE_VGPU_S3.md §3.18).
                     $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }

@@ -513,6 +513,20 @@ if ($RequireConsole -and $Png -ne "" -and -not [System.IO.File]::Exists($Png)) {
 # reads that journal back out of the disk image bytes into vgpu-s3-journal.txt
 # and passes it as -S3Journal.  This stage requires the GUEST's OWN markers in
 # it; the Bochs log or the host's stop reason is never substituted for them.
+#
+# The read-back is a RAW 64 KiB linear window from the cell's anchor, not a
+# FAT walk: a window that spilled into freed clusters can carry the OTHER
+# cell's journal, or a fragmented mix of both (measured: the genuine older AMD
+# captures already mixed AMD2 and stale VTX2 clusters).  Run 50508833570
+# (807aa67) is the failure this guards: the AMD-V capture had one AMD2 line and
+# then the VT-x journal, and the stale "-VTX2-... VGPU-LADDER-DONE" passed
+# stage 5 while the AMD-V guest had been stopped 2 s after its first journal
+# write (docs/WINPE_VGPU_S3.md §3.18).  -MarkerPrefix carries the cell token
+# ("...-VTX2" / "...-AMD2"): the four VGPU-* marker lines must carry THIS
+# cell's expanded marker, and stage 5b needs this cell's own
+# VGPU-POWERCFG-DONE line (written after the PnP workaround, before the
+# viogpudo sections) so the generic binding sections cannot be the previous
+# cell's.  Foreign bytes in the window are reported as a note, not a pass.
 # ---------------------------------------------------------------------------
 $s3Markers = [ordered]@{
     'VGPU-LADDER-START'     = 'VGPU-LADDER-START'
@@ -521,6 +535,12 @@ $s3Markers = [ordered]@{
     'VGPU-LADDER-DONE'      = 'VGPU-LADDER-DONE'
     '=== powercfg /a ==='   = '=== powercfg /a ==='
 }
+# The cell token from -MarkerPrefix: "...-VTX2" or "...-AMD2".
+$cellTag = ""
+if ($MarkerPrefix -match '-(VTX2|AMD2)$') { $cellTag = $Matches[1] }
+$otherTag = ""
+if ($cellTag -eq 'VTX2') { $otherTag = 'AMD2' }
+elseif ($cellTag -eq 'AMD2') { $otherTag = 'VTX2' }
 $s3JournalText = ""
 $s3Measured = $false
 if ($S3Journal -ne "") {
@@ -528,16 +548,32 @@ if ($S3Journal -ne "") {
     $s3Measured = [System.IO.File]::Exists($S3Journal)
 }
 $s3Missing = @()
+$journalHasForeign = $false
 if ($s3Measured) {
+    if (($otherTag -ne "") -and ($s3JournalText -match ('-' + $otherTag + '-'))) {
+        $journalHasForeign = $true
+    }
     foreach ($s3Want in $s3Markers.Keys) {
-        if (-not $s3JournalText.Contains($s3Markers[$s3Want])) { $s3Missing += $s3Want }
+        $s3Val = $s3Markers[$s3Want]
+        if (($cellTag -ne "") -and $s3Val.StartsWith('VGPU-')) {
+            # The marker lines carry the guest's own %MARK%: require THIS
+            # cell's expanded marker, not a stale line from the other cell.
+            $s3Pat = [regex]::Escape($MarkerPrefix) + '-\d{1,5}-\d{1,5} ' + [regex]::Escape($s3Val)
+            if (-not [regex]::IsMatch($s3JournalText, $s3Pat)) { $s3Missing += $s3Want }
+        } elseif (-not $s3JournalText.Contains($s3Val)) {
+            $s3Missing += $s3Want
+        }
     }
 }
 $stage5 = $s3Measured -and ($s3Missing.Count -eq 0)
 if ($s3Measured) {
-    Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f $(if ($stage5) { "PASS" } else { "FAIL" }),
-        $(if ($stage5) { "the guest's own journal carries all five S3 markers" }
-          else { "the guest's journal lacks: $($s3Missing -join ', ')" }))
+    $stage5Why = if ($stage5) { "the guest's own journal carries all five S3 markers" }
+                  elseif ($cellTag -ne "") { "the guest's journal lacks: $($s3Missing -join ', ') (each VGPU-* line must carry this cell's -$cellTag- marker)" }
+                  else { "the guest's journal lacks: $($s3Missing -join ', ')" }
+    Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f $(if ($stage5) { "PASS" } else { "FAIL" }), $stage5Why)
+    if ($journalHasForeign) {
+        Write-Output ("note: the raw 64 KiB journal window also contains -$otherTag- bytes (fragmented/stale clusters); only -$cellTag- lines count as this cell's evidence")
+    }
 } elseif ($RequireS3) {
     Write-Output ("stage 5 s3 ladder : FAIL  ({0})" -f `
         $(if ($S3Journal -eq "") { "no -S3Journal was passed" } else { "no S3 journal at '$S3Journal'" }))
@@ -607,6 +643,20 @@ if ($s3Measured -and $s3JournalText.Contains('=== viogpudo driver presence ===')
     }
     if ($log -notmatch 'virtio-gpu: DRIVER_OK') {
         $stage5b = $false; $s3BindingWhy += 'the driver never set DRIVER_OK on the virtio-gpu (its virtio queues did not come up)'
+    }
+    if ($cellTag -ne "") {
+        # The binding sections above are generic text: a raw journal window
+        # that holds the OTHER cell's complete ladder satisfies them too (run
+        # 50508833570: the AMD-V capture's binding sections were the VT-x
+        # cell's).  This cell's own VGPU-POWERCFG-DONE line is written right
+        # after the PnP workaround and before the viogpudo sections, so its
+        # absence means the guest never reached them and the sections in the
+        # window are not this cell's evidence.
+        $ownPowercfg = [regex]::Escape($MarkerPrefix) + '-\d{1,5}-\d{1,5} VGPU-POWERCFG-DONE'
+        if (-not [regex]::IsMatch($s3JournalText, $ownPowercfg)) {
+            $stage5b = $false
+            $s3BindingWhy += "the journal has no -$cellTag- marked VGPU-POWERCFG-DONE line, so the binding sections in the raw window are not this cell's (stale bytes from the previous cell)"
+        }
     }
 }
 if ($null -ne $stage5b) {
@@ -678,6 +728,7 @@ if ($RequireS3 -and -not $stage5) {
     if ($S3Journal -eq "") { $why += "no -S3Journal was passed" }
     elseif (-not $s3Measured) { $why += "no S3 journal at '$S3Journal'" }
     else { $why += "the guest's journal lacks: " + ($s3Missing -join ', ') }
+    if ($journalHasForeign) { $why += "the raw 64 KiB window also contains -$otherTag- bytes (stale/fragmented clusters) - only -$cellTag- lines count" }
     $errors.Add("MISSING: stage 5 (S3 ladder) - -RequireS3 was passed, " + ($why -join "; "))
     $gateFailed = $true
 }

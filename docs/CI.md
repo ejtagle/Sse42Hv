@@ -3232,9 +3232,10 @@ so the device read an unrelated guest page as the ring and its used writes
 landed on the same page's "avail" fields - the self-sustaining loop, the
 1 GB log, the never-processed commands and the missing scanout.  Fixed.
 The AMD-V cell (run 50456890810) booted green but stage 5b failed: the
-AMD-V log has **no virtio-gpu register access at all** - the driver never
-touches the device on AMD-V; that is a separate open issue.  See
-`docs/WINPE_VGPU_S3.md` §3.15, §6 item 11.
+AMD-V log has **no virtio-gpu register access at all**.  That was later found
+to be the host stopping the AMD-V guest on the stale VT-X journal read-back,
+not the driver: see the run 50508833570 update below and
+`docs/WINPE_VGPU_S3.md` §3.15, §3.18, §6 item 11.
 
 **Update (2026-12-19, run 50460062730 / `8dd24a9`): the command path works;
 the handoff does not run yet.**  The ring dump is right (desc=0xbfeea000,
@@ -3246,7 +3247,9 @@ fixed.  Only that one command arrives: no CreateResource/AttachBacking/
 SetScanout, so the DOD's CommitVidPn never runs and MSBDD stays the active
 display.  `SET_SCANOUT` now raises the display event (previously unraised).
 AMD-V: still no virtio-gpu register access at all; BAR0 low-offset (legacy
-window) and VBE access logs added.  See `docs/WINPE_VGPU_S3.md` §3.16.
+window) and VBE access logs added.  (Later found to be the host stopping the
+AMD-V guest on the stale VT-X journal, §3.18.)  See
+`docs/WINPE_VGPU_S3.md` §3.16.
 
 **Update (2026-12-19, flat WinPE experiment added): the `winpe off` S3 route.**
 The BCD `winpe` flag is what makes the ramdisk/WIM boot valid (`winpe off`
@@ -3270,6 +3273,25 @@ and armed S3, but the guest screen is the bugcheck
 `Stop code: CRITICAL_PROCESS_DIED`: no console, no ladder, no journal.  The
 flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
 See `docs/WINPE_VGPU_S3.md` §3.17.
+
+**Update (2026-12-19, run 50508833570 / `807aa67`): the AMD-V "driver never
+touches the virtio-gpu" is the journal read-back, not the driver.**  The
+AMD-V `vgpu-s3-journal_amd2.txt` capture is the VT-X journal after its first
+~300 bytes: the VT-X cell runs first and leaves its journal in the shared
+`winpe.img`'s freed clusters, and the host's raw 64 KiB window from the AMD-V
+anchor returned `-VTX2-... VGPU-LADDER-DONE`.  The job log shows the AMD-V
+cell stopped at `+829 s` (`stop=ladder-done-disk`), two seconds after the
+early snapshot at `+827 s` and during the ladder's 15 s wait - before
+`pnputil /remove-device`/`scan-devices`, before `viogpudo.sys` existed and
+before the driver could touch the device.  The "bound, Started, `oem0.inf`,
+`viogpudo.sys PRESENT`" evidence was that stale VT-X journal; the AMD-V
+`bochs_amd2.log` has no rescan after 92.8 s and ends at 140.1 s emulated.
+Fix: a pristine `winpe-amd.img` copy for the AMD-V cell (made before the VT-X
+cell boots `winpe.img`), this cell's expanded marker on every stop-condition
+and journal match, and a stage-5b own-cell `VGPU-POWERCFG-DONE` gate; the
+assert now reports foreign `-VTX2-`/`-AMD2-` bytes as a note and never counts
+them.  Next run must show the AMD-V rescan and the driver's `virtio-gpu:`
+accesses.  See `docs/WINPE_VGPU_S3.md` §3.18.
 
 ### What it does not prove
 

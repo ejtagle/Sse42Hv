@@ -51,8 +51,9 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50443489227 (`a7baabf`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x cell **GREEN** (stages 1-5, 5b; queues + `DRIVER_OK`; no scanout this run); AMD-V: ladder done, boot step failed on a PowerShell self-copy in the alt-frame code | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 | 50446117702 (`bed0483`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **stall + 1 GB log flood** (5,478,166 `used push q=0 head=0 len=0` at one emulated timestamp): the **vring_desc flags/next offsets** were 2 bytes off, so command chains stopped at the head, the responses were never written and the driver retried; stage 5/5b FAIL | **WinPE only** | n/a |
 | 50452014013 (`2f8476f`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **flood persists** after the ring-offset fix (1,047 MB artifact; 5,477,712 used pushes at one timestamp; heads 2310/31992 then 0; no `ctrl cmd`; stage 5/5b FAIL; 1824 s) | **WinPE only** | n/a |
-| 50456890810 (`0a32b37`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: stage 5b PASS (bounded drain; **hollow**: the dump shows q0 `desc=avail=used=0xbfee0000` - the queue address masks dropped bytes 0-1); AMD-V: boot green, stage 5b FAIL (the driver never touched the device: no virtio-gpu register access in the log) | **WinPE only** | rc=0, no sleep |
-| 50460062730 (`8dd24a9`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **green** (stages 1-5, 5b; the mask fix works: the ring is right, `SET_SCANOUT`... n/a, `ctrl cmd 0x0100` processed, ISR read; no `CreateResource` yet - the handoff does not run); AMD-V: boot green, stage 5b FAIL (no virtio-gpu access) | **WinPE only** | rc=0, no sleep |
+| 50456890810 (`0a32b37`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: stage 5b PASS (bounded drain; **hollow**: the dump shows q0 `desc=avail=used=0xbfee0000` - the queue address masks dropped bytes 0-1); AMD-V: boot green, stage 5b FAIL (the driver never touched the device: no virtio-gpu register access in the log; later shown to be the host stopping the guest before the driver ran - §3.18) | **WinPE only** | rc=0, no sleep |
+| 50460062730 (`8dd24a9`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **green** (stages 1-5, 5b; the mask fix works: the ring is right, `SET_SCANOUT`... n/a, `ctrl cmd 0x0100` processed, ISR read; no `CreateResource` yet - the handoff does not run); AMD-V: boot green, stage 5b FAIL (no virtio-gpu access; same stale-journal early stop - §3.18) | **WinPE only** | rc=0, no sleep |
+| 50508833570 (`807aa67`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **green**; AMD-V: stage 5b FAIL - the "bound, Started, `oem0.inf`" evidence was the VT-X journal in the shared `winpe.img`'s freed clusters (the AMD-V capture: one AMD2 line, then the VTX2 journal); the host stopped the AMD-V guest at `+829 s`, 2 s after the ladder started, before the PnP workaround (the driver never ran). §3.18 | **WinPE only** | n/a |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1285,15 +1286,16 @@ Local MSVC rebuild OK; SHA256SUMS 0018 -> `15E46E94...`.  The dump, the
 per-pop log, the 16-entry drain cap and the malformed-head skip stay for
 the next run.
 
-**AMD-V cell: the driver never touched the device.**  The run's AMD-V boot
-was green (stage 2/3/4, the five S3 markers, `console_amd2_pre` 57%) but
-stage 5b failed on all three virtio checks: the AMD-V Bochs log contains
-**no `virtio-gpu:` register access at all** (only the init line "Sse42Hv
-virtio-gpu 2D present at device 5"), although the device is bound, Started,
-with IRQ 10 routed (PIRQA# 0x0a then 0x8a, `new IRQ line = 10`).  So on
-AMD-V viogpudo's `StartDevice`/`VioGpuAdapterInit` ends before touching
-BAR1 (or the DOD never gets to HWInit); that is a separate, new failure
-mode from the VT-x path and is open (6 item 11).
+**AMD-V cell: the driver never touched the device - later found to be the
+host stopping the guest, not the driver (§3.18).**  The run's AMD-V boot was
+green at stage 2/3/4 (the `console_amd2_pre` early snapshot 57%) and stage 5b
+failed on all three virtio checks: the AMD-V Bochs log contains **no
+`virtio-gpu:` register access at all** (only the init line "Sse42Hv
+virtio-gpu 2D present at device 5").  The "bound, Started, IRQ 10 routed"
+evidence was read from a journal capture that was the VT-x cell's stale
+journal: in this and every later run the host stopped the AMD-V guest 2 s
+after the ladder started, before the PnP workaround, so the driver never
+ran.  See §3.18.
 
 ### 3.16 Run 50460062730 (`8dd24a9`): the command path works; the handoff does not run yet
 
@@ -1330,9 +1332,10 @@ driver's `ThreadWork`/`ConfigChanged` (`GetDisplayInfo` +
 until a scanout exists, so it is not by itself the reason the first
 `CommitVidPn` does not run.
 
-**AMD-V: still no virtio-gpu register access at all** (run 50460062730:
-bound, Started, IRQ routed; the dump is never printed because no BAR1
-write ever arrives).  Added diagnostics in this commit: the first 12 BAR0
+**AMD-V: still no virtio-gpu register access at all** (run 50460062730; the
+AMD-V capture was again the VT-x journal - the host stopped the AMD-V guest
+2 s after the ladder started, §3.18 - and the dump is never printed because
+the driver never ran).  Added diagnostics in this commit: the first 12 BAR0
 LFB accesses with offset < 0x40 (the legacy virtio header window at
 BAR0+0x00..0x14: a driver that falls back to legacy virtio reads/writes
 there), the first 8 BAR2 VBE accesses, and the existing BAR assignment
@@ -1418,8 +1421,93 @@ flat boot reaches the kernel and BSODs `CRITICAL_PROCESS_DIED`.**
   next step is to identify the critical process that dies (kernel debug or
   the guest's own crash context) before the S3 ladder can run under
   `winpe off`.
-* Also: the AMD-V ramdisk cell is still red on stage 5b (the driver never
-  touches the virtio-gpu there); the VT-x ramdisk cell is green.
+* Also: the AMD-V ramdisk cell is still red on stage 5b - see §3.18: the
+  "driver never touches the virtio-gpu" is the host stopping the guest before
+  the driver runs; the VT-x ramdisk cell is green.
+
+### 3.18 Run 50508833570 (`807aa67`): the AMD-V "driver never touches the virtio-gpu" is the journal read-back, not the driver
+
+The AMD-V stage-5b failure of runs 50456890810 (§3.15) and 50460062730 (§3.16)
+is not a virtio-gpu, Dxgk or hypervisor defect: **the host stopped the AMD-V
+guest two seconds after the S3 ladder started, before the PnP workaround and
+before `viogpudo.sys` was installed.**  `Find-DiskJournal` reads a raw 64 KiB
+linear window from the cell's anchor, not a FAT walk, and the merged cells
+shared one `winpe.img`: the VT-x cell runs first and leaves its journal on the
+FAT32 volume; the AMD-V cell deletes that file, but its freed clusters still
+hold it.  The AMD-V window returned the VT-x journal after the first AMD-V
+lines, and the stale `-VTX2-... VGPU-LADDER-DONE` made the host stop the guest
+at `+829 s`, two seconds after the early snapshot at `+827 s`.
+
+Evidence (run 50508833570, `807aa67`):
+
+* `vgpu-s3-journal_amd2.txt` is the VT-x journal after its first ~300 bytes:
+  `AMD2` appears once (the anchor, byte 34), `VTX2` eight times (bytes 9945,
+  14086, 16435, ..., 20002); the first two lines are the AMD-V guest's
+  (`...-AMD2-... VGPU-LADDER-START` and `[diag] console snapshot wait start
+  16:32:54.16`, the latter with the AMD-V wall time), the rest is the stale
+  VT-x journal (16:16:00), including `...-VTX2-... VGPU-AFTER-SLEEP rc=0` and
+  `VGPU-LADDER-DONE`.  The genuine AMD-V content is only those first two
+  lines: no `[diag] console snapshot wait end` (the 15 s `ping -n 16` wait
+  never finished), no `pnputil /remove-device`/`scan-devices`, no
+  `=== viogpudo driver presence ===`.
+* Job log: `+349 s: 2-CPU SVM EBS handoff seen`, `+827 s: early console
+  snapshot taken`, `+829 s: S3 ladder DONE found in the disk journal -
+  stopping`, `2-CPU SVM boot wall: 829.4 s (stop: ladder-done-disk)`.  The
+  same pattern is in runs 50460062730 (`+933 s` snapshot, `+935 s` stop) and
+  50504491061 (`+943 s`, `+945 s`); the VT-x cell in those runs ran to
+  `+1068 s`/`+1105 s` (and `+1000 s` here) and its journal is genuine
+  (`VTX2` only).
+* `bochs_amd2.log` ends at emulated 140.1 s, about 4 s after the AMD-V
+  guest's wait start (the guest's `%TIME%` 16:32:54 against Bochs' `time0`
+  16:30:38).  The VT-x cell of the same run shows what the AMD-V guest was
+  denied: wait start 16:16:00.51 (~133 s emulated from `time0` 16:13:48),
+  wait end 16:16:15.65 (~148 s), PnP rescan at 149.47 s (`PIRQ A# = 0x05`,
+  `new IRQ line = 5`, BARs zeroed and reassigned), driver init at 149.56 s.
+  The AMD-V log shows no PCI re-enumeration after 92.8 s: no `new IRQ line`,
+  no BAR rewrite, no `PIRQ` change - the VT-x cell was still running when the
+  AMD-V guest was killed.
+* Stage 5 ("the guest's own S3 ladder") and the journal half of stage 5b
+  (`Status: Started`, `oem0.inf`, `viogpudo.sys PRESENT`, `VioGpuDod`) passed
+  on those stale VT-x lines.  The AMD-V guest's `IRQ 10` is from the boot
+  enumeration (12.38 s / 91.9 s), not from a driver start.
+* AMD-V binding is not CPU-vendor specific: the older genuine AMD journals
+  (50409122606 `wp-52cb41c`, 50420990579 `wp-00538b9`, 50394889870 `wp-958365b`)
+  show the PnP workaround and `oem0.inf`/`Status: Started` on AMD-V.  Earlier
+  captures were already fragmented (mixed `AMD2` and stale `VTX2` clusters -
+  e.g. wp-52cb41c, wp-00538b9): the old substring stage 5 could pass on the
+  VT-X `VGPU-BEFORE-SLEEP`/`AFTER-SLEEP`/`LADDER-DONE` lines even when the
+  AMD-V guest's own ladder had not finished (wp-00538b9 has only the AMD2
+  `VGPU-LADDER-START` and `VGPU-POWERCFG-DONE`).  In run 50508833570 the
+  early-snapshot wait leaves only the first two AMD-V lines in the window at
+  the host's first read, so the stale line stops the guest before it can
+  finish.
+
+**Fix** (same commit):
+
+* `winpe.yml`: the FAT32 build step saves a pristine `winpe-amd.img` copy
+  before the VT-x cell boots `winpe.img`; the AMD-V boot and assert steps use
+  the copy, so the raw window can no longer see the VT-x journal.  The stop
+  conditions in all three cells match only THIS cell's expanded marker
+  (`$markerPrefix-<n>-<n> VGPU-...`), and the early-snapshot trigger requires
+  this cell's `VGPU-LADDER-START` followed by `[diag] console snapshot wait
+  start` - a stale line can no longer stop a cell early.
+* `assert-winpe.ps1`: stage 5 requires this cell's own expanded marker on the
+  four `VGPU-*` lines; stage 5b additionally requires this cell's own
+  `VGPU-POWERCFG-DONE` line (written after the PnP workaround and before the
+  viogpudo sections), so the generic binding sections cannot be the other
+  cell's.  Foreign `-VTX2-`/`-AMD2-` bytes in the raw window are reported as a
+  note and never count as this cell's evidence.  The old strict substring
+  checks would have passed stage 5 on the stale VT-X markers.
+
+**What the next run must show.**  An AMD-V journal with `AMD2` markers, the
+`wait end`, the PnP workaround sections and `oem0.inf`/Started; the AMD-V
+Bochs log with the rescan (IRQ/BAR rewrite) and then `virtio-gpu:` register
+accesses, `queue 0/1 enabled`, `DRIVER_OK`, and the command/ISR path.  If the
+rescan and binding are genuine and the device is still untouched, only then
+is the remaining question a real AMD-V driver/Dxgk/hypervisor one (the next
+diagnostic would be the `DxgkCbReadDeviceSpace`/`DxgkCbMapMemory` path - kernel
+debug or a device-visible config-write/first-BAR-access trace - not the
+virtio-gpu registers).
 
 ## 4. What this proves, and what it does not
 
@@ -1725,14 +1813,24 @@ journal - not a sleep and not a bound viogpudo.
     ring memory holds.  The drain is capped at 16 and malformed heads are
     skipped so the run completes.
 
-11. **Open: on AMD-V the driver never touches the virtio-gpu registers.**
-    In run 50456890810 the AMD-V cell booted and passed stage 4 and the S3
-    ladder, but the AMD-V Bochs log has no `virtio-gpu:` register access
-    (only the init line; the device is bound, Started, IRQ 10 routed).  So
-    `VioGpuAdapterInit` does not reach the BAR on AMD-V, or the DOD never
-    calls HWInit there.  The VT-x cell's log shows the whole init; the
-    difference has to be found (PCI config access? resource list? class
-    read? something the AMD-V guest's PnP/ACPI path returns differently).
+11. **Resolved as a CI read-back defect: on AMD-V the driver never ran
+    because the host stopped the guest (§3.18).**  The "driver never touches
+    the virtio-gpu registers" of run 50456890810 (and every run since) was
+    the AMD-V guest being killed two seconds after the S3 ladder started:
+    the raw 64 KiB journal read-back returned the VT-x cell's stale journal
+    after the AMD-V anchor and the stale `-VTX2-... VGPU-LADDER-DONE` stopped
+    the host at `+829 s` (`early snapshot +827 s`), before the PnP workaround
+    and before `viogpudo.sys` existed.  The "bound, Started, `oem0.inf`,
+    `viogpudo.sys PRESENT`" evidence was that same stale VT-X journal.  The
+    older genuine AMD-V runs (50409122606, 50420990579, 50394889870) show the
+    PnP workaround and `oem0.inf` Started on AMD-V, so binding is not
+    CPU-vendor specific; the virtio-vga-era AMD-V cell was never allowed to
+    reach the driver.  Fix: a pristine `winpe-amd.img` for the AMD-V cell,
+    this cell's expanded marker on every stop-condition/journal match, and an
+    own-cell `VGPU-POWERCFG-DONE` gate in stage 5b.  The next run must show
+    the AMD-V rescan and the driver's `virtio-gpu:` accesses; if it does not,
+    the remaining question is a real AMD-V Dxgk/hypervisor one (kernel debug
+    or a config-write/first-BAR-access trace), not the virtio-gpu registers.
 
 12. **In progress: the flat (non-ramdisk) WinPE boot with `winpe off`**
     (this commit, `EXPERIMENT` steps in `winpe.yml`).  The flat image build
@@ -1771,6 +1869,13 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50508833570** (`807aa67`, VT-x green; AMD-V stage 5b red -
+  the AMD-V journal read-back is the VT-x journal, §3.18):
+  `tmp\winpe-artifacts\wp-807aa67\winpe-output\run\` - `vgpu-s3-journal_amd2.txt`
+  (one AMD2 line, then the stale VTX2 journal), `vgpu-s3-journal_vtx2.txt`,
+  `assertion_vtx2.txt`, `assertion_amd2.txt`, `bochs_amd2.log` (ends at
+  140.1 s emulated, no rescan), and `wp-807aa67-joblog.txt` (`+827 s` early
+  snapshot, `stop=ladder-done-disk` at `+829 s`).
 * Captured run **50460062730** (`8dd24a9`, command path works; VT-x green; handoff not run):
   `tmp\winpe-artifacts\wp-8dd24a9\winpe-output\run\` - the ring dump, `ctrl cmd`,
   `ISR read`, both assertions, the journal (MSBDD still Started).
