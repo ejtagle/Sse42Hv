@@ -3247,6 +3247,7 @@ jobs:
       # -----------------------------------------------------------------------
 
       - name: "EXPERIMENT: WinPE S3 / flat (non-ramdisk, winpe off): 2-CPU VT-x on core2_penryn_t9600"
+        if: always()
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -3643,6 +3644,7 @@ jobs:
       # records the sleep return must make it red.
 
       - name: "EXPERIMENT: WinPE S3 / flat: assert (console, marker, NPROC, S3 ladder, virtio-gpu)"
+        if: always()
         continue-on-error: true
         shell: pwsh
         run: |
