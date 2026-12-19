@@ -105,6 +105,13 @@ three were open; the answer is the second.
 > device.  Fixed (`pci_conf[0x06] = 0x10`); the virtio queue/backing/transfer/capture
 > fixes stay.  `powercfg /a` still lists S3 with only the WinPE reason.
 > See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.9, §6.
+>
+> **Update (2026-12-19, run 50437537090 / `2960fe9`): the modern virtio path is reached;**
+> the config-vector probe (`msix_config` read-back 0xffff -> `STATUS_DEVICE_BUSY`) and a
+> `full_reset()`-zeroed `num_scanouts` stop the driver's init.  Fixed (msix_config register,
+> `build_config()` in `full_reset()`).  Direction for S3 in WinPE: a flat (non-ramdisk) WinPE
+> boot with `winpe off` so the kernel and drivers stay genuine Windows (§6 item 8).
+> See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.10, §6.
 
 ## 1. The fixture
 

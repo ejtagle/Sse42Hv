@@ -46,6 +46,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50420990579 (`00538b9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; runtime MSBDD disable needs a reboot | WinPE + Graphics | rc=0, no sleep |
 | 50431021911 (`dc9449b`), 2026-12-19 (virtio-vga) | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; MSBDD node still Started | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 | 50435039825 (`31fb78d`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; stage 4 screen **PASS**; stage 5b **FAIL** (no queue/DRIVER_OK: PCI status lacked Capabilities List) | **WinPE only** (Graphics cleared) | rc=0, no sleep |
+| 50437537090 (`2960fe9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; stage 4 **PASS**; stage 5b **FAIL** (virtual stack reached the modern path: reset then FAILED; no queue: msix_config read-back 0xffff, num_scanouts zeroed) | **WinPE only** | rc=0, no sleep |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1024,6 +1025,45 @@ from `31fb78d` are unchanged and remain needed for the scanout path.
 (`late_scan`/`srgb` after the handoff, with the `pre` LFB frame as the
 before-handoff pair); stage 4 PASS, stage 5b PASS, both WinPE cells green.
 
+### 3.10 Run 50437537090 (`2960fe9`): the modern virtio path is reached; the config-vector probe and the reset of num_scanouts stop it
+
+Stage 4 screen PASS again (the pre-handoff LFB frame; 49.9% desktop, 42.8%
+console client, 1.22% text, 94 rows); stage 5b FAIL.  The PCI status fix
+worked: the driver's modern virtio layer now finds the caps and runs.
+The Bochs log shows the sequence in full:
+
+```
+149457571596i[VIRTIO] virtio-gpu: status=0, full reset (D3/S3 entry)
+149472385639i[VIRTIO] virtio-gpu: FAILED, tearing down
+```
+
+No `queue N enabled` between them: `VioGpuAdapterInit` failed after the
+reset, before the queue setup.  Two device defects explain it:
+
+1. **`msix_config` read-back.**  viogpudo's `vdev_get_msix_vector(-1)`
+   returns `VIRTIO_GPU_MSIX_CONFIG_VECTOR` = 0 (not `VIRTIO_MSI_NO_VECTOR`),
+   so `virtio_find_queues()` calls `set_config_vector(0)`: it writes
+   `msix_config = 0` and reads it back; the device answered `0xffff` (no
+   MSI-X), which the driver reads as `VIRTIO_MSI_NO_VECTOR` ->
+   `STATUS_DEVICE_BUSY` -> `goto error_find` -> `STATUS_FAILED`.
+2. **`full_reset()` zeroed `num_scanouts`.**  The driver resets the device
+   (status=0) at the start of init; `full_reset()` memsets `config[]` and did
+   not rebuild it, so `num_scanouts` read 0 and the driver's scanout/mode
+   loops (`m_u32NumScanouts`) would have been empty.
+
+**Fix (this commit):** store the config vector in a `msix_config` register
+(0xffff until the driver writes it) and rebuild the device config in
+`full_reset()` (`build_config()`: num_scanouts = 1); reset
+`device_feature_select` there too (the ctor's duplicate assignment is
+cleaned).  One-shot init logging is added (status writes, common-config
+reads/writes and device-config reads with offset/len/value; not the queue
+hot path) so the next init step is visible in the Bochs log.
+
+**What the next run must show.**  status writes 0x01/0x03/0x0b/0x0f,
+`virtio-gpu: queue 0 enabled`, `queue 1 enabled`, `DRIVER_OK`; then a
+scanout resource with the console (`late_scan` / `srgb` frames) and stage 4
++ 5b PASS, both cells green.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -1216,6 +1256,37 @@ journal - not a sleep and not a bound viogpudo.
    (run 50435039825: stage 5b FAIL with no `queue N enabled`/`DRIVER_OK`,
    while the device bound and the VGA handoff ran); fixed with
    `pci_conf[0x06] = 0x10` (§3.9).
+   (g) the config-vector probe: viogpudo's `vdev_get_msix_vector(-1)` returns
+   vector 0 (not NO_VECTOR), so `virtio_find_queues()` writes `msix_config=0`
+   and reads it back; the device's `0xffff` read-back meant
+   `STATUS_DEVICE_BUSY` and `VioGpuAdapterInit` failed right after the reset
+   (run 50437537090: `status=0` then `FAILED`, no `queue N enabled`).  The
+   device now stores the config vector; `full_reset()` rebuilds the device
+   config (`num_scanouts` had been zeroed by the reset).  Init logging (status
+   writes, common/device-config reads and writes) was added; §3.10.
+
+8. **Direction for S3 in WinPE (user decision, 2026-12-19): a flat
+   (non-ramdisk) WinPE boot with `winpe off`.**  The Windows kernel and its
+   drivers must stay genuine: no `InitIsWinPEMode` patch, no kernel hook, no
+   KD flag flip (the flag is the loader's real boot configuration).  Once the
+   kernel hands over to user land, the session is free to adapt
+   (winpeshl/startnet/cmd, registry tweaks if the setup state blocks S3).  A
+   flat boot runs the same WinPE image from a disk with `winpe off`, which is
+   the normal-Windows boot path; `winpe off` on the WIM/ramdisk boot is the
+   measured STOP 0xF8 dead end (§3.6).  The WinPE image already carries
+   the real session binaries - a local 10.0.26100.1 `boot.wim` has
+   `winlogon.exe`, `winpeshl.exe`, `userinit.exe`, `lsass.exe` (minwin),
+   `smss.exe` (minwin), `wininit.exe`, `cmd.exe`, `wpeinit`/`wpeutil` and the
+   SYSTEM/SOFTWARE/SAM/SECURITY hives; only `explorer.exe` is absent - so the
+   userland can run the image's own session (`Setup\CmdLine=winpeshl.exe`,
+   `SystemSetupInProgress=1`) or the `Winlogon\Shell` cmd; nothing fake is
+   needed.  (The same image's `ntoskrnl.exe` confirms `InitIsWinPEMode` is not
+   an exported symbol: 3,384 exports, none matches.)  The resume half needs
+   the real-Windows wake path: the OS writes `X_FirmwareWakingVector` with
+   PE=1; the hypervisor's platform S3 should resume there (the legacy FACS
+   wake chain, measured on Linux with the `s3legacy` rig arm).  The WinPE
+   firmware's private wake-chain PCD is off (`OVMF-winpe`); with the FACS
+   path that firmware change is not needed.
 
 ## 7. Files
 
@@ -1225,7 +1296,7 @@ journal - not a sleep and not a bound viogpudo.
   = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
   its subsystem-ID words (§1.1), with the queue-size / backing /
   transfer fixes (§3.8, §6 item 7).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`0F137122...`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`34A683FD...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
@@ -1247,6 +1318,9 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50437537090** (`2960fe9`, red on stage 5b):
+  `tmp\winpe-artifacts\wp-2960fe9\winpe-output\run\` - `status=0` reset then
+  `FAILED` (no queue), the config-vector/num_scanouts defects (§3.10).
 * Captured run **50435039825** (`31fb78d`, red on stage 5b, virtio-vga):
   `tmp\winpe-artifacts\wp-31fb78d\winpe-output\run\` - stage 4 screen PASS
   from `console_vtx2_pre.rgb` (58%), no `queue N enabled`/`DRIVER_OK`, the

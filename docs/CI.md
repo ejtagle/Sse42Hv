@@ -3158,6 +3158,21 @@ driver fell back to the legacy path (BAR0 = the framebuffer), never setting a
 modern queue, `DRIVER_OK` or a scanout.  Fixed with `pci_conf[0x06] = 0x10`.
 See `docs/WINPE_VGPU_S3.md` §3.9, §6 item 7(f).
 
+**Update (2026-12-19, run 50437537090 / `2960fe9`): the modern virtio path is
+reached; the config-vector probe and a zeroed `num_scanouts` stop it.**  The
+Bochs log now shows `virtio-gpu: status=0, full reset` followed by
+`virtio-gpu: FAILED, tearing down` - no `queue N enabled`: the PCI status fix
+worked, and `VioGpuAdapterInit` failed on the next step.  Two device defects:
+(1) viogpudo probes the config vector with `vdev_get_msix_vector(-1)` = vector
+0 (not NO_VECTOR), writes `msix_config=0` and reads it back; the device's
+`0xffff` read-back became `STATUS_DEVICE_BUSY`; (2) `full_reset()` (the
+driver's status=0 at init) zeroed `config[]` and did not rebuild
+`num_scanouts`.  Fixed: a `msix_config` register, `build_config()` in
+`full_reset()`, plus one-shot init logging.  See `docs/WINPE_VGPU_S3.md`
+§3.10, §6 item 7(g).  Direction for S3 in WinPE: a flat
+(non-ramdisk) WinPE boot with `winpe off` - the kernel and drivers stay
+genuine Windows; userland is free to adapt (§6 item 8).
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

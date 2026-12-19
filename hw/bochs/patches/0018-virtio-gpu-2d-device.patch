@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..9f69c42
+index 0000000..b355bd6
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1921 @@
+@@ -0,0 +1,1942 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -259,10 +259,10 @@ index 0000000..9f69c42
 +  memset(resp, 0, sizeof(resp));
 +  resp_len = 0;
 +  device_feature_select = 0;
-+  device_feature_select = 0;
 +  guest_feature_select = 0;
 +  guest_feature = 0;
 +  scanout_resource_id = 0;
++  msix_config = 0xffff;
 +  vram = NULL;
 +  vbe_reset();
 +  capture_timer_id = -1;
@@ -796,8 +796,13 @@ index 0000000..9f69c42
 +    // guest_feature (RW): what the driver wrote.
 +    vg_wr32(&common[VC_GUEST_FEATURE], guest_feature);
 +
-+    // msix_config (RO): 0xffff = no MSI-X vectors.
-+    vg_wr16(&common[VC_MSIX_CONFIG], 0xffff);
++    // msix_config (RW): the config vector the driver assigned.  viogpudo
++    // always probes it (vdev_get_msix_vector(-1) returns vector 0, not
++    // NO_VECTOR), so a read-back of 0xffff made virtio_find_queues()
++    // answer STATUS_DEVICE_BUSY and VioGpuAdapterInit() fail before any
++    // queue was set up (run 50437537090: status=0 reset, then FAILED, no
++    // queue_enable).  Store what the driver writes; 0xffff until then.
++    vg_wr16(&common[VC_MSIX_CONFIG], msix_config);
 +
 +    // num_queues (RO): 2.
 +    vg_wr16(&common[VC_NUM_QUEUES], 2);
@@ -844,6 +849,8 @@ index 0000000..9f69c42
 +      len = 56 - offset;
 +    }
 +    memcpy(dst, common + offset, len);
++    { Bit32u rv = 0; memcpy(&rv, dst, (len > 4) ? 4 : len);
++      BX_INFO(("virtio-gpu: ctl rd off=%u len=%u = 0x%08x", offset, len, rv)); }
 +    return true;
 +  }
 +
@@ -862,6 +869,8 @@ index 0000000..9f69c42
 +      len = BX_VIRTIO_GPU_DEVICE_OFF + 20 - offset;
 +    }
 +    memcpy(dst, config + (offset - BX_VIRTIO_GPU_DEVICE_OFF), len);
++    { Bit32u rv = 0; memcpy(&rv, dst, (len > 4) ? 4 : len);
++      BX_INFO(("virtio-gpu: devcfg rd off=%u len=%u = 0x%08x", offset, len, rv)); }
 +    return true;
 +  }
 +
@@ -1031,12 +1040,20 @@ index 0000000..9f69c42
 +            q[queue_select].used_addr = (q[queue_select].used_addr & 0x00000000ffffffffULL) | ((Bit64u)v << 32);
 +          }
 +          break;
++        case VC_MSIX_CONFIG:
++          msix_config = (msix_config & ~0xff) | v;
++          break;
++        case VC_MSIX_CONFIG + 1:
++          msix_config = (msix_config & ~0xff00) | ((Bit16u)v << 8);
++          break;
 +        default:
-+          // msix_config, num_queues, config_generation, queue_msix_vector,
++          // num_queues, config_generation, queue_msix_vector,
 +          // queue_notify_off are read-only; ignore writes.
 +          break;
 +      }
 +    }
++    { Bit32u wv = 0; memcpy(&wv, src, (len > 4) ? 4 : len);
++      BX_INFO(("virtio-gpu: ctl wr off=%u len=%u v=0x%08x", offset, len, wv)); }
 +    return true;
 +  }
 +
@@ -1088,6 +1105,7 @@ index 0000000..9f69c42
 +
 +  // The driver sets bits incrementally; OR them in.
 +  status |= value;
++  BX_INFO(("virtio-gpu: status write 0x%02x -> 0x%02x", value, status));
 +
 +  if ((status & VIRTIO_CONFIG_S_DRIVER_OK) &&
 +      (status & VIRTIO_CONFIG_S_FEATURES_OK)) {
@@ -1114,9 +1132,12 @@ index 0000000..9f69c42
 +    memset(&q[i], 0, sizeof(q[i]));
 +  }
 +  queue_select = 0;
++  device_feature_select = 0;
 +  guest_feature_select = 0;
 +  guest_feature = 0;
++  msix_config = 0xffff;
 +  scanout_resource_id = 0;
++  build_config();
 +  for (unsigned i = 0; i < BX_VIRTIO_GPU_MAX_RESOURCES; i++) {
 +    if (resources[i] != NULL) {
 +      if (resources[i]->image != NULL) {
@@ -1997,10 +2018,10 @@ index 0000000..9f69c42
 +#endif // BX_SUPPORT_PCI
 diff --git a/bochs/iodev/virtio_gpu.h b/bochs/iodev/virtio_gpu.h
 new file mode 100644
-index 0000000..32dfcc6
+index 0000000..e8742ec
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.h
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,267 @@
 +#ifndef BX_IODEV_VIRTIO_GPU_H
 +#define BX_IODEV_VIRTIO_GPU_H
 +
@@ -2231,6 +2252,7 @@ index 0000000..32dfcc6
 +  Bit32u events;            // events_read contents
 +  Bit16u queue_select;      // common-cfg queue_select mirror
 +  Bit32u device_feature_select;
++  Bit16u msix_config;
 +  Bit32u guest_feature_select;
 +  Bit32u guest_feature;
 +  Bit32u scanout_resource_id; // resource attached to scanout 0 (0 = none)
