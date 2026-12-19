@@ -332,7 +332,7 @@ function Test-Screen {
                                  [System.IO.FileAccess]::Read,
                                  [System.IO.FileShare]::ReadWrite)
     try {
-        $res.Bytes = [int]$fs.Length
+        $res.Bytes = [int64]$fs.Length
         if ($res.Bytes -ne $want) {
             $res.Why = "framebuffer is $($res.Bytes) B, expected $want B for $Geom"
             return $res

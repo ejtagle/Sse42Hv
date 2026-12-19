@@ -157,6 +157,13 @@ three were open; the answer is the second.
 > of the injected boot.wim -> bcdboot -> `bcdedit winpe off` -> footer strip), a flat 2-CPU VT-x
 > cell with the same ladder, and its assert (`continue-on-error`).  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
+>
+> **Update (2026-12-19, run 50508833570): the flat disk and BCD are valid, but the `winpe off`
+> flat boot BSODs `CRITICAL_PROCESS_DIED` before the userland.**  The image builds (3,024 MB),
+> bcdboot's BCD is `winpe Yes -> No`, the hypervisor hands off at ExitBootServices and arms S3,
+> then the guest's screen is the bugcheck; no ladder/journal.  Flat assert fixed for the 3.17 GB
+> image (`[int64]`).  Next: identify the critical process that dies.  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
 
 ## 1. The fixture
 

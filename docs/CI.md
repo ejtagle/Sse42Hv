@@ -3260,6 +3260,17 @@ OVMF-winpe + virtio-vga, the same ladder) and a third asserts it
 (`continue-on-error`).  The ramdisk cells are untouched.  First run pending;
 see `docs/WINPE_VGPU_S3.md` §3.17.
 
+**Update (2026-12-19, run 50508833570 / `807aa67`): the flat disk builds and
+boots; the flat kernel BSODs `CRITICAL_PROCESS_DIED`.**  The flat image build
+succeeded (3,024.0 MB, sha256 `3FAF5DD0...`), bcdboot's BCD had `winpe Yes`
+-> `winpe No` on `{default}` with `device`/`osdevice partition=W:` and
+`path \Windows\system32\winload.efi`.  The flat cell ran after the AMD-V
+cell (`if: always()`), the hypervisor handed off at ExitBootServices (+197 s)
+and armed S3, but the guest screen is the bugcheck
+`Stop code: CRITICAL_PROCESS_DIED`: no console, no ladder, no journal.  The
+flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
+See `docs/WINPE_VGPU_S3.md` §3.17.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

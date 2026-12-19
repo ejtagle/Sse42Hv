@@ -1391,6 +1391,36 @@ S3 entry -> the FACS wake vector -> resume), and the virtio-gpu state
 Windows 32-bit FACS vector branch (`X_FirmwareWakingVector`, PE=1) is
 inferred, not yet measured, and this cell is where it would be measured.
 
+**First run (50508833570 / `807aa67`): the flat disk and BCD are right; the
+flat boot reaches the kernel and BSODs `CRITICAL_PROCESS_DIED`.**
+
+* Flat image: `flat disk image: 3,024.0 MB sha256=3FAF5DD05ED4D90D362EF92C5766902000BFA712D8C5450AEE13907BFC4E585C`
+  (75.5 s).  BCD: `Windows Boot Loader`: `device partition=W:`,
+  `path \Windows\system32\winload.efi`, `osdevice partition=W:`, `winpe Yes`
+  -> **`winpe No`** on `{default}`.
+* The flat cell ran (after the AMD-V cell, `if: always()`): OVMF booted the
+  flat disk, the hypervisor's ExitBootServices handoff fired at +197 s, both
+  vCPUs launched, the AP's SIPI/VM86 path ran, `S3 ARMED` (dispatch hook,
+  1 AP park slot, 2 CPUs) - the guest reached the Windows kernel.
+* The screen (`console_flat.png`) is the bugcheck screen:
+  **`Stop code: CRITICAL_PROCESS_DIED`**.  No desktop, no ladder, no journal
+  (`no S3 journal in the disk image`), boot wall 1,715.7 s
+  (stop `ebs+1500s`).  `com2_flat.out` ends with the guest's `IO exit #5:
+  OUT 0xB004 <- 0x1` (SLP_TYP=0 - not a sleep) and `root NMI` to both CPUs.
+* The flat assert failed stage 4 (the screen is the bugcheck, not the
+  console) and then crashed on its own 32-bit cast:
+  `$res.Bytes = [int]$fs.Length` overflows on the 3.17 GB flat image
+  (`assert-winpe.ps1` was written for the 513 MB `winpe.img`).  Fixed to
+  `[int64]` this commit; its stages 5/5b have therefore not yet run against
+  a flat image.
+* So `winpe off` on the flat image gets past the ramdisk-only 0xF8, but the
+  WinPE userland does not survive the normal (non-WinPE) kernel boot.  The
+  next step is to identify the critical process that dies (kernel debug or
+  the guest's own crash context) before the S3 ladder can run under
+  `winpe off`.
+* Also: the AMD-V ramdisk cell is still red on stage 5b (the driver never
+  touches the virtio-gpu there); the VT-x ramdisk cell is green.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
