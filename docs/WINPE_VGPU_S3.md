@@ -1795,6 +1795,56 @@ NPROC fixes are userland-only.**
   and `FORBIDDEN: FAIL-CLOSED` until the hypervisor S3-resume AP1 park is
   fixed; stage 5b (viogpudo binding) should pass with the full journal.
 
+### 3.20 Run 50548118050 (`23d23d4`): the flat WinPE S3 cycle PASSES (VT-x); the flat AMD-V cell added
+
+**The full S3 cycle now works in WinPE** (flat `winpe off` + the offline `Control\MiniNT`
+marker, 2-CPU VT-x): S3 is offered, the guest enters S3 (`SLP_EN` + `SLP_TYP=1`), the
+hypervisor parks the AP, sleeps and resumes, the AP re-parks, the BSP is re-launched
+through the firmware wake chain, and the guest resumes and finishes the ladder.
+
+* **`powercfg /a` on the flat boot** (journal on the ESP at `S:`):
+  `The following sleep states are available on this system: Standby (S3)`;
+  not available: S1/S2 (firmware), Hibernate ("Windows does not support
+  Hibernate during the upgrade process"), S0 Low Power Idle (firmware),
+  Hybrid Sleep/Fast Startup (Hibernation).  No "Windows Preinstallation
+  Environment" line.  `powercfg /requests`: DISPLAY None, SYSTEM None.
+  `SystemStartOptions = NOEXECUTE=OPTOUT  FVEBOOT=2650112  NOVGA` (no MININT),
+  `SystemSetupInProgress = 0x1`.
+* **The cycle**: `VGPU-BEFORE-SLEEP` -> `SetSuspendState` -> `S3 IO: OUT 0xB004 <-
+  0x2401 (SLP_TYP=1 S3=1)` -> `S3 ENTRY: 1/1 AP(s) parked` -> real sleep ->
+  `S3 RESUME: boot-script dispatch - re-arming the hypervisor` ->
+  `S3 park: re-published 1 AP slot(s) ... rebuilt and VMCLEARed 1 park
+  VMCS(es)` -> `S3 resume: 1/1 AP(s) parked under the hypervisor` ->
+  `S3 resume: BSP re-launched into VMX non-root - wake vector will run as a
+  guest` -> firmware AP (`SIPI 0x9F`) -> OS AP (`SIPI 0x01`) ->
+  `VGPU-AFTER-SLEEP rc=0` -> `VGPU-LADDER-DONE`.
+* **The fix that made the resume work** (`23d23d4`): our own first resume left
+  the AP on the park VMCS (the stub VMPTRLD/VMLAUNCHes it; HandleSipi keeps
+  using the current VMCS), so the second S3 entry left that VMCS **launched in
+  RAM** across the reset and the second resume's VMLAUNCH failed
+  (`VMFAIL: VMLAUNCH with non-clear VMCS!` -> `AP1 did not park` ->
+  `S3-REARM-FAIL step=6` fail-closed halt).  `S3RebuildParkVmcs` now rebuilds
+  and **VMCLEARs** each AP park VMCS at resume (park stub: VMCLEAR before
+  VMPTRLD), and `Vmx.c` publishes the host-stack-pool latch into the relocated
+  image so the resume-time rebuild does not allocate a second pool.  The flat
+  run suspends twice (a recovered first S3 at ~139.7 s + the ladder's at
+  ~276.3 s); Linux/rig suspends once, which is why it was already green.
+* **The flat journal read-back** (`39eb04e`): the flat OS volume is `X:` (NTFS)
+  and the raw 64 KiB window only held a 575-byte prefix; the ESP is now mounted
+  at `S:` before the marker write and the journal lives there (FAT: contiguous,
+  the raw window follows it); `X:` is in every volume loop (the marker carries
+  NPROC=2); `Find-DiskMarker` prefers the `NPROC=<n>` occurrence.
+* **Assert**: `WINPE ASSERTION: PASS` - stage 4 screen/marker/NPROC=2, stage 5
+  s3 ladder (all five markers), stage 5 viogpudo (queues enabled, DRIVER_OK).
+  The flat assert is still `continue-on-error` for now; it passed on its own.
+* **Four-cell matrix**: `winpe` (`23d23d4`) success (VT-x, AMD-V, flat VT-x
+  with the S3 cycle) and `rig` (`23d23d4`) success (Linux S3 VT-x + AMD-V).
+* **Flat AMD-V cell added** this commit: the same flat image (a pristine
+  `winpe-flat-amd.img` copy is saved before the flat VT-x cell boots the
+  original) on `turion64_tyler`, the same ladder, marker `...-AMD2`, its own
+  `_flatamd` evidence files and assert.  The AMD-V flat S3 entry/resume (the
+  FACS wake chain) is the next measurement.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
