@@ -135,6 +135,10 @@ env:
   # Bochs disk geometry for the WinPE media image (must match the bochsrc).
   WINPE_IMAGE_MB: "512"
   WINPE_CHS: "1044,16,63"
+  # The flat WinPE disk: 3024 MiB = 6144*16*63*512 exactly (a fixed VHD,
+  # footer stripped, so the bochsrc CHS matches the file size).
+  WINPE_FLAT_MB: "3024"
+  WINPE_FLAT_CHS: "6144,16,63"
   WINPE_CPUS: "1"
 jobs:
   # ---------------------------------------------------------------------------
