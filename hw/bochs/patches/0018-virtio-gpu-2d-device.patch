@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..dbfb1d8
+index 0000000..120ae2e
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1960 @@
+@@ -0,0 +1,2016 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -1221,6 +1221,21 @@ index 0000000..dbfb1d8
 +  DEV_MEM_READ_PHYSICAL(qq->avail_addr + ring_off, 2, head_buf);
 +  Bit16u head = vg_rd16(head_buf);
 +
++  // Diagnostic (first 24 pops): what the device sees in the avail ring.
++  // A self-sustaining used-push loop means the avail->idx read changes
++  // between pops without any guest instruction running; this line names
++  // the ring address and the indices it read (run 50452014013: 5.48M used
++  // pushes at one emulated timestamp, heads 2310/31992/0).
++  static unsigned pop_dbg = 0;
++  if (pop_dbg < 24) {
++    pop_dbg++;
++    BX_INFO(("virtio-gpu: pop q=%u avail_addr=0x%llx used_addr=0x%llx desc=0x%llx size=%u avail_idx=%u last=%u ring_off=%u head=%u",
++             qidx, (unsigned long long)qq->avail_addr,
++             (unsigned long long)qq->used_addr,
++             (unsigned long long)qq->desc_addr, qq->size,
++             avail_idx, qq->last_avail, (unsigned)ring_off, head));
++  }
++
 +  // Walk the descriptor chain.
 +  unsigned count = 0;
 +  Bit16u desc_idx = head;
@@ -1310,8 +1325,41 @@ index 0000000..dbfb1d8
 +
 +void bx_virtio_gpu_c::process_ctrl_queue(void)
 +{
-+  // Process all available descriptors in the ctrl queue.
-+  while (true) {
++  // Diagnostic (once): dump the queue state and the first bytes of each
++  // ring region.  If the avail ring the device reads does not contain the
++  // driver's command, or avail/used are swapped or overlap, this shows it.
++  static bool ring_dumped = false;
++  if (!ring_dumped) {
++    ring_dumped = true;
++    Bit8u raw_a[32], raw_d[32], raw_u[16];
++    DEV_MEM_READ_PHYSICAL(q[0].avail_addr, 32, raw_a);
++    DEV_MEM_READ_PHYSICAL(q[0].desc_addr, 32, raw_d);
++    DEV_MEM_READ_PHYSICAL(q[0].used_addr, 16, raw_u);
++    char sa[80], sd[80], su[48];
++    for (unsigned i = 0; i < 32; i++) {
++      snprintf(sa + i * 2, 3, "%02x", raw_a[i]);
++      snprintf(sd + i * 2, 3, "%02x", raw_d[i]);
++    }
++    for (unsigned i = 0; i < 16; i++) {
++      snprintf(su + i * 2, 3, "%02x", raw_u[i]);
++    }
++    BX_INFO(("virtio-gpu: q0 desc=0x%llx avail=0x%llx used=0x%llx size=%u en=%u last=%u next_used=%u; q1 desc=0x%llx avail=0x%llx used=0x%llx size=%u en=%u",
++             (unsigned long long)q[0].desc_addr, (unsigned long long)q[0].avail_addr,
++             (unsigned long long)q[0].used_addr, q[0].size, q[0].enabled,
++             q[0].last_avail, q[0].next_used,
++             (unsigned long long)q[1].desc_addr, (unsigned long long)q[1].avail_addr,
++             (unsigned long long)q[1].used_addr, q[1].size, q[1].enabled));
++    BX_INFO(("virtio-gpu: avail[0..31]=%s", sa));
++    BX_INFO(("virtio-gpu: desc[0..31]=%s", sd));
++    BX_INFO(("virtio-gpu: used[0..15]=%s", su));
++  }
++
++  // Process available descriptors in the ctrl queue, at most 16 per kick.
++  // A malformed avail entry must not spin the emulator inside the notify
++  // handler (the 5.48M-push loop of run 50452014013 froze the guest at one
++  // emulated timestamp); the cap lets the guest run and the next kick (or
++  // the same one) continue.
++  for (unsigned drain = 0; drain < 16; drain++) {
 +    Bit16u head_idx;
 +    unsigned count;
 +    Bit64u out_addr[BX_VIRTIO_GPU_MAX_DESCS];
@@ -1321,6 +1369,13 @@ index 0000000..dbfb1d8
 +    if (!ring_pop(0, &head_idx, &count, out_addr, BX_VIRTIO_GPU_MAX_DESCS,
 +                  out_len, out_dir)) {
 +      break;  // no more descriptors
++    }
++
++    if (count == 0) {
++      // Malformed chain (head >= queue size): skip it silently.  Pushing a
++      // used entry with a garbage id would make the driver index opaque[]/
++      // desc[] out of bounds.
++      continue;
 +    }
 +
 +    // The command is carried by the "out" descriptors (WRITE flag clear);
@@ -1366,6 +1421,7 @@ index 0000000..dbfb1d8
 +    write_response(out_addr, out_len, out_dir, count);
 +    ring_push_used(0, head_idx, (Bit16u)resp_len);
 +  }
++  BX_INFO(("virtio-gpu: ctrl drain returned after up to 16 entries"));
 +}
 +
 +// Write the response buffer resp[0..resp_len) into the writable (device ->

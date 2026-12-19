@@ -3212,6 +3212,16 @@ and the driver's response commands retried in a loop (the stall).  Fixed
 (flags +12, next +14); next run must show the real resource/scanout path
 and a clean dual-cell green.  See `docs/WINPE_VGPU_S3.md` §3.13.
 
+**Update (2026-12-19, run 50452014013 / `2f8476f`): the flood persists; the
+ring offsets were not the loop.**  The artifact is 1,047 MB and the VT-x
+boot ran 1824 s: 5,477,712 `used push q=0` lines at one emulated timestamp,
+no `ctrl cmd`, heads 2310/31992 then 0.  The emulator is spinning inside the
+notify handler; the heads are not the driver's command, so the device is
+reading avail-ring bytes that are not the driver's ring.  This commit dumps
+the q0/q1 state and the raw avail/desc/used bytes, logs the first 24 pops,
+caps the ctrl drain at 16 per kick and skips malformed heads without a used
+push.  See `docs/WINPE_VGPU_S3.md` §3.14.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

@@ -130,6 +130,12 @@ three were open; the answer is the second.
 > were never written, AttachBacking entries were ignored (no scanout image) and the driver's
 > response commands retried in a loop (5.4M used pushes, 1 GB log, guest stalled).  Fixed
 > (flags +12, next +14).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.13.
+>
+> **Update (2026-12-19, run 50452014013 / `2f8476f`): the flood persists; the ring offsets were
+> not the loop.**  5,477,712 used pushes at one emulated timestamp, heads 2310/31992 then 0, no
+> ctrl command: the device is spinning inside the notify handler reading avail bytes that are not
+> the driver's ring.  This commit dumps the q0/q1 state and raw ring bytes, logs the first 24 pops,
+> caps the drain at 16 and skips malformed heads.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.14.
 
 ## 1. The fixture
 

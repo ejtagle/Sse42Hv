@@ -50,6 +50,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50439536429 (`e320212`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; **virtio-gpu works**: queues, `DRIVER_OK`, handoff, scanout shows the console; stage 4 **PASS**; ladder **stalls after the PnP workaround** (journal stops at `Scan complete.`; stage 5/5b FAIL) | **WinPE only** | n/a (ladder did not reach it) |
 | 50443489227 (`a7baabf`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x cell **GREEN** (stages 1-5, 5b; queues + `DRIVER_OK`; no scanout this run); AMD-V: ladder done, boot step failed on a PowerShell self-copy in the alt-frame code | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 | 50446117702 (`bed0483`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **stall + 1 GB log flood** (5,478,166 `used push q=0 head=0 len=0` at one emulated timestamp): the **vring_desc flags/next offsets** were 2 bytes off, so command chains stopped at the head, the responses were never written and the driver retried; stage 5/5b FAIL | **WinPE only** | n/a |
+| 50452014013 (`2f8476f`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **flood persists** after the ring-offset fix (1,047 MB artifact; 5,477,712 used pushes at one timestamp; heads 2310/31992 then 0; no `ctrl cmd`; stage 5/5b FAIL; 1824 s) | **WinPE only** | n/a |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1180,13 +1181,55 @@ capture never existed because the attach failed.  The virtio-gpu's init
 **Fix (this commit):** read the flags at `desc_buf + 12` and the next at
 `desc_buf + 14` in `ring_pop` (comment names the driver struct and the
 measured symptom).  Local MSVC rebuild OK; SHA256SUMS 0018 ->
-`31F164BF...`.
+`95C6A57B...`.
 
 **What the next run must show.**  ctrl commands (`RESOURCE_CREATE_2D`,
 `RESOURCE_ATTACH_BACKING` 4096 entries, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`,
 `RESOURCE_FLUSH`) each with a response; a real scanout resource image; the
 `late_scan`/`srgb` frame (the console painted by viogpudo on the scanout);
 both cells green and no flood.
+
+### 3.14 Run 50452014013 (`2f8476f`): the ring offsets were not the loop; the ring bytes seen are wrong
+
+With the descriptor flags/next fix in, the flood is **unchanged**: the
+`winpe-output` artifact is **1,047 MB**; the VT-x boot ran 1824 s and ended
+at `ebs+1500s`; the partial log reads 5,477,712 `used push q=0` lines, all at
+the single emulated timestamp `149029361392i` (the first used push at
+149029361392: 255 us after `DRIVER_OK`), no `ctrl cmd`, no `cursor cmd`, no
+ISR read.  Heads: `2310`, `31992`, then `0` for the rest, with `31992` again
+at used `idx` 6 and 22 (ring slots 1, 5, 21 - a sparse, run-specific pattern).
+
+Facts and their reading:
+
+* The timestamps freeze because Bochs ticks advance per guest instruction:
+  5.48M log lines at one `time_nsec()` mean the emulator is inside the
+  device's notify handler without a single guest instruction between them.
+* The loop is self-sustaining: `ring_pop` must see `avail_idx != last_avail`
+  every iteration although `last_avail = avail_idx` at the end.  With
+  `q[0]` as registered (desc 0xbfeea000, avail 0xbfeea800, used 0xbfeea940)
+  neither used-ring write (0xbfeea942 and 0xbfeea944+8k) can touch
+  avail->idx (0xbfeea802), so either the in-device addresses differ from
+  the register log or the read is not the driver's ring.
+* The heads are not the driver's command: the first command of
+  `AskDisplayInfo` (GET_DISPLAY_INFO, 1 out + 1 in descriptor) has head 0
+  and a 24-byte desc[0]; the device read `head=2310` then `31992` (both >=
+  queue size 128) and `desc[0]` empty/garbage for the `head=0` entries.  So
+  the bytes at the avail ring the device reads are **not** the ring the
+  driver wrote (the driver's ring holds ring[0]=0, desc[0]={cmd PA, 24,
+  flags 1, next 1}).
+* The ring-offset fix (3.13) remains a real defect fix (responses and the
+  AttachBacking data descriptors need it) but it is not what loops.
+
+**Diagnostic committed here** (so the next run answers where the addresses
+come from and cannot spin): one-shot dump at the first ctrl kick of the
+q0/q1 desc/avail/used addresses, size, last_avail and next_used, plus 32
+raw bytes at avail, 32 at desc and 16 at used; the first 24 `ring_pop`
+calls log the queue, the three addresses, size, `avail_idx`, `last_avail`,
+ring offset and head; the ctrl drain is capped at 16 entries per kick (the
+guest can run between kicks and the log stays small); chains with an
+out-of-range head (`count == 0`) are skipped **without** a used push (a
+garbage used id would make viogpudo index `opaque[]`/`desc[]` out of
+bounds), and the drain end is logged.  SHA256SUMS 0018 -> `95C6A57B...`.
 
 ## 4. What this proves, and what it does not
 
@@ -1395,6 +1438,12 @@ journal - not a sleep and not a bound viogpudo.
    workaround** (journal stops at `Scan complete.`; boot step burns
    `ebs+1500s`); the device command/used-push/ISR trace added in this commit
    is the next measurement (§3.11).
+   (k) after the ring-offset fix the flood persisted identically (run
+   50452014013: 1,047 MB, 5,477,712 used pushes at one timestamp, heads
+   2310/31992 then 0): the device is reading avail-ring bytes that are not
+   the driver's ring, and the loop is device-side.  The ring/q state dump
+   and the bounded drain added in this commit are the next measurement
+   (§3.14).
    (j) `ring_pop` read `desc.flags`/`desc.next` at +10/+12 instead of
    +12/+14: command chains stopped at the head descriptor, responses were
    never written, `ATTACH_BACKING`'s data descriptors were ignored (the
@@ -1461,6 +1510,16 @@ journal - not a sleep and not a bound viogpudo.
     the next run must show the real resource/scanout path and a clean dual-cell
     green.
 
+10. **Open: what the device reads at the avail ring (run 50452014013).**
+    The flood is a device-side loop at one emulated timestamp; the heads
+    (2310/31992, then 0) are not the driver's command (head 0, desc[0] 24
+    bytes), and the used-ring writes cannot reach avail->idx with the
+    registered addresses.  The next run's dump (q0/q1 state, raw avail/desc/
+    used bytes, first 24 pops) has to show whether the in-device addresses
+    differ from the register log, whether avail/used overlap, or what the
+    ring memory holds.  The drain is capped at 16 and malformed heads are
+    skipped so the run completes.
+
 ## 7. Files
 
 * `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device
@@ -1469,7 +1528,7 @@ journal - not a sleep and not a bound viogpudo.
   = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
   its subsystem-ID words (§1.1), with the queue-size / backing /
   transfer fixes (§3.8, §6 item 7).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`31F164BF...`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`95C6A57B...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
@@ -1491,6 +1550,8 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50452014013** (`2f8476f`, flood persists):
+  `tmp\winpe-artifacts\wp-2f8476f\part\run\bochs_vtx2.log` (15 MB zip prefix).
 * Captured run **50446117702** (`bed0483`, stalled; 1 GB log):
   `tmp\winpe-artifacts\wp-bed0483\part\run\bochs_vtx2.log` (a 15 MB zip prefix)
   - the used-push flood (§3.13).
