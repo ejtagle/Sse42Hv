@@ -1162,6 +1162,33 @@ jobs:
             'echo === wevtutil qe Microsoft-Windows-Kernel-Boot (newest 8, text) === >> "%JOURNAL%" 2>&1',
             'if "%HASWEVT%"=="1" (wevtutil qe "Microsoft-Windows-Kernel-Boot" /c:8 /rd:true /f:text >> "%JOURNAL%" 2>&1) else (echo wevtutil ABSENT - cannot query Kernel-Boot >> "%JOURNAL%" 2>&1)',
             'echo [diag] after event log probes',
+            'rem ---- MSBDD experiment (2026-12-19): is the Basic Display the ----',
+            'rem Graphics blocker?  Run 50409122606 (52cb41c) showed both display',
+            'rem drivers started: ROOT\BasicDisplay\0000 (Microsoft Basic Display',
+            'rem Driver, basicdisplay.inf, Class System) and the Red Hat VirtIO GPU',
+            'rem DOD controller (viogpudo).  This experiment disables the Basic',
+            'rem Display device, re-reads powercfg /a and makes the sleep attempt',
+            'rem with only the virtio-gpu driver left; MSBDD is re-enabled BEFORE',
+            'rem the VGPU-AFTER-SLEEP stop marker so the host only stops after the',
+            'rem console had its chance to return.  VGPU-MSDD-SNAPSHOT is echoed',
+            'rem first and the ladder waits ~15 s so the host can copy the',
+            'rem framebuffer while the console is still up (the stage-4 screen',
+            'rem evidence must not depend on what the display does next).',
+            'echo %MARK% VGPU-MSDD-SNAPSHOT 2>nul 1>>COM2',
+            'ping -n 16 127.0.0.1 >nul 2>nul',
+            'echo === MSBDD experiment: disable the Basic Display device === >> "%JOURNAL%" 2>&1',
+            'echo === pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" (before) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1)',
+            'echo === pnputil /disable-device /deviceid "ROOT\BASICDISPLAY" /force === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /disable-device /deviceid "ROOT\BASICDISPLAY" /force >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot disable BASICDISPLAY >> "%JOURNAL%" 2>&1)',
+            'ping -n 10 127.0.0.1 >nul 2>nul',
+            'echo === pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" (after disable) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1)',
+            'echo === powercfg /a (MSBDD disabled) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPCFG%"=="1" (powercfg /a >> "%JOURNAL%" 2>&1)',
+            'echo === powercfg /requests (MSBDD disabled) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPCFG%"=="1" (powercfg /requests >> "%JOURNAL%" 2>&1)',
+            'echo [diag] MSBDD disabled, sleep attempt follows',
             'rem Land the powercfg/pnputil evidence on disk BEFORE the sleep',
             'rem attempt: if SetSuspendState hangs (a real possibility in an S3',
             'rem test) the end-of-ladder copy never runs, and the host reads the',
@@ -1201,6 +1228,17 @@ jobs:
             'echo [diag] querying System event log after the sleep attempt',
             'echo === wevtutil qe System (newest 8, text, after the sleep attempt) === >> "%JOURNAL%" 2>&1',
             'if "%HASWEVT%"=="1" (wevtutil qe System /c:8 /rd:true /f:text >> "%JOURNAL%" 2>&1) else (echo wevtutil ABSENT - cannot query System after sleep >> "%JOURNAL%" 2>&1)',
+            'rem ---- re-enable MSBDD before the stop markers (2026-12-19) ----',
+            'rem The sleep attempt above ran with only the viogpudo display; give the',
+            'rem console back before the host stops on VGPU-AFTER-SLEEP/LADDER-DONE.',
+            'echo === pnputil /enable-device /deviceid "ROOT\BASICDISPLAY" (re-enable) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enable-device /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1)',
+            'ping -n 12 127.0.0.1 >nul 2>nul',
+            'echo === pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" (after enable) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1)',
+            'echo === powercfg /a (MSBDD re-enabled) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPCFG%"=="1" (powercfg /a >> "%JOURNAL%" 2>&1)',
+            'echo [diag] MSBDD re-enabled',
             'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% 2>nul 1>>COM2',
             'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
@@ -2330,6 +2368,7 @@ jobs:
           $ebsAt   = $null
           $ebsWhy  = $null
           $ladderDone = $false
+          $snapPre = $false
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -2348,6 +2387,30 @@ jobs:
             # the S3 experiment off.  Only the ladder's END stops the run.
             if ($c2 -match 'VGPU-DEVICE-FOUND') {
               Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
+              # Early fallback snapshot: the console is already up and many
+              # seconds remain before the MSBDD experiment, so this copy cannot
+              # race the Basic Display disable.
+              $early = Join-Path $root 'console_vtx2_pre.rgb'
+              if (-not (Test-Path $early)) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb $early -Force
+                  if ((Get-Item $early).Length -ne 1280 * 800 * 4) { Remove-Item $early -Force -ErrorAction SilentlyContinue }
+                }
+              }
+            }
+            # Pre-MSDD framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT
+            # to COM2 ~15 s before disabling the Basic Display device; copy the
+            # frame now so the console evidence survives whatever the display
+            # does next.
+            if (-not $snapPre -and ($c2 -match 'VGPU-MSDD-SNAPSHOT')) {
+              for ($sTry = 0; $sTry -lt 4; $sTry++) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb (Join-Path $root 'console_vtx2_pre.rgb') -Force
+                  if ((Get-Item (Join-Path $root 'console_vtx2_pre.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
+                }
+                Start-Sleep -Milliseconds 600
+              }
+              Write-Output ("+{0:N0} s: pre-MSDD framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
             if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
@@ -2387,10 +2450,16 @@ jobs:
           # Render the frame so the console observation is a picture, not just
           # the marker; a missing frame is reported, never fatal (the marker is
           # the guest's own proof it ran).
-          if (Test-Path $rgb) {
-            $fsz = (Get-Item $rgb).Length
+          # Prefer the frame captured just before the MSBDD experiment
+          # (VGPU-MSDD-SNAPSHOT): the stage-4 screen evidence must not depend
+          # on what the display does while the Basic Display device is off.
+          $frameSrc = $rgb
+          $preRgb = Join-Path $root 'console_vtx2_pre.rgb'
+          if ((Test-Path $preRgb) -and ((Get-Item $preRgb).Length -eq 1280 * 800 * 4)) { $frameSrc = $preRgb }
+          if (Test-Path $frameSrc) {
+            $fsz = (Get-Item $frameSrc).Length
             if ($fsz -eq 1280 * 800 * 4) {
-              Copy-Item $rgb (Join-Path $root 'console_vtx2.rgb') -Force
+              Copy-Item $frameSrc (Join-Path $root 'console_vtx2.rgb') -Force
               python tools/raw2png.py (Join-Path $root 'console_vtx2.rgb') (Join-Path $root 'console_vtx2.png') 1280 800 32
               if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
             } else { Write-Output "incomplete frame: $fsz B" }
@@ -2654,6 +2723,7 @@ jobs:
           # attempt off (same rule as the VT-x merged cell).
           $ebsAt   = $null
           $ladderDone = $false
+          $snapPre = $false
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -2667,6 +2737,30 @@ jobs:
             }
             if ($c2 -match 'VGPU-DEVICE-FOUND') {
               Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
+              # Early fallback snapshot: the console is already up and many
+              # seconds remain before the MSBDD experiment, so this copy cannot
+              # race the Basic Display disable.
+              $early = Join-Path $root 'console_amd2_pre.rgb'
+              if (-not (Test-Path $early)) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb $early -Force
+                  if ((Get-Item $early).Length -ne 1280 * 800 * 4) { Remove-Item $early -Force -ErrorAction SilentlyContinue }
+                }
+              }
+            }
+            # Pre-MSDD framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT
+            # to COM2 ~15 s before disabling the Basic Display device; copy the
+            # frame now so the console evidence survives whatever the display
+            # does next.
+            if (-not $snapPre -and ($c2 -match 'VGPU-MSDD-SNAPSHOT')) {
+              for ($sTry = 0; $sTry -lt 4; $sTry++) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb (Join-Path $root 'console_amd2_pre.rgb') -Force
+                  if ((Get-Item (Join-Path $root 'console_amd2_pre.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
+                }
+                Start-Sleep -Milliseconds 600
+              }
+              Write-Output ("+{0:N0} s: pre-MSDD framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
             if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
@@ -2703,10 +2797,16 @@ jobs:
           $sw.Stop()
           if (-not $p.HasExited) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 2 }
           Write-Output ("2-CPU SVM boot wall: {0:N1} s (stop: {1})" -f $sw.Elapsed.TotalSeconds, $stopWhy)
-          if (Test-Path $rgb) {
-            $fsz = (Get-Item $rgb).Length
+          # Prefer the frame captured just before the MSBDD experiment
+          # (VGPU-MSDD-SNAPSHOT): the stage-4 screen evidence must not depend
+          # on what the display does while the Basic Display device is off.
+          $frameSrc = $rgb
+          $preRgb = Join-Path $root 'console_amd2_pre.rgb'
+          if ((Test-Path $preRgb) -and ((Get-Item $preRgb).Length -eq 1280 * 800 * 4)) { $frameSrc = $preRgb }
+          if (Test-Path $frameSrc) {
+            $fsz = (Get-Item $frameSrc).Length
             if ($fsz -eq 1280 * 800 * 4) {
-              Copy-Item $rgb (Join-Path $root 'console_amd2.rgb') -Force
+              Copy-Item $frameSrc (Join-Path $root 'console_amd2.rgb') -Force
               python tools/raw2png.py (Join-Path $root 'console_amd2.rgb') (Join-Path $root 'console_amd2.png') 1280 800 32
               if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
             } else { Write-Output "incomplete frame: $fsz B" }

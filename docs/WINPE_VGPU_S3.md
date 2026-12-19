@@ -829,10 +829,16 @@ journal - not a sleep and not a bound viogpudo.
      Driver, `basicdisplay.inf`) **Started**, alongside the started viogpudo
      device (§3.7).  Clearing "Graphics" therefore needs a D3-capable
      primary display driver - not available for the Bochs VGA, and viogpudo is
-     itself a display-only driver on the secondary virtio-gpu; the experiment
-     (disable the Basic Display device and re-read `powercfg /a`) is the next
-     diagnostic, not yet run, and it risks the console framebuffer the stage-4
-     screen check reads (a pre-sleep framebuffer snapshot would be needed).
+     itself a display-only driver on the secondary virtio-gpu.  **The MSBDD
+     experiment is now in the ladder (2026-12-19):** it echoes
+     `VGPU-MSDD-SNAPSHOT` (the host copies the framebuffer before the disable,
+     for the stage-4 screen check), runs `pnputil /disable-device /deviceid
+     "ROOT\BASICDISPLAY" /force`, re-reads `powercfg /a` and `/requests`, makes
+     the sleep attempt with only the viogpudo display, then `pnputil
+     /enable-device` before the VGPU-AFTER-SLEEP stop marker.  The run will
+     show whether "Graphics" disappears with MSBDD disabled, whether the
+     kernel then sleeps (or still refuses: the WinPE policy), and whether the
+     console returns.
      **Conclusion for this round: S3 in WinPE is blocked by the WinPE power
      policy under a WIM boot (which requires WinPE mode) and by the "Graphics"
      display-stack reason (MSBDD started on the boot display; binding viogpudo
@@ -857,9 +863,10 @@ journal - not a sleep and not a bound viogpudo.
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
-  MiniNT / Winlogon-Shell probes, the per-cell journal read-back, `-S3Journal` +
-  `-RequireS3` (the BCD `winpe` off step was tried in `656e5b6` and reverted;
-  it bugchecks the ramdisk boot, §3.6).
+  MiniNT / Winlogon-Shell probes, the **MSBDD disable/re-enable experiment**
+  (with the host pre-MSDD framebuffer snapshot), the per-cell journal
+  read-back, `-S3Journal` + `-RequireS3` (the BCD `winpe` off step was tried in
+  `656e5b6` and reverted; it bugchecks the ramdisk boot, §3.6).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
