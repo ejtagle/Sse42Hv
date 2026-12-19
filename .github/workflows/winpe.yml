@@ -1007,6 +1007,17 @@ jobs:
             'if exist C:\ (echo [diag] C: exists) else (echo [diag] C: MISSING)',
             'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-LADDER-START 2>nul 1>>COM2',
+            'rem ---- early console snapshot (virtio-vga handoff, 2026-12-19) ----',
+            'rem The PnP workaround below binds viogpudo to the virtio-vga, which',
+            'rem may hand the boot display over from BasicDisplay and move the',
+            'rem console to the virtio-gpu scanout.  Echo a marker first and wait',
+            'rem ~15 s so the host (10 s COM2 poll) copies the framebuffer while',
+            'rem the console is still on the VBE linear framebuffer.  The two',
+            'rem %TIME% lines show whether the ping wait really ran.',
+            'echo %MARK% VGPU-CONSOLE-SNAPSHOT 2>nul 1>>COM2',
+            'echo [diag] console snapshot wait start %TIME% >> "%JOURNAL%" 2>&1',
+            'ping -n 16 127.0.0.1 >nul 2>nul',
+            'echo [diag] console snapshot wait end %TIME% >> "%JOURNAL%" 2>&1',
             'rem ---- WinPE ADK 26100+ PnP regression workaround (2026-12-18) ----',
             'rem Measured in run 50384596883 (71a60e0): with the subsystem ID fixed',
             'rem the guest enumerated SUBSYS_11001AF4 and PnP matched oem0.inf',
@@ -1024,6 +1035,8 @@ jobs:
             'rem removes every device with that compatible or hardware ID).',
             'set "HASPNP=0"',
             'if exist "%WINDIR%\System32\pnputil.exe" set "HASPNP=1"',
+            'echo === ROOT\BASICDISPLAY device (BEFORE the PnP workaround / handoff) === >> "%JOURNAL%" 2>&1',
+            'if "%HASPNP%"=="1" (pnputil /enum-devices /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot list BASICDISPLAY before >> "%JOURNAL%" 2>&1)',
             'echo === virtio-gpu device state before the PnP workaround === >> "%JOURNAL%" 2>&1',
             'if "%HASPNP%"=="1" (pnputil /enum-devices /deviceid "PCI\VEN_1AF4&DEV_1050" >> "%JOURNAL%" 2>&1) else (echo pnputil ABSENT - cannot list the device >> "%JOURNAL%" 2>&1)',
             'echo === pnputil /remove-device /deviceid "PCI\VEN_1AF4&DEV_1050" === >> "%JOURNAL%" 2>&1',
@@ -1172,8 +1185,9 @@ jobs:
             'rem the VGPU-AFTER-SLEEP stop marker so the host only stops after the',
             'rem console had its chance to return.  VGPU-MSDD-SNAPSHOT is echoed',
             'rem first and the ladder waits ~15 s so the host can copy the',
-            'rem framebuffer while the console is still up (the stage-4 screen',
-            'rem evidence must not depend on what the display does next).',
+            'rem framebuffer while the console is still up; the host saves it as',
+            'rem the late frame (evidence only - the stage-4 screen evidence is',
+            'rem the VGPU-CONSOLE-SNAPSHOT frame taken before the handoff).',
             'echo %MARK% VGPU-MSDD-SNAPSHOT 2>nul 1>>COM2',
             'ping -n 16 127.0.0.1 >nul 2>nul',
             'echo === MSBDD experiment: disable the Basic Display device === >> "%JOURNAL%" 2>&1',
@@ -2250,7 +2264,13 @@ jobs:
             'cpu: count=2, model=core2_penryn_t9600, ips=1000000000',
             'display_library: nogui',
             'vga: extension=vbe',
-            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            '# No slot1=pcivga: the patch-0018 device is the virtio-vga',
+            '# (1AF4:1050, class 0x030000).  OVMF QemuVideoDxe drives it as',
+            '# "QEMU VirtIO VGA" (Bochs VBE DISPI at BAR2 + the BAR0 linear',
+            '# framebuffer), so it is the boot display, and viogpudo binds the',
+            '# same PCI function as a VGA adapter and can take the POST display',
+            '# over from BasicDisplay.',
+            'pci: enabled=1, chipset=i440fx',
             'fw_cfg: enabled=1',
             'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
             "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
@@ -2265,7 +2285,12 @@ jobs:
           Get-Content $cfgPath
           # Clear any stale serial logs so the assertion sees only this guest.
           foreach ($f in @($com1, $com2, $log, $rgb, $rip)) { Remove-Item -Force $f -ErrorAction SilentlyContinue }
-          $env:BX_VGA_RGB  = $rgb
+          # virtio-vga: the console frame is captured by the patch-0018 device
+          # (BX_VIRTIO_GPU_RGB: the VBE linear framebuffer before the handoff,
+          # the virtio-gpu scanout resource after it).  There is no pcivga, so
+          # the old VGA capture is off; BX_VGA_GEOM is still the geometry.
+          Remove-Item Env:BX_VGA_RGB -ErrorAction SilentlyContinue
+          $env:BX_VIRTIO_GPU_RGB = $rgb
           $env:BX_VGA_GEOM = '1280x800x32,0xC0000000'
           Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
           Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
@@ -2369,6 +2394,7 @@ jobs:
           $ebsWhy  = $null
           $ladderDone = $false
           $snapPre = $false
+          $snapEarly = $false
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -2385,11 +2411,25 @@ jobs:
             # reason to stop the run before the S3 attempt completes: the disk
             # marker is written BEFORE the ladder, so stopping on it would cut
             # the S3 experiment off.  Only the ladder's END stops the run.
+            if (-not $snapEarly -and ($c2 -match 'VGPU-CONSOLE-SNAPSHOT')) {
+              # Early console snapshot: the ladder echoes this ~15 s before the
+              # PnP workaround binds viogpudo, so the copy is taken while the
+              # console is still on the VBE linear framebuffer.
+              $earlyRgb = Join-Path $root 'console_vtx2_pre.rgb'
+              for ($sTry = 0; $sTry -lt 6; $sTry++) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb $earlyRgb -Force
+                  if ((Get-Item $earlyRgb).Length -eq 1280 * 800 * 4) { $snapEarly = $true; break }
+                }
+                Start-Sleep -Milliseconds 600
+              }
+              Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
+            }
             if ($c2 -match 'VGPU-DEVICE-FOUND') {
+
               Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
-              # Early fallback snapshot: the console is already up and many
-              # seconds remain before the MSBDD experiment, so this copy cannot
-              # race the Basic Display disable.
+              # Fallback snapshot when the VGPU-CONSOLE-SNAPSHOT marker/frame was
+              # missed: the console is up; the PnP handoff may already be close.
               $early = Join-Path $root 'console_vtx2_pre.rgb'
               if (-not (Test-Path $early)) {
                 if (Test-Path $rgb) {
@@ -2398,19 +2438,19 @@ jobs:
                 }
               }
             }
-            # Pre-MSDD framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT
-            # to COM2 ~15 s before disabling the Basic Display device; copy the
-            # frame now so the console evidence survives whatever the display
-            # does next.
+            # Late framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT to
+            # COM2 ~15 s before disabling the Basic Display device; save the
+            # frame as evidence of the post-handoff display (the stage-4 screen
+            # evidence is the earlier early console snapshot).
             if (-not $snapPre -and ($c2 -match 'VGPU-MSDD-SNAPSHOT')) {
               for ($sTry = 0; $sTry -lt 4; $sTry++) {
                 if (Test-Path $rgb) {
-                  Copy-Item $rgb (Join-Path $root 'console_vtx2_pre.rgb') -Force
-                  if ((Get-Item (Join-Path $root 'console_vtx2_pre.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
+                  Copy-Item $rgb (Join-Path $root 'console_vtx2_late.rgb') -Force
+                  if ((Get-Item (Join-Path $root 'console_vtx2_late.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
                 }
                 Start-Sleep -Milliseconds 600
               }
-              Write-Output ("+{0:N0} s: pre-MSDD framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
+              Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
             if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
@@ -2450,9 +2490,9 @@ jobs:
           # Render the frame so the console observation is a picture, not just
           # the marker; a missing frame is reported, never fatal (the marker is
           # the guest's own proof it ran).
-          # Prefer the frame captured just before the MSBDD experiment
-          # (VGPU-MSDD-SNAPSHOT): the stage-4 screen evidence must not depend
-          # on what the display does while the Basic Display device is off.
+          # Prefer the early console snapshot (VGPU-CONSOLE-SNAPSHOT, taken
+          # before the PnP workaround / display handoff); otherwise use the
+          # final capture (the active display at the stop marker).
           $frameSrc = $rgb
           $preRgb = Join-Path $root 'console_vtx2_pre.rgb'
           if ((Test-Path $preRgb) -and ((Get-Item $preRgb).Length -eq 1280 * 800 * 4)) { $frameSrc = $preRgb }
@@ -2463,6 +2503,11 @@ jobs:
               python tools/raw2png.py (Join-Path $root 'console_vtx2.rgb') (Join-Path $root 'console_vtx2.png') 1280 800 32
               if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
             } else { Write-Output "incomplete frame: $fsz B" }
+          }
+          # Render the late (post-handoff) frame as evidence too, when present.
+          $lateRgb = Join-Path $root 'console_vtx2_late.rgb'
+          if ((Test-Path $lateRgb) -and ((Get-Item $lateRgb).Length -eq 1280 * 800 * 4)) {
+            python tools/raw2png.py $lateRgb (Join-Path $root 'console_vtx2_late.png') 1280 800 32
           }
           # The guest's OWN S3 evidence, read back out of the disk image bytes
           # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
@@ -2483,7 +2528,7 @@ jobs:
           $com2Tail = ''
           try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
           Write-Output "::notice title=winpe-2cpu-vtx::stop=$stopWhy ladder_done=$ladderDone panic=$panic com2_tail=$com2Tail"
-          foreach ($f in @($com1, $com2, $log, 'rip_vtx2.txt', 'console_vtx2.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_vtx2.txt')) {
+          foreach ($f in @($com1, $com2, $log, 'rip_vtx2.txt', 'console_vtx2.png', 'console_vtx2_late.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_vtx2.txt')) {
             $path = Join-Path $root $f
             if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
           }
@@ -2588,7 +2633,13 @@ jobs:
             'cpu: count=2, model=turion64_tyler, ips=1000000000',
             'display_library: nogui',
             'vga: extension=vbe',
-            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            '# No slot1=pcivga: the patch-0018 device is the virtio-vga',
+            '# (1AF4:1050, class 0x030000).  OVMF QemuVideoDxe drives it as',
+            '# "QEMU VirtIO VGA" (Bochs VBE DISPI at BAR2 + the BAR0 linear',
+            '# framebuffer), so it is the boot display, and viogpudo binds the',
+            '# same PCI function as a VGA adapter and can take the POST display',
+            '# over from BasicDisplay.',
+            'pci: enabled=1, chipset=i440fx',
             'fw_cfg: enabled=1',
             'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
             "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
@@ -2602,7 +2653,12 @@ jobs:
           [System.IO.File]::WriteAllText($cfgPath, $cfg + "`r`n")
           Get-Content $cfgPath
           foreach ($f in @($com1, $com2, $log, $rgb, $rip)) { Remove-Item -Force $f -ErrorAction SilentlyContinue }
-          $env:BX_VGA_RGB  = $rgb
+          # virtio-vga: the console frame is captured by the patch-0018 device
+          # (BX_VIRTIO_GPU_RGB: the VBE linear framebuffer before the handoff,
+          # the virtio-gpu scanout resource after it).  There is no pcivga, so
+          # the old VGA capture is off; BX_VGA_GEOM is still the geometry.
+          Remove-Item Env:BX_VGA_RGB -ErrorAction SilentlyContinue
+          $env:BX_VIRTIO_GPU_RGB = $rgb
           $env:BX_VGA_GEOM = '1280x800x32,0xC0000000'
           Remove-Item Env:BX_VGA_DUMP  -ErrorAction SilentlyContinue
           Remove-Item Env:BX_KEYINJECT -ErrorAction SilentlyContinue
@@ -2724,6 +2780,7 @@ jobs:
           $ebsAt   = $null
           $ladderDone = $false
           $snapPre = $false
+          $snapEarly = $false
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -2735,11 +2792,25 @@ jobs:
               $ebsAt  = $sw.Elapsed.TotalSeconds
               Write-Output ("+{0:N0} s: 2-CPU SVM EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
+            if (-not $snapEarly -and ($c2 -match 'VGPU-CONSOLE-SNAPSHOT')) {
+              # Early console snapshot: the ladder echoes this ~15 s before the
+              # PnP workaround binds viogpudo, so the copy is taken while the
+              # console is still on the VBE linear framebuffer.
+              $earlyRgb = Join-Path $root 'console_amd2_pre.rgb'
+              for ($sTry = 0; $sTry -lt 6; $sTry++) {
+                if (Test-Path $rgb) {
+                  Copy-Item $rgb $earlyRgb -Force
+                  if ((Get-Item $earlyRgb).Length -eq 1280 * 800 * 4) { $snapEarly = $true; break }
+                }
+                Start-Sleep -Milliseconds 600
+              }
+              Write-Output ("+{0:N0} s: early console snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapEarly) { 'taken' } else { 'FAILED' }))
+            }
             if ($c2 -match 'VGPU-DEVICE-FOUND') {
+
               Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
-              # Early fallback snapshot: the console is already up and many
-              # seconds remain before the MSBDD experiment, so this copy cannot
-              # race the Basic Display disable.
+              # Fallback snapshot when the VGPU-CONSOLE-SNAPSHOT marker/frame was
+              # missed: the console is up; the PnP handoff may already be close.
               $early = Join-Path $root 'console_amd2_pre.rgb'
               if (-not (Test-Path $early)) {
                 if (Test-Path $rgb) {
@@ -2748,19 +2819,19 @@ jobs:
                 }
               }
             }
-            # Pre-MSDD framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT
-            # to COM2 ~15 s before disabling the Basic Display device; copy the
-            # frame now so the console evidence survives whatever the display
-            # does next.
+            # Late framebuffer snapshot: the ladder echoes VGPU-MSDD-SNAPSHOT to
+            # COM2 ~15 s before disabling the Basic Display device; save the
+            # frame as evidence of the post-handoff display (the stage-4 screen
+            # evidence is the earlier early console snapshot).
             if (-not $snapPre -and ($c2 -match 'VGPU-MSDD-SNAPSHOT')) {
               for ($sTry = 0; $sTry -lt 4; $sTry++) {
                 if (Test-Path $rgb) {
-                  Copy-Item $rgb (Join-Path $root 'console_amd2_pre.rgb') -Force
-                  if ((Get-Item (Join-Path $root 'console_amd2_pre.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
+                  Copy-Item $rgb (Join-Path $root 'console_amd2_late.rgb') -Force
+                  if ((Get-Item (Join-Path $root 'console_amd2_late.rgb')).Length -eq 1280 * 800 * 4) { $snapPre = $true; break }
                 }
                 Start-Sleep -Milliseconds 600
               }
-              Write-Output ("+{0:N0} s: pre-MSDD framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
+              Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
             if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
@@ -2797,9 +2868,9 @@ jobs:
           $sw.Stop()
           if (-not $p.HasExited) { try { $p.Kill() } catch { }; Start-Sleep -Seconds 2 }
           Write-Output ("2-CPU SVM boot wall: {0:N1} s (stop: {1})" -f $sw.Elapsed.TotalSeconds, $stopWhy)
-          # Prefer the frame captured just before the MSBDD experiment
-          # (VGPU-MSDD-SNAPSHOT): the stage-4 screen evidence must not depend
-          # on what the display does while the Basic Display device is off.
+          # Prefer the early console snapshot (VGPU-CONSOLE-SNAPSHOT, taken
+          # before the PnP workaround / display handoff); otherwise use the
+          # final capture (the active display at the stop marker).
           $frameSrc = $rgb
           $preRgb = Join-Path $root 'console_amd2_pre.rgb'
           if ((Test-Path $preRgb) -and ((Get-Item $preRgb).Length -eq 1280 * 800 * 4)) { $frameSrc = $preRgb }
@@ -2810,6 +2881,11 @@ jobs:
               python tools/raw2png.py (Join-Path $root 'console_amd2.rgb') (Join-Path $root 'console_amd2.png') 1280 800 32
               if ($LASTEXITCODE -ne 0) { Write-Output "raw2png.py failed - the console picture is optional evidence" }
             } else { Write-Output "incomplete frame: $fsz B" }
+          }
+          # Render the late (post-handoff) frame as evidence too, when present.
+          $lateRgb = Join-Path $root 'console_amd2_late.rgb'
+          if ((Test-Path $lateRgb) -and ((Get-Item $lateRgb).Length -eq 1280 * 800 * 4)) {
+            python tools/raw2png.py $lateRgb (Join-Path $root 'console_amd2_late.png') 1280 800 32
           }
           # The guest's OWN S3 evidence, read back out of the disk image bytes
           # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
@@ -2828,7 +2904,7 @@ jobs:
           $com2Tail = ''
           try { $c2t = Read-Shared $com2; if ($c2t.Length -gt 500) { $c2t = $c2t.Substring($c2t.Length - 500) }; $com2Tail = ($c2t -replace "`r?`n", ' | ') } catch { }
           Write-Output "::notice title=winpe-2cpu-amd::stop=$stopWhy ladder_done=$ladderDone after_sleep=$s3After panic=$panic com2_tail=$com2Tail"
-          foreach ($f in @($com1, $com2, $log, 'rip_amd2.txt', 'console_amd2.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_amd2.txt')) {
+          foreach ($f in @($com1, $com2, $log, 'rip_amd2.txt', 'console_amd2.png', 'console_amd2_late.png', 'vgpu-s3-journal.txt', 'vgpu-s3-journal_amd2.txt')) {
             $path = Join-Path $root $f
             if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
           }
@@ -3406,6 +3482,7 @@ jobs:
             ${{ github.workspace }}/_winpe/run/bochsrc_vtx2.txt
             ${{ github.workspace }}/_winpe/run/assertion_vtx2.txt
             ${{ github.workspace }}/_winpe/run/console_vtx2.png
+            ${{ github.workspace }}/_winpe/run/console_vtx2_late.png
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal.txt
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_vtx2.txt
             ${{ github.workspace }}/_winpe/run/vgpu-driver-list.txt
@@ -3419,6 +3496,7 @@ jobs:
             ${{ github.workspace }}/_winpe/run/bochsrc_amd2.txt
             ${{ github.workspace }}/_winpe/run/assertion_amd2.txt
             ${{ github.workspace }}/_winpe/run/console_amd2.png
+            ${{ github.workspace }}/_winpe/run/console_amd2_late.png
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_amd2.txt
             # The boot-menu cell: its serials, log, bochsrc, result and PNG.
             ${{ github.workspace }}/_winpe/run/com1_bootmenu.out

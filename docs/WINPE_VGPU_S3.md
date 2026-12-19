@@ -232,6 +232,69 @@ rig behaviour and is not a verdict failure** - the verdict comes from the guest'
 own `powercfg /a` + the journal, not from whether Bochs reports a warm resume.
 No cold reset occurred in the measured run because no `SLP_EN` was written.
 
+### 1.4 The virtio-vga (2026-12-19): one display device, viogpudo takes the boot display over
+
+**Why.**  Run 50409122606 (`52cb41c`) showed two display drivers started at
+once: `ROOT\BasicDisplay\0000` (Microsoft Basic Display Driver,
+`basicdisplay.inf`, Class System) on the Bochs VGA's firmware framebuffer and
+the virtio-gpu's viogpudo.  The "Graphics" S3 reason survived a bound, started
+viogpudo.  The runtime attempt to disable MSBDD (run 50420990579, `00538b9`) is
+a dead end: `pnputil /disable-device /deviceid "ROOT\BASICDISPLAY" /force`
+answers "System reboot is needed to complete configuration operations!", the
+device stays `Status: Started`, `powercfg /a` is unchanged and the sleep
+attempt still writes no `SLP_EN` (§3.7); re-enable then says "Device is
+already enabled".  WinPE cannot stop the boot display without a reboot.
+
+**The handoff viogpudo never got.**  viogpudo's `CheckHardware` does
+`SetVgaDevice(Header.SubClass == PCI_SUBCLASS_VID_VGA_CTLR)`, and `StartDevice`
+only calls `DxgkCbAcquirePostDisplayOwnership` when `IsVgaDevice()`; the driver
+also sets `SupportNonVGA = IsVgaDevice()` (WDK: TRUE means the driver supports
+releasing the POST display ownership via
+`DxgkDdiStopDeviceAndReleasePostDisplayOwnership`).  With the old class
+`0x030200` (3D controller) none of that ran: viogpudo was a second, non-VGA
+adapter and MSBDD stayed the boot display.
+
+**What the firmware needs.**  OVMF's `QemuVideoDxe` has the table entry
+(class VGA, 1AF4:1050) -> "QEMU VirtIO VGA" (`QEMU_VIDEO_BOCHS_MMIO`): it
+drives the Bochs VBE DISPI at **BAR2** (registers at 0x500) and maps **BAR0**
+as the GOP's linear framebuffer.  OVMF's `Virtio10Dxe` deliberately skips
+VGA-class 0x1050 ("leave virtio-vga to QemuVideoDxe, support only
+virtio-gpu-pci here").  So a virtio-vga needs exactly a Bochs VBE DISPI plus a
+linear framebuffer - which is what the Bochs VGA (`vga.cc`) already implements
+for OVMF today.
+
+**The change (patch 0018 rewritten as a virtio-vga; WinPE cells only).**
+
+* PCI: 1AF4:1050, class **0x030000** (VGA), SUBSYS_11001AF4, rev 01.
+* BAR0 = 16 MiB linear framebuffer (32-bit prefetchable); BAR1 = 16 KiB modern
+  virtio MMIO (the four caps now point at BAR1); BAR2 = 4 KiB Bochs VBE DISPI
+  MMIO (VBE regs at 0x500, ID reads `0xB0C5`, `VIDEO_MEMORY_64K` = 256, the
+  EDID region reads 0xff so OVMF's magic check falls back to its built-in
+  mode list).
+* A periodic capture (`BX_VIRTIO_GPU_RGB`, `BX_VGA_GEOM` geometry): the
+  virtio-gpu scanout resource once the driver has set one, otherwise the VBE
+  linear framebuffer (firmware boot manager, MSBDD, the WinPE console).
+* The WinPE cells' bochsrc **drops `slot1=pcivga`** (there is now one display
+  device, the virtio-vga); `BX_VIRTIO_GPU_RGB` replaces `BX_VGA_RGB`; the
+  `BX_VIRTIO_GPU=1` gate is unchanged.
+* Ladder: a `VGPU-CONSOLE-SNAPSHOT` marker before the PnP workaround (with a
+  ~15 s ping wait) so the host copies the console from the VBE framebuffer
+  **before** the handoff; the MSBDD snapshot is kept as a late frame
+  (evidence only); `ROOT\BASICDISPLAY` is journaled before and after the
+  workaround.
+* Boot steps: the early snapshot is the stage-4 screen frame (the console on
+  the boot framebuffer); the late frame is rendered to `console_*_late.png`.
+
+**What the next run has to show.**  The firmware path is validated locally
+(OVMF-winpe.fd + the new device, no pcivga, no disk): `QemuVideo: QEMU VirtIO
+VGA detected`, `Using mmio bar @ 0x81004000`, BochsID accepted, VBE modes
+640x480 then 1280x800, and the BDS console was captured from the VBE
+framebuffer (TianoCore logo + "No bootable option").  In the guest the
+questions are: does viogpudo (now VGA-class) take the POST display over and
+does `ROOT\BasicDisplay` leave `Started`; does "Graphics" leave `powercfg /a`;
+does the sleep attempt then write `SLP_EN` (or does the WinPE policy alone
+still refuse - the WinPE policy is the other, separate reason, §6).
+
 ## 2. The ladder the guest runs (gated on the device)
 
 `startnet.cmd` (in the shared boot.wim) gains a ladder that is **gated on the
@@ -819,30 +882,30 @@ journal - not a sleep and not a bound viogpudo.
      Winlogon `Shell` to size it.
    * **The "Graphics" reason** survives a bound, started virtio-gpu driver, so
      it is not "the virtio-gpu has no driver".  The boot display is the
-     Microsoft Basic Display path on the Bochs VGA (`1234:1111`, still Problem
-     28, no driver); `basicdisplay.inf` in this WinPE is `Class=System` and
-     only root-enumerated (`ROOT\BASICDISPLAY`).  The WDDM KMDOD sample
-     documentation states a display-only driver does not support the sleep
-     power state; MSBDD is a basic-display driver and is the usual "Graphics"
-     S3 blocker on real systems.  Run 50409122606 (`52cb41c`) confirms it: the
-     ROOT bus listing shows `ROOT\BasicDisplay\0000` (Microsoft Basic Display
-     Driver, `basicdisplay.inf`) **Started**, alongside the started viogpudo
-     device (§3.7).  Clearing "Graphics" therefore needs a D3-capable
-     primary display driver - not available for the Bochs VGA, and viogpudo is
-     itself a display-only driver on the secondary virtio-gpu.  **The MSBDD
-     experiment is now in the ladder (2026-12-19):** it echoes
-     `VGPU-MSDD-SNAPSHOT` (the host copies the framebuffer before the disable,
-     for the stage-4 screen check), runs `pnputil /disable-device /deviceid
-     "ROOT\BASICDISPLAY" /force`, re-reads `powercfg /a` and `/requests`, makes
-     the sleep attempt with only the viogpudo display, then `pnputil
-     /enable-device` before the VGPU-AFTER-SLEEP stop marker.  The run will
-     show whether "Graphics" disappears with MSBDD disabled, whether the
-     kernel then sleeps (or still refuses: the WinPE policy), and whether the
-     console returns.
-     **Conclusion for this round: S3 in WinPE is blocked by the WinPE power
+     Microsoft Basic Display path on the Bochs VGA; `basicdisplay.inf` in this
+     WinPE is `Class=System` and only root-enumerated (`ROOT\BASICDISPLAY`).
+     Run 50409122606 (`52cb41c`) confirms MSBDD (`ROOT\BasicDisplay\0000`,
+     `basicdisplay.inf`) **Started** alongside the started viogpudo device
+     (§3.7).  **Run 50420990579 (`00538b9`) measured the runtime lever to
+     be a dead end:** `pnputil /disable-device /deviceid "ROOT\BASICDISPLAY"
+     /force` answers "System reboot is needed to complete configuration
+     operations!" - the device stays `Status: Started`, `powercfg /a` is
+     unchanged (WinPE + Graphics), the sleep attempt writes no `SLP_EN`, and
+     `pnputil /enable-device` then says "Device is already enabled".  WinPE's
+     PnP will not stop the boot display without a reboot.  The "Graphics"
+     blocker is therefore addressed in the display stack instead (§1.4):
+     patch 0018 is now a virtio-vga (class 0x030000 + Bochs VBE DISPI +
+     linear framebuffer), the Bochs pcivga is gone, and viogpudo (VGA-class)
+     is in a position to take the POST display over from MSBDD via
+     `DxgkCbAcquirePostDisplayOwnership` and
+     `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`; the next run's
+     `ROOT\BASICDISPLAY` status and `powercfg /a` tell whether "Graphics"
+     clears, and the sleep attempt tells whether the kernel then sleeps or
+     the WinPE policy alone still refuses.
+     **Conclusion at this point: S3 in WinPE is blocked by the WinPE power
      policy under a WIM boot (which requires WinPE mode) and by the "Graphics"
-     display-stack reason (MSBDD started on the boot display; binding viogpudo
-     does not clear it).**
+     display-stack reason; the runtime MSBDD disable does not work, so the
+     display-stack change (virtio-vga handoff) is the path being tried.**
 
 4. **The event log is not a source of evidence in this WinPE.**  The Event Log
    service is running, but the image ships `winevt\Logs` empty and no channel
@@ -857,20 +920,28 @@ journal - not a sleep and not a bound viogpudo.
 
 ## 7. Files
 
-* `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device and
-  its subsystem-ID words (§1.1; the swap was fixed in `71a60e0`).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`A5CF59F3...`).
+* `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device
+  as a **virtio-vga** (1AF4:1050 class 0x030000; BAR0 16 MiB linear
+  framebuffer, BAR1 virtio MMIO, BAR2 Bochs VBE DISPI; `BX_VIRTIO_GPU_RGB`
+  capture; §1.4) and its subsystem-ID words (§1.1).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`126E2AF3...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
-  MiniNT / Winlogon-Shell probes, the **MSBDD disable/re-enable experiment**
-  (with the host pre-MSDD framebuffer snapshot), the per-cell journal
+  MiniNT / Winlogon-Shell probes, the **virtio-vga display-stack experiment**
+  (no pcivga; `BX_VIRTIO_GPU_RGB` capture; `VGPU-CONSOLE-SNAPSHOT` early frame;
+  `ROOT\BASICDISPLAY` before/after the PnP workaround; the MSBDD
+  disable/re-enable probe and its late frame), the per-cell journal
   read-back, `-S3Journal` + `-RequireS3` (the BCD `winpe` off step was tried in
   `656e5b6` and reverted; it bugchecks the ramdisk boot, §3.6).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
   Code).
+* Captured run **50420990579** (`00538b9`, green, MSBDD disable experiment):
+  `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
+  /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
+  unchanged.
 * Captured run **50409122606** (`52cb41c`, green, display-stack probes):
   `tmp\winpe-artifacts\wp-52cb41c\winpe-output\run\` (`vgpu-s3-journal_vtx2.txt`,
   `assertion_vtx2.txt` - stage 5b PASS, `console_vtx2.png`).

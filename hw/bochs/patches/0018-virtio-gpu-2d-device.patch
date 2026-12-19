@@ -70,11 +70,11 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..b855307
+index 0000000..2ba8fc4
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,1551 @@
-+/////////////////////////////////////////////////////////////////////////
+@@ -0,0 +1,1854 @@
++﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
 +//
@@ -153,6 +153,7 @@ index 0000000..b855307
 +#include <stdlib.h>
 +
 +#include "iodev.h"
++#include "pc_system.h"
 +#include "virtio_gpu.h"
 +#include "memory/memory-bochs.h"
 +
@@ -247,6 +248,9 @@ index 0000000..b855307
 +  guest_feature_select = 0;
 +  guest_feature = 0;
 +  scanout_resource_id = 0;
++  vram = NULL;
++  vbe_reset();
++  capture_timer_id = -1;
 +}
 +
 +bx_virtio_gpu_c::~bx_virtio_gpu_c()
@@ -263,6 +267,10 @@ index 0000000..b855307
 +      resources[i] = NULL;
 +    }
 +  }
++  if (vram != NULL) {
++    delete[] vram;
++    vram = NULL;
++  }
 +  BX_DEBUG(("Exit"));
 +}
 +
@@ -278,6 +286,16 @@ index 0000000..b855307
 +
 +  enabled = true;
 +
++  // virtio-vga: the VRAM buffer and the VBE DISPI state.  The device is the
++  // one display adapter: OVMF's QemuVideoDxe drives its Bochs VBE interface
++  // (BAR2 + BAR0) as "QEMU VirtIO VGA" and viogpudo binds this same PCI
++  // function (class VGA) and takes the boot display over from MSBDD.
++  if (vram == NULL) {
++    vram = new Bit8u[BX_VIRTIO_GPU_VRAM_SIZE];
++    memset(vram, 0, BX_VIRTIO_GPU_VRAM_SIZE);
++  }
++  vbe_reset();
++
 +  // Device 5, function 0 on bus 0.  The i440FX slot map in devices.cc puts
 +  // physical slot 5 at device 5; nothing else in the harness uses that slot.
 +  // (NVMe uses 4:0, pci2isa 7:0, pci_ide 7:1, usb 7:2, acpi 7:3.)
@@ -287,8 +305,13 @@ index 0000000..b855307
 +                            "Sse42Hv virtio-gpu 2D");
 +
 +  // PCI identity: vendor 0x1AF4, device 0x1050 (modern virtio-pci,
-+  // non-transitional).  Class 0x030200 (3D controller).  INTx on INTA.
-+  init_pci_conf(0x1AF4, 0x1050, 0x01, 0x030200, 0x00, BX_PCI_INTA);
++  // non-transitional), class 0x030000 (VGA controller): a QEMU-style
++  // virtio-vga.  OVMF's QemuVideoDxe has a table entry for exactly
++  // (class VGA, 1AF4:1050) -> "QEMU VirtIO VGA" (QEMU_VIDEO_BOCHS_MMIO: the
++  // Bochs VBE DISPI at BAR2 plus the linear framebuffer at BAR0), and
++  // OVMF's Virtio10Dxe deliberately leaves VGA-class 0x1050 to
++  // QemuVideoDxe.  INTx on INTA.
++  init_pci_conf(0x1AF4, 0x1050, 0x01, 0x030000, 0x00, BX_PCI_INTA);
 +
 +  // Subsystem identity.  init_pci_conf() memsets config space to 0 and only
 +  // fills vid/did/rev/class/header/irq, so without these writes the device
@@ -315,16 +338,26 @@ index 0000000..b855307
 +  pci_conf[0x2E] = 0x00;                       // subsystem ID 0x1100 (lo)
 +  pci_conf[0x2F] = 0x11;                       // subsystem ID 0x1100 (hi)
 +
-+  // BAR0: 64-bit memory, 16 KiB, prefetchable.  The low nibble must read
-+  // 0x4 before the bus sizes it (same pattern as the xHCI/NVMe models).
-+  pci_conf[0x10] = 0x04;
++  // BAR0: 16 MiB linear framebuffer (VGA VRAM), 32-bit, prefetchable.  This
++  // is the boot framebuffer the firmware maps as the GOP FrameBufferBase;
++  // MSBDD inherits it and viogpudo takes it over.
++  pci_conf[0x10] = 0x08;
 +  pci_conf[0x14] = 0x00;
-+  init_bar_mem(0, BX_VIRTIO_GPU_BAR_SIZE, read_handler, write_handler, true);
++  init_bar_mem(0, BX_VIRTIO_GPU_VRAM_SIZE, lfb_read_handler, lfb_write_handler);
++
++  // BAR1: 16 KiB modern virtio MMIO (common/isr/device/notify), 32-bit.
++  pci_conf[0x14] = 0x00;
++  init_bar_mem(1, BX_VIRTIO_GPU_BAR_SIZE, read_handler, write_handler);
++
++  // BAR2: 4 KiB Bochs VBE DISPI MMIO (QEMU bochs-dispi layout: the VBE
++  // registers at 0x500); OVMF's QemuVideoDxe reads PCI_BAR_IDX2 for them.
++  pci_conf[0x18] = 0x00;
++  init_bar_mem(2, BX_VIRTIO_GPU_VBE_BAR_SIZE, vbe_read_handler, vbe_write_handler);
 +
 +  // Capability list at 0x40 (cap ptr at 0x34).  Chain:
 +  //   COMMON(0x40) -> NOTIFY(0x50) -> ISR(0x6c) -> DEVICE(0x7c) -> NULL
-+  // Offsets mirror QEMU's virtio-pci layout: common@0x0, isr@0x1000,
-+  // device@0x2000, notify@0x3000 (mult 4).
++  // Offsets mirror QEMU's virtio-pci layout inside BAR1: common@0x0,
++  // isr@0x1000, device@0x2000, notify@0x3000 (mult 4).
 +  pci_conf[0x34] = BX_VIRTIO_GPU_CAP_START;
 +
 +  // COMMON CFG at 0x40, len 16, offset 0x0000
@@ -332,7 +365,7 @@ index 0000000..b855307
 +  pci_conf[0x41] = 0x50;                       // cap_next -> NOTIFY
 +  pci_conf[0x42] = BX_VIRTIO_GPU_CAP_LEN;      // cap_len
 +  pci_conf[0x43] = VIRTIO_PCI_CAP_COMMON_CFG;  // cfg_type
-+  pci_conf[0x44] = 0x00;                       // bar
++  pci_conf[0x44] = 0x01;                       // bar
 +  pci_conf[0x45] = 0x00;                       // id
 +  pci_conf[0x46] = 0x00; pci_conf[0x47] = 0x00;
 +  vg_wr32(&pci_conf[0x48], 0x0000);            // offset
@@ -343,7 +376,7 @@ index 0000000..b855307
 +  pci_conf[0x51] = 0x6c;                       // cap_next -> ISR
 +  pci_conf[0x52] = 20;                         // cap_len
 +  pci_conf[0x53] = VIRTIO_PCI_CAP_NOTIFY_CFG;
-+  pci_conf[0x54] = 0x00;
++  pci_conf[0x54] = 0x01;
 +  pci_conf[0x55] = 0x00;
 +  pci_conf[0x56] = 0x00; pci_conf[0x57] = 0x00;
 +  vg_wr32(&pci_conf[0x58], BX_VIRTIO_GPU_NOTIFY_OFF);  // offset 0x3000
@@ -355,7 +388,7 @@ index 0000000..b855307
 +  pci_conf[0x6d] = 0x7c;                       // cap_next -> DEVICE
 +  pci_conf[0x6e] = BX_VIRTIO_GPU_CAP_LEN;
 +  pci_conf[0x6f] = VIRTIO_PCI_CAP_ISR_CFG;
-+  pci_conf[0x70] = 0x00;
++  pci_conf[0x70] = 0x01;
 +  pci_conf[0x71] = 0x00;
 +  pci_conf[0x72] = 0x00; pci_conf[0x73] = 0x00;
 +  vg_wr32(&pci_conf[0x74], BX_VIRTIO_GPU_ISR_OFF);   // offset 0x1000
@@ -366,7 +399,7 @@ index 0000000..b855307
 +  pci_conf[0x7d] = 0x00;                       // cap_next = NULL
 +  pci_conf[0x7e] = BX_VIRTIO_GPU_CAP_LEN;
 +  pci_conf[0x7f] = VIRTIO_PCI_CAP_DEVICE_CFG;
-+  pci_conf[0x80] = 0x00;
++  pci_conf[0x80] = 0x01;
 +  pci_conf[0x81] = 0x00;
 +  pci_conf[0x82] = 0x00; pci_conf[0x83] = 0x00;
 +  vg_wr32(&pci_conf[0x84], BX_VIRTIO_GPU_DEVICE_OFF);  // offset 0x2000
@@ -374,7 +407,15 @@ index 0000000..b855307
 +
 +  build_config();
 +
-+  BX_INFO(("virtio-gpu: device at 0:05.0, 16 KiB BAR0, 2 split rings (ctrl+cursor)"));
++  // About once a second dump the active display to BX_VIRTIO_GPU_RGB (the
++  // VBE framebuffer before the handoff, the scanout resource after it).
++  capture_timer_id = DEV_register_timer(this, capture_timer_handler, 1000000, 1, 0,
++                                        "virtio-gpu capture");
++  if (capture_timer_id >= 0) {
++    bx_pc_system.activate_timer((unsigned)capture_timer_id, 1000000, 1);
++  }
++
++  BX_INFO(("virtio-vga: 1AF4:1050 class 0x030000, BAR0 16 MiB LFB, BAR1 16 KiB virtio, BAR2 4 KiB VBE; 2 split rings (ctrl+cursor)"));
 +}
 +
 +void bx_virtio_gpu_c::reset(unsigned type)
@@ -383,11 +424,16 @@ index 0000000..b855307
 +    return;
 +}
 +  full_reset();
-+  // The PCI command register is reset by the core; keep BAR0's 64-bit type
-+  // bits and leave the address for the firmware to assign again.
++  // The PCI command register is reset by the core; restore the BAR type bits
++  // and leave the addresses for the firmware to assign again.
 +  pci_conf[0x04] = 0x00;
-+  pci_conf[0x10] = (pci_conf[0x10] & 0xf0) | 0x04;
++  pci_conf[0x10] = (pci_conf[0x10] & 0xf0) | 0x08;
 +  pci_conf[0x14] = 0x00;
++  pci_conf[0x18] = 0x00;
++  vbe_reset();
++  if (vram != NULL) {
++    memset(vram, 0, BX_VIRTIO_GPU_VRAM_SIZE);
++  }
 +}
 +
 +void bx_virtio_gpu_c::register_state(void)
@@ -400,9 +446,16 @@ index 0000000..b855307
 +
 +void bx_virtio_gpu_c::pci_bar_change_notify(void)
 +{
-+  if (enabled && (pci_bar[0].addr != 0)) {
-+    BX_INFO(("virtio-gpu: BAR0 mapped at 0x%08x (16 KiB)",
-+             (unsigned)pci_bar[0].addr));
++  if (enabled) {
++    if (pci_bar[0].addr != 0) {
++      BX_INFO(("virtio-vga: BAR0 LFB at 0x%08x (16 MiB)", (unsigned)pci_bar[0].addr));
++    }
++    if (pci_bar[1].addr != 0) {
++      BX_INFO(("virtio-vga: BAR1 virtio MMIO at 0x%08x (16 KiB)", (unsigned)pci_bar[1].addr));
++    }
++    if (pci_bar[2].addr != 0) {
++      BX_INFO(("virtio-vga: BAR2 VBE MMIO at 0x%08x (4 KiB)", (unsigned)pci_bar[2].addr));
++    }
 +  }
 +}
 +
@@ -436,6 +489,256 @@ index 0000000..b855307
 +  return class_ptr->mem_write(addr, len, data);
 +}
 +
++// ---------------------------------------------------------------------------
++// virtio-vga boot display: BAR0 linear framebuffer + BAR2 Bochs VBE DISPI
++// ---------------------------------------------------------------------------
++
++bool bx_virtio_gpu_c::lfb_read_handler(bx_phy_address addr, unsigned len,
++                                       void *data, void *param)
++{
++  bx_virtio_gpu_c *class_ptr = (bx_virtio_gpu_c *)param;
++  return class_ptr->lfb_read(addr, len, data);
++}
++
++bool bx_virtio_gpu_c::lfb_write_handler(bx_phy_address addr, unsigned len,
++                                        void *data, void *param)
++{
++  bx_virtio_gpu_c *class_ptr = (bx_virtio_gpu_c *)param;
++  return class_ptr->lfb_write(addr, len, data);
++}
++
++bool bx_virtio_gpu_c::lfb_read(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset;
++  if ((vram == NULL) || !enabled) {
++    memset(data, 0xff, len);
++    return true;
++  }
++  offset = (Bit32u)(addr - pci_bar[0].addr);
++  if (offset >= BX_VIRTIO_GPU_VRAM_SIZE) {
++    memset(data, 0xff, len);
++    return true;
++  }
++  if (offset + len > BX_VIRTIO_GPU_VRAM_SIZE) {
++    len = BX_VIRTIO_GPU_VRAM_SIZE - offset;
++  }
++  memcpy(data, vram + offset, len);
++  return true;
++}
++
++bool bx_virtio_gpu_c::lfb_write(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset;
++  if ((vram == NULL) || !enabled) {
++    return true;
++  }
++  offset = (Bit32u)(addr - pci_bar[0].addr);
++  if (offset >= BX_VIRTIO_GPU_VRAM_SIZE) {
++    return true;
++  }
++  if (offset + len > BX_VIRTIO_GPU_VRAM_SIZE) {
++    len = BX_VIRTIO_GPU_VRAM_SIZE - offset;
++  }
++  memcpy(vram + offset, data, len);
++  return true;
++}
++
++bool bx_virtio_gpu_c::vbe_read_handler(bx_phy_address addr, unsigned len,
++                                       void *data, void *param)
++{
++  bx_virtio_gpu_c *class_ptr = (bx_virtio_gpu_c *)param;
++  return class_ptr->vbe_read(addr, len, data);
++}
++
++bool bx_virtio_gpu_c::vbe_write_handler(bx_phy_address addr, unsigned len,
++                                        void *data, void *param)
++{
++  bx_virtio_gpu_c *class_ptr = (bx_virtio_gpu_c *)param;
++  return class_ptr->vbe_write(addr, len, data);
++}
++
++void bx_virtio_gpu_c::vbe_reset(void)
++{
++  vbe_id = VG_VBE_ID5;
++  vbe_xres = 0;
++  vbe_yres = 0;
++  vbe_bpp = 32;
++  vbe_enable = 0;
++  vbe_bank = 0;
++  vbe_virt_width = 0;
++  vbe_virt_height = 0;
++  vbe_x_offset = 0;
++  vbe_y_offset = 0;
++}
++
++// Fill in the virtual (pitch) geometry once a mode is enabled.
++void bx_virtio_gpu_c::vbe_mode_changed(void)
++{
++  if ((vbe_enable & VG_VBE_ENABLED) == 0) {
++    return;
++  }
++  if ((vbe_bpp != 32) || (vbe_xres == 0) || (vbe_yres == 0) ||
++      (vbe_xres > 8192) || (vbe_yres > 8192)) {
++    BX_ERROR(("virtio-vga: unsupported VBE mode %ux%u @ %u bpp",
++              vbe_xres, vbe_yres, vbe_bpp));
++    return;
++  }
++  if (vbe_virt_width < vbe_xres) {
++    vbe_virt_width = vbe_xres;
++  }
++  if (vbe_virt_height < vbe_yres) {
++    vbe_virt_height = vbe_yres;
++  }
++  BX_INFO(("virtio-vga: VBE mode %ux%u @ %u bpp, pitch %u, offset %u,%u",
++           vbe_xres, vbe_yres, vbe_bpp, vbe_virt_width * 4,
++           vbe_x_offset, vbe_y_offset));
++}
++
++bool bx_virtio_gpu_c::vbe_read(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset = (Bit32u)(addr - pci_bar[2].addr);
++  Bit16u value = 0;
++
++  if ((offset < BX_VIRTIO_GPU_VBE_OFF) ||
++      (offset >= BX_VIRTIO_GPU_VBE_OFF + BX_VIRTIO_GPU_VBE_SIZE)) {
++    // EDID / unknown BAR2 region: 0xff, so OVMF's QemuVideoBochsEdid magic
++    // check fails cleanly and it uses its built-in Bochs mode list.
++    memset(data, 0xff, len);
++    return true;
++  }
++  {
++    Bit16u index = (Bit16u)((offset - BX_VIRTIO_GPU_VBE_OFF) >> 1);
++    switch (index) {
++      case VG_VBE_INDEX_ID: value = vbe_id; break;
++      case VG_VBE_INDEX_XRES: value = vbe_xres; break;
++      case VG_VBE_INDEX_YRES: value = vbe_yres; break;
++      case VG_VBE_INDEX_BPP: value = vbe_bpp; break;
++      case VG_VBE_INDEX_ENABLE: value = vbe_enable; break;
++      case VG_VBE_INDEX_BANK: value = vbe_bank; break;
++      case VG_VBE_INDEX_VIRT_WIDTH: value = vbe_virt_width; break;
++      case VG_VBE_INDEX_VIRT_HEIGHT: value = vbe_virt_height; break;
++      case VG_VBE_INDEX_X_OFFSET: value = vbe_x_offset; break;
++      case VG_VBE_INDEX_Y_OFFSET: value = vbe_y_offset; break;
++      case VG_VBE_INDEX_VIDEO_MEMORY_64K:
++        value = (Bit16u)(BX_VIRTIO_GPU_VRAM_SIZE >> 16);
++        break;
++      default: value = 0; break;
++    }
++  }
++  if (len == 1) {
++    *((Bit8u *)data) = (Bit8u)value;
++  } else if (len == 2) {
++    *((Bit16u *)data) = value;
++  } else {
++    *((Bit32u *)data) = value;
++  }
++  return true;
++}
++
++bool bx_virtio_gpu_c::vbe_write(bx_phy_address addr, unsigned len, void *data)
++{
++  Bit32u offset = (Bit32u)(addr - pci_bar[2].addr);
++  Bit16u value = 0;
++  Bit16u index;
++
++  if (len == 1) {
++    value = *((Bit8u *)data);
++  } else if (len == 2) {
++    value = *((Bit16u *)data);
++  } else {
++    value = (Bit16u)(*((Bit32u *)data) & 0xffff);
++  }
++  if ((offset < BX_VIRTIO_GPU_VBE_OFF) ||
++      (offset >= BX_VIRTIO_GPU_VBE_OFF + BX_VIRTIO_GPU_VBE_SIZE)) {
++    return true;
++  }
++  index = (Bit16u)((offset - BX_VIRTIO_GPU_VBE_OFF) >> 1);
++  switch (index) {
++    case VG_VBE_INDEX_XRES: vbe_xres = value; break;
++    case VG_VBE_INDEX_YRES: vbe_yres = value; break;
++    case VG_VBE_INDEX_BPP: vbe_bpp = value; break;
++    case VG_VBE_INDEX_BANK: vbe_bank = value; break;
++    case VG_VBE_INDEX_VIRT_WIDTH: vbe_virt_width = value; break;
++    case VG_VBE_INDEX_VIRT_HEIGHT: vbe_virt_height = value; break;
++    case VG_VBE_INDEX_X_OFFSET: vbe_x_offset = value; break;
++    case VG_VBE_INDEX_Y_OFFSET: vbe_y_offset = value; break;
++    case VG_VBE_INDEX_ENABLE:
++      vbe_enable = (Bit16u)(value & ~VG_VBE_GETCAPS);
++      if (vbe_enable & VG_VBE_ENABLED) {
++        vbe_mode_changed();
++      }
++      break;
++    default:
++      break;
++  }
++  return true;
++}
++
++void bx_virtio_gpu_c::capture_timer_handler(void *this_ptr)
++{
++  ((bx_virtio_gpu_c *)this_ptr)->capture_tick();
++}
++
++// Dump the active display to BX_VIRTIO_GPU_RGB (raw 32-bit pixels at the
++// BX_VGA_GEOM geometry): the virtio-gpu scanout resource once the driver has
++// taken the display over, otherwise the VBE linear framebuffer the firmware
++// and MSBDD draw into.
++void bx_virtio_gpu_c::capture_tick(void)
++{
++  const char *path = getenv("BX_VIRTIO_GPU_RGB");
++  unsigned gw = 1280, gh = 800;
++  FILE *f;
++
++  if (path == NULL) {
++    return;
++  }
++  {
++    const char *geom = getenv("BX_VGA_GEOM");
++    if (geom != NULL) {
++      unsigned w = 0, h = 0, b = 0;
++      if (sscanf(geom, "%ux%ux%u", &w, &h, &b) == 3) {
++        gw = w;
++        gh = h;
++      }
++    }
++  }
++  if ((gw == 0) || (gh == 0) || (vram == NULL)) {
++    return;
++  }
++  // 1) The driver's scanout resource (after viogpudo takes the display over).
++  if (scanout_resource_id != 0) {
++    bx_virtio_gpu_resource_c *res = find_resource(scanout_resource_id);
++    if ((res != NULL) && res->has_image && (res->image != NULL) &&
++        (res->width == gw) && (res->height == gh) &&
++        (res->stride >= gw * 4) && (VG_FMT_BPP(res->format) == 4)) {
++      f = fopen(path, "wb");
++      if (f != NULL) {
++        for (unsigned y = 0; y < gh; y++) {
++          fwrite(res->image + (size_t)y * res->stride, 1, (size_t)gw * 4, f);
++        }
++        fclose(f);
++      }
++      return;
++    }
++  }
++  // 2) The VBE linear framebuffer (firmware, boot manager, MSBDD).
++  if ((vbe_enable & VG_VBE_ENABLED) && (vbe_bpp == 32) &&
++      (vbe_xres == gw) && (vbe_yres == gh) &&
++      (vbe_virt_width >= gw) && (vbe_virt_height >= gh)) {
++    Bit64u base = ((Bit64u)vbe_y_offset * vbe_virt_width + vbe_x_offset) * 4;
++    if (base + (Bit64u)gh * vbe_virt_width * 4 <= BX_VIRTIO_GPU_VRAM_SIZE) {
++      f = fopen(path, "wb");
++      if (f != NULL) {
++        for (unsigned y = 0; y < gh; y++) {
++          fwrite(vram + (size_t)base + (size_t)y * vbe_virt_width * 4, 1,
++                 (size_t)gw * 4, f);
++        }
++        fclose(f);
++      }
++    }
++  }
++}
++
 +bool bx_virtio_gpu_c::mem_read(bx_phy_address addr, unsigned len, void *data)
 +{
 +  Bit32u offset;
@@ -445,7 +748,7 @@ index 0000000..b855307
 +    memset(dst, 0xff, len);
 +    return true;
 +  }
-+  offset = (Bit32u)(addr - pci_bar[0].addr);
++  offset = (Bit32u)(addr - pci_bar[1].addr);
 +
 +  // COMMON CFG (0x0000 - 0x0037)
 +  if (offset < 56) {
@@ -540,7 +843,7 @@ index 0000000..b855307
 +  if (!enabled) {
 +    return true;
 +}
-+  offset = (Bit32u)(addr - pci_bar[0].addr);
++  offset = (Bit32u)(addr - pci_bar[1].addr);
 +
 +  // COMMON CFG (0x0000 - 0x0037)
 +  if (offset < 56) {
@@ -1625,13 +1928,12 @@ index 0000000..b855307
 +}
 +
 +#endif // BX_SUPPORT_PCI
-\ No newline at end of file
 diff --git a/bochs/iodev/virtio_gpu.h b/bochs/iodev/virtio_gpu.h
 new file mode 100644
-index 0000000..5295894
+index 0000000..3629817
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.h
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,263 @@
 +#ifndef BX_IODEV_VIRTIO_GPU_H
 +#define BX_IODEV_VIRTIO_GPU_H
 +
@@ -1653,6 +1955,37 @@ index 0000000..5295894
 +#define BX_VIRTIO_GPU_MAX_ATTACH_ENTRIES 16
 +#define BX_VIRTIO_GPU_MAX_CMD_BYTES 4096
 +#define BX_VIRTIO_GPU_MAX_DESCS 8      // max descriptors per chain we follow
++// virtio-vga: the boot display.  QEMU's virtio-vga is a virtio-gpu PCI
++// function that also exposes the Bochs VBE DISPI at BAR2 and a linear
++// framebuffer at BAR0.  OVMF's QemuVideoDxe keys on (class VGA, 1AF4:1050)
++// and drives that Bochs interface ("QEMU VirtIO VGA"); OVMF's Virtio10Dxe
++// deliberately leaves VGA-class 0x1050 to QemuVideoDxe.  This is what lets
++// the Windows boot display live on the same device viogpudo binds, so
++// viogpudo (VGA class -> IsVgaDevice()) can take the POST display over
++// from BasicDisplay instead of being a second, non-VGA adapter.
++#define BX_VIRTIO_GPU_VRAM_SIZE    0x1000000 // BAR0: 16 MiB linear framebuffer
++#define BX_VIRTIO_GPU_VBE_BAR_SIZE 0x1000    // BAR2: Bochs VBE DISPI MMIO
++#define BX_VIRTIO_GPU_VBE_OFF      0x500     // VBE_DISPI regs in BAR2 (QEMU layout)
++#define BX_VIRTIO_GPU_VBE_SIZE     0x16      // 11 registers * 2 bytes
++
++// Bochs VBE DISPI indices and flags (iodev/display/vga.h)
++#define VG_VBE_INDEX_ID               0x0
++#define VG_VBE_INDEX_XRES             0x1
++#define VG_VBE_INDEX_YRES             0x2
++#define VG_VBE_INDEX_BPP              0x3
++#define VG_VBE_INDEX_ENABLE           0x4
++#define VG_VBE_INDEX_BANK             0x5
++#define VG_VBE_INDEX_VIRT_WIDTH       0x6
++#define VG_VBE_INDEX_VIRT_HEIGHT      0x7
++#define VG_VBE_INDEX_X_OFFSET         0x8
++#define VG_VBE_INDEX_Y_OFFSET         0x9
++#define VG_VBE_INDEX_VIDEO_MEMORY_64K 0xa
++#define VG_VBE_INDEX_DDC              0xb
++#define VG_VBE_ID0                    0xB0C0
++#define VG_VBE_ID5                    0xB0C5
++#define VG_VBE_ENABLED                0x01
++#define VG_VBE_GETCAPS                0x02
++#define VG_VBE_LFB_ENABLED            0x40
 +
 +// virtio-pci modern transport, struct virtio_pci_cap (linux/virtio_pci.h)
 +#define VIRTIO_PCI_CAP_COMMON_CFG    1
@@ -1757,11 +2090,23 @@ index 0000000..5295894
 +  virtual void pci_write_handler(Bit8u address, Bit32u value, unsigned io_len);
 +
 +  static bool read_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool lfb_read_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool lfb_write_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool vbe_read_handler(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool vbe_write_handler(bx_phy_address addr, unsigned len, void *data, void *param);
 +  static bool write_handler(bx_phy_address addr, unsigned len, void *data, void *param);
 +
 +private:
 +  bool mem_read(bx_phy_address addr, unsigned len, void *data);
 +  bool mem_write(bx_phy_address addr, unsigned len, void *data);
++  bool lfb_read(bx_phy_address addr, unsigned len, void *data);
++  bool lfb_write(bx_phy_address addr, unsigned len, void *data);
++  bool vbe_read(bx_phy_address addr, unsigned len, void *data);
++  bool vbe_write(bx_phy_address addr, unsigned len, void *data);
++  void vbe_mode_changed(void);
++  void vbe_reset(void);
++  static void capture_timer_handler(void *this_ptr);
++  void capture_tick(void);
 +
 +  // device-status FSM; 0 (reset) tears everything down and is idempotent
 +  void write_device_status(Bit8u value);
@@ -1839,6 +2184,16 @@ index 0000000..5295894
 +  Bit8u  cmd_buf[BX_VIRTIO_GPU_MAX_CMD_BYTES];
 +  Bit16u resp_len;
 +  bool   resp_pending;
++
++  // virtio-vga boot display: BAR0 linear framebuffer + BAR2 Bochs VBE DISPI
++  Bit8u *vram;                 // BX_VIRTIO_GPU_VRAM_SIZE bytes
++  Bit16u vbe_id;
++  Bit16u vbe_xres, vbe_yres, vbe_bpp;
++  Bit16u vbe_enable;
++  Bit16u vbe_bank;
++  Bit16u vbe_virt_width, vbe_virt_height;
++  Bit16u vbe_x_offset, vbe_y_offset;
++  int    capture_timer_id;
 +};
 +
 +#endif // BX_IODEV_VIRTIO_GPU_H

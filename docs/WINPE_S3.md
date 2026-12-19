@@ -80,6 +80,12 @@ three were open; the answer is the second.
 > both display drivers started; the remaining paths are a flat (non-ramdisk)
 > WinPE boot with `winpe off` and a D3-capable primary display; see
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.7, §6.
+>
+> **Update (2026-12-19, run 50420990579): the runtime MSBDD disable needs a reboot;**
+> the next attempt is a display-stack change - patch 0018 becomes a **virtio-vga**
+> (class 0x030000, Bochs VBE DISPI + linear framebuffer, no pcivga) so OVMF's
+> QemuVideoDxe drives it and viogpudo (VGA-class) can take the POST display over
+> from BasicDisplay.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §1.4, §6.
 
 ## 1. The fixture
 

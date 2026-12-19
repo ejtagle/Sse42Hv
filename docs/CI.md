@@ -3094,6 +3094,27 @@ and a D3-capable primary display / the Basic Display question; see
 `52cb41c` (rig **50409122399**, winpe **50409122606**; build 50409122404, verify
 50409122465).
 
+**Update (2026-12-19, run 50420990579 / `00538b9`): disabling MSBDD at run time
+does not work; the display stack is being changed to a virtio-vga.**
+The MSBDD disable experiment in the ladder answered "System reboot is needed
+to complete configuration operations!", left `ROOT\BasicDisplay\0000`
+`Status: Started`, did not change `powercfg /a` (WinPE + Graphics) and the
+sleep attempt still wrote no `SLP_EN`; `pnputil /enable-device` then said
+"Device is already enabled".  WinPE cannot stop the boot display without a
+reboot.  The next attempt therefore changes the display stack: patch 0018 is
+now a **virtio-vga** (1AF4:1050, class 0x030000, BAR0 16 MiB linear
+framebuffer, BAR1 virtio MMIO, BAR2 Bochs VBE DISPI), the WinPE cells drop
+`slot1=pcivga`, OVMF's `QemuVideoDxe` drives it as "QEMU VirtIO VGA" (the
+Bochs VBE DISPI + linear framebuffer OVMF already expects; `Virtio10Dxe`
+skips VGA-class 0x1050), and viogpudo (VGA-class -> `IsVgaDevice()`) can take
+the POST display over from MSBDD.  The firmware path was validated locally
+(`QemuVideo: QEMU VirtIO VGA detected`, BochsID accepted, VBE 640x480 then
+1280x800, BDS console captured from the VBE framebuffer).  The ladder now
+snapshots the console before the PnP workaround (`VGPU-CONSOLE-SNAPSHOT`),
+journals `ROOT\BASICDISPLAY` before and after it, and captures through the
+new `BX_VIRTIO_GPU_RGB` hook (VBE framebuffer, then the virtio-gpu scanout
+resource).  See `docs/WINPE_VGPU_S3.md` §1.4, §6.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
