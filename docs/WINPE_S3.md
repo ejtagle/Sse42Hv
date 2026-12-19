@@ -158,6 +158,13 @@ three were open; the answer is the second.
 > cell with the same ladder, and its assert (`continue-on-error`).  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
 >
+> **Update (2026-12-19, run 50522226672): the flat `winpe off` boot reaches the desktop with the
+> offline `Control\MiniNT` marker (the SCM/WUDF bugcheck is gone, the ladder runs), but
+> `powercfg /a` STILL refuses S3 for "Windows Preinstallation Environment": `winpe off` + the
+> marker does not remove the kernel's WinPE power policy; `SetSuspendState` returned rc=0 with no
+> SLP_EN.  The gate is being identified.  Two CI wiring bugs fixed (assert marker `[int64]`, flat
+> vs VT-x `S3Journal` paths).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
+>
 > **Update (2026-12-19, run 50508833570): the flat disk and BCD are valid, but the `winpe off`
 > flat boot BSODs `CRITICAL_PROCESS_DIED` before the userland.**  The image builds (3,024 MB),
 > bcdboot's BCD is `winpe Yes -> No`, the hypervisor hands off at ExitBootServices and arms S3,

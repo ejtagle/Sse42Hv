@@ -3274,6 +3274,15 @@ and armed S3, but the guest screen is the bugcheck
 flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
 See `docs/WINPE_VGPU_S3.md` §3.17.
 
+**Update (2026-12-19, run 50522226672 / `9bdd775`): the flat boot reaches the
+desktop with the `Control\MiniNT` marker; `powercfg /a` STILL refuses S3 for
+"Windows Preinstallation Environment", so the WinPE power policy is not
+removed by `winpe off` + the marker.**  The flat cell booted to userland and
+ran the ladder (stage 4 screen PASS, ladder done, no SLP_EN).  Two wiring bugs
+from `d784673` are fixed: `assert-winpe.ps1`'s marker scan still had an
+`[int]$fs.Length` (3.17 GB image), and the flat/VT-x `S3Journal` paths were
+swapped.  AMD-V was skipped this run.  See `docs/WINPE_VGPU_S3.md` §3.17.
+
 **Update (2026-12-19): the flat BSOD is `services.exe` (SCM) terminating
 itself; the fix restores the offline `Control\MiniNT` marker.**  The WIM's
 `services.exe` probes the WUDF platform in its auto-start init: in WinPE

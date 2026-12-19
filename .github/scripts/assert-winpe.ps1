@@ -438,7 +438,7 @@ function Find-DiskMarker {
                                  [System.IO.FileAccess]::Read,
                                  [System.IO.FileShare]::ReadWrite)
     try {
-        $res.Bytes = [int]$fs.Length
+        $res.Bytes = [int64]$fs.Length
         $buf = New-Object byte[] ($chunk + $overlap)
         $carry = 0
         while ($true) {

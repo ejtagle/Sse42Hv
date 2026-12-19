@@ -2836,7 +2836,7 @@ jobs:
             Png           = (Join-Path $root 'console_vtx2.png')
             DiskImage     = (Join-Path $env:WINPE_WORK 'winpe.img')
             MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-VTX2"
-            S3Journal     = (Join-Path $root 'vgpu-s3-journal_flat.txt')
+            S3Journal     = (Join-Path $root 'vgpu-s3-journal.txt')
             RequireLoader = $true
             RequireConsole = $true
             RequireS3     = $true
@@ -2850,7 +2850,7 @@ jobs:
           Write-Output "::notice title=winpe-merged-assert::$verdict"
           # The S3 evidence is gated by assert-winpe.ps1's stage 5
           # (-RequireS3, passed in $assertArgs); repeated here for the summary.
-          $journalPath = Join-Path $root 'vgpu-s3-journal_flat.txt'
+          $journalPath = Join-Path $root 'vgpu-s3-journal.txt'
           if (Test-Path $journalPath) {
             $j = Get-Content $journalPath -Raw
             # Match THIS cell's expanded marker, not a bare "VGPU-...": the
@@ -3790,7 +3790,7 @@ jobs:
             Png           = (Join-Path $root 'console_flat.png')
             DiskImage     = (Join-Path $env:WINPE_WORK 'winpe-flat.img')
             MarkerPrefix  = "$($env:WINPE_MARKER_PREFIX)-VTX2"
-            S3Journal     = (Join-Path $root 'vgpu-s3-journal.txt')
+            S3Journal     = (Join-Path $root 'vgpu-s3-journal_flat.txt')
             RequireLoader = $true
             RequireConsole = $true
             RequireS3     = $true
@@ -3804,7 +3804,7 @@ jobs:
           Write-Output "::notice title=winpe-merged-assert::$verdict"
           # The S3 evidence is gated by assert-winpe.ps1's stage 5
           # (-RequireS3, passed in $assertArgs); repeated here for the summary.
-          $journalPath = Join-Path $root 'vgpu-s3-journal.txt'
+          $journalPath = Join-Path $root 'vgpu-s3-journal_flat.txt'
           if (Test-Path $journalPath) {
             $j = Get-Content $journalPath -Raw
             # Match THIS cell's expanded marker, not a bare "VGPU-...": the

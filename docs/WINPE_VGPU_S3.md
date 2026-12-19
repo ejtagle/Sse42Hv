@@ -1394,6 +1394,32 @@ S3 entry -> the FACS wake vector -> resume), and the virtio-gpu state
 Windows 32-bit FACS vector branch (`X_FirmwareWakingVector`, PE=1) is
 inferred, not yet measured, and this cell is where it would be measured.
 
+**Second run (50522226672 / `9bdd775`): the `Control\MiniNT` marker makes the
+flat `winpe off` boot reach userland; the S3 policy refusal is STILL there.**
+
+* The flat build restored `ControlSet001\Control\MiniNT` offline in the flat
+  image's SYSTEM hive (reg load/add/unload/reload/query) before `bcdboot`.
+  The flat cell then booted to the WinPE desktop with a console: flat stage 4
+  screen PASS (49.9% desktop, 41.6% console client, 97 text rows) and the
+  ladder ran (`VGPU-LADDER-START` ... `VGPU-LADDER-DONE`, the MSBDD snapshot,
+  the PnP workaround sections).  The SCM/WUDF bugcheck is gone.
+* BUT `powercfg /a` still lists `Standby (S3)` with
+  "Windows Preinstallation Environment does not support this standby state."
+  The ladder's `SetSuspendState` returned rc=0 with no `SLP_EN` (same as the
+  ramdisk refusal).  So `winpe off` + the MiniNT key does not remove the
+  kernel's WinPE power refusal; the gate is being identified (the flat-bsod
+  follow-up).
+* Two CI wiring bugs from `d784673` showed up in the same run and are fixed
+  here: (1) `assert-winpe.ps1`'s `Find-DiskMarker` still had `[int]$fs.Length`
+  (the earlier `[int64]` edit had hit the framebuffer copy at line 335, not
+  this one at line 441) - the flat assert crashed on the 3.17 GB image after
+  its stage 4 PASS; (2) the flat-journal edit had swapped the VT-x assert's
+  `S3Journal`/`$journalPath` to `vgpu-s3-journal_flat.txt` and the flat
+  assert's to `vgpu-s3-journal.txt`, so the VT-x assert failed stage 5 (no
+  `_flat` journal).  Both are corrected: VT-x -> `vgpu-s3-journal.txt`,
+  AMD-V -> `_amd2`, flat -> `_flat`; both `[int64]`.
+* The AMD-V cell was skipped (the VT-x assert failure comes before it).
+
 **First run (50508833570 / `807aa67`): the flat disk and BCD are right; the
 flat boot reaches the kernel and BSODs `CRITICAL_PROCESS_DIED`.**
 
