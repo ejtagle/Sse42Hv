@@ -70,10 +70,10 @@ index 1d24bbe..8335227 100644
    if (is_harddrv_enabled()) {
 diff --git a/bochs/iodev/virtio_gpu.cc b/bochs/iodev/virtio_gpu.cc
 new file mode 100644
-index 0000000..058042e
+index 0000000..af9c7cf
 --- /dev/null
 +++ b/bochs/iodev/virtio_gpu.cc
-@@ -0,0 +1,2023 @@
+@@ -0,0 +1,2077 @@
 +﻿/////////////////////////////////////////////////////////////////////////
 +// $Id$
 +/////////////////////////////////////////////////////////////////////////
@@ -550,6 +550,16 @@ index 0000000..058042e
 +  if (offset + len > BX_VIRTIO_GPU_VRAM_SIZE) {
 +    len = BX_VIRTIO_GPU_VRAM_SIZE - offset;
 +  }
++  {
++    static unsigned lfb_rd_lo = 0;
++    if ((offset < 0x40) && (lfb_rd_lo < 12)) {
++      lfb_rd_lo++;
++      Bit32u v = 0;
++      memcpy(&v, vram + offset, (len > 4) ? 4 : len);
++      BX_INFO(("virtio-vga: LFB read off=0x%x len=%u = 0x%08x (low-offset #%u)",
++               offset, len, v, lfb_rd_lo));
++    }
++  }
 +  memcpy(data, vram + offset, len);
 +  return true;
 +}
@@ -566,6 +576,16 @@ index 0000000..058042e
 +  }
 +  if (offset + len > BX_VIRTIO_GPU_VRAM_SIZE) {
 +    len = BX_VIRTIO_GPU_VRAM_SIZE - offset;
++  }
++  {
++    static unsigned lfb_wr_lo = 0;
++    if ((offset < 0x40) && (lfb_wr_lo < 12)) {
++      lfb_wr_lo++;
++      Bit32u v = 0;
++      memcpy(&v, data, (len > 4) ? 4 : len);
++      BX_INFO(("virtio-vga: LFB write off=0x%x len=%u v=0x%08x (low-offset #%u)",
++               offset, len, v, lfb_wr_lo));
++    }
 +  }
 +  memcpy(vram + offset, data, len);
 +  return true;
@@ -627,6 +647,14 @@ index 0000000..058042e
 +  Bit32u offset = (Bit32u)(addr - pci_bar[2].addr);
 +  Bit16u value = 0;
 +
++  {
++    static unsigned vbe_rd = 0;
++    if (vbe_rd < 8) {
++      vbe_rd++;
++      BX_INFO(("virtio-vga: VBE read off=0x%x len=%u (#%u)", offset, len, vbe_rd));
++    }
++  }
++
 +  if ((offset < BX_VIRTIO_GPU_VBE_OFF) ||
 +      (offset >= BX_VIRTIO_GPU_VBE_OFF + BX_VIRTIO_GPU_VBE_SIZE)) {
 +    // EDID / unknown BAR2 region: 0xff, so OVMF's QemuVideoBochsEdid magic
@@ -666,6 +694,14 @@ index 0000000..058042e
 +bool bx_virtio_gpu_c::vbe_write(bx_phy_address addr, unsigned len, void *data)
 +{
 +  Bit32u offset = (Bit32u)(addr - pci_bar[2].addr);
++
++  {
++    static unsigned vbe_wr = 0;
++    if (vbe_wr < 8) {
++      vbe_wr++;
++      BX_INFO(("virtio-vga: VBE write off=0x%x len=%u (#%u)", offset, len, vbe_wr));
++    }
++  }
 +  Bit16u value = 0;
 +  Bit16u index;
 +
@@ -1607,8 +1643,13 @@ index 0000000..058042e
 +
 +void bx_virtio_gpu_c::cmd_get_display_info(const Bit8u *cmd, unsigned cmd_len)
 +{
-+  // Response: hdr(24) + pmodes[16](16*20=320) = 344 bytes.
-+  // We report one scanout with the current scanout resource.
++  // Response: hdr(24) + pmodes[16] * 24 = 408 bytes.  The driver's
++  // GPU_DISP_ONE is {GPU_RECT r; ULONG enabled; ULONG flags;} = 24 bytes
++  // (measured from viogpudo's viogpu_common_viogpu.h; its
++  // sizeof(GPU_RESP_DISP_INFO) is 408, the in-descriptor length in the
++  // trace).  The earlier code wrote 20-byte entries and omitted pmodes[0]
++  // entirely while scanout_resource_id was 0, so the response was 324 bytes
++  // and pmodes[0].enabled read back as zero even with a live scanout.
 +  resp_len = 0;
 +  vg_wr32(resp + resp_len, VIRTIO_GPU_RESP_OK_DISPLAY_INFO); resp_len += 4;
 +  vg_wr32(resp + resp_len, 0); resp_len += 4;  // flags
@@ -1617,22 +1658,29 @@ index 0000000..058042e
 +  resp[resp_len++] = 0; resp[resp_len++] = 0;  // ring_idx + pad
 +  resp[resp_len++] = 0; resp[resp_len++] = 0;
 +
-+  // pmodes[0]: the current scanout.
-+  if (scanout_resource_id != 0) {
-+    bx_virtio_gpu_resource_c *res = find_resource(scanout_resource_id);
-+    if (res != NULL) {
-+      vg_wr32(resp + resp_len, 0); resp_len += 4;  // x
-+      vg_wr32(resp + resp_len, 0); resp_len += 4;  // y
-+      vg_wr32(resp + resp_len, res->width); resp_len += 4;
-+      vg_wr32(resp + resp_len, res->height); resp_len += 4;
-+      vg_wr32(resp + resp_len, 1); resp_len += 4;  // enabled
-+      vg_wr32(resp + resp_len, 0); resp_len += 4;  // flags
++  // pmodes[0]: the current scanout (always present; enabled only when a
++  // scanout resource is attached, as QEMU reports it).
++  {
++    Bit32u w = 0, h = 0, en = 0;
++    if (scanout_resource_id != 0) {
++      bx_virtio_gpu_resource_c *res = find_resource(scanout_resource_id);
++      if (res != NULL) {
++        w = res->width;
++        h = res->height;
++        en = 1;
++      }
 +    }
++    vg_wr32(resp + resp_len, 0); resp_len += 4;  // x
++    vg_wr32(resp + resp_len, 0); resp_len += 4;  // y
++    vg_wr32(resp + resp_len, w); resp_len += 4;
++    vg_wr32(resp + resp_len, h); resp_len += 4;
++    vg_wr32(resp + resp_len, en); resp_len += 4;  // enabled
++    vg_wr32(resp + resp_len, 0); resp_len += 4;  // flags
 +  }
-+  // pmodes[1..15]: all disabled.
++  // pmodes[1..15]: all disabled, 24 bytes each.
 +  for (int i = 1; i < 16; i++) {
-+    memset(resp + resp_len, 0, 20);
-+    resp_len += 20;
++    memset(resp + resp_len, 0, 24);
++    resp_len += 24;
 +  }
 +}
 +
@@ -1727,6 +1775,7 @@ index 0000000..058042e
 +  if (resource_id == 0) {
 +    // Disable the scanout.
 +    scanout_resource_id = 0;
++    notify_config_change();
 +    vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
 +    resp_len = 24;
 +    return;
@@ -1738,6 +1787,11 @@ index 0000000..058042e
 +    return;
 +  }
 +  scanout_resource_id = resource_id;
++  // The driver's ThreadWork watches VIRTIO_GPU_EVENT_DISPLAY: on the event it
++  // re-reads the display info and calls UpdateChildStatus(TRUE) (the monitor
++  // arrival indication the OS needs before it commits a VidPn).  The device
++  // never raised the event before, so ConfigChanged never ran.
++  notify_config_change();
 +  vg_wr32(resp, VIRTIO_GPU_RESP_OK_NODATA);
 +  resp_len = 24;
 +}

@@ -52,6 +52,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50446117702 (`bed0483`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **stall + 1 GB log flood** (5,478,166 `used push q=0 head=0 len=0` at one emulated timestamp): the **vring_desc flags/next offsets** were 2 bytes off, so command chains stopped at the head, the responses were never written and the driver retried; stage 5/5b FAIL | **WinPE only** | n/a |
 | 50452014013 (`2f8476f`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **flood persists** after the ring-offset fix (1,047 MB artifact; 5,477,712 used pushes at one timestamp; heads 2310/31992 then 0; no `ctrl cmd`; stage 5/5b FAIL; 1824 s) | **WinPE only** | n/a |
 | 50456890810 (`0a32b37`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: stage 5b PASS (bounded drain; **hollow**: the dump shows q0 `desc=avail=used=0xbfee0000` - the queue address masks dropped bytes 0-1); AMD-V: boot green, stage 5b FAIL (the driver never touched the device: no virtio-gpu register access in the log) | **WinPE only** | rc=0, no sleep |
+| 50460062730 (`8dd24a9`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **green** (stages 1-5, 5b; the mask fix works: the ring is right, `SET_SCANOUT`... n/a, `ctrl cmd 0x0100` processed, ISR read; no `CreateResource` yet - the handoff does not run); AMD-V: boot green, stage 5b FAIL (no virtio-gpu access) | **WinPE only** | rc=0, no sleep |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1182,7 +1183,7 @@ capture never existed because the attach failed.  The virtio-gpu's init
 **Fix (this commit):** read the flags at `desc_buf + 12` and the next at
 `desc_buf + 14` in `ring_pop` (comment names the driver struct and the
 measured symptom).  Local MSVC rebuild OK; SHA256SUMS 0018 ->
-`74BC11B0...`.
+`15E46E94...`.
 
 **What the next run must show.**  ctrl commands (`RESOURCE_CREATE_2D`,
 `RESOURCE_ATTACH_BACKING` 4096 entries, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`,
@@ -1230,7 +1231,7 @@ ring offset and head; the ctrl drain is capped at 16 entries per kick (the
 guest can run between kicks and the log stays small); chains with an
 out-of-range head (`count == 0`) are skipped **without** a used push (a
 garbage used id would make viogpudo index `opaque[]`/`desc[]` out of
-bounds), and the drain end is logged.  SHA256SUMS 0018 -> `74BC11B0...`.
+bounds), and the drain end is logged.  SHA256SUMS 0018 -> `15E46E94...`.
 
 ### 3.15 Run 50456890810 (`0a32b37`): the root cause - the queue-address byte masks
 
@@ -1280,7 +1281,7 @@ What that did:
 
 **Fix (this commit):** the three `+2` masks are `0xffffffff00ffffffULL`
 (comment at the DESC_LO case records the collapse and both symptoms).
-Local MSVC rebuild OK; SHA256SUMS 0018 -> `74BC11B0...`.  The dump, the
+Local MSVC rebuild OK; SHA256SUMS 0018 -> `15E46E94...`.  The dump, the
 per-pop log, the 16-entry drain cap and the malformed-head skip stay for
 the next run.
 
@@ -1293,6 +1294,51 @@ with IRQ 10 routed (PIRQA# 0x0a then 0x8a, `new IRQ line = 10`).  So on
 AMD-V viogpudo's `StartDevice`/`VioGpuAdapterInit` ends before touching
 BAR1 (or the DOD never gets to HWInit); that is a separate, new failure
 mode from the VT-x path and is open (6 item 11).
+
+### 3.16 Run 50460062730 (`8dd24a9`): the command path works; the handoff does not run yet
+
+With the byte masks fixed the ring is finally the driver's: the dump reads
+`q0 desc=0xbfeea000 avail=0xbfeea800 used=0xbfeea940`, `avail[0..31] =
+00000100...` (idx 1, ring[0] = 0), `desc[0] = {0x0878cd48, len 24, flags 1,
+next 1}`, desc[1] = `{0x0def0570, len 0x198=408, flags 2, next 2}`, the first
+pop `avail_idx=1 last=0 head=0`, then **`ctrl cmd 0x0100 len=24 -> resp
+0x1101 resp_len=324`** (GET_DISPLAY_INFO) and **`ISR read 0x01 (cleared)`**:
+the command was read, dispatched, answered and the driver's ISR ran.  The
+VT-x cell is green: stages 1-5 and 5b ("virtio queues enabled and
+DRIVER_OK").
+
+**The response layout was wrong** (fixed here): the driver's `GPU_DISP_ONE`
+is `{GPU_RECT r (16); ULONG enabled; ULONG flags;}` = **24 bytes** and its
+`sizeof(GPU_RESP_DISP_INFO)` = **408** (the in-descriptor length 0x198 in
+the dump).  Our `cmd_get_display_info` wrote 20-byte entries and, while
+`scanout_resource_id` was 0, omitted `pmodes[0]` altogether: `resp_len`
+= 324.  Now: 408 bytes, 16 entries of 24, `pmodes[0]` always present
+(enabled only with a scanout resource, as QEMU reports it).
+
+**But only one command was ever processed.**  No `RESOURCE_CREATE_2D`,
+`ATTACH_BACKING`, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D` or `RESOURCE_FLUSH`:
+the DOD's `CommitVidPn` path never reaches `SetSourceModeAndPath` ->
+`SetCurrentMode` -> `CreateFrameBufferObj`.  The journal shows
+`ROOT\BASICDISPLAY` still **Started**, so MSBDD is still the active
+display and the console stays on the LFB (`console_vtx2_pre.rgb`, 58%; the
+late snapshot FAILED at +1010..+1068 s because `$srgb` needs the scanout
+resource; boot wall 1068 s, stop `ladder-done-disk`).  What the device now
+does differently: `SET_SCANOUT` calls `notify_config_change()` (the
+`VIRTIO_GPU_EVENT_DISPLAY` event), so that a real scanout change reaches the
+driver's `ThreadWork`/`ConfigChanged` (`GetDisplayInfo` +
+`UpdateChildStatus(TRUE)`); that path had no caller before.  It cannot fire
+until a scanout exists, so it is not by itself the reason the first
+`CommitVidPn` does not run.
+
+**AMD-V: still no virtio-gpu register access at all** (run 50460062730:
+bound, Started, IRQ routed; the dump is never printed because no BAR1
+write ever arrives).  Added diagnostics in this commit: the first 12 BAR0
+LFB accesses with offset < 0x40 (the legacy virtio header window at
+BAR0+0x00..0x14: a driver that falls back to legacy virtio reads/writes
+there), the first 8 BAR2 VBE accesses, and the existing BAR assignment
+lines.  That separates the three possibilities: legacy fallback (LFB
+low-offset access), modern init failing before the first status write
+(neither), or the DOD never calling HWInit.
 
 ## 4. What this proves, and what it does not
 
@@ -1514,6 +1560,14 @@ journal - not a sleep and not a bound viogpudo.
    made that page's "avail->idx" change, and the loop plus the
    never-processed commands followed.  Fixed: the masks are
    `0xffffffff00ffffffULL` (§3.15).
+   (m) the mask fix made the command path work (GET_DISPLAY_INFO read,
+   answered, ISR read; ring dump correct) and the VT-x cell green; only
+   that one command ever arrives: the DOD's `CommitVidPn` never reaches
+   `CreateFrameBufferObj` (MSBDD stays the active display).  The display
+   info response was 20-byte entries / 324 bytes instead of 24-byte /
+   408; fixed.  `SET_SCANOUT` now raises the display event; the legacy
+   window and VBE access logs were added for the AMD-V no-touch case
+   (§3.16).
    (j) `ring_pop` read `desc.flags`/`desc.next` at +10/+12 instead of
    +12/+14: command chains stopped at the head descriptor, responses were
    never written, `ATTACH_BACKING`'s data descriptors were ignored (the
@@ -1607,7 +1661,7 @@ journal - not a sleep and not a bound viogpudo.
   = VBE LFB, `BX_VIRTIO_GPU_SCANOUT_RGB` = scanout resource; §1.4,§3.8) and
   its subsystem-ID words (§1.1), with the queue-size / backing /
   transfer fixes (§3.8, §6 item 7).
-* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`74BC11B0...`).
+* `hw/bochs/patches/SHA256SUMS` - the 0018 hash (`15E46E94...`).
 * `.github/workflows/winpe.yml` - the two WinPE S3 cells (VT-x and AMD-V): the
   virtio-gpu env gate, the PnP-regression workaround (remove + rescan + poll +
   `drvload` fallback), the powercfg/pnputil/wevtutil ladder with the ROOT-bus /
@@ -1629,6 +1683,9 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50460062730** (`8dd24a9`, command path works; VT-x green; handoff not run):
+  `tmp\winpe-artifacts\wp-8dd24a9\winpe-output\run\` - the ring dump, `ctrl cmd`,
+  `ISR read`, both assertions, the journal (MSBDD still Started).
 * Captured run **50456890810** (`0a32b37`, VT-x green-hollow, AMD-V stage 5b):
   `tmp\winpe-artifacts\wp-0a32b37\winpe-output\run\` - the ring dump (the
   addresses collapsed to 0xbfee0000), `assertion_vtx2.txt`, `assertion_amd2.txt`,

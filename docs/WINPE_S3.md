@@ -143,6 +143,13 @@ three were open; the answer is the second.
 > device read a random guest page as the ring and its used writes kept that page's "avail->idx"
 > changing (the loop, the 1 GB log, no commands).  Fixed.  The VT-x cell passed hollow; the AMD-V
 > cell's driver never touches the device (open).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.15.
+>
+> **Update (2026-12-19, run 50460062730 / `8dd24a9`): the command path works, the handoff does not run
+> yet.**  The ring is right and GET_DISPLAY_INFO is answered and its ISR read (VT-x green, stages 1-5,
+> 5b); only that one command arrives, so the DOD never creates a framebuffer and MSBDD stays the active
+> display.  The display-info response was 20-byte entries/324 bytes instead of 24/408 (fixed);
+> SET_SCANOUT now raises the display event.  AMD-V: the driver still never touches the device (BAR0
+> low-offset/VBE logs added).  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.16.
 
 ## 1. The fixture
 

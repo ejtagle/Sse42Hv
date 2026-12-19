@@ -3236,6 +3236,18 @@ AMD-V log has **no virtio-gpu register access at all** - the driver never
 touches the device on AMD-V; that is a separate open issue.  See
 `docs/WINPE_VGPU_S3.md` §3.15, §6 item 11.
 
+**Update (2026-12-19, run 50460062730 / `8dd24a9`): the command path works;
+the handoff does not run yet.**  The ring dump is right (desc=0xbfeea000,
+avail=0xbfeea800, used=0xbfeea940), `avail->idx` 1, head 0, and the first
+`ctrl cmd 0x0100` (GET_DISPLAY_INFO) is answered (`resp 0x1101`) and its ISR
+read; VT-x is green (stages 1-5, 5b).  The response layout was wrong (20-byte
+entries / 324 bytes instead of the driver's 24-byte `GPU_DISP_ONE` / 408);
+fixed.  Only that one command arrives: no CreateResource/AttachBacking/
+SetScanout, so the DOD's CommitVidPn never runs and MSBDD stays the active
+display.  `SET_SCANOUT` now raises the display event (previously unraised).
+AMD-V: still no virtio-gpu register access at all; BAR0 low-offset (legacy
+window) and VBE access logs added.  See `docs/WINPE_VGPU_S3.md` §3.16.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:
