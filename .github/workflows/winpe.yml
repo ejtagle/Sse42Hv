@@ -2575,8 +2575,12 @@ jobs:
             if ((Get-FrameContent $cand) -ge 0.10) { $altSrc = $cand; break }
           }
           if ($altSrc) {
-            Copy-Item $altSrc (Join-Path $root 'console_vtx2_late.rgb') -Force
-            python tools/raw2png.py (Join-Path $root 'console_vtx2_late.rgb') (Join-Path $root 'console_vtx2_late.png') 1280 800 32
+            $altDest = Join-Path $root 'console_vtx2_late.rgb'
+            # The late snapshot already writes console_vtx2_late.rgb; copying a
+            # candidate onto itself fails ("Cannot overwrite the item ... with
+            # itself", run 50443489227 AMD-V cell).
+            if ($altSrc -ne $altDest) { Copy-Item $altSrc $altDest -Force }
+            python tools/raw2png.py $altDest (Join-Path $root 'console_vtx2_late.png') 1280 800 32
           }
           # The guest's OWN S3 evidence, read back out of the disk image bytes
           # (the ladder copies vgpu-s3-journal.txt to every lettered volume).
@@ -3022,8 +3026,12 @@ jobs:
             if ((Get-FrameContent $cand) -ge 0.10) { $altSrc = $cand; break }
           }
           if ($altSrc) {
-            Copy-Item $altSrc (Join-Path $root 'console_amd2_late.rgb') -Force
-            python tools/raw2png.py (Join-Path $root 'console_amd2_late.rgb') (Join-Path $root 'console_amd2_late.png') 1280 800 32
+            $altDest = Join-Path $root 'console_amd2_late.rgb'
+            # The late snapshot already writes console_amd2_late.rgb; copying a
+            # candidate onto itself fails ("Cannot overwrite the item ... with
+            # itself", run 50443489227 AMD-V cell).
+            if ($altSrc -ne $altDest) { Copy-Item $altSrc $altDest -Force }
+            python tools/raw2png.py $altDest (Join-Path $root 'console_amd2_late.png') 1280 800 32
           }
           # The guest's OWN S3 evidence, read back out of the disk image bytes
           # (the ladder copies vgpu-s3-journal.txt to every lettered volume).

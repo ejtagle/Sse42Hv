@@ -118,6 +118,12 @@ three were open; the answer is the second.
 > paints the desktop and console (`console_vtx2_late.png`).  The ladder then stops right after
 > the PnP workaround (journal ends at `Scan complete.`).  Device command/IRQ logging is
 > committed to locate the stall.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.11, §6.
+>
+> **Update (2026-12-19, run 50443489227 / `a7baabf`): WinPE VT-x cell green.**  Stages 1-5 and
+> 5b pass (queues + DRIVER_OK; the console frame from the pre-handoff LFB; the five S3
+> markers; `powercfg /a` S3 with only the WinPE reason; no SLP_EN).  The AMD-V boot step failed
+> on a PowerShell self-copy in the alt-frame code (fixed); the DOD scanout bring-up is racy
+> between the two runs and is being traced.  See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.12, §6.
 
 ## 1. The fixture
 

@@ -3185,6 +3185,21 @@ out `ebs+1500s` (stage 5/5b red).  Device-side logging of ctrl/cursor
 commands, used-ring pushes and ISR reads is committed to see where the
 driver/OS stops.  See `docs/WINPE_VGPU_S3.md` §3.11, §6 item 9.
 
+**Update (2026-12-19, run 50443489227 / `a7baabf`): the WinPE VT-x cell is
+green; the AMD-V step failed on a PowerShell self-copy.**  VT-x passed stages
+1-5 and 5b ("virtio queues enabled and DRIVER_OK"; the console frame from
+the pre-handoff LFB; the five S3 markers; powercfg /a S3 with only the WinPE
+reason; no SLP_EN).  This run's DOD created no scanout (no ctrl commands) and
+the ladder completed; the previous run (`e320212`) created and painted the
+scanout (`console_vtx2_late.png` = the desktop/console) and then the guest
+stalled after the handoff - the DOD bring-up is racy and must be pinned down
+before the flat-boot S3 work.  AMD-V: the ladder completed, but the boot step
+failed on `Copy-Item $altSrc ... console_amd2_late.rgb` (the `late` candidate
+is that file: "Cannot overwrite the item ... with itself"); fixed by
+skipping the copy when source == destination.  The AMD-V Bochs log is 60 MB
+of Bochs SVM debug lines (every #UD/I-O exit), a nuisance only.  See
+`docs/WINPE_VGPU_S3.md` §3.12, §6 items 10.
+
 ### What it does not prove
 
 * **Nothing about real hardware.**  The machines are Bochs 3.1 models:

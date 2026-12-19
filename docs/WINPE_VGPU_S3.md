@@ -48,6 +48,7 @@ PnP regression, and the binding is now fixed - the S3 refusal is not.
 | 50435039825 (`31fb78d`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; VGA-class handoff; stage 4 screen **PASS**; stage 5b **FAIL** (no queue/DRIVER_OK: PCI status lacked Capabilities List) | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 | 50437537090 (`2960fe9`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; stage 4 **PASS**; stage 5b **FAIL** (virtual stack reached the modern path: reset then FAILED; no queue: msix_config read-back 0xffff, num_scanouts zeroed) | **WinPE only** | rc=0, no sleep |
 | 50439536429 (`e320212`), 2026-12-19 | `SUBSYS_11001AF4` | bound, Started; **virtio-gpu works**: queues, `DRIVER_OK`, handoff, scanout shows the console; stage 4 **PASS**; ladder **stalls after the PnP workaround** (journal stops at `Scan complete.`; stage 5/5b FAIL) | **WinPE only** | n/a (ladder did not reach it) |
+| 50443489227 (`a7baabf`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x cell **GREEN** (stages 1-5, 5b; queues + `DRIVER_OK`; no scanout this run); AMD-V: ladder done, boot step failed on a PowerShell self-copy in the alt-frame code | **WinPE only** (Graphics cleared) | rc=0, no sleep |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1101,6 +1102,45 @@ dequeued).  The run is `head`+1; next step after the trace: fix the
 device/handoff interaction, or confirm an OS-side WinPE display-handoff
 stall.
 
+### 3.12 Run 50443489227 (`a7baabf`): the VT-x cell is green; the AMD-V step tripped on an alt-frame copy
+
+**VT-x cell: PASS** (the first full green with the working virtio-gpu init):
+stage 4 screen/marker/nproc PASS (chosen `console_vtx2_pre.rgb`, 58%: 49.9%
+desktop, 42.8% console, 1.22% text, 94 rows), stage 5 ladder PASS, stage 5b
+PASS ("virtio queues enabled and DRIVER_OK").  Boot step: early snapshot
++513 s, late snapshot FAILED (no scanout resource this run), stop
+`ladder-done-disk` at +639 s.  The Bochs log shows the init (status
+0x01/0x03/0x0b/0x0f, both queues, `DRIVER_OK`) and then **no ctrl commands**:
+the driver never created a framebuffer/scanout resource; the handoff still
+stopped MSBDD (the LFB is blank after it - no `late` frame with content) and
+the DOD stayed Started; the desktop was therefore not repainted on the
+scanout in this run, but the ladder completed and the journal has all five
+S3 markers.  `powercfg /a`: S3 with only the WinPE reason; the sleep attempt
+still writes no `SLP_EN` (COM2: the two non-sleep PM1a writes).
+
+**AMD-V cell: the ladder completed** (early snapshot +529 s, stop
+`ladder-done-disk` at +531 s, `console_amd2_pre.rgb` 57% chosen, the console
+on the pre-handoff LFB) but the **boot step failed** after the frame was
+rendered: `Copy-Item $altSrc (Join-Path $root 'console_amd2_late.rgb')` -
+the `late` candidate *is* `console_amd2_late.rgb` (the late snapshot wrote
+it from the LFB), so PowerShell answered "Cannot overwrite the item ... with
+itself" and the step exited 1 (the assert was skipped, the journal read-back
+never ran).  Fixed in this commit: the alt copy is skipped when the source is
+already `console_*_late.rgb`.  The AMD-V bochs log is 60 MB because Bochs's
+SVM debug output logs every #UD/I-O exit (`SVM VMEXIT: event vector 0x06`
+721k lines, `SVM VMEXIT: I/O port` 100k: the COM2 status polls/0x2fd etc.);
+it is a log-size nuisance, not a failure.
+
+**The two runs disagree on the scanout**, with the same device code (a7baabf
+only adds the logging): e320212 created and painted the scanout (the `late`
+frame shows the desktop/console) and then the guest **stalled** after the
+handoff; a7baabf created no scanout (no ctrl commands) and the ladder ran to
+completion.  The DOD bring-up/display handoff is therefore racy against this
+device (or the stall and the missing scanout share a cause in the driver's
+post-`DRIVER_OK` path).  The device now logs every ctrl/cursor command, used
+push and ISR read; the next run's trace decides.  Until that is understood
+the VT-x green may be flaky.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -1308,6 +1348,11 @@ journal - not a sleep and not a bound viogpudo.
    workaround** (journal stops at `Scan complete.`; boot step burns
    `ebs+1500s`); the device command/used-push/ISR trace added in this commit
    is the next measurement (§3.11).
+   (i) the alt-frame copy: when the `late` candidate (`console_*_late.rgb`)
+   is chosen as the alt frame, `Copy-Item` copied it onto itself and failed
+   the AMD-V boot step (run 50443489227); fixed by skipping the copy when the
+   source is the destination.  The AMD-V cell's ladder itself completed
+   (the VT-x cell passed); §3.12.
 
 8. **Direction for S3 in WinPE (user decision, 2026-12-19): a flat
    (non-ramdisk) WinPE boot with `winpe off`.**  The Windows kernel and its
@@ -1343,6 +1388,15 @@ journal - not a sleep and not a bound viogpudo.
    response handling, the cursor path, or an OS-side WinPE display-handoff
    stall.  It determines whether the flat-boot S3 experiment can run next.
 
+10. **Open: the scanout/DOD bring-up is racy (runs 50439536429 vs
+    50443489227).**  With the same device code: e320212 created the scanout
+    and painted the desktop/console, then the guest stalled right after the
+    PnP workaround; a7baabf created no scanout (no ctrl commands) and the
+    ladder completed (the VT-x cell passed).  The handoff stopped MSBDD in
+    both runs; only e320212's DOD created a framebuffer.  The device command/
+    used-push/ISR trace (and the follow-up fix) is needed for a reliably
+    green cell and for the flat-boot S3 experiment.
+
 ## 7. Files
 
 * `hw/bochs/patches/0018-virtio-gpu-2d-device.patch` - the virtio-gpu device
@@ -1373,6 +1427,9 @@ journal - not a sleep and not a bound viogpudo.
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
   unchanged.
+* Captured run **50443489227** (`a7baabf`, VT-x green, AMD-V boot step failed on the
+  alt copy): `tmp\winpe-artifacts\wp-a7baabf\winpe-output\run\` - the VT-x
+  assertion PASS, the command trace (no ctrl commands), the 60 MB AMD-V Bochs log.
 * Captured run **50439536429** (`e320212`, red on stage 5):
   `tmp\winpe-artifacts\wp-e320212\winpe-output\run\` - the virtio-gpu init
   trace, `console_vtx2_pre.png` (LFB) and `console_vtx2_late.png` (the
