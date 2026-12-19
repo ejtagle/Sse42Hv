@@ -1418,12 +1418,101 @@ flat boot reaches the kernel and BSODs `CRITICAL_PROCESS_DIED`.**
   a flat image.
 * So `winpe off` on the flat image gets past the ramdisk-only 0xF8, but the
   WinPE userland does not survive the normal (non-WinPE) kernel boot.  The
-  next step is to identify the critical process that dies (kernel debug or
+  next step was to identify the critical process that dies (kernel debug or
   the guest's own crash context) before the S3 ladder can run under
-  `winpe off`.
+  `winpe off` - done below.
 * Also: the AMD-V ramdisk cell is still red on stage 5b - see §3.18: the
   "driver never touches the virtio-gpu" is the host stopping the guest before
   the driver runs; the VT-x ramdisk cell is green.
+
+**Diagnosis and fix (2026-12-19): SCM terminates itself on the missing
+`WudfPlatform.dll`; the fix is the offline `Control\MiniNT` marker.**
+
+The dying critical process is `services.exe` (the Service Control Manager),
+not winlogon/wininit: the WIM's `services.exe` (10.0.26100.1) has a
+WinPE-gated WUDF-platform probe in its auto-start init, and the non-WinPE
+branch of that probe ends in `TerminateProcess(GetCurrentProcess(), 0)` when
+`WudfPlatform.dll` fails to load.  The chain, read off the WIM's own
+`services.exe` (RVA = file VA - 0x140000000):
+
+* `IsWinPE()` at RVA `0x94ec8` is
+  `RegOpenKeyExW(HKLM, "System\CurrentControlSet\Control\MiniNT")`; it returns
+  1 iff the key opens.  In WinPE mode the key exists because the kernel's
+  `CreateMiniNtBootKey` creates it: `ntoskrnl` `Phase1InitializationDiscard`
+  at RVA `0xba80dc` calls it only when `InitIsWinPEMode` is non-zero, and
+  `InitIsWinPEMode` is set from `strstr(LoadOptions, "MININT")` at
+  `0xba7282` - `winpe off` removes the MININT load option, so the key is
+  absent.  (This also corrects [WINPE_MININT_PROBE.md](WINPE_MININT_PROBE.md):
+  the offline hive has no `MiniNT` key **because the kernel creates it at
+  runtime**; the missing key is not evidence that the marker is unused.)
+* The SCM entry point (`0x69ce0` -> `0x69b50`) calls `0x8be8c` at `0x69c56`;
+  that guard opens `Global\SC_AutoStartComplete` and, on a boot with the
+  event absent, calls `RtlSetProcessIsCritical(TRUE, FALSE, NULL)` at
+  `0x8bec7` and then the SCM auto-start init `0x8e964` at `0x8bef1`.  (SCM
+  creates `SC_AutoStartComplete` inside that init at `0x8ee89` -
+  `CreateEventW` at `0x4c3ce`, after the guard's `OpenEventW`; wininit's own
+  boot path opens the same event at `0x3c7b9`.)
+* `0x8e964` calls `0x552d4` at `0x8f70e`.  `0x552d4` is the WUDF-platform
+  probe: `call 0x94ec8` at `0x5535f`; in WinPE it logs and returns `0x32`
+  (`ERROR_NOT_SUPPORTED`) without loading anything; otherwise it
+  `LoadLibraryW("WudfPlatform.dll")`, `GetProcAddress(...,
+  "GetAndInitializePlatformObject")`, and calls it.
+* the caller at `0x8f70e` accepts 0 or `0x32`; any other return - e.g.
+  `126` (`ERROR_MOD_NOT_FOUND`), because **the WinPE WIM has no
+  `WudfPlatform.dll`** (zero `wudf*` entries in the 17,276-file inventory;
+  a full Windows `System32` has it) - jumps to `0x8ead0`, whose error path
+  reaches `TerminateProcess(GetCurrentProcess(), 0)` at `0x8eb71`.
+
+The process was made critical one call earlier (`RtlSetProcessIsCritical` at
+`0x8bec7`), so the self-termination is `STOP 0xEF CRITICAL_PROCESS_DIED` -
+the screen the flat run shows.  In the ramdisk cells the same probe returns
+`0x32` and SCM proceeds, which is why the same WIM boots under `winpe Yes`.
+The mechanism predicts the bugcheck after the kernel starts SCM and before
+`startnet.cmd`, which is what the flat run shows: no marker, no journal, and
+about three minutes from EBS to the last COM2 write (artifact file times
+16:47:52 -> 16:51:22 on the runner) for SCM's auto-start phase.  (A KD
+bugcheck capture would confirm the process name and is not part of this run;
+the marker fix is testable without one.)
+
+**Fix (this commit, `Build the flat WinPE disk`): re-create the runtime
+`Control\MiniNT` key in the flat image's SYSTEM hive** - empty, as the kernel
+creates it.  `W:\Windows\System32\config\SYSTEM` is loaded with `reg load`,
+`ControlSet<Current>\Control\MiniNT` is added with `reg add`, unloaded, then
+loaded again to prove the key is in the hive **file**; every step throws with
+its rc on failure.  SCM then takes its WinPE branch and returns `0x32`;
+winlogon/smss/wininit's MiniNT checks likewise see WinPE.  The kernel stays
+non-WinPE: `InitIsWinPEMode` is 0, so the S3 refusal - `PoInitSystem` ->
+`PopLogSleepDisabled(0x10, 0xf)` only when `InitIsWinPEMode` is set (RVA
+`0xbfa42d`, symbol `PopLogSleepDisabled`) - stays gone; the power stack
+(`powercfg`/`powrprof`/`umpo`/`umpdc`) has no `MiniNT`/`WinPE` reference, so
+the marker does not re-arm the WinPE power policy.  The key is added to the
+flat image only; the ramdisk cells are untouched.
+
+**What the next run must show.**  The flat build step logs the two
+`ControlSet001\Control\MiniNT` queries (loaded and reloaded).  The flat cell
+then reaches userland: the disk marker (`WINPE-MARK.TXT`), the ladder journal
+(`...-VTX2-... VGPU-LADDER-START`), and the journal's own `reg query ...
+MiniNT` line (the key present, not `MiniNT key ABSENT`).  `powercfg /a` should
+now offer Standby (S3) without "Windows Preinstallation Environment does not
+support this standby state"; `SetSuspendState` should reach the driver's S3
+trap (`SLP_EN` / `SLP_TYP=1`) instead of returning rc=0 without a write, and
+the hypervisor's S3 entry / FACS wake / resume becomes the measured item.  If
+the flat boot still bugchecks, the marker did not remove the cause; the next
+diagnostic is a KD bugcheck capture on the flat cell, not a kernel/driver
+patch.
+
+**Residual uncertainty.**  (a) `reg load`/`reg add` on the applied image is
+new to this job and needs admin (the runner has it: the same step already
+runs `diskpart`, `dism` and `bcdedit`); a failure throws and logs, so it is
+visible rather than silent.  (b) Other full-Windows-only paths may exist
+under `winpe off`; the marker makes the userland's own WinPE branches run,
+but `wininit`'s BCD/firmware maintenance keys on `SystemStartOptions`
+(`MININT`, from the loader) rather than the key and still takes the non-WinPE
+branch.  Its two callers (`0x4e767`, `0x4f346`) only log / choose a BCD store
+close flag, so this is not expected to be fatal; the next run's evidence
+says whether it is.  (c) The S3 cycle itself is still unmeasured: this run
+reaches the point where the ladder can test it for the first time under a
+normal kernel.
 
 ### 3.18 Run 50508833570 (`807aa67`): the AMD-V "driver never touches the virtio-gpu" is the journal read-back, not the driver
 

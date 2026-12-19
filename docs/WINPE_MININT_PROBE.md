@@ -18,6 +18,18 @@ available to the guest. Two findings close it, in the order the evidence came:
    user mode: `0xc000021a` (STATUS_SYSTEM_PROCESS_TERMINATED), console screenshot
    in view. The lever cannot be used to test anything about S3.
 
+> **Correction (2026-12-19): the `MiniNT` key is created at runtime by the
+> kernel, and the WinPE userland does branch on it.** The offline `SYSTEM` hive
+> has none because `ntoskrnl` (`CreateMiniNtBootKey`, called from
+> `Phase1InitializationDiscard` only when `InitIsWinPEMode` is set) creates
+> `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` on every WinPE boot; a later
+> run recorded it present at runtime ([WINPE_S3.md](WINPE_S3.md), run
+> 50409122606). The probe's finding that the image ships no key is true, but
+> "the marker is unused" does not follow: SCM's `IsWinPE()`, winlogon's WinPE
+> check and smss/wininit read it, and the `winpe off` flat boot's
+> `CRITICAL_PROCESS_DIED` is SCM terminating itself because the key is absent
+> there. See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
+
 With the swap reverted (original `winlogon.exe`, hash-verified) and the probe
 `startnet.cmd` kept, the guest boots to the console and the ladder runs to its
 end. The guest's own `powercfg /a` is the same refusal as the 2026-12-13

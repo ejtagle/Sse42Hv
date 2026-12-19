@@ -164,6 +164,19 @@ three were open; the answer is the second.
 > then the guest's screen is the bugcheck; no ladder/journal.  Flat assert fixed for the 3.17 GB
 > image (`[int64]`).  Next: identify the critical process that dies.  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
+>
+> **Update (2026-12-19b): the critical process is `services.exe` (SCM); the fix restores the
+> offline `Control\MiniNT` marker in the flat image.**  The kernel only creates
+> `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` when `InitIsWinPEMode` is set; with `winpe off`
+> it is absent, so SCM's `IsWinPE()` is false and its auto-start init loads `WudfPlatform.dll`
+> (missing from the WinPE WIM) and calls `GetAndInitializePlatformObject`; the failure path
+> `TerminateProcess(GetCurrentProcess(), 0)` runs after SCM marked itself critical ->
+> `CRITICAL_PROCESS_DIED`.  In WinPE mode that probe returns `ERROR_NOT_SUPPORTED` and is
+> skipped.  Fix: the flat build step adds the empty `Control\MiniNT` key to the applied image's
+> SYSTEM hive; the kernel stays non-WinPE and the S3 refusal (`PoInitSystem` ->
+> `PopLogSleepDisabled`, keyed on `InitIsWinPEMode`, not on the key) is unaffected.  See
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17; the next run must show the flat ladder and
+> `powercfg /a` offering S3.
 
 ## 1. The fixture
 

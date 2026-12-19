@@ -1814,6 +1814,57 @@ jobs:
           $applyOut = & dism.exe /Apply-Image /ImageFile:"$wim" /Index:1 /ApplyDir:W:\ 2>&1 | Out-String
           $applyOut | Write-Output
           if ($LASTEXITCODE -ne 0) { throw "dism /Apply-Image failed rc=$LASTEXITCODE" }
+          # --- restore the runtime WinPE userland marker (docs/WINPE_VGPU_S3.md
+          # §3.17): `winpe off` makes the kernel genuine Windows
+          # (InitIsWinPEMode=0), so the kernel does NOT create
+          # `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` and
+          # `SystemStartOptions` carries no MININT.  The WinPE userland branches
+          # on that marker: with it absent, services.exe (SCM) takes its
+          # full-Windows boot path, loads WudfPlatform.dll and calls
+          # GetAndInitializePlatformObject.  This WinPE image has no
+          # WudfPlatform.dll, and that failure path is
+          # TerminateProcess(GetCurrentProcess(), 0) - the critical SCM process
+          # exits -> STOP 0xEF CRITICAL_PROCESS_DIED before startnet.cmd.  In
+          # WinPE mode the same probe returns ERROR_NOT_SUPPORTED (0x32) and
+          # SCM skips it.  Re-create the empty marker key the kernel would have
+          # made, in the FLAT image's SYSTEM hive only, so SCM / Winlogon /
+          # SMSS / wininit take their WinPE branches while the kernel stays
+          # non-WinPE.  The S3 refusal is the kernel's PopLogSleepDisabled,
+          # called from PoInitSystem only while InitIsWinPEMode is set, and
+          # the power stack does not read this key: the power policy is
+          # unchanged by the marker.
+          $sysHive = 'W:\Windows\System32\config\SYSTEM'
+          $hiveKey = 'HKLM\WINPE_FLAT_SYS'
+          & reg.exe load $hiveKey $sysHive 2>&1 | ForEach-Object { Write-Output "$_" }
+          if ($LASTEXITCODE -ne 0) { throw "reg load $sysHive failed rc=$LASTEXITCODE - cannot restore the WinPE userland marker" }
+          $cc = $null
+          try {
+            $sel = & reg.exe query "$hiveKey\Select" /v Current 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "flat SYSTEM hive has no readable Select\Current: $sel" }
+            $m = [regex]::Match($sel, 'Current\s+REG_DWORD\s+0x([0-9a-fA-F]+)')
+            if (-not $m.Success) { throw "flat SYSTEM hive has no Select\Current value: $sel" }
+            $cc = [int]('0x' + $m.Groups[1].Value)
+            $mk = ('{0}\ControlSet{1:D3}\Control\MiniNT' -f $hiveKey, $cc)
+            & reg.exe add $mk /f 2>&1 | ForEach-Object { Write-Output "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "reg add $mk failed rc=$LASTEXITCODE" }
+            & reg.exe query $mk 2>&1 | ForEach-Object { Write-Output "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "the MiniNT key did not land in the loaded flat SYSTEM hive" }
+            Write-Output "flat image: restored the runtime WinPE userland marker $mk"
+          } finally {
+            & reg.exe unload $hiveKey 2>&1 | ForEach-Object { Write-Output "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "reg unload $hiveKey failed rc=$LASTEXITCODE" }
+          }
+          # Prove the marker is in the hive FILE, not only in the loaded copy.
+          & reg.exe load $hiveKey $sysHive 2>&1 | ForEach-Object { Write-Output "$_" }
+          if ($LASTEXITCODE -ne 0) { throw "reg reload $sysHive failed rc=$LASTEXITCODE" }
+          try {
+            & reg.exe query ('{0}\ControlSet{1:D3}\Control\MiniNT' -f $hiveKey, $cc) 2>&1 | ForEach-Object { Write-Output "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "the MiniNT key is not in the on-disk flat SYSTEM hive after unload" }
+            Write-Output ("flat SYSTEM hive on disk: ControlSet{0:D3}\Control\MiniNT present" -f $cc)
+          } finally {
+            & reg.exe unload $hiveKey 2>&1 | ForEach-Object { Write-Output "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "second reg unload $hiveKey failed rc=$LASTEXITCODE" }
+          }
           $bcdOut = & bcdboot.exe W:\Windows /s S: /f UEFI 2>&1 | Out-String
           $bcdOut | Write-Output
           if ($LASTEXITCODE -ne 0) { throw "bcdboot failed rc=$LASTEXITCODE" }

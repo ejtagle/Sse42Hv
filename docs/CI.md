@@ -3274,6 +3274,25 @@ and armed S3, but the guest screen is the bugcheck
 flat assert crashed on `[int]$fs.Length` (3.17 GB); fixed to `[int64]`.
 See `docs/WINPE_VGPU_S3.md` §3.17.
 
+**Update (2026-12-19): the flat BSOD is `services.exe` (SCM) terminating
+itself; the fix restores the offline `Control\MiniNT` marker.**  The WIM's
+`services.exe` probes the WUDF platform in its auto-start init: in WinPE
+mode (`IsWinPE()` = `RegOpenKeyExW(HKLM, "System\CurrentControlSet\Control\MiniNT")`
+succeeds) it returns `ERROR_NOT_SUPPORTED` (0x32) and skips;
+without the key it `LoadLibraryW("WudfPlatform.dll")` + calls
+`GetAndInitializePlatformObject` - and the WIM has no `WudfPlatform.dll`, so
+SCM's error path `TerminateProcess(GetCurrentProcess(), 0)` runs after SCM
+marked itself critical -> `CRITICAL_PROCESS_DIED`.  The kernel only creates
+`Control\MiniNT` when `InitIsWinPEMode` is set (`CreateMiniNtBootKey` from
+`Phase1InitializationDiscard`; `InitIsWinPEMode` from `MININT` in the load
+options), so `winpe off` removes it.  Fix: `Build the flat WinPE disk` now
+`reg load`s the applied `W:\Windows\System32\config\SYSTEM`, adds
+`ControlSet<Current>\Control\MiniNT` (empty), unloads and reloads to prove
+it is in the hive file.  The kernel stays non-WinPE and the S3 refusal
+(`PoInitSystem` -> `PopLogSleepDisabled`, only when `InitIsWinPEMode` is
+set) is unaffected.  Next run must show the marker/journal and `powercfg /a`
+offering S3; see `docs/WINPE_VGPU_S3.md` §3.17.
+
 **Update (2026-12-19, run 50508833570 / `807aa67`): the AMD-V "driver never
 touches the virtio-gpu" is the journal read-back, not the driver.**  The
 AMD-V `vgpu-s3-journal_amd2.txt` capture is the VT-X journal after its first
