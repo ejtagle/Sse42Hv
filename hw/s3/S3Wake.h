@@ -6,13 +6,21 @@
   ====================
   The FACS waking-vector hook is ONE mechanism, not one per backend: at S3
   entry the driver reads the guest's own Firmware_Waking_Vector and
-  X_Firmware_Waking_Vector, stashes them, overwrites BOTH with its own
-  below-1-MiB stub, and lets the real SLP_EN OUT reach the chipset.  On resume
-  the platform restarts the BSP in real mode at that stub; the stub rebuilds
-  the hypervisor from the reset state and then ENTERS the guest at the stashed
-  vector.  The instruction that was executing before the sleep is never
-  resumed: the package reset destroyed the non-architectural state, so
-  "resuming the #VMEXIT" would be emulating something that never happens.
+  X_Firmware_Waking_Vector, stashes them, publishes its own below-1-MiB stub as
+  the 32-bit real-mode Firmware_Waking_Vector and zeroes the 64-bit X vector,
+  and lets the real SLP_EN OUT reach the chipset.  On resume the platform
+  restarts the BSP in real mode at that stub; the stub rebuilds the hypervisor
+  from the reset state and then ENTERS the guest at the stashed vector.  The
+  instruction that was executing before the sleep is never resumed: the package
+  reset destroyed the non-architectural state, so "resuming the #VMEXIT" would
+  be emulating something that never happens.
+
+  The stub is 16-bit real-mode code, so the FACS must select the real-mode
+  transfer: a non-zero X_FIRMWARE_WAKING_VECTOR makes ACPI 2.0+ firmware (OVMF's
+  S3Resume2Pei / BootScriptExecutorDxe) enter in 32-bit protected mode
+  (AsmDisablePaging64, CS=0x10), where the stub's first `movw %ax,%ss` loads a
+  code selector into SS and #GPs.  Measured on the flat WinPE AMD-V wake chain;
+  see S3WakeChainPublishEx in S3Resume.c.
 
   The mechanism is identical for both backends.  What differs is only how the
   stub rebuilds the CPU: VMXON/VMPTRLD/VMLAUNCH (Intel VT-x) or
@@ -121,7 +129,11 @@ typedef struct {
     1. reads the guest's own Firmware_Waking_Vector (FACS+0x0C) and, when the
        FACS advertises it, X_Firmware_Waking_Vector (FACS+0x18);
     2. stashes BOTH raw values in the wake block;
-    3. overwrites BOTH with the stub's address;
+    3. writes the stub's address to Firmware_Waking_Vector (FACS+0x0C) and
+       CLEARS X_Firmware_Waking_Vector (FACS+0x18), so the firmware takes the
+       16-bit real-mode transfer the stub is built for (a non-zero X vector
+       selects the 32-bit protected-mode transfer and faults the stub's first
+       SS load - measured, see S3Resume.c);
     4. fills the block with everything the post-reset stub needs;
     5. flushes caches, so the stub and the block are in DRAM before the
        platform cuts power.

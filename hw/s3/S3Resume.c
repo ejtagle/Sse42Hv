@@ -2112,8 +2112,16 @@ S3ApplyAcpiPolicy (
 
 /**
   The trap side, shared by both backends: read the guest's own FACS waking
-  vectors, stash BOTH, overwrite BOTH with our stub, fill the wake block and
-  flush the caches.
+  vectors, stash BOTH, publish our stub as the 32-bit real-mode waking vector
+  (FACS+0x0C) and zero the 64-bit X vector (FACS+0x18) so the firmware uses the
+  real-mode transfer the stub is built for, fill the wake block and flush the
+  caches.
+
+  The X_FWV zeroing is load-bearing, not cosmetic: ACPI 2.0+ firmware (OVMF's
+  S3Resume2Pei / BootScriptExecutorDxe) treats a non-zero
+  X_FIRMWARE_WAKING_VECTOR as "enter in 32-bit protected mode, page disabled"
+  (AsmDisablePaging64 with CS=0x10), and this stub is 16-bit real-mode code.
+  See the publish site below for the measured failure.
 
   THE DECISION THAT MATTERS: the #VMEXIT IS NOT RESUMED.
   =======================================================
@@ -2272,17 +2280,43 @@ S3WakeChainPublishEx (
   }
 
   //
-  // Publish.  BOTH FACS pointer paths are patched with the same stub address:
-  // the FADT's 32-bit FIRMWARE_CTRL points at this FACS and the FACS's 32-bit
-  // FIRMWARE_WAKING_VECTOR is patched here; firmware that honours only the
-  // 64-bit X_FIRMWARE_WAKING_VECTOR (the ACPI 2.0+ form) gets the same stub in
-  // FACS+0x18.  A zero X field would ALSO select the 32-bit path, but a
-  // firmware that reads X regardless of zero, or that compares the two fields,
-  // is the case this covers: both name the stub, so either path lands on it.
+  // Publish the stub as the ACPI **real-mode** waking vector only:
+  // FIRMWARE_WAKING_VECTOR (FACS+0x0C) = the 16-bit stage, and
+  // X_FIRMWARE_WAKING_VECTOR (FACS+0x18) = 0.
+  //
+  // The stub is 16-bit real-mode code (it enters `cli; cld; movw %cs,%ax; ...`
+  // and builds the GDT/paging itself), so the platform must transfer to it in
+  // real mode.  A non-zero X_FIRMWARE_WAKING_VECTOR selects the ACPI 2.0+
+  // protected-mode transfer instead: OVMF's S3Resume2Pei and
+  // BootScriptExecutorDxe both branch on `Facs->XFirmwareWakingVector != 0` ->
+  // AsmDisablePaging64 (CS=0x10, PE=1, paging off) -> the stub is entered in
+  // 32-bit protected mode.  Its first `movw %cs,%ax; movw %ax,%ds/%es/%ss` then
+  // copies selector 0x10 (the firmware's 32-bit CODE selector) into SS; DS/ES
+  // accept a readable code selector, SS does not, so the SS load #GPs.  The
+  // stub's IDT is not loaded yet (that happens after `movw %ax,%ss`), so the
+  // firmware's #GP gate is delivered through a descriptor that is not valid in
+  // this mode and the machine loops on vector 0x0d.  Measured on the flat
+  // WinPE AMD-V wake chain: the only COM1 output after the OVMF message
+  // `Transfer to 32bit OS waking vector - 9D000` is nothing (no 'A' breadcrumb),
+  // and Bochs logs `load_seg_reg(SS): not writable data segment` followed by
+  // the `vector=0x0d` delivery loop - the stub died at its first SS load, before
+  // it could touch its GDT or the far jump.
+  //
+  // Zeroing X_FWV makes an ACPI-conformant firmware fall back to the 16-bit
+  // path: OVMF calls AsmTransferControl(FirmwareWakingVector), which enters in
+  // real mode at CS = FWV>>4 : FWV&0xF - the same entry the platform reset and
+  // the Bochs direct S3 wake vector give the stub, and the mode the Linux AMD-V
+  // rig has always used (it bypasses the FACS via its private port channel).
+  // Leaving the guest's X_FWV in place would be worse: the firmware would
+  // transfer to the guest's own vector and never run the stub, so the
+  // hypervisor would not be re-armed.  The guest's original X_FWV is stashed in
+  // the wake block (S3_WB_OSVEC64_RAW), and the C stage still re-enters the
+  // guest at the stashed 32-bit FIRMWARE_WAKING_VECTOR, so nothing about the
+  // guest's wake path changes.
   //
   *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = (UINT32)State->WakePagePa;
   if (HasX) {
-    *(volatile UINT64 *)(UINTN)(Facs + 0x18) = (UINT64)State->WakePagePa;
+    *(volatile UINT64 *)(UINTN)(Facs + 0x18) = 0;
   }
 
   //
@@ -2338,8 +2372,8 @@ S3WakeChainPublishEx (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 wake: published stub 0x%lx - guest FWV 0x%x stashed "
           "(block+0x%x), X_FWV 0x%lx stashed (block+0x%x); FACS+0x0C=0x%x%s "
-          "FACS+0x18=0x%lx.  The SLP_EN exit is NOT resumed: the platform "
-          "restarts at the stub.\n",
+          "FACS+0x18=0x%lx (X_FWV zeroed: real-mode transfer only).  The "
+          "SLP_EN exit is NOT resumed: the platform restarts at the stub.\n",
           (UINT64)State->WakePagePa, OsVector,
           (UINT32)S3_WB_OSVEC32_RAW, OsVector64, (UINT32)S3_WB_OSVEC64_RAW,
           *(volatile UINT32 *)(UINTN)(Facs + 0x0C),
