@@ -443,7 +443,12 @@ S3SvmWakeEntry (
   //    cache is gone, so a re-parked AP's later INIT needs the doorbell again to
   //    give this CPU the exit that runs the scan/ICR resolution.  Install the
   //    gate BEFORE the re-park so every status page it writes says whether the
-  //    AP may ring.
+  //    AP may ring.  Two facts make this rebuild mandatory rather than
+  //    idempotent: this stage runs on the wake stub's IDTR (0/0xFFFF), and the
+  //    cold-boot `ready` flag in preserved RAM may still read TRUE - the API
+  //    checks the live IDTR, not just the flag, so the gate is installed over
+  //    the stub's table.  Without it the AP's NMI doorbell faults with no host
+  //    gate (host #GP at AsmSvmStgi -> reset) once the resumed OS starts an AP.
   //
   SvmHostInstallNmiGate ();
   if (!SvmApS3Repark ()) {

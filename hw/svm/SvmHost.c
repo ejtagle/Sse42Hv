@@ -377,9 +377,22 @@ SvmHostWriteGate (
   a host exception inside it must stop the machine rather than run a firmware
   handler with a half-switched context.
 
-  Called in the relocated copy from SvmDeferredLaunch before the launch VMRUN.
+  Called in the relocated copy from SvmDeferredLaunch before the launch VMRUN,
+  and again from the S3 wake entry before the AP re-park (both before the VMRUN
+  whose HSAVE page then holds this IDTR as the host IDTR).
+
   A failure leaves mSvmHostNmiReady FALSE: SvmApDoorbellArmAtLaunch() then does
   not arm the NMI intercept and no AP rings.
+
+  The ready flag alone is NOT "installed": it lives in RAM, which survives an
+  S3 suspend/resume, while the live IDTR does not.  The wake stub runs on
+  IDTR = 0/0xFFFF (a real-mode IVT), and the platform reset reloads the
+  firmware's IDT; so a flag left TRUE by the cold boot would otherwise skip
+  the rebuild and leave the resumed host on a non-long-mode IDTR.  The first
+  AP doorbell NMI released by STGI then faults with no host gate to take it
+  and resets the machine (measured on the flat WinPE AMD-V S3 cell: host
+  #GP/triple fault with RIP in AsmSvmStgi, before the post-resume AP start).
+  Only the loaded gate copy counts as installed.
 **/
 VOID
 SvmHostInstallNmiGate (
@@ -390,19 +403,35 @@ SvmHostInstallNmiGate (
   UINT16           Cs;
   UINTN            Vector;
 
-  if (mSvmHostNmiReady) {
+  AsmReadIdtr (&Idtr);
+
+  //
+  // Already installed and still live: nothing to do (the second call in one
+  // host context must not overwrite mSvmHostNmiSavedIdtr with the gate itself).
+  //
+  if (mSvmHostNmiReady &&
+      (Idtr.Base == (UINT64)(UINTN)mSvmHostNmiIdt) &&
+      (Idtr.Limit == 0xFFF)) {
     return;
   }
+  mSvmHostNmiReady = FALSE;
 
-  AsmReadIdtr (&Idtr);
-  if ((Idtr.Limit < 0x2Fu) || (Idtr.Limit > 0xFFFu)) {
+  if ((Idtr.Limit < 0x2Fu) ||
+      ((Idtr.Limit > 0xFFFu) && (Idtr.Base != 0))) {
     //
-    // No vector 2 slot, or an IDT too large for the 4 KiB copy.  Fail the
-    // feature, not the launch: the capture keeps the opportunistic arm.
+    // No vector 2 slot, or an IDT too large to layer the self-contained gate
+    // copy over.  Fail the feature, not the launch: the capture keeps the
+    // opportunistic arm.
+    //
+    // The one exception is the S3 wake stub's real-mode sentinel (base 0,
+    // limit 0xFFFF): a long-mode host cannot run on it at all, and the gate
+    // copy writes every vector itself, so installing the gate is the only
+    // usable state for the resumed run.
     //
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] SVM: host IDT limit 0x%x cannot carry the NMI doorbell "
-            "gate - the doorbell stays off\n", (UINT32)Idtr.Limit));
+            "[Sse42Hv] SVM: host IDT limit 0x%x/base 0x%lx cannot carry the NMI "
+            "doorbell gate - the doorbell stays off\n",
+            (UINT32)Idtr.Limit, (UINT64)Idtr.Base));
     return;
   }
 
