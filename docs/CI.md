@@ -3345,24 +3345,35 @@ at `S:` (`39eb04e`).  `winpe` and `rig` success: four-cell matrix holds.  The
 flat AMD-V cell (pristine `winpe-flat-amd.img` on `turion64_tyler`, `_flatamd`
 evidence, own assert) runs next.  See `docs/WINPE_VGPU_S3.md` §3.20.
 
-**Update (2026-12-20, run 50579646840 / `36bd96b`, then `d24a76c` + the
-required-assert commit): the flat WinPE AMD-V S3 cycle passes; the four-cell
-matrix plus the two flat S3-in-WinPE cells are green and the flat asserts are
-required.**  `36bd96b` made the FACS publish write the stub only into
-FACS+0x0C and zero X_FWV: the flat AMD-V cell then reached the OVMF 16-bit
-transfer (`Transfer to 16bit OS waking vector - 9D000`), the stub
-(`AMG4PEC3LK`), the C stage, SVM re-enable, the AP re-park 1/1 and `VMRUN` at
-0x1000 - and the guest triple-faulted (`#VMEXIT 0x7F` at `rip=0x675`,
-`GDTR 0x0/0x0`).  `d24a76c`: the wake VMCB set `CS.base=0x1000` but
-`CS.selector=0`, so the OS trampoline's `mov ds, cs`-style DS derivation gave
-DS.base 0, its `addr32 lgdt [0xC]` read the zeroed IVT, GDTR stayed 0x0/0x0
-and the protected-mode far jump faulted.  Setting `CS.selector = vector >> 4`
-fixes it.  The commit that also passes `-SvmMode` in the flat AMD-V assert (the
-capture had all SVM evidence; without the switch the assert demanded VT-x KAT/
-VMX lines) and removes `continue-on-error` from both flat asserts makes flat
-VT-x (`23d23d4`) and flat AMD-V **required** cells; `winpe` reports
-`assertion_flat.txt` and `assertion_flatamd.txt` both `WINPE ASSERTION: PASS`,
-and `rig` stays green.  See `docs/WINPE_VGPU_S3.md` §3.21.
+**Update (2026-12-20, runs 50579646840 / `36bd96b`, 50632822206 / `43c46a1`,
+and the run of `10b8e22`): the flat WinPE AMD-V S3 cycle passes after two
+post-wake fixes; the four-cell matrix plus the two flat S3-in-WinPE cells are
+green and the flat asserts are required.**  `36bd96b` made the FACS publish
+write the stub only into FACS+0x0C and zero X_FWV; the flat AMD-V cell then
+reached the OVMF 16-bit transfer (`Transfer to 16bit OS waking vector - 9D000`),
+the stub (`AMG4PEC3LK`), the C stage, SVM re-enable, the AP re-park 1/1 and
+`VMRUN` at 0x1000 - and the guest triple-faulted (`#VMEXIT 0x7F` at
+`rip=0x675`, `GDTR 0x0/0x0`).  `d24a76c`: the wake VMCB set `CS.base=0x1000`
+but `CS.selector=0`, so the OS trampoline's DS-from-CS derivation made its
+`addr32 lgdt [0xC]` read the zeroed IVT, GDTR stayed 0x0/0x0 and the
+protected-mode far jump faulted; `CS.selector = vector >> 4` fixes it.  The
+required-assert commit (`43c46a1`) also adds `-SvmMode` to the flat AMD-V
+assert (the capture had all SVM evidence; without the switch the assert
+demanded the VT-x KAT/VMX/VMLAUNCH lines) and drops `continue-on-error` from
+both flat asserts - and its run **still failed**: the guest resumed (VMRUN
+0100:0000, PM1 `0xB004<-0x1`, `[AP-RUN]`, Windows idle on both CPUs) but the
+host triple-faulted in the AP's NMI doorbell: `AsmSvmStgi`'s `ret` at host
+RVA 0x129C with the live IDTR = the wake stub's `0/0xFFFF`, because
+`mSvmHostNmiReady` (RAM) survived S3 and `SvmHostInstallNmiGate()` returned
+early.  `10b8e22`: the gate install now checks the **live IDTR** (not just the
+RAM flag), accepts the wake stub's base-0/limit-0xFFFF sentinel and rebuilds
+the self-contained gate copy, so the doorbell NMI is delivered through the
+host gate as on cold boot.  On `10b8e22` (winpe run 50643103693) the flat
+AMD-V cell completes the cycle: journal `VGPU-LADDER-START` /
+`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` / `VGPU-LADDER-DONE` /
+`powercfg /a`, `assertion_flatamd.txt` `WINPE ASSERTION: PASS`; the flat VT-x
+cell (`23d23d4`) and both Linux S3 arms stay green, and both flat asserts are
+required.  See `docs/WINPE_VGPU_S3.md` §3.21.
 
 **Update (2026-12-19, run 50522226672 / `9bdd775`): the flat boot reaches the
 desktop with the `Control\MiniNT` marker; the flat powercfg evidence was

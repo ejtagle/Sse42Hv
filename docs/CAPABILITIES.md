@@ -54,10 +54,13 @@ image with `SizeOfImage` `0x127000` fails stage 4, while `<= 0x126000` passes
 the full `SetSuspendState` -> `SLP_EN` -> platform reset -> hypervisor re-arm ->
 guest resume cycle and their asserts are **required** in `winpe.yml`:
 `assertion_flat.txt` (VT-x, `23d23d4`) and `assertion_flatamd.txt` (AMD-V,
-`d24a76c` + the required-assert commit) both report `WINPE ASSERTION: PASS`.
-The AMD-V wake VMCB's zero `CS.selector` was the last defect (the OS trampoline
-derives DS from CS before its `LGDT`, so a zero selector read the IVT and left
-GDTR 0x0/0x0; `docs/WINPE_VGPU_S3.md` §3.21); the FACS publish now writes the
+`10b8e22`, winpe run 50643103693) both report `WINPE ASSERTION: PASS`.  The AMD-V leg needed two
+post-wake fixes: the wake VMCB's zero `CS.selector` (`d24a76c`; the OS
+trampoline derives DS from CS before its `LGDT`, so a zero selector read the
+IVT and left GDTR 0x0/0x0) and the host NMI gate on resume (`10b8e22`; the
+first required run, `43c46a1`, resumed the guest and then host-triple-faulted
+in the AP's NMI doorbell because `mSvmHostNmiReady` survived S3 while the live
+IDTR was the wake stub's 0/0xFFFF; `docs/WINPE_VGPU_S3.md` §3.21); the FACS publish now writes the
 stub only in FACS+0x0C and zeroes `X_FWV` (`36bd96b`), so OVMF takes the 16-bit
 transfer.  The ramdisk WinPE cells remain required ladder/device cells.  **No
 row is upgraded to board evidence: there is still no AMD machine.**
@@ -383,9 +386,11 @@ if any manifest label did not pass, and `tools/kat_form_coverage.py` fails the
   emulation the product exists for actually active on the OS-facing CPU.
 * **What is still inferred/untested:** a production OS that ignores the MADT
   and starts CPUs outside the pre-staged set (the launch refuses that machine
-  by its invariant), a Windows S3 sleep/restore (WinPE refuses S3), a second
-  suspend/resume cycle, and any board result.  The guest-side proof is now the
-  real Linux guest (`boot-linux-amd`), not only the synthetic launcher.
+  by its invariant), a Windows S3 sleep/restore on **silicon** (the flat WinPE
+  `winpe off` cells complete it in Bochs on both back-ends, `10b8e22`; the
+  ramdisk WinPE cells only reach the ladder), a second suspend/resume cycle,
+  and any board result.  The guest-side proof is now the real Linux guest
+  (`boot-linux-amd`), not only the synthetic launcher.
 * The VT-x control arm completes on 2 CPUs too (`why=ebs total=155 (128/27)`,
   marker).  The 864 -> 810 change is a **harness** property (the same image with
   and without the BSP GIF re-arm), and 48 of the 54 removed exits are 44 + 4

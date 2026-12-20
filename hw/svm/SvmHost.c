@@ -119,7 +119,10 @@ STATIC BOOLEAN               mSvmDeferredArmed = FALSE;
 // The NMI doorbell's host gate.  A 4 KiB IDT with vector 2 pointing at the
 // relocated AsmSvmHostNmiGate; every other gate points at the fail-closed
 // unexpected-event halt.  The copy installs it into IDTR before the launch
-// VMRUN, so #VMEXIT restores it as the host IDTR from the HSAVE page.
+// VMRUN (and again from the S3 wake entry before the AP re-park), so #VMEXIT
+// restores it as the host IDTR from the HSAVE page.  The flag and the table
+// live in RAM and survive S3; SvmHostInstallNmiGate() trusts only the live
+// IDTR, so the resumed run rebuilds the gate over the wake stub's IDTR.
 // SvmHostTakePendingNmi() briefly sets GIF (STGI) after masking IF, and the
 // latched NMI is delivered to this gate.
 //

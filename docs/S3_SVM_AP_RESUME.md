@@ -175,9 +175,14 @@ still says "parked".
 re-runs the same INIT-SIPI-SIPI to the same low-memory park stub, with the same
 status-page handshake, the same per-AP VMCB/HSAVE pages and the same
 fail-closed rule: an AP that does not re-park stops the resume.  The LAPIC SVR
-enable bit is re-set first (the reset cleared it).  The NMI doorbell is
-deliberately disabled for this park: the host IDT gate the launch installed was
-reset with everything else.
+enable bit is re-set first (the reset cleared it).  The host NMI gate is rebuilt
+right before the re-park (`SvmHostInstallNmiGate()` from the wake entry; since
+`10b8e22` it keys off the **live IDTR**, not the RAM `mSvmHostNmiReady` flag,
+and admits the wake stub's `0/0xFFFF` IDTR), so `SvmApS3Repark()` records
+`DoorbellEnable=1` and a re-parked AP's later INIT rings the BSP's doorbell
+exactly as on the cold boot.  Without that rebuild the resumed host kept the
+wake stub's real-mode IDTR and the first doorbell NMI triple-faulted at `STGI`
+(`docs/WINPE_VGPU_S3.md` §3.21).
 
 `SvmApIsParkPrepared(NumCpus)` is the arming-time proof that every AP was
 pre-staged and the stub exists, checked by `S3ResumePrepare` before S3 is

@@ -12,6 +12,14 @@ This closes the question the earlier attempt could not answer ("did the script
 run, did `SetSuspendState` refuse, or did the WIM edit not take effect?"): all
 three were open; the answer is the second.
 
+> **Current status (2026-12-20): S3 works in WinPE on both back-ends.**  The
+> flat (non-ramdisk, `winpe off` + offline `Control\MiniNT`) WinPE cells
+> complete a real `SetSuspendState` -> `SLP_EN` -> platform reset -> resume
+> cycle on VT-x and AMD-V; see the 2026-12-20 update below and
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.21.  The 2026-12-13 measurement below
+> still stands for the **ramdisk** (`winpe on`) boot, where the WinPE power
+> policy refuses S3.
+>
 > **Update (2026-12-16): the later ladder / tool-injection work confirms this.**
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) ran the same WinPE guest with
 > `powercfg`, `pnputil` and `rundll32` injected into the WIM and the
@@ -189,19 +197,26 @@ three were open; the answer is the second.
 > (`winpe` + `rig` success).  The flat AMD-V cell is added for the next run.  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.20.
 >
-> **Update (2026-12-20, run 50579646840 / `36bd96b`, then `d24a76c` + the
-> required-assert commit): S3 now works in WinPE on both back-ends; the flat
+> **Update (2026-12-20, runs 50579646840 / `36bd96b`, 50632822206 / `43c46a1`,
+> and the run of `10b8e22`): S3 now works in WinPE on both back-ends; the flat
 > asserts are required.**  The flat AMD-V cell reached the wake chain after
 > `36bd96b` (X_FWV zeroed -> OVMF's 16-bit transfer, `AMG4PEC3LK`, SVM
 > re-enabled, AP re-parked, `VMRUN` at 0x1000) but the guest triple-faulted:
 > the wake VMCB had `CS.base=0x1000` with `CS.selector=0`, the OS trampoline's
 > DS-from-CS derivation made its `addr32 lgdt [0xC]` read the zeroed IVT
 > (GDTR 0x0/0x0), and the protected-mode far jump faulted.  `d24a76c` sets
-> `CS.selector = vector >> 4`.  The follow-up commit also passes `-SvmMode` to
-> the flat AMD-V assert and removes `continue-on-error` from both flat asserts:
-> flat VT-x (`23d23d4`) and flat AMD-V are required, and their own journals
-> carry `VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` / `VGPU-LADDER-DONE`
-> (`WINPE ASSERTION: PASS`).  The FACS vector question is now measured: see §5.
+> `CS.selector = vector >> 4`.  The required-assert commit (`43c46a1`) adds
+> `-SvmMode` to the flat AMD-V assert and removes `continue-on-error` from
+> both flat asserts; its run still failed because the **guest resumed and then
+> the host** reset in the AP's NMI doorbell: `mSvmHostNmiReady` (RAM) survived
+> S3, `SvmHostInstallNmiGate()` returned early, and `STGI` in
+> `SvmHostTakePendingNmi()` released the latched NMI through the wake stub's
+> IDTR `0/0xFFFF` (host triple fault at `AsmSvmStgi`'s `ret`).  `10b8e22`
+> rebuilds the gate from the live IDTR (accepting the wake stub's base-0
+> sentinel).  On `10b8e22` (winpe run 50643103693) the flat AMD-V journal
+> carries `VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` / `VGPU-LADDER-DONE` and
+> `WINPE ASSERTION: PASS`; flat VT-x (`23d23d4`) and both Linux S3 arms stay
+> green.  The FACS vector question is measured: see §5.
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.21.
 >
 > **Update (2026-12-19, run 50522226672): the flat `winpe off` boot reaches the desktop with the

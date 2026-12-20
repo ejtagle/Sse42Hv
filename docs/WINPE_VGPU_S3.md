@@ -38,12 +38,14 @@ real GPU and no Windows silicon.
 full `SetSuspendState` -> `SLP_EN` -> platform reset -> hypervisor re-arm ->
 guest resume cycle, and their asserts are required in `winpe.yml`:
 `assertion_flat.txt` (VT-x, `23d23d4`) and `assertion_flatamd.txt` (AMD-V,
-`d24a76c` + the required-assert commit) both report `WINPE ASSERTION: PASS`
-(stage 4 screen/marker/NPROC=2, stage 5 five-marker S3 ladder, stage 5b
-viogpudo bound with queues + `DRIVER_OK`).  The four-cell S3 matrix
-(Linux VT-x/AMD-V + WinPE VT-x/AMD-V) and the two flat WinPE S3 cells are
-green; the mechanism and the last defect are in §3.20 and §3.21, the gate in
-`docs/CI.md`.
+`10b8e22`, winpe run 50643103693) both report `WINPE ASSERTION: PASS` (stage 4
+screen/marker/NPROC=2, stage 5 five-marker S3 ladder, stage 5b viogpudo bound
+with queues + `DRIVER_OK`).  The AMD-V leg needed two post-wake fixes - the
+wake-VMCB CS selector (`d24a76c`) and the host NMI gate on resume (`10b8e22`);
+the first required run (`43c46a1`) failed at the second one, and §3.21 has the
+whole chain.  The four-cell S3 matrix (Linux VT-x/AMD-V + WinPE VT-x/AMD-V)
+and the two flat WinPE S3 cells are green; the mechanism is in §3.20 and
+§3.21, the gate in `docs/CI.md`.
 
 The history below it: the binding defect was a subsystem-ID swap, then the
 WinPE PnP regression, and the binding is fixed.  The **ramdisk** WinPE cells
@@ -71,7 +73,8 @@ cycle runs.
 | 50508833570 (`807aa67`), 2026-12-19 | `SUBSYS_11001AF4` | VT-x: **green**; AMD-V: stage 5b FAIL - the "bound, Started, `oem0.inf`" evidence was the VT-X journal in the shared `winpe.img`'s freed clusters (the AMD-V capture: one AMD2 line, then the VTX2 journal); the host stopped the AMD-V guest at `+829 s`, 2 s after the ladder started, before the PnP workaround (the driver never ran). §3.18 | **WinPE only** | n/a |
 | 50548118050 (`23d23d4`), 2026-12-20 (flat VT-x) | `SUBSYS_11001AF4` | flat boot: **full S3 cycle PASS** - `Standby (S3)` offered, `SLP_EN`+`SLP_TYP=1`, platform reset, VMX re-arm, AP re-park, guest resumes; `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`; `WINPE ASSERTION: PASS` (assert still `continue-on-error`) | **Standby (S3)** (no WinPE line) | rc=0; real S3 resume |
 | 50579646840 (`36bd96b`), 2026-12-20 (flat AMD-V) | `SUBSYS_11001AF4` | flat AMD-V: entry + FACS 16-bit transfer + wake chain + AP re-park + `VMRUN` ok; guest **triple-faults** at `rip=0x675` (`GDTR 0x0/0x0`): wake VMCB `CS.selector=0`; stage 4 + 5b PASS, stage 5 FAIL; also `-SvmMode` missing from the flat AMD-V assert. §3.21 | **Standby (S3)** | rc=0; resume died in the guest |
-| `d24a76c` + required-assert commit, 2026-12-20 (flat AMD-V) | `SUBSYS_11001AF4` | flat AMD-V: **full S3 cycle PASS** - `S3-SVM` wake, `CS.selector=0x100`, `VMRUN` at 0x1000, guest resumes, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`; `WINPE ASSERTION: PASS` (flat VT-x and flat AMD-V asserts now required) | **Standby (S3)** | rc=0; real S3 resume |
+| 50632822206 (`43c46a1`), 2026-12-20 (flat AMD-V, required assert) | `SUBSYS_11001AF4` | flat AMD-V (wake selector `d24a76c` fixed): guest **resumes** (`VMRUN` at 0x1000, PM1 `0xB004<-0x1`, Windows idle on both CPUs) and the OS starts the AP; the host **resets** in the AP NMI doorbell (`AsmSvmStgi` with IDTR `0/0xFFFF`, stale `mSvmHostNmiReady`) - stage 4 + 5b PASS, stage 5 FAIL (journal lacks 3 markers), boot step success. §3.21 | **Standby (S3)** | rc=0; guest resumed; host reset during AP start |
+| 50643103693 (`10b8e22`), 2026-12-20 (flat AMD-V, NMI gate fix) | `SUBSYS_11001AF4` | flat AMD-V: **full S3 cycle PASS** - wake, guest resumes, AP doorbell through the rebuilt host gate (`[AP-RUN]`, `[AP-VV]`, `[AP-START]`), `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`; `WINPE ASSERTION: PASS` (flat VT-x and flat AMD-V asserts required) | **Standby (S3)** | rc=0; real S3 resume |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1863,65 +1866,116 @@ through the firmware wake chain, and the guest resumes and finishes the ladder.
   `_flatamd` evidence files and assert.  The AMD-V flat S3 entry/resume (the
   FACS wake chain) is the next measurement.
 
-### 3.21 Runs 50579646840 (`36bd96b`) and the required-assert commit: the flat WinPE AMD-V S3 cycle PASSES; the wake-VMCB selector fix
+### 3.21 Flat WinPE AMD-V S3: the wake-VMCB selector (`d24a76c`), the host NMI gate on resume (`10b8e22`), and the passing required run
 
 **The full S3 cycle now works in WinPE on AMD-V too** (flat `winpe off` +
 offline `Control\MiniNT`, 2 vCPUs on `turion64_tyler`, `BX_VIRTIO_GPU=1`).
-The fix that made it work is `d24a76c`: a state-construction bug in the AMD-V
-wake VMCB, not in the guest.
+Two defects sat between "the guest reaches the wake chain" and "the guest
+resumes and finishes the ladder"; both were in the hypervisor's own state, not
+in the guest.
 
-* **The counterfactual (`36bd96b`, run 50579646840).**  After `36bd96b` (X_FWV
-  zeroed, so OVMF takes the 16-bit transfer) the flat AMD-V chain did every
-  hypervisor-side step: `S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 ->
-  pm1=0x2401 SLP_TYP=1 class=1 armed=1`; `S3 wake: FACS=... len=0x40 ver=2
-  guest FWV=0x1000 X_FWV=0x0 page=0x9D000 backend=2`; the stub published at
-  0x9D000 with `FACS+0x0C=0x9D000` and `FACS+0x18=0x0`; COM1 `Transfer to 16bit
-  OS waking vector - 9D000` and `AMG4PEC3LK`; COM2 `S3 WAKE: stage 3 (C)
-  entered`; `S3-SVM: post-reset entry - wake page 0x9D000, guest vector 0x1000
-  (stashed raw 0x1000/0x0)`; `SVM re-enabled from the reset state - EFER=0x1500
-  (SVME=1)`; `AP re-park: 1/1 AP(s) back under SVM after the reset`;
-  `invariant holds - guest_visible_cpus=2`; `S3-SVM: VMRUN -> guest at CS:IP
-  0100:0000 (linear 0x1000), real mode, the guest's own stashed waking
-  vector`.  The guest then **triple-faulted**: `guest triple-faulted (#VMEXIT
-  0x7F): rip=0x675 cr3=0x0 cr0=0x11`, with the shutdown dump `Idtr=0x0/0xFFFF
+* **First (`36bd96b`, run 50579646840): the guest triple-faulted after the wake.**
+  After `36bd96b` (X_FWV zeroed, so OVMF takes the 16-bit transfer) the flat
+  AMD-V chain did every hypervisor-side step: `S3-SVM: PM1 write port=0xB004
+  size=2 value=0x2401 -> pm1=0x2401 SLP_TYP=1 class=1 armed=1`; `S3 wake:
+  FACS=... len=0x40 ver=2 guest FWV=0x1000 X_FWV=0x0 page=0x9D000 backend=2`;
+  the stub published at 0x9D000 with `FACS+0x0C=0x9D000` and `FACS+0x18=0x0`;
+  COM1 `Transfer to 16bit OS waking vector - 9D000` and `AMG4PEC3LK`; COM2
+  `S3 WAKE: stage 3 (C) entered`; `S3-SVM: post-reset entry ... guest vector
+  0x1000`; `SVM re-enabled from the reset state - EFER=0x1500 (SVME=1)`; `AP
+  re-park: 1/1 AP(s) back under SVM after the reset`; `invariant holds -
+  guest_visible_cpus=2`; `S3-SVM: VMRUN -> guest at CS:IP 0100:0000 (linear
+  0x1000), real mode`.  The guest then **triple-faulted**: `guest triple-faulted
+  (#VMEXIT 0x7F): rip=0x675 cr3=0x0 cr0=0x11`, shutdown dump `Idtr=0x0/0xFFFF
   Gdtr=0x0/0x0 Cs=0x0` - a zero GDT and the real-mode IVT.
-* **Root cause.**  The OS trampoline at 0x1000 (the same code the AP SIPI path
-  enters at `CS=0x100`) derives DS from CS and then runs `addr32 lgdt [0xC]`
-  through DS.  `SvmS3BuildWakeVmcb` had set `CS.base = 0x1000` but left
-  `CS.selector = 0`, so DS became 0, the LGDT read the zeroed IVT at 0x000C,
-  GDTR stayed 0x0/0x0 and the protected-mode far jump that follows the `mov
-  cr0` at `rip=0x672` faulted with no IDT to take it.  The evidence is the
-  shutdown dump above plus the two working entrants: the VT-x VM86 wake guest
-  enters at `0100:0000`, the AMD-V AP SIPI path enters with `CS = VV << 8`, and
-  the AP's own LGDT logs `dsbase+ea=0x100C -> limit=0x3F base=0x1018`
-  (`com2_flat.out`).  (`VMRUN -> guest at CS:IP 0100:0000` was computed from
-  the vector, not from the VMCB, so it printed the intended selector while the
-  VMCB held 0.)
-* **The fix (`d24a76c`).**  `SvmS3BuildWakeVmcb` sets `CS.selector =
-  (vector >> 4) & 0xFFFF` alongside `CS.base = vector & 0xFFFF0` and `IP =
-  vector & 0xF` - the same real-mode CS a reset entry and the AP SIPI give.
-* **The required run.**  With the fix the flat AMD-V guest resumes and finishes
-  the ladder: journal `VGPU-LADDER-START` / `=== powercfg /a ===` /
-  `VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` / `VGPU-LADDER-DONE`
-  (`vgpu-s3-journal_flatamd.txt`); `assertion_flatamd.txt` reports stage 4
-  screen/marker/NPROC=2 PASS, stage 5 s3 ladder PASS, stage 5 viogpudo PASS and
-  `WINPE ASSERTION: PASS`.  The same commit makes the two flat asserts
-  **required** (no `continue-on-error`) and adds the missing `-SvmMode` to the
-  flat AMD-V assert.
-* **The second CI defect (`-SvmMode`).**  `assert-winpe.ps1` needs `-SvmMode` on
-  an AMD boot: without it stage 1 demands the VT-x KAT/VMX lines and stage 3
+  *Cause:* the OS trampoline at 0x1000 (the same code the AP SIPI path enters
+  at `CS=0x100`) derives DS from CS and then runs `addr32 lgdt [0xC]` through
+  DS; `SvmS3BuildWakeVmcb` had set `CS.base = 0x1000` but left `CS.selector =
+  0`, so DS became 0, the LGDT read the zeroed IVT at 0x000C, GDTR stayed
+  0x0/0x0 and the protected-mode far jump after the `mov cr0` at `rip=0x672`
+  faulted with no IDT to take it.  (The `VMRUN -> guest at CS:IP 0100:0000`
+  line was computed from the vector, not read from the VMCB, so it printed the
+  intended selector while the VMCB held 0.)
+  *Fix (`d24a76c`):* `SvmS3BuildWakeVmcb` sets `CS.selector = (vector >> 4) &
+  0xFFFF` alongside `CS.base = vector & 0xFFFF0` and `IP = vector & 0xF` - the
+  same real-mode CS a reset entry and the AP SIPI give.
+
+* **Second (`43c46a1`, run 50632822206): the guest resumed, then the host reset
+  the machine during the AP's NMI doorbell.**  With the selector fixed the
+  guest resumed for real: COM2 `S3-SVM: VMRUN -> guest at CS:IP 0100:0000`, the
+  guest's first post-resume PM1 write `S3-SVM: PM1 write port=0xB004 size=2
+  value=0x1 -> pm1=0x0001 SLP_TYP=0 class=0 armed=1` (the same write the VT-x
+  path makes after resume), then `[AP-RUN] cpu=0x00000001 entry=0x0009E440`
+  (the parked AP takes the OS's INIT); the next COM2 line is a second driver
+  entry (`early self-copy`) - the machine had **reset** ~13.4 ms after the PM1
+  write (COM1: `AMG4PEC3LK` followed by `SecCoreStartupWithStack`, then a fresh
+  cold boot picking `Windows Boot Manager`; the second boot's Windows is the
+  one that idles on both CPUs at `RIP=0xFFFFF802C18563BE`, not the resumed
+  guest).  The resumed guest never got to write `VGPU-BEFORE-SLEEP` to disk:
+  the pre-sleep journal copy carries `VGPU-LADDER-START`, `powercfg /a`,
+  `VGPU-POWERCFG-DONE` and `VGPU-MSDD-SNAPSHOT`, but not the three post-sleep
+  markers, so `assertion_flatamd.txt` reported stage 4 PASS, stage 5b PASS,
+  stage 5 FAIL (`the guest's journal lacks: VGPU-BEFORE-SLEEP, VGPU-AFTER-SLEEP
+  rc=0, VGPU-LADDER-DONE`); the boot step itself ended at `stop=ebs+1500s`.
+  *Evidence and cause:* the crash is the AP's NMI doorbell, not a guest
+  shutdown: the Bochs log shows `[APIC0] Deliver NMI` at 143494458231, and 121
+  ns later the CPU0 dump `RIP=00000000bead329c` / `0x00000000bead329c>> ret :
+  C3` / `exception(): 3rd (13) exception with no resolution, shutdown status is
+  00h, resetting` / `bx_pc_system_c::Reset(HARDWARE)` - a **host-mode** fault
+  (host CR3 identity, EFER `0x1500`, RSP `0x9D9D8` on the wake stack; no VMEXIT
+  or guest shutdown in between).  `0xBEAD329C` is RVA `0x129C` of the WinPE
+  driver build - **`AsmSvmStgi`'s `ret`** (`0x1299 stgi; 0x129C ret`; the exact
+  WinPE driver PE was extracted from the firmware's LZMA FVMAIN to map it).
+  The only caller of STGI there is `SvmHostTakePendingNmi()` from
+  `SvmApHandleNmi()`: the AP's NMI doorbell (`#VMEXIT 0x61`), whose latched NMI
+  `STGI` is supposed to release to the host gate.
+  `SvmHostInstallNmiGate()` keeps `mSvmHostNmiReady` in RAM, which **survives
+  S3**, and returned early while the live IDTR at that point was the wake
+  stub's `0/0xFFFF` (real-mode IVT - `S3Resume.c` sets `S3_WAKE_IDTR` "base 0:
+  any fault is a clean reset").  `STGI` therefore released the latched
+  doorbell NMI through an IDT with no valid long-mode gate: #GP, no host gate
+  to take it, triple fault, reset.  The cold boot is unaffected (its gate is
+  installed at ExitBootServices with the firmware IDT), and the Linux AMD-V S3
+  rig arm passed without it (the WinPE doorbell path was the first to release a
+  latched NMI after a resume).
+  *Fix (`10b8e22`):* `SvmHostInstallNmiGate` now treats "installed" as the
+  **live** IDTR being the gate copy (`base == mSvmHostNmiIdt`, `limit ==
+  0xFFF`), not the RAM flag; it clears the stale flag and rebuilds the gate
+  when the live IDTR is something else.  The limit guard admits the wake
+  stub's `base 0 / limit 0xFFFF` sentinel (the gate copy writes all 256 gates
+  itself, so nothing is copied from the old table; a long-mode host cannot run
+  on the sentinel anyway).  The call before `SvmApS3Repark` now really installs
+  the gate, so `SvmApS3Repark` records `DoorbellEnable=1`, the wake VMCB arms
+  the NMI intercept, and the resumed OS's AP start takes the cold-boot doorbell
+  path.
+
+* **The `-SvmMode` CI defect (`43c46a1`).**  `assert-winpe.ps1` needs `-SvmMode`
+  on an AMD boot: without it stage 1 demands the VT-x KAT/VMX lines and stage 3
   demands `VMLAUNCH`/the VT-x EBS line, so the 36bd96b capture reported stage 1
-  and 3 FAIL on a healthy SVM boot even though all the SVM patterns
-  (`backend: gate SELECTED=SVM`, `backend: launch ... VMX-entry-calls=0
-  SVM-entry-calls=2`, `SVM identity map: PASS`, `SVM: ExitBootServices
-  handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, first `#VMEXIT 0x7B`)
-  are present in `com2_flatamd.out`.  The flat AMD-V assert now passes
-  `SvmMode = $true`, like the ramdisk AMD-V cell.
-* **State**: on the required-assert commit the flat VT-x and flat AMD-V asserts
-  are required, the two ramdisk WinPE cells and both Linux S3 arms stay
-  required, and `winpe` + `rig` are green.  The two flat cells are the
-  S3-in-WinPE proof for the two back-ends; the ramdisk cells remain the
-  required boot/ladder cells.
+  and 3 FAIL on a healthy SVM boot even though every SVM pattern is present in
+  `com2_flatamd.out` (`backend: gate SELECTED=SVM`, `backend: launch ...
+  VMX-entry-calls=0 SVM-entry-calls=2`, `SVM identity map: PASS`, `SVM:
+  ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, first
+  `#VMEXIT 0x7B`).  The flat AMD-V assert now passes `SvmMode = $true`, and both
+  flat asserts are required (no `continue-on-error`).
+
+* **The passing required run (`10b8e22`, winpe run 50643103693; rig run
+  50643103642).**  The flat AMD-V guest wakes, resumes, brings its AP up
+  through the doorbell and finishes the ladder: `vgpu-s3-journal_flatamd.txt` carries
+  `VGPU-LADDER-START`, `=== powercfg /a ===` (`Standby (S3)` available, no
+  WinPE line), `VGPU-BEFORE-SLEEP`, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`;
+  `assertion_flatamd.txt`: `WINPE ASSERTION: PASS` (stage 4 screen/marker/
+  NPROC=2, stage 5 s3 ladder, stage 5 viogpudo); COM2 shows `S3-SVM: VMRUN ->
+  guest at CS:IP 0100:0000`, the post-resume PM1 write `0xB004<-0x1`,
+  `[AP-RUN]` (line 295), `[AP-VV] source=Scan-Refused why=no-match` (line 299,
+  as on the cold boot), `[AP-VECTOR] vv=0x1`, `[AP-START]` (line 360), then guest
+  `HLT idle` on both CPUs and no reset or second driver entry.  `rig` is green
+  too (Linux S3 VT-x/AMD-V and the PI resume; the Linux AMD-V S3 arm's
+  post-resume COM2 is unchanged: `source=Scan`, `[AP-START]`, `nmi=0`).
+* **State**: flat VT-x and flat AMD-V asserts are required, the two ramdisk
+  WinPE cells and both Linux S3 arms stay required, and `winpe` + `rig` are
+  green on `10b8e22`.  The two flat cells are the S3-in-WinPE proof for the two
+  back-ends; the ramdisk cells remain the required boot/ladder cells.
 
 ## 4. What this proves, and what it does not
 
@@ -2294,6 +2348,10 @@ missing `-SvmMode` in the flat AMD-V assert.
   vector with `CS.selector = vector >> 4` (plus base/IP), matching the AP SIPI
   and reset shape; the zero selector was the flat AMD-V triple fault
   (`d24a76c`, §3.21).
+* `hw/svm/SvmHost.c` - `SvmHostInstallNmiGate` rebuilt from the **live IDTR**
+  (not the RAM `mSvmHostNmiReady` flag), admitting the wake stub's
+  base-0/limit-0xFFFF sentinel; the missing rebuild was the post-resume host
+  reset in the AP NMI doorbell (`10b8e22`, §3.21).
 * `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
@@ -2305,11 +2363,27 @@ missing `-SvmMode` in the flat AMD-V assert.
 * The flat WinPE S3 cells in `winpe.yml` - `REQUIRED` since 2026-12-20 (flat
   VT-x and flat AMD-V, no `continue-on-error`); their journal read-back is the
   FAT32 ESP mounted at `S:` (§3.20).
-* Captured run 50579646840 (`36bd96b`, flat AMD-V counterfactual):
+* Captured run 50579646840 (`36bd96b`, flat AMD-V counterfactual #1):
   `tmp\winpe-artifacts\wp-36bd96b\run\` - `com1_flatamd.out`,
   `com2_flatamd.out` (GDTR 0x0/0x0, `#VMEXIT 0x7F` at `rip=0x675`),
   `assertion_flatamd.txt`, `vgpu-s3-journal_flatamd.txt`,
   `console_flatamd.png`.
+* Captured run 50632822206 (`43c46a1`, flat AMD-V counterfactual #2: guest
+  resumed, host reset in the AP doorbell): `tmp\winpe-artifacts\wp-43c46a1\`
+  - `run\com2_flatamd.out` (VMRUN 0100:0000, PM1 `0xB004<-0x1`, `[AP-RUN]`,
+  then a second driver entry `early self-copy`), `run\com1_flatamd.out`
+  (`AMG4PEC3LK` -> `SecCoreStartupWithStack`), `run\bochs_flatamd.log`
+  (`3rd (13) exception ... resetting`, `0xbead329c>> ret` = `AsmSvmStgi`),
+  `run\assertion_flatamd.txt` (stage 4/5b PASS, stage 5 FAIL, `ladder_done=no
+  after_sleep=absent`), `run\vgpu-s3-journal_flatamd.txt`,
+  `fw\Sse42HvDxe_winpe.efi` (the exact WinPE driver PE, extracted from the
+  `ovmf-winpe` FD's LZMA FVMAIN: RVA 0x1299 `stgi`, 0x129C `ret`),
+  `fw\build_ovmf_winpe.log`.
+* Captured run 50643103693 (`10b8e22`, flat AMD-V pass):
+  `tmp\winpe-artifacts\wp-10b8e22\run\` - `assertion_flat.txt` and
+  `assertion_flatamd.txt` both `WINPE ASSERTION: PASS`;
+  `vgpu-s3-journal_flatamd.txt` with the five markers;
+  `com2_flatamd.out` / `com1_flatamd.out` / `bochs_flatamd.log`.
 * Captured run **50420990579** (`00538b9`, green, MSBDD disable experiment):
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`
