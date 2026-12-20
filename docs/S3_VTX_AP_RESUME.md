@@ -95,7 +95,7 @@ kernel sequence, verbatim (committed extract: [logs/s3-vtx-legacy-measured.txt](
 | M0 the guest publishes its own vector in both FACS fields | com1: `CI-LAUNCHER: S3 test - FACS+0x0C=0x000000000009D000 FACS+0x18=0x000000000009D000` |
 | M1 the SLP_EN write is trapped and classified armed/S3 | com2: `S3 IO: OUT 0xB004 <- 0x2401 (size 2) SLP_TYP=1 S3=1 S5=0 armed=1 chain=1 slptyp=1/1 class=1 facs=0x3FBFB000 page=0x9F000` |
 | M2 the hook reads the guest's vector from the FACS | com2: `S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9D000 X_FWV=0x9D000 page=0x9F000 backend=1` |
-| M3 both raw values are stashed and both fields overwritten with the stub | com2: `S3 wake: published stub 0x9F000 - guest FWV 0x9D000 stashed (block+0x68), X_FWV 0x9D000 stashed (block+0x70); FACS+0x0C=0x9F000` (ports 0x4FA..0x4FD written for this emulator) |
+| M3 both raw values are stashed and the stub is published | com2 (original measurement): `S3 wake: published stub 0x9F000 - guest FWV 0x9D000 stashed (block+0x68), X_FWV 0x9D000 stashed (block+0x70); FACS+0x0C=0x9F000` (ports 0x4FA..0x4FD written for this emulator).  **Since `36bd96b`** the publish sets FACS+0x0C to the stub and **zeroes** FACS+0x18, so the firmware takes the real-mode transfer (the original wrote both; see `docs/S3_PI_16BIT_TRANSFER.md` §3.1 and `docs/WINPE_VGPU_S3.md` §3.21) |
 | M4 every AP is parked **before** the BSP teardown | com2: `S3 ENTRY: parking 1 AP(s) before BSP teardown`, `S3 entry: 1/1 AP(s) parked (0 configuration or IPI failure(s))` |
 | M5 the real `OUT` executes; the exit is not resumed | com2: `S3 entry: BSP VMX off, issuing real sleep OUT 0x2401 -> port 0xB004` |
 | M6 the platform suspends and restarts at the stub | bochs: `ACPI control: suspend to ram`, `ACPI: S3 resume will start at firmware waking vector 0x0009f000`, `cpu reset: S3 resume, waking vector 0x0009f000` |
@@ -228,7 +228,8 @@ were measured with 2 vCPUs, so the multi-vCPU park/re-park path is exercised.
 
 * That a real chipset/firmware enters at the FACS waking vector: the legacy rig
   substitutes the emulator's private port channel for the chipset's FACS read;
-  the FACS itself is written correctly (both fields), but the *read* is modelled.
+  the FACS itself is written correctly (stub in FACS+0x0C, `X_FWV` zeroed since
+  `36bd96b`), but the *read* is modelled.
 * ACPI-NVS restoration racing the patch: the hook stashes the raw values in the
   wake block and never re-reads the FACS after the reset, which is the defence,
   but the race itself only exists on real firmware.

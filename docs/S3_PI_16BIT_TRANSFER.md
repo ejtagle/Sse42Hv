@@ -593,12 +593,20 @@ regression on either S3 backend.
   it on top of a firmware that needs its AP is not: it was measured, not
   shipped.
 
-**WinPE**: the same class covers it.  `winpe.yml` boots WinPE through OVMF
-without the S3 arm, so it takes no FACS transfer today; if a WinPE (or Windows)
-S3 arm published only `FIRMWARE_WAKING_VECTOR`, OVMF would take the same
-`AsmTransferControl` 16-bit transfer and the ring-0 fix applies unchanged - there
-is no WinPE-specific path in it.  Windows normally publishes the 32/64-bit
-`XFirmwareWakingVector`, which keeps `PE=1` and never enters the view.
+**WinPE** (updated 2026-12-20): the flat WinPE S3 arm now measures the same
+class.  The real WinPE guest (flat `winpe off`, 2 vCPU) published
+`FACS+0x0C=0x1000` and `FACS+0x18=0` - the legacy 16-bit form Linux publishes -
+and after `36bd96b` the shared publish sets FACS+0x0C to the stub and **zeroes**
+X_FWV, so OVMF's `S3Resume2Pei` takes `AsmTransferControl` and enters the stub
+in real mode.  On VT-x that is the ring-0 real-mode view above; on AMD-V the
+stub is entered natively (real mode at CPL 0).  So the earlier statement that
+Windows normally publishes the 64-bit `XFirmwareWakingVector` does not hold for
+this WinPE guest: it takes the 16-bit transfer.  The counterfactual is the
+`a763bb0`/`36bd96b` flat AMD-V chain, where the publish still wrote the stub
+into both fields: OVMF took `AsmDisablePaging64` and the stub died on its first
+`movw %ax,%ss` (`load_seg_reg(SS): not writable data segment`).  The passing
+cycle, including the AMD-V BSP wake-VMCB selector defect that the 16-bit
+transfer then exposed (`d24a76c`), is in `docs/WINPE_VGPU_S3.md` §3.21.
 
 ## 9. Files
 

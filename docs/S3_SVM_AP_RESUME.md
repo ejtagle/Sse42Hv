@@ -66,8 +66,9 @@ path did not exist at all (the S3 policy was never armed on that backend: its
 gate returns from the driver entry early, and the SVM IOPM did not trap
 `PM1_CNT`).
 
-So the change is in three parts: (a) make the hook publish BOTH FACS pointer
-paths and stash both guest vectors; (b) prove that the exit is never resumed;
+So the change is in three parts: (a) make the hook stash both guest vectors and
+publish its stub so both FACS pointer paths reach it (FACS+0x0C; X_FWV zeroed
+since `36bd96b`, see §2); (b) prove that the exit is never resumed;
 (c) give the AMD-V backend a real resume: `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA`,
 the host state, the BSP VMCB at the stashed vector, a re-run of the AP park and
 invalidation of the pre-sleep VV capture.
@@ -86,12 +87,16 @@ carries `SLP_TYP=S3|SLP_EN` it:
    `S3_WB_OSVEC64_RAW`) - reserved RAM that survives the reset, so the resume
    can report what the guest actually asked for even when ACPI NVS restores the
    FACS over the patch;
-3. **overwrites both** with the stub's physical address: FACS+0x0C *and*
-   FACS+0x18.  Zeroing the X field would also select the 32-bit path, but a
-   firmware that reads X regardless, or compares the two fields, is why both
-   are written - the FADT's 32-bit `FIRMWARE_CTRL` and 64-bit
-   `X_FIRMWARE_CTRL` are followed to the same FACS, and within it both waking
-   vector fields name the stub;
+3. **publishes the stub in FACS+0x0C and zeroes FACS+0x18**
+   (`X_FIRMWARE_WAKING_VECTOR`).  The stub is 16-bit real-mode code, so the
+   firmware must use the ACPI 2.0 **real-mode** transfer; a non-zero `X_FWV`
+   sends OVMF through `AsmDisablePaging64` (32-bit protected-mode entry), where
+   the stub's first `movw %ax,%ss` `#GP`s.  That is measured on the flat WinPE
+   AMD-V cell (`36bd96b`; `docs/WINPE_VGPU_S3.md` §3.21,
+   `docs/S3_PI_16BIT_TRANSFER.md` §3.1).  The first implementation wrote the
+   stub into **both** fields and is superseded; the guest's own 64-bit value is
+   still stashed in `S3_WB_OSVEC64_RAW`.  The FADT's 32-bit `FIRMWARE_CTRL` and
+   64-bit `X_FIRMWARE_CTRL` are followed to the same FACS;
 4. fills the wake block, flushes caches (`WBINVD`) and - on the Bochs rig only -
    writes the stub address to the private port block (`0x4FA..0x4FD`; the rig
    emulator reads the vector there, a real platform uses the FACS);
@@ -128,12 +133,20 @@ from the relocated copy, after the platform reset.  Order:
    preserved HSAVE page; both are verified by read-back (SVME read, HSAVE_PA
    read).
 3. **The BSP VMCB** is rebuilt to the guest's stashed vector in the mode a real
-   reset entry has: real mode, `CS.base = vector & 0xFFFF0`, `IP = vector & 0xF`,
-   `CR0 = 0x10` (ET only), `EFER.SVME=1` (guest requirement), `RFLAGS=2`, real
-   mode `GDTR`/`IDTR` (base 0, limit 0xFFFF), and the OS-facing intercept set
-   (`I/O`, `MSR`, `CPUID`, `HLT`, `SHUTDOWN`, `#UD`).  No CR intercepts: the
-   guest's own resume code installs its page tables and runs them natively,
-   exactly like bare metal (no NPT on a K8).
+   reset entry has: real mode, `CS.selector = vector >> 4`,
+   `CS.base = vector & 0xFFFF0`, `IP = vector & 0xF`, `CR0 = 0x10` (ET only),
+   `EFER.SVME=1` (guest requirement), `RFLAGS=2`, real mode `GDTR`/`IDTR`
+   (base 0, limit 0xFFFF), and the OS-facing intercept set (`I/O`, `MSR`,
+   `CPUID`, `HLT`, `SHUTDOWN`, `#UD`).  No CR intercepts: the guest's own
+   resume code installs its page tables and runs them natively, exactly like
+   bare metal (no NPT on a K8).  **The selector is load-bearing, not
+   decoration:** the OS trampoline at the waking vector derives DS from CS and
+   then runs `addr32 lgdt [0xC]` through DS.  A zero selector makes DS.base 0,
+   so the LGDT reads the zeroed IVT at 0x000C, GDTR stays 0x0/0x0 and the
+   protected-mode far jump triple-faults.  Measured in the flat WinPE AMD-V
+   cell (`36bd96b`: `#VMEXIT 0x7F` at `rip=0x675`, GDTR 0x0/0x0); fixed in
+   `d24a76c` (`docs/WINPE_VGPU_S3.md` §3.21).  The AP SIPI path enters the same
+   trampoline with CS = `VV << 8`, so the BSP wake entry now matches it.
 4. **AP re-park, VV invalidation, invariant** - sections 3.3-3.4.
 5. **`VMRUN`** through the normal exit trampoline (`AsmSvmRunLoop`), so every
    later guest exit still flows through `SvmExitDispatch` and the emulator.  A
@@ -222,7 +235,8 @@ same sources contains **0** SVM instructions; the launch profile contains **8**
 3. writes `SLP_TYP=S3|SLP_EN` (`0x2401`) to the FADT's `PM1a_CNT` port.
 
 The driver's `PM1_CNT` I/O intercept fires, the hook stashes the launcher's
-vector, publishes its own < 1 MiB stub in both FACS fields and performs the real
+vector, publishes its own < 1 MiB stub in FACS+0x0C (zeroing X_FWV since
+`36bd96b`; §2 item 3) and performs the real
 `OUT` - the machine powers down.  Bochs restarts the BSP at the stub (the rig
 reads the vector from its private port block), the stub rebuilds SVM, re-parks
 the APs, invalidates the VV cache, re-verifies the invariant and `VMRUN`s the
@@ -238,7 +252,7 @@ blob **at the launcher's stashed vector**.
 | M0 Bochs suspends and will resume at OUR stub | bochs: `ACPI control: suspend to ram` / `ACPI: S3 resume will start at firmware waking vector 0x0009d000` / `cpu reset: S3 resume, waking vector 0x0009d000` |
 | M1 the guest's own vector is published in both FACS fields | com1: `CI-LAUNCHER: S3 test - FACS+0x0C=0x000000000009C000 FACS+0x18=0x000000000009C000` |
 | M2 the trap classifies the write and the arm state is armed | com2: `S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 -> pm1=0x2401 SLP_TYP=1 class=1 armed=1` |
-| M3 the hook stashes both and patches both | com2: `S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9C000 X_FWV=0x9C000 page=0x9D000 backend=2` and `published stub 0x9D000 - guest FWV 0x9C000 stashed (block+0x68), X_FWV 0x9C000 stashed (block+0x70); FACS+0x0C=0x9D000` |
+| M3 the hook stashes both and publishes the stub | com2: `S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9C000 X_FWV=0x9C000 page=0x9D000 backend=2` and `published stub 0x9D000 - guest FWV 0x9C000 stashed (block+0x68), X_FWV 0x9C000 stashed (block+0x70); FACS+0x0C=0x9D000` (original measurement: both fields were written; since `36bd96b` the publish sets FACS+0x0C to the stub and **zeroes** X_FWV - §2 item 3) |
 | M4 the stub runs after the reset, stage by stage | com1: the wake stub's own breadcrumbs `A M G 4 P E C 3 L K` (the stub emits `A M G 4 P E C F 3 L K`; the emulated UART dropped the `F` - a one-byte loss in a guest-mode DEBUG stream, not in any evidence-critical value) |
 | M5 SVM is rebuilt from the reset state | com2: `S3-SVM: VM_CR=0x0 SVMDIS=0 LOCK=0`, `SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=0x3F945000` |
 | M6 the VV cache is invalidated | com2: `S3-SVM: VV capture cache invalidated (Vv/scan result cleared: ...)` |
@@ -288,8 +302,8 @@ ACPI scan, FACS cached, arm state re-read, all four armed inputs true (`?` =
 ## 5. Proved, inferred, and what a board/OS must still confirm
 
 **Proved in Bochs (see the table above for the exact markers).**  The S3 entry
-hook reads the guest's own vectors, stashes and overwrites both FACS fields, and
-the `SLP_EN` exit is not resumed; the platform reset reaches the stub; the AMD-V
+hook reads the guest's own vectors, stashes them, publishes the stub in
+FACS+0x0C and zeroes X_FWV, and the `SLP_EN` exit is not resumed; the platform reset reaches the stub; the AMD-V
 resume checks `VM_CR`, sets `EFER.SVME` and `VM_HSAVE_PA` with read-back, builds
 the BSP VMCB at the stashed real-mode vector, re-runs the AP park, invalidates
 the VV cache, re-verifies the invariant and enters the guest at that vector; the
@@ -328,7 +342,8 @@ across S3 would lose them, exactly as on bare metal.
 ## 6. Files
 
 * `S3Wake.h` (new): the wake-block ABI and the shared S3 backend contract.
-* `S3Resume.c`: the shared publish (both FACS fields, both stashes), the
+* `S3Resume.c`: the shared publish (FACS+0x0C stub, X_FWV zeroed, both raw
+  values stashed), the
   unconditional arm, `S3ResumePrepareForSvm`, `S3GetArmState`,
   `S3ClassifySleepWrite`, `S3ApplyAcpiPolicy`, `S3WakeBlockMarkFailure`, and the
   backend dispatch in `S3WakeChainEntry`.

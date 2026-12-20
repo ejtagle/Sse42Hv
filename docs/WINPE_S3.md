@@ -189,6 +189,21 @@ three were open; the answer is the second.
 > (`winpe` + `rig` success).  The flat AMD-V cell is added for the next run.  See
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.20.
 >
+> **Update (2026-12-20, run 50579646840 / `36bd96b`, then `d24a76c` + the
+> required-assert commit): S3 now works in WinPE on both back-ends; the flat
+> asserts are required.**  The flat AMD-V cell reached the wake chain after
+> `36bd96b` (X_FWV zeroed -> OVMF's 16-bit transfer, `AMG4PEC3LK`, SVM
+> re-enabled, AP re-parked, `VMRUN` at 0x1000) but the guest triple-faulted:
+> the wake VMCB had `CS.base=0x1000` with `CS.selector=0`, the OS trampoline's
+> DS-from-CS derivation made its `addr32 lgdt [0xC]` read the zeroed IVT
+> (GDTR 0x0/0x0), and the protected-mode far jump faulted.  `d24a76c` sets
+> `CS.selector = vector >> 4`.  The follow-up commit also passes `-SvmMode` to
+> the flat AMD-V assert and removes `continue-on-error` from both flat asserts:
+> flat VT-x (`23d23d4`) and flat AMD-V are required, and their own journals
+> carry `VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` / `VGPU-LADDER-DONE`
+> (`WINPE ASSERTION: PASS`).  The FACS vector question is now measured: see §5.
+> [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.21.
+>
 > **Update (2026-12-19, run 50522226672): the flat `winpe off` boot reaches the desktop with the
 > offline `Control\MiniNT` marker (the SCM/WUDF bugcheck is gone, the ladder runs).**  The
 > `powercfg /a` "Windows Preinstallation Environment" lines and `VGPU-LADDER-DONE` first
@@ -312,7 +327,7 @@ So the **suspender half** of the cycle (SLP_EN trap, FACS stash/patch, AP park,
 real `OUT`) is ready and armed for this guest, and the reason the cycle does not
 happen is that the guest never issues the request.
 
-## 5. The FACS vector question: still open for Windows, and why
+## 5. The FACS vector question: answered by the flat WinPE S3 cell (2026-12-20)
 
 The cycle's entry vector is decided by what the OS writes into the FACS before
 `SLP_EN`, and the firmware chooses the branch from it: a non-zero
@@ -321,23 +336,31 @@ The cycle's entry vector is decided by what the OS writes into the FACS before
 16-bit `FirmwareWakingVector` is OVMF's `AsmTransferControl` branch, the
 **16-bit ring-0 real-mode view** that was fixed recently.
 
-**This guest cannot answer it:** WinPE never asks for S3, so it never writes
-either FACS field.  There is no vector to report, and no branch was exercised.
-What can be said with evidence:
+**Measured (flat WinPE S3, runs 50579646840 / `36bd96b` and later):** the WinPE
+guest wrote `FACS+0x0C = 0x1000` and `FACS+0x18 = 0` before `SLP_EN` - the
+legacy 16-bit form, **not** the 64-bit one - and the passing cycle takes OVMF's
+`AsmTransferControl` branch (`Transfer to 16bit OS waking vector - 9D000`).  The
+shared publish sets FACS+0x0C to the stub and zeroes `X_FWV` (`36bd96b`) so
+that branch is chosen even though the WinPE firmware's rig-only port channel
+(`PcdSse42HvS3WakeChainPorts`) is FALSE and the guest's stashed vector is
+re-entered later by our stub.  On VT-x the transfer runs in the ring-0
+real-mode view + VM86 wake guest; on AMD-V the stub is entered in native real
+mode.  The full chain is in `docs/WINPE_VGPU_S3.md` §3.20/§3.21.
 
-* this firmware is on the **PI path**: `S3: PI dispatch hook registered at
-  0xBEB25F47` (the OVMF S3 save-state/boot-script replay, not the legacy FACS
-  chain), i.e. an OS that slept here would be resumed by OVMF replaying its
-  boot script, then entered at the OS's vector;
-* a real Windows guest publishes `X_FirmwareWakingVector` with `PE=1` for S3
-  (ACPI: OSPM writes the 64-bit field; the 32-bit `FirmwareWakingVector` is the
-  legacy form), so the branch a *Windows* S3 would exercise is the 32-bit one,
-  not the 16-bit one.  That is an inference from the architecture and from the
-  measured launcher/Linux arms (`docs/S3_VTX_AP_RESUME.md`,
-  `docs/S3_PI_16BIT_TRANSFER.md`); it is **not** measured with a Windows guest,
-  and this document does not claim it.
+The earlier claim in this section ("a real Windows guest publishes
+`X_FirmwareWakingVector` with `PE=1` for S3") is **not** what this WinPE guest
+did; it is kept here only as the superseded inference.  What remains true from
+the old text: this firmware is on the PI path (`S3: PI dispatch hook registered
+at 0xBEB25F47`), and the WinPE vector was written only once the flat
+`winpe off` boot cleared the kernel's WinPE sleep policy (§3.17, §3.20).
 
 ## 6. What would close the gap, and what the arm costs
+
+> **Update (2026-12-20): the gap is closed by the flat WinPE route, not by the
+> ramdisk guest.**  The flat `winpe off` boot does request S3 (`powercfg /a`
+> offers Standby (S3)) and completes the cycle on both back-ends; its cells are
+> required (`docs/WINPE_VGPU_S3.md` §3.20, §3.21).  The text below is kept as
+> the ramdisk-boot analysis that motivated the flat route.
 
 * **A guest that actually requests S3.** WinPE cannot (by design, above). The
   candidates are a full Windows installation (its `\_S3` is present and the

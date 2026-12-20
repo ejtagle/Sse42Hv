@@ -1502,12 +1502,26 @@ FAT residue inside the raw 64 KiB journal read-back window.
 remains the hypervisor-side proof for VT-x and is not one of the four real-OS
 cells; the SVM synthetic S3 proof (`docs/S3_SVM_AP_RESUME.md`) is local-rig
 evidence, not a required cell.  The four cells prove the real guest's own
-suspend path for **Linux**; for **WinPE** they prove the ladder and the
-guest's refusal (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`).
+suspend path for **Linux**; for **WinPE** the ramdisk cells prove the ladder and
+the guest's refusal, and the two flat cells (below) prove the real
+suspend/resume path.
 
-What the matrix does **not** prove: real hardware on either backend, a Windows
-`SLP_EN`/resume (the WinPE guest will not request S3), a second suspend/resume
-cycle on any backend, or AMD silicon.  WinPE S3 / VT-x ran stages 1-4 in
+**The S3-in-WinPE cells (added 2026-12-20, required).**  The two flat
+(non-ramdisk, `winpe off` + offline `Control\MiniNT`) WinPE cells in
+`winpe.yml` are the WinPE legs' real S3 cycle: `REQUIRED: WinPE S3 / flat ...`
+(2-CPU VT-x) and `REQUIRED: WinPE S3 / flat AMD-V ...` (2-CPU SVM), each with
+its own assert (`assertion_flat.txt`, `assertion_flatamd.txt`) and
+`if: always()` so both run.  They prove `powercfg /a` offers Standby (S3), a
+real `SLP_EN` (`OUT 0xB004 <- 0x2401`, `SLP_TYP=1`), the platform reset, the
+hypervisor re-arm and a completed guest resume (`VGPU-AFTER-SLEEP rc=0`,
+`VGPU-LADDER-DONE`) on both back-ends (`docs/WINPE_VGPU_S3.md` §3.20, §3.21).
+The ramdisk rows above remain the required ladder/device cells.
+
+What the matrix does **not** prove: real hardware on either backend, a second
+suspend/resume cycle on any backend, or AMD silicon.  The ramdisk WinPE cells
+do not prove a Windows `SLP_EN`/resume (the WIM-boot guest will not request
+S3); the flat cells do (`docs/WINPE_VGPU_S3.md` §3.20, §3.21).
+WinPE S3 / VT-x ran stages 1-4 in
 49842423562 (and the ladder's five journal markers are in that run's capture;
 that run predates the stage-5 gate).  The first gated run of both WinPE cells
 is **49913034330** (commit `dc623d3`, 2026-12-16): the VT-x cell passes all
@@ -1689,7 +1703,9 @@ vector field in VM86 from the driver's own stub.
   parked *before* the BSP teardown, and the **real** OUT is issued;
 * the platform suspends (Bochs log `ACPI control: suspend to ram`) and the exit
   is **not** resumed (no "wake chain refused", no "platform did not suspend");
-* legacy: both FACS fields are stashed and overwritten, the stub's breadcrumbs
+* legacy: the guest's FACS vectors are stashed and the stub is published in
+  FACS+0x0C with X_FWV zeroed since `36bd96b` (the original wrote both fields;
+  see the 2026-12-20 update below), the stub's breadcrumbs
   (`A M G 4 P E C 3 L K`) appear after the reset, VMX is rebuilt, **1/1 AP is
   re-parked**, the guest is entered at its own vector in VM86, and its VM86 `HLT`
   is retired as an idle (the old skip policy re-faulted once per iteration and
@@ -3328,6 +3344,25 @@ reaches `AFTER-SLEEP rc=0` / `LADDER-DONE`; `assertion_flat.txt`:
 at `S:` (`39eb04e`).  `winpe` and `rig` success: four-cell matrix holds.  The
 flat AMD-V cell (pristine `winpe-flat-amd.img` on `turion64_tyler`, `_flatamd`
 evidence, own assert) runs next.  See `docs/WINPE_VGPU_S3.md` §3.20.
+
+**Update (2026-12-20, run 50579646840 / `36bd96b`, then `d24a76c` + the
+required-assert commit): the flat WinPE AMD-V S3 cycle passes; the four-cell
+matrix plus the two flat S3-in-WinPE cells are green and the flat asserts are
+required.**  `36bd96b` made the FACS publish write the stub only into
+FACS+0x0C and zero X_FWV: the flat AMD-V cell then reached the OVMF 16-bit
+transfer (`Transfer to 16bit OS waking vector - 9D000`), the stub
+(`AMG4PEC3LK`), the C stage, SVM re-enable, the AP re-park 1/1 and `VMRUN` at
+0x1000 - and the guest triple-faulted (`#VMEXIT 0x7F` at `rip=0x675`,
+`GDTR 0x0/0x0`).  `d24a76c`: the wake VMCB set `CS.base=0x1000` but
+`CS.selector=0`, so the OS trampoline's `mov ds, cs`-style DS derivation gave
+DS.base 0, its `addr32 lgdt [0xC]` read the zeroed IVT, GDTR stayed 0x0/0x0
+and the protected-mode far jump faulted.  Setting `CS.selector = vector >> 4`
+fixes it.  The commit that also passes `-SvmMode` in the flat AMD-V assert (the
+capture had all SVM evidence; without the switch the assert demanded VT-x KAT/
+VMX lines) and removes `continue-on-error` from both flat asserts makes flat
+VT-x (`23d23d4`) and flat AMD-V **required** cells; `winpe` reports
+`assertion_flat.txt` and `assertion_flatamd.txt` both `WINPE ASSERTION: PASS`,
+and `rig` stays green.  See `docs/WINPE_VGPU_S3.md` §3.21.
 
 **Update (2026-12-19, run 50522226672 / `9bdd775`): the flat boot reaches the
 desktop with the `Control\MiniNT` marker; the flat powercfg evidence was

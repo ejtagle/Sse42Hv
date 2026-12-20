@@ -20,10 +20,13 @@
 #     PCI BAR base (0xC0000000), must show the WinPE desktop with a console
 #     window painting text; and the guest itself must write a per-run marker
 #     into the FAT32 boot disk, which the host reads back out of the image.
-# It does NOT prove anything about real hardware, a real S3 cycle (the two
-# WinPE S3 cells gate the guest's own S3 ladder and sleep return; an actual
-# SLP_EN + resume is the Linux S3 arms' claim), a full Windows installation,
-# or a real board.  README.md section 8 stays authoritative.
+# It does NOT prove anything about real hardware, a full Windows installation,
+# or a real board.  The two ramdisk WinPE S3 cells gate the guest's own S3
+# ladder and sleep call.  The two flat (non-ramdisk, `winpe off`) cells - 2-CPU
+# VT-x and 2-CPU AMD-V - additionally gate a **real SLP_EN + S3 resume in
+# WinPE** on both back-ends (REQUIRED since 2026-12-20; the flat AMD-V cell is
+# the `d24a76c` wake-VMCB selector fix).  README.md section 8 stays
+# authoritative.
 #
 # What the previous capture did wrong (do not undo these three fixes)
 # -------------------------------------------------------------------
@@ -3411,11 +3414,10 @@ jobs:
       # ladder (gated on that device) runs `powercfg /a`, enumerates the display
       # class, and attempts a real SetSuspendState; its FULL journal goes to the
       # disk and COM2.  The verdict is classified from the guest's OWN output,
-      # not the Bochs log.  continue-on-error: the S3 verdict itself never
-      # blocks the job, but it runs ONLY when the image and the hypervisor gate
-      # are green (no if: always() - a failed KAT assert aborts the job and
-      # this cell is skipped with it; the image and driver are now required, so
-      # there is no "boot without viogpudo" fallback path).
+      # not the Bochs log.  The flat cells' asserts are REQUIRED since
+      # 2026-12-20: a red flat S3 verdict fails the job (the cells still run
+      # after an earlier failure because their steps are if: always(); the
+      # ramdisk cells above remain the separate, required ladder cells).
       # -----------------------------------------------------------------------
       # -----------------------------------------------------------------------
       # COMMENTED OUT 2026-12-15 (cell merge): the virtio-gpu S3 arm was merged
@@ -3425,7 +3427,7 @@ jobs:
       # dedicated 1-CPU cell again.
       # -----------------------------------------------------------------------
 
-      - name: "EXPERIMENT: WinPE S3 / flat (non-ramdisk, winpe off): 2-CPU VT-x on core2_penryn_t9600"
+      - name: "REQUIRED: WinPE S3 / flat (non-ramdisk, winpe off): 2-CPU VT-x on core2_penryn_t9600"
         if: always()
         shell: pwsh
         run: |
@@ -3818,17 +3820,14 @@ jobs:
           "winpe_2cpu_vtx_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "winpe_2cpu_vtx_ladder_done=$ladderDone" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
-      # The hypervisor gate of the merged cell: KAT + EBS + console + marker +
-      # NPROC + the guest's own S3 ladder journal in one assertion.  A failure
-      # here aborts the job - every later cell boots the same image in the same
-      # firmware.  The S3 journal (read back out of winpe-flat.img by the boot step)
-      # is now a REQUIRED stage 5 (-RequireS3): the 4-cell S3 matrix's
-      # WinPE / VT-x leg is this cell, so a ladder that never runs or never
-      # records the sleep return must make it red.
+      # The hypervisor gate of the flat VT-x cell: KAT + EBS + console + marker
+      # + NPROC + the guest's own S3 ladder journal in one assertion.  REQUIRED
+      # since 2026-12-20 (the flat cell is the real S3 cycle in WinPE on VT-x;
+      # the earlier continue-on-error masked the first passing run).  A failure
+      # here fails the job; the later flat AMD-V cell still runs (if: always()).
 
-      - name: "EXPERIMENT: WinPE S3 / flat: assert (console, marker, NPROC, S3 ladder, virtio-gpu)"
+      - name: "REQUIRED: WinPE S3 / flat: assert (console, marker, NPROC, S3 ladder, virtio-gpu)"
         if: always()
-        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -3881,7 +3880,7 @@ jobs:
 
 
 
-      - name: "EXPERIMENT: WinPE S3 / flat AMD-V: 2-CPU WinPE on turion64_tyler (winpe off, S3)"
+      - name: "REQUIRED: WinPE S3 / flat AMD-V: 2-CPU WinPE on turion64_tyler (winpe off, S3)"
         if: always()
         shell: pwsh
         run: |
@@ -4274,18 +4273,21 @@ jobs:
           "winpe_2cpu_vtx_stop=$stopWhy" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "winpe_2cpu_vtx_ladder_done=$ladderDone" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
-      # The hypervisor gate of the merged cell: KAT + EBS + console + marker +
-      # NPROC + the guest's own S3 ladder journal in one assertion.  A failure
-      # here aborts the job - every later cell boots the same image in the same
-      # firmware.  The S3 journal (read back out of winpe-flat-amd.img by the boot step)
-      # is now a REQUIRED stage 5 (-RequireS3): the 4-cell S3 matrix's
-      # WinPE / VT-x leg is this cell, so a ladder that never runs or never
-      # records the sleep return must make it red.
+      # The hypervisor gate of the flat AMD-V cell: the SVM launch evidence
+      # (gate SELECTED=SVM, identity map PASS, deferred launch ARMED,
+      # ExitBootServices handoff, MADT pin 2/2, first #VMEXIT) + console + marker
+      # + NPROC + the guest's own S3 ladder journal.  `SvmMode = $true` is
+      # REQUIRED here: without it assert-winpe.ps1 demands the VT-x-only KAT,
+      # VMX initialisation and VMLAUNCH lines and reports stage 1/3 FAIL on a
+      # healthy SVM boot (measured on run 50579646840: flat AMD-V stage 4 and 5b
+      # PASS, stage 1/3 FAIL for exactly that reason even before the wake fix).
+      # REQUIRED since 2026-12-20: this cell is the real S3 cycle in WinPE on
+      # AMD-V.  The S3 journal (read back out of winpe-flat-amd.img by the boot
+      # step) is a required stage 5 (-RequireS3); a ladder that never runs or
+      # never records the sleep return makes the cell red.
 
-
-      - name: "EXPERIMENT: WinPE S3 / flat AMD-V: assert (console, marker, NPROC, S3 ladder, virtio-gpu)"
+      - name: "REQUIRED: WinPE S3 / flat AMD-V: assert (console, marker, NPROC, S3 ladder, virtio-gpu)"
         if: always()
-        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -4306,6 +4308,7 @@ jobs:
             RequireLoader = $true
             RequireConsole = $true
             RequireS3     = $true
+            SvmMode       = $true
           }
           $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
           $rc = $LASTEXITCODE
@@ -4855,7 +4858,7 @@ jobs:
             ${{ github.workspace }}/_winpe/run/console_amd2.png
             ${{ github.workspace }}/_winpe/run/console_amd2_late.png
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_amd2.txt
-            # WinPE S3 / flat (non-ramdisk, winpe off) experiment: the
+            # WinPE S3 / flat (non-ramdisk, winpe off), REQUIRED: the
             # same evidence shape under its own (_flat) names.
             ${{ github.workspace }}/_winpe/run/com1_flat.out
             ${{ github.workspace }}/_winpe/run/com2_flat.out
@@ -4865,7 +4868,7 @@ jobs:
             ${{ github.workspace }}/_winpe/run/console_flat.png
             ${{ github.workspace }}/_winpe/run/console_flat_late.png
             ${{ github.workspace }}/_winpe/run/vgpu-s3-journal_flat.txt
-            # WinPE S3 / flat AMD-V experiment (winpe off on turion64_tyler).
+            # WinPE S3 / flat AMD-V, REQUIRED (winpe off on turion64_tyler).
             ${{ github.workspace }}/_winpe/run/com1_flatamd.out
             ${{ github.workspace }}/_winpe/run/com2_flatamd.out
             ${{ github.workspace }}/_winpe/run/bochs_flatamd.log

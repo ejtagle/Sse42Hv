@@ -1037,7 +1037,7 @@ is the cheapest rule in the project:
 | **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` host word (`0x0408E3BD`; VMX and PDCM set) is a recorded board result, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`hw/cpuid/Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
 | **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **Bochs only.**  Linux 6.10.14 boots to `/init` and user mode under SVM (`boot-linux-amd`, required; `GUEST: DONE`); the WinPE S3 / AMD-V cell (required from 2026-12-16) is the first Windows guest on AMD-V - it **passes all five stages** (run **50361762297**, 2026-12-18: 2-CPU WinPE, console, marker `...-AMD2-11247-26510`, `NPROC=2`, the five-marker S3 ladder journal) after the paging-provider (`0bd941f`) and NMI-doorbell (`8c1df88`) fixes (`docs/SVM_IDENTITY_MAP_PDPT.md` §5).  The WinPE S3 / VT-x cell passes all five stages in the same run.  No AMD board has run it. |
 | **APs under the hypervisor** | **VT-x park path.**  The APs are parked in VMX non-root at driver entry and the OS's own INIT-SIPI bring-up runs through the SIPI emulation ([`docs/V40_CPU1_ONLINE.md`](docs/V40_CPU1_ONLINE.md)).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade + OS-started APs.**  Scan -> cache -> capture -> pin, all four tiers proved in Bochs, including a decoy the scan must reject ([`SVM_AP_CASCADE.md`](docs/SVM_AP_CASCADE.md) §4).  On AMD the OS's own INIT-SIPI-SIPI starts the parked AP as a `VMRUN` guest: the required `boot-linux-amd` arm measures 2 CPUs online and the S3 arm re-parks and restarts it ([`SVM_AP_START.md`](docs/SVM_AP_START.md)). |
-| **S3** | **policy implemented**: FACS waking-vector hook, both FACS fields, unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  The real 2-CPU Linux S3 arm `boot-linux-s3` is required too.  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`).  The required `boot-linux-amd-s3` arm runs it with a real 2-CPU Linux guest (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; [`SVM_AP_START.md`](docs/SVM_AP_START.md) §5).  The Windows-guest cell (WinPE S3 / AMD-V) is required from 2026-12-16; WinPE does not sleep (`powercfg /a` refuses S3), so the Windows FACS waking vector remains unmeasured.  See `docs/CI.md`, "The four-cell S3 matrix (2026-12-16)". |
+| **S3** | **policy implemented**: FACS waking-vector hook (stub in FACS+0x0C, X_FWV zeroed, both raw values stashed), unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  The real 2-CPU Linux S3 arm `boot-linux-s3` is required too, and the flat WinPE `winpe off` cell completes a real S3 sleep/resume in WinPE (`docs/WINPE_VGPU_S3.md` §3.20).  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`).  The required `boot-linux-amd-s3` arm runs it with a real 2-CPU Linux guest (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; [`SVM_AP_START.md`](docs/SVM_AP_START.md) §5).  The Windows-guest cells are required: the ramdisk cells gate the ladder, and the flat (`winpe off`) VT-x and AMD-V cells complete a real S3 sleep/resume in WinPE on both back-ends (`d24a76c` wake-VMCB selector fix; `docs/WINPE_VGPU_S3.md` §3.20-§3.21).  No real-hardware S3.  See `docs/CI.md`, "The four-cell S3 matrix (2026-12-16)". |
 | **native USB** | **produced block devices**: the board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind because a no-media LUN published `BlockSize=0` - fixed in commit `2a56b09`; **no file system yet** (`part` unchanged, no `SimpleFileSystem`). | **the same code.**  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
 
 **† Board-observed, not yet captured.**  Seen on the P5G41T-M LX in a board
@@ -1083,7 +1083,7 @@ row can be Bochs-green and board-red (the boot KAT is `269/0` in Bochs and was
 | VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
 | BIOS analyser: derived bit on real ROM images | **yes** - four families: 1228/1287 Intel images and 33/34 AMD ROMs answer; TrustedCore is recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | **no** - the bit has never been compared with a live menu |
 | SPI reader: rungs 0-3 on a modelled controller | **yes** - ICH7, AMD SB, nVidia MCP dumps byte-identical to the synthetic flash | **no** - no real flash read |
-| S3 resume, a full Windows installation, 65 nm silicon, NetBurst | S3 is a required Bochs gate on VT-x (`boot-ovmf-s3`) and a real 2-CPU Linux S3 cycle on both backends (`boot-linux-s3`, `boot-linux-amd-s3`); the two WinPE S3 cells gate the guest's ladder journal, **not** a sleep (`docs/WINPE_VGPU_S3.md`); local rigs cover the Merom model; **no full Windows install** | **no** |
+| S3 resume, a full Windows installation, 65 nm silicon, NetBurst | S3 is a required Bochs gate on VT-x (`boot-ovmf-s3`) and a real 2-CPU Linux S3 cycle on both backends (`boot-linux-s3`, `boot-linux-amd-s3`); the two ramdisk WinPE S3 cells gate the guest's ladder journal; the two flat (`winpe off`) WinPE cells complete a real S3 sleep/resume in WinPE on both back-ends (`docs/WINPE_VGPU_S3.md` §3.20, §3.21); local rigs cover the Merom model; **no full Windows install** | **no** |
 
 > **No board result exists for: a CMOS write, a real `rdmsr` confirmation, a
 > real flash read, an S3 cycle, or a completed OS boot.**  The board results
@@ -1105,8 +1105,12 @@ push path because a release cannot be gated by a nightly-only arm.  Since
 2026-12-16 its OVMF work is two required cells, **WinPE S3 / VT-x** and
 **WinPE S3 / AMD-V**, each a 2-CPU WinPE boot with the virtio-gpu device and
 the guest's own S3 ladder (stage 5 gates the five journal markers), plus the
-boot-menu cell.  The ladder is not a sleep: WinPE still refuses S3 and
-`SetSuspendState` returns rc=0 without an `SLP_EN` write.  It changes no row
+boot-menu cell.  Those ramdisk cells gate the ladder only (under a WIM boot
+WinPE refuses S3 and `SetSuspendState` returns rc=0 without an `SLP_EN`
+write); since 2026-12-20 two further required cells - the **flat**
+(non-ramdisk, `winpe off` + offline `Control\MiniNT`) 2-CPU VT-x and AMD-V
+boots - complete a real `SLP_EN` + S3 resume in WinPE on both back-ends
+(`docs/WINPE_VGPU_S3.md` §3.20, §3.21).  It changes no row
 below: it is emulated evidence of the same kind, and the board remains
 unvalidated for all of it.  The `rig` gate could not
 run on `windows-2022` (its 32-bit `GenFfs` built by VS2022 14.44 crashes even
@@ -1311,9 +1315,10 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   the five-marker S3 ladder journal), after the paging-provider (`0bd941f`) and
   NMI-doorbell (`8c1df88`) fixes that followed the identity-map and CPUID-overlay
   fixes (`docs/SVM_IDENTITY_MAP_PDPT.md` §5; `docs/CI.md`).  The WinPE S3 /
-  VT-x cell passes all five stages in the same run.  The WinPE guest still
-  refuses to sleep (`docs/WINPE_S3.md`, `docs/WINPE_VGPU_S3.md`).  All of that
-  is Bochs evidence; the board and a second suspend/resume cycle remain open.
+  VT-x cell passes all five stages in the same run.  The **flat** `winpe off`
+  AMD-V cell (with the `d24a76c` wake-VMCB selector fix) completes a real S3
+  sleep/resume in WinPE; the flat VT-x cell does the same.  All of that is
+  Bochs evidence; the board and a second suspend/resume cycle remain open.
 
 ### Known limitations
 
@@ -1330,13 +1335,15 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   INIT-SIPI-SIPI starts the parked AP as a `VMRUN` guest; the required
   `boot-linux-amd` / `boot-linux-amd-s3` arms measure 2 CPUs online and a full
   S3 cycle under a real Linux guest (D13/D14/D16 in `docs/FEATURE_COVERAGE.md`).
-  Still unproven: **no AMD board**, a Windows S3 sleep/restore (WinPE refuses S3
-  and `SetSuspendState` returns rc=0 without `SLP_EN`), a second suspend/resume
-  cycle, and NMI/SMI delivery beyond the measured timer path.  The WinPE S3 /
-  AMD-V cell is required and **passes all five stages** in run **50361762297**
-  (2026-12-18; after the paging-provider `0bd941f` and NMI-doorbell `8c1df88`
-  fixes; see `docs/SVM_IDENTITY_MAP_PDPT.md` §5).  The WinPE S3 / VT-x cell
-  passes all five stages in the same run.
+  Still unproven: **no AMD board**, a Windows S3 sleep/restore on **silicon**
+  (the flat WinPE AMD-V cell completes it in Bochs: `docs/WINPE_VGPU_S3.md`
+  §3.21), a second suspend/resume cycle, and NMI/SMI delivery beyond the
+  measured timer path.  The ramdisk WinPE S3 / AMD-V cell is required and
+  **passes all five stages** in run **50361762297** (2026-12-18; after the
+  paging-provider `0bd941f` and NMI-doorbell `8c1df88` fixes; see
+  `docs/SVM_IDENTITY_MAP_PDPT.md` §5); the flat AMD-V cell is required too and
+  completes the S3 cycle (`d24a76c` + the required-assert commit).  The WinPE
+  S3 / VT-x cells pass as well.
 * **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
   guest kernel can read or write the hypervisor.  This is a compatibility shim
   for a trusted single-tenant guest, not a security boundary
