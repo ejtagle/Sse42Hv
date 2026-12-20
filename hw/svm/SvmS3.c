@@ -218,8 +218,10 @@ SvmS3Fail (
 
 /**
   Build the BSP's wake VMCB: the guest's own waking vector, real mode, the same
-  shape a real reset entry has (CS.base = vector & 0xFFFF0, IP = vector & 0xF,
-  CR0 = ET only, EFER.SVME set because every VMCB guest needs it).
+  shape a real reset entry has (CS.selector = vector >> 4, CS.base = vector &
+  0xFFFF0, IP = vector & 0xF, CR0 = ET only, EFER.SVME set because every VMCB
+  guest needs it).  The selector is part of the state: the OS trampoline reads
+  CS and derives DS from it before its LGDT.
 
   @param[in,out] Vcpu    The BSP.
   @param[in]     Vector  The guest's stashed FIRMWARE_WAKING_VECTOR.
@@ -269,7 +271,18 @@ SvmS3BuildWakeVmcb (
   SvmFillRealModeSegment (&Vmcb->Save.Fs, 0, 0x0092);
   SvmFillRealModeSegment (&Vmcb->Save.Gs, 0, 0x0092);
   SvmFillRealModeSegment (&Vmcb->Save.Cs, 0, 0x009A);
-  Vmcb->Save.Cs.Base = (UINT64)Vector & 0xFFFF0ULL;
+  //
+  // The selector is the real-mode one, NOT zero: CS.base alone is not enough.
+  // The guest trampoline at the waking vector derives DS from CS (the AP SIPI
+  // path enters the same code with CS = VV << 8) and then runs `addr32 lgdt
+  // [0xC]`, which resolves through DS.  A zero selector makes DS.base 0, so
+  // that LGDT reads the zeroed IVT at 0x000C and leaves GDTR = 0/0; the
+  // protected-mode far jump that follows then triple-faults.  Measured in the
+  // flat WinPE AMD-V cell (wake guest entered at 0x100:0 with CS = 0: #VMEXIT
+  // 0x7F at rip=0x675, GDTR 0x0/0x0).
+  //
+  Vmcb->Save.Cs.Selector = (UINT16)((Vector >> 4) & 0xFFFFULL);
+  Vmcb->Save.Cs.Base     = (UINT64)Vector & 0xFFFF0ULL;
 
   //
   // Real-mode descriptor tables: the IVT at 0, limit 0xFFFF.  The wake code
