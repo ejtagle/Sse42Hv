@@ -2238,9 +2238,18 @@ S3WakeChainPublishEx (
   }
 
   //
-  // Fill the block.  Everything the post-reset stub needs is here: it must not
-  // re-read the FACS (finding F1 - the OS may restore ACPI NVS over it).
+  // REBUILD THE STUB PAGE AT EVERY S3 ENTRY.  The page is reserved memory below
+  // 1 MiB, but the OS that runs between two resumes is free to write into it:
+  // the flat WinPE AMD-V 3-cycle arm (4c69d9f) read the GDT copy back as
+  // gdt2 = 0xBEB1A0B7 (a page-table-like value) at cycle 2 instead of the data
+  // descriptor, and the wake stub's 16->32-bit far jump through selector 0x18
+  // then faulted ("gate type 0 unsupported in long mode"); the stub's IDT is
+  // base 0 by design, so the fault became a triple fault and a cold boot
+  // instead of a resume.  The stub code, far-pointer immediates, GDT, GDTR,
+  // IDTR, stack and entry are therefore all refilled from the template here;
+  // the block and the FACS fields are rewritten below, as before.
   //
+  S3WakeBuildPage ((UINTN)State->WakePagePa, Pml4Pa);
   P = (UINT8 *)(UINTN)State->WakePagePa;
   *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) = S3_WB_MAGIC_LO_VAL;
   *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) = S3_WB_MAGIC_HI_VAL;
@@ -4568,18 +4577,26 @@ S3VmxReArm (
   // second/third cycle that guest is not the OS but the VM86 wake guest the
   // previous resume ran at the OS vector (the synthetic VT-x S3 arms).  That
   // phase clears the IA-32e VM-entry control, re-arms the EFER MSR-load list
-  // with EFER=0, and leaves #GP intercepting / VM86 interrupt exiting armed
-  // (VmxSetupWakeVm86Guest, VmxEnterWakeReal).  VmxSetupVmcsGuest builds the
-  // 64-bit firmware context (CS.L=1, 64-bit RIP/RSP) from the live environment
-  // but does not touch the controls, so the second resume's VM entry failed
-  // reason=33 (InvalidGuestState) field=7 at the 64-bit RIP: the entry control
-  // still said "not IA-32e" (measured: 3-cycle synthetic VT-x PI arm; the first
-  // resume worked because the pre-sleep guest was 64-bit).  Rebuild host state
-  // + controls exactly like the park VMCS rebuild does, with the guest EFER
+  // with EFER=0, leaves #GP intercepting / VM86 interrupt exiting armed, and
+  // leaves the PG=0 shadow-paging illusion armed (VmxSetupWakeVm86Guest,
+  // VmxEnterWakeReal).  VmxSetupVmcsGuest builds the 64-bit firmware context
+  // (CS.L=1, 64-bit RIP/RSP, real CR0.PG=1) from the live environment but does
+  // not touch the controls, so the second resume's VM entry failed reason=33
+  // (InvalidGuestState) field=7 at the 64-bit RIP: the entry control still said
+  // "not IA-32e" (measured: 3-cycle synthetic VT-x PI arm; the first resume
+  // worked because the pre-sleep guest was 64-bit).  Rebuild host state +
+  // controls exactly like the park VMCS rebuild does, with the guest EFER
   // shadow taken from the live firmware EFER - the environment being relaunched
-  // - so the EFER MSR-load list matches the 0x13FB entry control.
+  // - so the EFER MSR-load list matches the 0x13FB entry control.  The relaunch
+  // is a normal 64-bit context whose guest-visible paging is the real paging,
+  // so the PG=0 illusion is dropped too: with ShadowPaging still set the EFER
+  // MSR-load list carries LME=0 while the guest CR0.PG=1, and VM entry then
+  // fails reason=34 (MsrLoading) at the EFER entry (Bochs SetEFER: "attempt to
+  // change LME when CR0.PG=1"; measured on the 952a94b PI wake 2, qual=1).
   //
-  Ctx->GuestEfer = AsmReadMsr64 (MSR_IA32_EFER);
+  Ctx->GuestEfer    = AsmReadMsr64 (MSR_IA32_EFER);
+  Ctx->ShadowPaging = FALSE;
+  Ctx->ShadowCr3    = 0;
   Status = VmxSetupVmcsHost (Ctx);
   if (!EFI_ERROR (Status)) {
     Status = VmxSetupVmcsControls (Ctx);

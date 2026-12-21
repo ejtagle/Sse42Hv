@@ -1050,6 +1050,9 @@ jobs:
             'rem §3.18: the shared image''s freed clusters still held the VT-x',
             'rem journal and stopped the AMD-V guest 2 s after the ladder began).',
             'if exist "%JOURNAL%" del "%JOURNAL%"',
+            'rem Also drop any stale clean read-back snapshot from an earlier',
+            'rem boot of this disk (a failed wake reboots and restarts the ladder).',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ del %%d:\vgpu-s3-final.txt >nul 2>nul',
             'echo [diag] ladder start, JOURNAL=%JOURNAL%',
             'if exist C:\ (echo [diag] C: exists) else (echo [diag] C: MISSING)',
             'echo %MARK% VGPU-LADDER-START >> "%JOURNAL%" 2>&1',
@@ -1353,6 +1356,17 @@ jobs:
             'rem Cycle 3 AFTER-SLEEP and LADDER-DONE: adjacent, after the once-only',
             'rem post-sleep evidence, so the host fallback stop marker lands with',
             'rem (not before) the ladder-done evidence the assertion requires.',
+            'rem CLEAN READ-BACK SNAPSHOT: the live journal is appended in place',
+            'rem and can be fragmented in the raw image; the host reads a RAW',
+            'rem 64 KiB window from its anchor, so a fragmented journal splits',
+            'rem marker lines at cluster boundaries (measured on run 4c69d9f:',
+            'rem flat VT-x lost BEFORE-SLEEP cycle=3, ramdisk VT-x split',
+            'rem AFTER-SLEEP cycle=1 with a VGPU-S3-BEFORE.TXT cluster).  Write',
+            'rem the whole journal plus cycle-3 AFTER-SLEEP and DONE to a fresh',
+            'rem file in ONE pass on every volume BEFORE any stop marker is',
+            'rem echoed; the host anchors on "<MARK> VGPU-FINAL-START" when',
+            'rem present and falls back to the live journal otherwise.',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ (echo %MARK% VGPU-FINAL-START & type "%JOURNAL%" & echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% & echo %MARK% VGPU-LADDER-DONE) > %%d:\vgpu-s3-final.txt 2>nul',
             'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% 2>nul 1>>COM2',
             'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
@@ -2638,7 +2652,16 @@ jobs:
                     # cell now boots a pristine winpe-amd.img and every marker
                     # match in the stop conditions carries this cell's expanded
                     # marker (see below and docs/WINPE_VGPU_S3.md §3.18).
-                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    # Prefer the CLEAN read-back snapshot (<MARK> VGPU-FINAL-START,
+                    # written in one pass before the stop echoes) over the live,
+                    # in-place-appended journal (VGPU-LADDER-START): the raw 64 KiB
+                    # window splits markers on a fragmented live journal (measured
+                    # 4c69d9f flat and ramdisk cells).  Before the snapshot exists
+                    # (early snapshot scan) the live anchor is used as before.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-FINAL-START')
+                    if (-not $m.Success) {
+                      $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    }
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   # The overlap copied to buf[0] came from file offset
@@ -2690,6 +2713,7 @@ jobs:
           $ebsAt   = $null
           $ebsWhy  = $null
           $ladderDone = $false
+          $lateAt = $null
           $snapPre = $false
           $snapEarly = $false
           while ($true) {
@@ -2753,7 +2777,25 @@ jobs:
             # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
             # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
-            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
+            # The COM2 echo of the cycle-3 AFTER-SLEEP line can land a poll
+            # before the VGPU-LADDER-DONE echo that follows it in the batch
+            # file.  Stopping here immediately would kill Bochs before the
+            # ladder's final journal copy, so the journal the assert reads
+            # would still lack "AFTER-SLEEP cycle=3" and "LADDER-DONE" on a
+            # run that actually completed (measured: the 4c69d9f flat and
+            # ramdisk cells: boot step OK, assert missing the last markers).
+            # Give DONE a 60 s grace; the disk journal's DONE (written in the
+            # same final copy as AFTER-SLEEP cycle=3, so it cannot race) and
+            # the COM2 DONE echo seen on the next 10 s poll both stop sooner.
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') {
+              if ($null -eq $lateAt) {
+                $lateAt = $sw.Elapsed.TotalSeconds
+                Write-Output ("+{0:N0} s: cycle-3 AFTER-SLEEP on COM2 - waiting for VGPU-LADDER-DONE (fallback in 60 s)" -f $sw.Elapsed.TotalSeconds)
+              } elseif (($sw.Elapsed.TotalSeconds - $lateAt) -ge 60) {
+                $stopWhy = 'after-sleep-cycle3'
+                break
+              }
+            }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -3143,7 +3185,16 @@ jobs:
                     # cell now boots a pristine winpe-amd.img and every marker
                     # match in the stop conditions carries this cell's expanded
                     # marker (see below and docs/WINPE_VGPU_S3.md §3.18).
-                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    # Prefer the CLEAN read-back snapshot (<MARK> VGPU-FINAL-START,
+                    # written in one pass before the stop echoes) over the live,
+                    # in-place-appended journal (VGPU-LADDER-START): the raw 64 KiB
+                    # window splits markers on a fragmented live journal (measured
+                    # 4c69d9f flat and ramdisk cells).  Before the snapshot exists
+                    # (early snapshot scan) the live anchor is used as before.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-FINAL-START')
+                    if (-not $m.Success) {
+                      $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    }
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   $filePos = $filePos + $len - $overlap
@@ -3183,6 +3234,7 @@ jobs:
           # would cut the S3 cycles off (same rule as the VT-x merged cell).
           $ebsAt   = $null
           $ladderDone = $false
+          $lateAt = $null
           $snapPre = $false
           $snapEarly = $false
           while ($true) {
@@ -3241,7 +3293,25 @@ jobs:
             # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
             # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
-            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
+            # The COM2 echo of the cycle-3 AFTER-SLEEP line can land a poll
+            # before the VGPU-LADDER-DONE echo that follows it in the batch
+            # file.  Stopping here immediately would kill Bochs before the
+            # ladder's final journal copy, so the journal the assert reads
+            # would still lack "AFTER-SLEEP cycle=3" and "LADDER-DONE" on a
+            # run that actually completed (measured: the 4c69d9f flat and
+            # ramdisk cells: boot step OK, assert missing the last markers).
+            # Give DONE a 60 s grace; the disk journal's DONE (written in the
+            # same final copy as AFTER-SLEEP cycle=3, so it cannot race) and
+            # the COM2 DONE echo seen on the next 10 s poll both stop sooner.
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') {
+              if ($null -eq $lateAt) {
+                $lateAt = $sw.Elapsed.TotalSeconds
+                Write-Output ("+{0:N0} s: cycle-3 AFTER-SLEEP on COM2 - waiting for VGPU-LADDER-DONE (fallback in 60 s)" -f $sw.Elapsed.TotalSeconds)
+              } elseif (($sw.Elapsed.TotalSeconds - $lateAt) -ge 60) {
+                $stopWhy = 'after-sleep-cycle3'
+                break
+              }
+            }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -3610,7 +3680,16 @@ jobs:
                     # "...-VTX2" or "...-AMD2"): the shared winpe-flat.img already
                     # holds the VT-x journal when the AMD-V cell boots, so a
                     # generic anchor would stop the AMD-V scan on VT-x evidence.
-                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    # Prefer the CLEAN read-back snapshot (<MARK> VGPU-FINAL-START,
+                    # written in one pass before the stop echoes) over the live,
+                    # in-place-appended journal (VGPU-LADDER-START): the raw 64 KiB
+                    # window splits markers on a fragmented live journal (measured
+                    # 4c69d9f flat and ramdisk cells).  Before the snapshot exists
+                    # (early snapshot scan) the live anchor is used as before.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-FINAL-START')
+                    if (-not $m.Success) {
+                      $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    }
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   # The overlap copied to buf[0] came from file offset
@@ -3662,6 +3741,7 @@ jobs:
           $ebsAt   = $null
           $ebsWhy  = $null
           $ladderDone = $false
+          $lateAt = $null
           $snapPre = $false
           $snapEarly = $false
           while ($true) {
@@ -3725,7 +3805,25 @@ jobs:
             # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
             # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
-            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
+            # The COM2 echo of the cycle-3 AFTER-SLEEP line can land a poll
+            # before the VGPU-LADDER-DONE echo that follows it in the batch
+            # file.  Stopping here immediately would kill Bochs before the
+            # ladder's final journal copy, so the journal the assert reads
+            # would still lack "AFTER-SLEEP cycle=3" and "LADDER-DONE" on a
+            # run that actually completed (measured: the 4c69d9f flat and
+            # ramdisk cells: boot step OK, assert missing the last markers).
+            # Give DONE a 60 s grace; the disk journal's DONE (written in the
+            # same final copy as AFTER-SLEEP cycle=3, so it cannot race) and
+            # the COM2 DONE echo seen on the next 10 s poll both stop sooner.
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') {
+              if ($null -eq $lateAt) {
+                $lateAt = $sw.Elapsed.TotalSeconds
+                Write-Output ("+{0:N0} s: cycle-3 AFTER-SLEEP on COM2 - waiting for VGPU-LADDER-DONE (fallback in 60 s)" -f $sw.Elapsed.TotalSeconds)
+              } elseif (($sw.Elapsed.TotalSeconds - $lateAt) -ge 60) {
+                $stopWhy = 'after-sleep-cycle3'
+                break
+              }
+            }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -4070,7 +4168,16 @@ jobs:
                     # "...-AMD2" or "...-AMD2"): the shared winpe-flat-amd.img already
                     # holds the VT-x journal when the AMD-V cell boots, so a
                     # generic anchor would stop the AMD-V scan on VT-x evidence.
-                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    # Prefer the CLEAN read-back snapshot (<MARK> VGPU-FINAL-START,
+                    # written in one pass before the stop echoes) over the live,
+                    # in-place-appended journal (VGPU-LADDER-START): the raw 64 KiB
+                    # window splits markers on a fragmented live journal (measured
+                    # 4c69d9f flat and ramdisk cells).  Before the snapshot exists
+                    # (early snapshot scan) the live anchor is used as before.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-FINAL-START')
+                    if (-not $m.Success) {
+                      $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    }
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   # The overlap copied to buf[0] came from file offset
@@ -4122,6 +4229,7 @@ jobs:
           $ebsAt   = $null
           $ebsWhy  = $null
           $ladderDone = $false
+          $lateAt = $null
           $snapPre = $false
           $snapEarly = $false
           while ($true) {
@@ -4185,7 +4293,25 @@ jobs:
             # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
             # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
-            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
+            # The COM2 echo of the cycle-3 AFTER-SLEEP line can land a poll
+            # before the VGPU-LADDER-DONE echo that follows it in the batch
+            # file.  Stopping here immediately would kill Bochs before the
+            # ladder's final journal copy, so the journal the assert reads
+            # would still lack "AFTER-SLEEP cycle=3" and "LADDER-DONE" on a
+            # run that actually completed (measured: the 4c69d9f flat and
+            # ramdisk cells: boot step OK, assert missing the last markers).
+            # Give DONE a 60 s grace; the disk journal's DONE (written in the
+            # same final copy as AFTER-SLEEP cycle=3, so it cannot race) and
+            # the COM2 DONE echo seen on the next 10 s poll both stop sooner.
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') {
+              if ($null -eq $lateAt) {
+                $lateAt = $sw.Elapsed.TotalSeconds
+                Write-Output ("+{0:N0} s: cycle-3 AFTER-SLEEP on COM2 - waiting for VGPU-LADDER-DONE (fallback in 60 s)" -f $sw.Elapsed.TotalSeconds)
+              } elseif (($sw.Elapsed.TotalSeconds - $lateAt) -ge 60) {
+                $stopWhy = 'after-sleep-cycle3'
+                break
+              }
+            }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -4522,7 +4648,16 @@ jobs:
                     # cell now boots a pristine winpe-amd.img and every marker
                     # match in the stop conditions carries this cell's expanded
                     # marker (see below and docs/WINPE_VGPU_S3.md §3.18).
-                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    # Prefer the CLEAN read-back snapshot (<MARK> VGPU-FINAL-START,
+                    # written in one pass before the stop echoes) over the live,
+                    # in-place-appended journal (VGPU-LADDER-START): the raw 64 KiB
+                    # window splits markers on a fragmented live journal (measured
+                    # 4c69d9f flat and ramdisk cells).  Before the snapshot exists
+                    # (early snapshot scan) the live anchor is used as before.
+                    $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-FINAL-START')
+                    if (-not $m.Success) {
+                      $m = [regex]::Match($text, [regex]::Escape($Marker) + '-\d{1,5}-\d{1,5} VGPU-LADDER-START')
+                    }
                     if ($m.Success) { $found = $true; $startIdx = $filePos + $m.Index }
                   }
                   # The overlap copied to buf[0] came from file offset
@@ -4560,6 +4695,7 @@ jobs:
                -PassThru -WindowStyle Hidden
           $stopWhy = 'budget'
           $poll = 0
+          $lateAt = $null
           while ($true) {
             Start-Sleep -Seconds 10
             $poll++
@@ -4571,7 +4707,25 @@ jobs:
             # only at the END of the three-cycle ladder - VGPU-LADDER-DONE
             # first, then the cycle-3 AFTER-SLEEP fallback.
             if ($c2 -match 'VGPU-LADDER-DONE') { $stopWhy = 'ladder-done'; break }
-            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
+            # The COM2 echo of the cycle-3 AFTER-SLEEP line can land a poll
+            # before the VGPU-LADDER-DONE echo that follows it in the batch
+            # file.  Stopping here immediately would kill Bochs before the
+            # ladder's final journal copy, so the journal the assert reads
+            # would still lack "AFTER-SLEEP cycle=3" and "LADDER-DONE" on a
+            # run that actually completed (measured: the 4c69d9f flat and
+            # ramdisk cells: boot step OK, assert missing the last markers).
+            # Give DONE a 60 s grace; the disk journal's DONE (written in the
+            # same final copy as AFTER-SLEEP cycle=3, so it cannot race) and
+            # the COM2 DONE echo seen on the next 10 s poll both stop sooner.
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') {
+              if ($null -eq $lateAt) {
+                $lateAt = $sw.Elapsed.TotalSeconds
+                Write-Output ("+{0:N0} s: cycle-3 AFTER-SLEEP on COM2 - waiting for VGPU-LADDER-DONE (fallback in 60 s)" -f $sw.Elapsed.TotalSeconds)
+              } elseif (($sw.Elapsed.TotalSeconds - $lateAt) -ge 60) {
+                $stopWhy = 'after-sleep-cycle3'
+                break
+              }
+            }
             if ($c2 -match 'VGPU-DEVICE-FOUND') {
               Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
             }
