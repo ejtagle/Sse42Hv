@@ -4562,6 +4562,33 @@ S3VmxReArm (
     return;
   }
 
+  //
+  // RE-ARM THE BSP VMCS HOST STATE AND CONTROLS as well: the preserved VMCS
+  // carries whatever the guest that requested the sleep left in it, and on the
+  // second/third cycle that guest is not the OS but the VM86 wake guest the
+  // previous resume ran at the OS vector (the synthetic VT-x S3 arms).  That
+  // phase clears the IA-32e VM-entry control, re-arms the EFER MSR-load list
+  // with EFER=0, and leaves #GP intercepting / VM86 interrupt exiting armed
+  // (VmxSetupWakeVm86Guest, VmxEnterWakeReal).  VmxSetupVmcsGuest builds the
+  // 64-bit firmware context (CS.L=1, 64-bit RIP/RSP) from the live environment
+  // but does not touch the controls, so the second resume's VM entry failed
+  // reason=33 (InvalidGuestState) field=7 at the 64-bit RIP: the entry control
+  // still said "not IA-32e" (measured: 3-cycle synthetic VT-x PI arm; the first
+  // resume worked because the pre-sleep guest was 64-bit).  Rebuild host state
+  // + controls exactly like the park VMCS rebuild does, with the guest EFER
+  // shadow taken from the live firmware EFER - the environment being relaunched
+  // - so the EFER MSR-load list matches the 0x13FB entry control.
+  //
+  Ctx->GuestEfer = AsmReadMsr64 (MSR_IA32_EFER);
+  Status = VmxSetupVmcsHost (Ctx);
+  if (!EFI_ERROR (Status)) {
+    Status = VmxSetupVmcsControls (Ctx);
+  }
+  if (EFI_ERROR (Status)) {
+    S3MarkRearmFailure (Ctx, 7, (UINT64)Status);
+    return;
+  }
+
   Status = AsmVmxLaunchTrampoline (0);
   if (EFI_ERROR (Status)) {
     S3MarkRearmFailure (Ctx, 5, (UINT64)Status);
