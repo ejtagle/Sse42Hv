@@ -1543,12 +1543,17 @@ STATIC UINTN  mS3WakePrepareCalls;
 
   @param[in] Page      Physical (== virtual) address of the wake page.
   @param[in] Pml4Phys  Identity PML4 the stub switches to.
+  @param[in] Fresh     TRUE at boot: zero the page and copy the whole template.
+                       FALSE at an S3 entry: refresh only the stub code
+                       (0x000..0x200), far pointers, tables and fields, and
+                       leave the stack area (0x200..0xFFF) alone.  See below.
 **/
 STATIC
 VOID
 S3WakeBuildPage (
-  IN UINTN   Page,
-  IN UINT64  Pml4Phys
+  IN UINTN    Page,
+  IN UINT64   Pml4Phys,
+  IN BOOLEAN  Fresh
   )
 {
   UINT8   *P = (UINT8 *)Page;
@@ -1597,8 +1602,24 @@ S3WakeBuildPage (
     return;
   }
 
-  ZeroMem (P, S3_WAKE_PAGE_SIZE);
-  CopyMem (P, S3WakeStubTemplate, TemplateSize);
+  if (Fresh) {
+    ZeroMem (P, S3_WAKE_PAGE_SIZE);
+    CopyMem (P, S3WakeStubTemplate, TemplateSize);
+  } else {
+    //
+    // REBUILD IN PLACE AT AN S3 ENTRY: do NOT zero the page.  After a
+    // wake-chain resume the BSP's ROOT STACK IS THIS PAGE'S STACK AREA: the
+    // wake C stage enters the OS as a guest with a VMCB/VMCS whose host RSP is
+    // the wake stack (0x9DEF0), so the guest's next SLP_EN exit runs the S3
+    // entry - and S3WakeChainPublishEx - on that stack.  A ZeroMem here wiped
+    // the running frames: measured on the AMD-V Linux rig arm (63c2199), the
+    // publish returned to RIP=0x10217, third #GP, cold boot instead of cycle 2.
+    // Only the stub code and far-pointer immediates (0x000..0x200) are copied;
+    // the GDT/GDTR/IDTR/far/stack/PML4 fields are written below, the block is
+    // rewritten by the caller, and the stack bytes are left untouched.
+    //
+    CopyMem (P, S3WakeStubTemplate, S3_WAKE_BLOCK_OFF);
+  }
 
   Gdt = (UINT64 *)(P + S3_WAKE_GDT_OFF);
   Gdt[0] = 0;
@@ -1799,7 +1820,7 @@ S3WakeChainAllocate (
     return EFI_DEVICE_ERROR;
   }
 
-  S3WakeBuildPage (Page, gVmxHostBlock.Pml4Phys);
+  S3WakeBuildPage (Page, gVmxHostBlock.Pml4Phys, TRUE);
   mS3WakePage = Page;
 
   if (!S3WakeBuildGuestPageTables ()) {
@@ -2245,11 +2266,13 @@ S3WakeChainPublishEx (
   // descriptor, and the wake stub's 16->32-bit far jump through selector 0x18
   // then faulted ("gate type 0 unsupported in long mode"); the stub's IDT is
   // base 0 by design, so the fault became a triple fault and a cold boot
-  // instead of a resume.  The stub code, far-pointer immediates, GDT, GDTR,
-  // IDTR, stack and entry are therefore all refilled from the template here;
-  // the block and the FACS fields are rewritten below, as before.
+  // instead of a resume.  The stub code, far-pointer immediates, GDT, GDTR and
+  // IDTR are therefore refilled from the template here (Fresh=FALSE: in place,
+  // without zeroing - after a wake-chain resume this page's stack area IS the
+  // BSP's running root stack, see S3WakeBuildPage); the block and the FACS
+  // fields are rewritten below, as before.
   //
-  S3WakeBuildPage ((UINTN)State->WakePagePa, Pml4Pa);
+  S3WakeBuildPage ((UINTN)State->WakePagePa, Pml4Pa, FALSE);
   P = (UINT8 *)(UINTN)State->WakePagePa;
   *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) = S3_WB_MAGIC_LO_VAL;
   *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) = S3_WB_MAGIC_HI_VAL;
