@@ -33,19 +33,23 @@ real GPU and no Windows silicon.
 
 ## 0. Verdict
 
-**S3 now works in WinPE, on both back-ends (2026-12-20).**  The flat
-(non-ramdisk, `winpe off` + offline `Control\MiniNT`) 2-CPU cells complete the
-full `SetSuspendState` -> `SLP_EN` -> platform reset -> hypervisor re-arm ->
-guest resume cycle, and their asserts are required in `winpe.yml`:
+**S3 now works in WinPE, on both back-ends (2026-12-20), and every WinPE cell
+runs three suspend/resume cycles (2026-12-21).**  The four required cells are
+green with **three** cycles each in winpe run **50714417951** (`fd88f7d`): the
+two ramdisk cells and the two flat (`winpe off`) cells.  Each `assertion_*.txt`
+reports `WINPE ASSERTION: PASS`, and each journal carries the **nine** ladder
+markers (`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` for cycle 1..3,
+`VGPU-LADDER-START`, `VGPU-LADDER-DONE`, `powercfg /a`); the flat cells do
+three real `SetSuspendState` round-trips (§3.22).  The flat (non-ramdisk,
+`winpe off` + offline `Control\MiniNT`) 2-CPU cells complete the full
+`SetSuspendState` -> `SLP_EN` -> platform reset -> hypervisor re-arm -> guest
+resume cycle, and their asserts are required in `winpe.yml`:
 `assertion_flat.txt` (VT-x, `23d23d4`) and `assertion_flatamd.txt` (AMD-V,
-`10b8e22`, winpe run 50643103693) both report `WINPE ASSERTION: PASS` (stage 4
-screen/marker/NPROC=2, stage 5 five-marker S3 ladder, stage 5b viogpudo bound
-with queues + `DRIVER_OK`).  The AMD-V leg needed two post-wake fixes - the
-wake-VMCB CS selector (`d24a76c`) and the host NMI gate on resume (`10b8e22`);
-the first required run (`43c46a1`) failed at the second one, and §3.21 has the
-whole chain.  The four-cell S3 matrix (Linux VT-x/AMD-V + WinPE VT-x/AMD-V)
-and the two flat WinPE S3 cells are green; the mechanism is in §3.20 and
-§3.21, the gate in `docs/CI.md`.
+`10b8e22`).  The AMD-V leg needed the wake-VMCB CS selector (`d24a76c`), the
+host NMI gate on resume (`10b8e22`) and, for the repeated cycles, the wake-page
+rebuild at each S3 entry (§3.22).  The four-cell S3 matrix (Linux VT-x/AMD-V +
+WinPE VT-x/AMD-V) and the two flat WinPE S3 cells are green; the mechanism is
+in §3.20-§3.22, the gate in `docs/CI.md`.
 
 The history below it: the binding defect was a subsystem-ID swap, then the
 WinPE PnP regression, and the binding is fixed.  The **ramdisk** WinPE cells
@@ -75,6 +79,7 @@ cycle runs.
 | 50579646840 (`36bd96b`), 2026-12-20 (flat AMD-V) | `SUBSYS_11001AF4` | flat AMD-V: entry + FACS 16-bit transfer + wake chain + AP re-park + `VMRUN` ok; guest **triple-faults** at `rip=0x675` (`GDTR 0x0/0x0`): wake VMCB `CS.selector=0`; stage 4 + 5b PASS, stage 5 FAIL; also `-SvmMode` missing from the flat AMD-V assert. §3.21 | **Standby (S3)** | rc=0; resume died in the guest |
 | 50632822206 (`43c46a1`), 2026-12-20 (flat AMD-V, required assert) | `SUBSYS_11001AF4` | flat AMD-V (wake selector `d24a76c` fixed): guest **resumes** (`VMRUN` at 0x1000, PM1 `0xB004<-0x1`, Windows idle on both CPUs) and the OS starts the AP; the host **resets** in the AP NMI doorbell (`AsmSvmStgi` with IDTR `0/0xFFFF`, stale `mSvmHostNmiReady`) - stage 4 + 5b PASS, stage 5 FAIL (journal lacks 3 markers), boot step success. §3.21 | **Standby (S3)** | rc=0; guest resumed; host reset during AP start |
 | 50643103693 (`10b8e22`), 2026-12-20 (flat AMD-V, NMI gate fix) | `SUBSYS_11001AF4` | flat AMD-V: **full S3 cycle PASS** - wake, guest resumes, AP doorbell through the rebuilt host gate (`[AP-RUN]`, `[AP-VV]`, `[AP-START]`), `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`; `WINPE ASSERTION: PASS` (flat VT-x and flat AMD-V asserts required) | **Standby (S3)** | rc=0; real S3 resume |
+| 50714417951 (`fd88f7d`), 2026-12-21 (all four cells, **three cycles**) | `SUBSYS_11001AF4` | ramdisk VT-x/AMD-V and flat VT-x/AMD-V all **PASS**: nine-marker journals (BEFORE/AFTER cycle 1..3 + LADDER-START/DONE/powercfg), three real S3 resumes on the flat cells; clean one-pass journal snapshot (`VGPU-FINAL-START`) fixes the raw-window read-back; flat AMD-V wake page rebuilt in place at each S3 entry - never zeroing the root stack. §3.22 | **Standby (S3)** | rc=0; **3** real S3 resumes (flat) |
 
 **2026-12-16 (run 49842423562, `3fcf210`) - the first measurement.**  The
 subsystem ID was written to the wrong config registers (0x2C/0x2E swapped), so
@@ -1977,6 +1982,94 @@ in the guest.
   green on `10b8e22`.  The two flat cells are the S3-in-WinPE proof for the two
   back-ends; the ramdisk cells remain the required boot/ladder cells.
 
+### 3.22 Run 50714417951 (`fd88f7d`): three suspend/resume cycles in all four WinPE cells
+
+**Result: all four required WinPE cells PASS with three cycles each** (winpe run
+**50714417951**, `fd88f7d`, `winpe` success; rig run 50714417895 also green).
+`assertion_flat.txt`, `assertion_flatamd.txt`, `assertion_vtx2.txt` and
+`assertion_amd2.txt` all report `WINPE ASSERTION: PASS`, with
+`stage 5 s3 ladder : PASS (the guest's own journal carries all nine S3 markers
+(three suspend/resume cycles))`.  Every extracted journal starts with the
+clean snapshot header and carries `VGPU-LADDER-START`,
+`VGPU-BEFORE-SLEEP cycle=1/2/3`, `VGPU-AFTER-SLEEP rc=0 cycle=1/2/3`,
+`VGPU-LADDER-DONE` and `=== powercfg /a ===` (nine markers; the cell marker
+prefix `WINPE-CONSOLE-REACHED-50714417951-<VTX2|AMD2>-<n>-<n>` on every VGPU
+line):
+
+```
+WINPE-CONSOLE-REACHED-50714417951-VTX2-15504-31257 VGPU-FINAL-START
+WINPE-CONSOLE-REACHED-50714417951-VTX2-15504-31257 VGPU-LADDER-START
+... VGPU-BEFORE-SLEEP cycle=1 / VGPU-AFTER-SLEEP rc=0 cycle=1 ... cycle=2 ... cycle=3
+WINPE-CONSOLE-REACHED-50714417951-VTX2-15504-31257 VGPU-LADDER-DONE
+```
+
+**The flat cells really resumed three times.**  The flat VT-x `com2_flat.out`
+has 3x `S3 IO: OUT 0xB004 <- 0x2401`, `S3 ENTRY: parking 1 AP(s)`,
+`S3 entry: 1/1 AP(s) parked`, `S3 RESUME: boot-script dispatch`, `S3 resume:
+1/1 AP(s) parked`, `S3 resume: BSP re-launched into VMX non-root`, and 3x the
+ring-0 16-bit transfer far jump + VM86 wake-guest entry; one `banner:` (single
+boot, no reboot).  The flat AMD-V `com2_flatamd.out` has 3x `S3 WAKE: stage 3`,
+`S3-SVM: post-reset entry`, `S3-SVM: AP re-park: 1/1 AP(s)`, `S3-SVM: VMRUN ->
+guest at CS:IP 0100:0000` and `S3 wake: FACS=... guest FWV=0x1000`, 3x
+`gdt2=0xCF93000000FFFF` in the publish read-back (restored at each entry), and
+one `banner:` / one `S3-SVM: preparing` (single boot).  The ramdisk cells run
+the same three-cycle ladder; under the WIM boot `SetSuspendState` still returns
+rc=0 without an `SLP_EN` (as before §3.17), but their journals and asserts
+carry the nine markers too.
+
+**What the third cycle needed** (the first 3-cycle run `4c69d9f` failed three
+of the four cells; `63c2199` fixed the cells but broke the AMD-V wake chain's
+second entry; `fd88f7d` fixed that):
+
+* **The journal read-back could split marker lines at cluster boundaries.**
+  `4c69d9f`: the flat VT-x journal lost `VGPU-BEFORE-SLEEP cycle=3` (a cluster
+  holding `VGPU-S3-BEFORE.TXT` sat between the live journal's clusters in the
+  raw 64 KiB window), and the ramdisk VT-x journal had
+  `VGPU-AFTER-SLEEP rc=0 cycle` followed by `VGPU-S3-BEFORE cycle=3` in the
+  middle of the line.  The live journal (`C:\vgpu-s3-journal.txt`) is appended
+  in place, so the raw window from the `LADDER-START` anchor is not the file.
+  The ladder now writes, **before any stop marker is echoed**, a clean one-pass
+  snapshot to every volume: `VGPU-FINAL-START`, the whole journal, the cycle-3
+  `VGPU-AFTER-SLEEP rc=<rc> cycle=3` line and `VGPU-LADDER-DONE`
+  (`for %%d ... (echo ... & type "%JOURNAL%" & echo ... & echo ...) > %%d:\vgpu-s3-final.txt`).
+  The host's `Find-DiskJournal` anchors on `<cell>-<n>-<n> VGPU-FINAL-START`
+  when present (falling back to `VGPU-LADDER-START` for the early-snapshot scan,
+  which runs before the snapshot exists).  The COM2 cycle-3 `AFTER-SLEEP`
+  fallback stop now also gives `VGPU-LADDER-DONE` a 60 s grace, so the host
+  cannot kill Bochs between the `AFTER-SLEEP` echo and the snapshot/copy.
+* **The wake page's GDT copy was overwritten by the OS between cycles.**
+  `4c69d9f` flat AMD-V: cycle 2's publish read `gdt2=0xBEB1A0B7` (a
+  page-table-like value) instead of `0x00CF93000000FFFF`; the wake stub's
+  16->32-bit far jump through selector 0x18 faulted (`gate type 0 unsupported
+  in long mode`), its IDT is base 0 by design, so the machine took a third #GP
+  and cold-booted.  `S3WakeChainPublishEx` now rebuilds the stub page in place
+  at every S3 entry: stub code + far-pointer immediates (0x000..0x200), GDT,
+  GDTR, IDTR, far immediates, stack field and PML4 - the block is rewritten by
+  the caller.  The rebuilt `gdt2` is what the `gdt2=` lines above read.
+* **...without zeroing the page: the BSP's root stack is its stack area.**
+  After a wake-chain resume the OS is entered with a VMCB/VMCS whose host RSP
+  is the wake stack (`0x9DEF0`); the guest's next SLP_EN exit runs the S3 entry
+  (and the publish) **on that stack**.  The first version of the rebuild
+  (run `63c2199`) zeroed the page and wiped the running frames: the AMD-V Linux
+  rig arm returned to RIP=0x10217, third #GP, cold boot at cycle 2; the flat
+  WinPE AMD-V cell takes the same path.  `S3WakeBuildPage` now takes `Fresh`:
+  `TRUE` at boot (zero + copy the whole template), `FALSE` at publish (copy
+  0x000..0x200 and rewrite the tables/fields, leaving 0x200..0xFFF - the
+  block is rewritten by the caller and the stack is not touched).  `fd88f7d`:
+  the AMD-V Linux rig arm, the ramdisk AMD-V cell and the flat AMD-V cell all
+  complete three cycles.
+
+**Counterfactual runs** that made the fixes necessary: `4c69d9f` / winpe
+50698750001 (ramdisk VT-x assert missing `AFTER-1`; flat VT-x assert missing
+`BEFORE-3`; flat AMD-V cold-booted at cycle 2 - journal carried only
+`VGPU-LADDER-START`; ramdisk AMD-V skipped because the ramdisk VT-x assert
+failed first); `63c2199` / winpe 50709004032 (cancelled after the rig showed the
+AMD-V Linux arm cold-booting at cycle 2 on the zeroed root stack; the ramdisk
+VT-x/AMD-V cells already passed with the clean snapshot); `63c2199` / rig
+50709004073 (Linux AMD-V: 3rd #GP at 81 s with RSP=0x9D8D0 inside the wake
+page; VT-x arms green).  `fd88f7d`: rig **50714417895** success (synthetic VT-x
+legacy + PI, Linux VT-x PI, Linux AMD-V) and winpe **50714417951** success.
+
 ## 4. What this proves, and what it does not
 
 **Proved (emulator-only, by the guest's own output):**
@@ -2028,9 +2121,14 @@ See `CI.md` "The four-cell S3 matrix (2026-12-16)".
 **Update (2026-12-20): the "Not proved: any S3 sleep or resume under WinPE"
 bullet above is superseded by the flat cells** (§3.20, §3.21): a real `SLP_EN`
 + platform reset + hypervisor wake + guest S3 resume now completes in WinPE on
-both back-ends, gated by the required flat asserts.  What stays emulator-only:
-silicon, a full Windows installation, and the ramdisk cells' limitation (a WIM
-boot cannot clear the kernel's WinPE sleep policy).
+both back-ends, gated by the required flat asserts.  **2026-12-21: each WinPE
+cell runs three suspend/resume cycles** (§3.22, run 50714417951): all four
+required cells pass, with the nine-marker journal (`BEFORE-SLEEP` /
+`AFTER-SLEEP rc=0` cycle 1..3, `LADDER-START`, `LADDER-DONE`, `powercfg /a`)
+and three real resumes on the flat cells.  What stays emulator-only: silicon, a
+full Windows installation, the ramdisk cells' limitation (a WIM boot cannot
+clear the kernel's WinPE sleep policy; their three cycles are ladder calls with
+rc=0 and no `SLP_EN`), and anything beyond three cycles.
 
 ## 5. The AMD-V WinPE S3 cell
 
@@ -2040,8 +2138,9 @@ The same ladder and the same five-marker stage-5 gate run on the AMD-V cell
 S3, merged)`.
 
 It is **green** now: the AMD-V cell passes all five stages (console, marker,
-`NPROC=2`, `[AP-PARKED]` + `[AP-START]`, and the guest's own five-marker S3
-journal), and the VT-x cell passes in the same run.  The sequence of defects
+`NPROC=2`, `[AP-PARKED]` + `[AP-START]`, and the guest's own S3 journal - nine
+markers for the three-cycle ladder since §3.22), and the VT-x cell passes in
+the same run.  The sequence of defects
 that had to be fixed is in [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md)
 §5 ("Resolution and current state (2026-12-18)"): the last two are the
 deferred-launch provider lifetime (`0bd941f`; the guest's first `#UD` is
@@ -2063,10 +2162,13 @@ the VT-x one: an SVM-booted WinPE guest, 2 CPUs, the device-gated ladder and
 its journal - not a sleep and not a bound viogpudo.
 
 **Update (2026-12-20): the flat AMD-V cell (§3.21) now proves the full S3
-cycle on SVM**, with viogpudo bound and the guest's own five-marker journal;
-the ramdisk cell above stays required as the ladder/device cell.  The last
-defect was the AMD-V wake VMCB's zero `CS.selector` (`d24a76c`), plus the
-missing `-SvmMode` in the flat AMD-V assert.
+cycle on SVM**, with viogpudo bound and the guest's own journal; the ramdisk
+cell above stays required as the ladder/device cell.  The last defect was the
+AMD-V wake VMCB's zero `CS.selector` (`d24a76c`), plus the missing `-SvmMode`
+in the flat AMD-V assert.  **2026-12-21: both AMD-V WinPE cells and both VT-x
+cells pass three cycles each** (§3.22, run 50714417951): the wake page is
+rebuilt in place at every S3 entry (without touching the root stack) and the
+journal is read from a clean one-pass snapshot (`VGPU-FINAL-START`).
 
 ## 6. Findings and follow-ups
 
@@ -2352,7 +2454,22 @@ missing `-SvmMode` in the flat AMD-V assert.
   (not the RAM `mSvmHostNmiReady` flag), admitting the wake stub's
   base-0/limit-0xFFFF sentinel; the missing rebuild was the post-resume host
   reset in the AP NMI doorbell (`10b8e22`, §3.21).
-* `.github/scripts/assert-winpe.ps1` - stage 5 (the five journal markers) and
+* `hw/s3/S3Resume.c` - `S3WakeChainPublishEx` rebuilds the wake page in place at
+  every S3 entry (`S3WakeBuildPage(..., Fresh=FALSE)`: stub code/far pointers,
+  GDT, GDTR, IDTR, stack field, PML4) without zeroing it: the OS overwrote the
+  GDT copy between cycles (`4c69d9f`) and the BSP root stack IS the page's
+  stack area after a wake-chain resume (`63c2199`); `S3WakeChainEntry` restores
+  the FACS to the guest's vectors; the PI re-arm / AP park fixes are in
+  `docs/S3_VTX_AP_RESUME.md` §8 (§3.22).
+* `.github/workflows/winpe.yml` - the three-cycle ladder
+  (`VGPU-BEFORE-SLEEP cycle=N` / `VGPU-AFTER-SLEEP rc=<rc> cycle=N`), the
+  clean one-pass read-back snapshot (`VGPU-FINAL-START` + journal + cycle-3
+  AFTER-SLEEP + `VGPU-LADDER-DONE` written to every volume before any stop
+  echo), `Find-DiskJournal` anchoring on `VGPU-FINAL-START` first, and the
+  60 s grace on the COM2 cycle-3 AFTER-SLEEP fallback (§3.22).
+* `.github/scripts/assert-winpe.ps1` - stage 5 (the nine journal markers:
+  `VGPU-LADDER-START`, `BEFORE-SLEEP` / `AFTER-SLEEP rc=0` for cycles 1, 2, 3,
+  `VGPU-LADDER-DONE`, `=== powercfg /a ===`) and
   stage 5b (viogpudo bound: `SUBSYS_11001AF4`, `viogpudo.sys PRESENT`,
   `VioGpuDod` service key, Display-class binding, `Status: Started`, no Problem
   Code, and the virtio stack up: `virtio-gpu: queue 0 enabled`,
@@ -2382,8 +2499,25 @@ missing `-SvmMode` in the flat AMD-V assert.
 * Captured run 50643103693 (`10b8e22`, flat AMD-V pass):
   `tmp\winpe-artifacts\wp-10b8e22\run\` - `assertion_flat.txt` and
   `assertion_flatamd.txt` both `WINPE ASSERTION: PASS`;
-  `vgpu-s3-journal_flatamd.txt` with the five markers;
+  `vgpu-s3-journal_flatamd.txt` with the five markers (the single-cycle
+  ladder);
   `com2_flatamd.out` / `com1_flatamd.out` / `bochs_flatamd.log`.
+* Captured runs of the three-cycle work: `4c69d9f` / winpe 50698750001
+  (`tmp\winpe-artifacts\wp-4c69d9f\run\`): flat VT-x journal missing
+  `VGPU-BEFORE-SLEEP cycle=3` (a `VGPU-S3-BEFORE` cluster in the raw window),
+  ramdisk VT-x journal with `AFTER-SLEEP rc=0 cycle` split by
+  `VGPU-S3-BEFORE cycle=3`, flat AMD-V journal with only `VGPU-LADDER-START`
+  and `bochs_flatamd.log` with `gate type 0 unsupported in long mode` /
+  `3rd (13) exception` at cycle 2 (`gdt2=0xBEB1A0B7` in the publish log);
+  `63c2199` / rig 50709004073 (`tmp\winpe-artifacts\rig-63c2199-amds3\`): Linux
+  AMD-V `3rd (13) exception` at 81 s with `RSP=0x9D8D0` (the zeroed wake-page
+  stack), flat VT-x/ramdisk cells green; `fd88f7d` / winpe **50714417951**
+  (`tmp\winpe-artifacts\wp-63c2199\run\` - the watcher's tag was not updated):
+  all four `assertion_*.txt` PASS with the nine markers, journals starting
+  `VGPU-FINAL-START`, flat AMD-V `gdt2=0xCF93000000FFFF` 3x and three
+  `S3-SVM: VMRUN`/`S3 WAKE: stage 3`, flat VT-x 3x `S3 IO: OUT 0xB004 <-
+  0x2401` / `S3 ENTRY: parking` / `S3 RESUME: boot-script` / `S3 WAKE: 16-bit`
+  far jump + VM86 entry.
 * Captured run **50420990579** (`00538b9`, green, MSBDD disable experiment):
   `tmp\winpe-artifacts\wp-00538b9\winpe-output\run\` - `pnputil
   /disable-device` says a reboot is needed, MSBDD stays Started, `powercfg /a`

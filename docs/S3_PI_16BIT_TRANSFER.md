@@ -16,6 +16,19 @@ park-page fix (7.1), the last round's falsified SIPI-drop attempt and the exact
 firmware requirement it violated (7.2-7.4), the prescription (7.5), and this
 round's fix with its measured result (7.8).
 
+**2026-12-20: three suspend/resume cycles.**  `boot-linux-s3` now runs three
+cycles (`S3_CYCLES=3`): `S3INIT: cycle=N/3`, `S3INIT: WAKE-OK cycle=N`,
+`GUEST: S3-OK cycle=N cpu1_online=1`, `GUEST: S3-CYCLES-OK cycles=3`, with the
+ring-0 real-mode view entered on **every** resume (the wake C stage restores
+the FACS to the kernel's vector after each wake so the next S3 republishes the
+stub; the PI relaunch re-arms the BSP VMCS host state/controls and the live
+EFER, see `docs/S3_VTX_AP_RESUME.md` §8).  The `16-bit FACS transfer -> RING-0
+real-mode view` log line can be split by an interleaved CPU1 firmware-AP-loop
+line on COM2 (measured on run `4c69d9f`: cycle 1 clean, cycles 2/3 split), so
+`assert-rig.ps1`'s `linux-s3` mode requires it at least once and proves each
+cycle's ring-0 transfer by the far-jump handover, the VM86 wake-guest entry and
+the forward continuation lines (3x each).  Rig run **50714417895**: green.
+
 ---
 
 ## 1. The defect, as measured

@@ -49,6 +49,21 @@ journal; the ramdisk WinPE cells remain the required ladder/device cells and
 the Linux S3 arms stay green (`docs/WINPE_VGPU_S3.md` §3.20, §3.21; `CI.md`).
 No row is upgraded to board evidence.
 
+**Update (2026-12-21): every S3 test runs three suspend/resume cycles.**  `rig`
+run **50714417895** (`fd88f7d`) is green for the synthetic VT-x legacy-FACS
+and PI arms (3x `RVM...M334E4753`, `S3-CYCLES-DONE`), the Linux VT-x PI arm and
+the Linux AMD-V arm (`S3-CYCLES-OK cycles=3`, `S3INIT: WAKE-OK cycle=N`);
+`winpe` run **50714417951** (`fd88f7d`) is green for all four WinPE cells, each
+journal carrying the nine markers (`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP
+rc=0` cycle 1..3 + `VGPU-LADDER-DONE`), with three real resumes on the flat
+cells and a clean `VGPU-FINAL-START` snapshot read-back.  The repeat paths
+needed the FACS-to-guest-vectors restore, the WAIT_FOR_SIPI-parked AP
+handling, the PI BSP re-arm (host state/controls + live EFER, PG=0 illusion
+dropped), the VM86 wake guest's S3 write and the in-place wake-page rebuild
+(never zeroing the BSP root stack).  `docs/WINPE_VGPU_S3.md` §3.22,
+`docs/S3_VTX_AP_RESUME.md` §8, `docs/S3_SVM_AP_RESUME.md` §8, `CI.md`.  No row
+is upgraded to board evidence; three cycles are Bochs evidence only.
+
 It answers one question per row: **is this feature tested, by what, on which
 guest, on which CPU, and how strong is that evidence?**  A feature existing in
 the source is not evidence that it was tested; a row with no rig, no CI arm and
@@ -220,8 +235,10 @@ completed evidence: D13/D14 (2 CPUs, the OS starts its own AP under SVM) and
 D16 (the full S3 cycle).  What the row now includes: WinPE on AMD - the required
 WinPE S3 / AMD-V cell (new 2026-12-16) **passes all five stages** in run
 **50361762297** (2026-12-18): 2-CPU WinPE, console, marker
-`...-AMD2-11247-26510`, `NPROC=2`, and the guest's own five-marker S3 ladder
-journal (`docs/SVM_IDENTITY_MAP_PDPT.md` §5: the provider-lifetime fix
+`...-AMD2-11247-26510`, `NPROC=2`, and the guest's own S3 ladder journal (five
+markers then; nine markers for three cycles since 2026-12-21, and the flat
+WinPE AMD-V cell passes three real resumes - `docs/WINPE_VGPU_S3.md` §3.22)
+(`docs/SVM_IDENTITY_MAP_PDPT.md` §5: the provider-lifetime fix
 `0bd941f` and the NMI-doorbell intercept fix `8c1df88`; the earlier kernel
 triple fault, identity-map and CPUID-overlay defects were fixed before them).
 The WinPE S3 / VT-x cell passes all five stages in the same run.  What is

@@ -1312,16 +1312,20 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   cycle; the WinPE S3 / AMD-V cell (required from 2026-12-16) is the first
   Windows guest: it **passes all five stages** in run **50361762297**
   (2026-12-18, 2-CPU WinPE, console, marker `...-AMD2-11247-26510`, `NPROC=2`,
-  the five-marker S3 ladder journal), after the paging-provider (`0bd941f`) and
+  the S3 ladder journal - nine markers for three cycles since 2026-12-21),
+  after the paging-provider (`0bd941f`) and
   NMI-doorbell (`8c1df88`) fixes that followed the identity-map and CPUID-overlay
   fixes (`docs/SVM_IDENTITY_MAP_PDPT.md` §5; `docs/CI.md`).  The WinPE S3 /
   VT-x cell passes all five stages in the same run.  The **flat** `winpe off`
-  AMD-V cell completes a real S3 sleep/resume in WinPE after two post-wake
+  AMD-V cell completes real S3 sleep/resume cycles in WinPE after two post-wake
   hypervisor fixes - the wake-VMCB CS selector (`d24a76c`) and the host NMI
   gate rebuilt on resume (`10b8e22`; the first required run, `43c46a1`, resumed
-  the guest and then reset the host in the AP's NMI doorbell); the flat VT-x
-  cell does the same.  All of that is Bochs evidence; the board and a second
-  suspend/resume cycle remain open.
+  the guest and then reset the host in the AP's NMI doorbell) - and the
+  repeated cycles after the wake-page rebuild (`fd88f7d`); the flat VT-x
+  cell does the same.  All of that is Bochs evidence; the board remains open.
+  **Since 2026-12-21 every S3 test runs three suspend/resume cycles** and all
+  four cells are green with three cycles each (rig run **50714417895**, winpe
+  run **50714417951**; `docs/WINPE_VGPU_S3.md` §3.22).
 
 ### Known limitations
 
@@ -1340,14 +1344,16 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   S3 cycle under a real Linux guest (D13/D14/D16 in `docs/FEATURE_COVERAGE.md`).
   Still unproven: **no AMD board**, a Windows S3 sleep/restore on **silicon**
   (the flat WinPE AMD-V cell completes it in Bochs: `docs/WINPE_VGPU_S3.md`
-  §3.21), a second suspend/resume cycle, and NMI/SMI delivery beyond the
+  §3.21), a fourth suspend/resume cycle, and NMI/SMI delivery beyond the
   measured timer path.  The ramdisk WinPE S3 / AMD-V cell is required and
   **passes all five stages** in run **50361762297** (2026-12-18; after the
   paging-provider `0bd941f` and NMI-doorbell `8c1df88` fixes; see
   `docs/SVM_IDENTITY_MAP_PDPT.md` §5); the flat AMD-V cell is required too and
   completes the S3 cycle (`d24a76c` wake selector, `10b8e22` host NMI gate on
   resume; verified in required `winpe` run 50643103693).  The WinPE
-  S3 / VT-x cells pass as well.
+  S3 / VT-x cells pass as well.  Three cycles are now proved in Bochs for all
+  four cells (winpe run **50714417951**, rig run **50714417895**, both on
+  `fd88f7d`; `docs/WINPE_VGPU_S3.md` §3.22, `docs/S3_VTX_AP_RESUME.md` §8).
 * **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
   guest kernel can read or write the hypervisor.  This is a compatibility shim
   for a trusted single-tenant guest, not a security boundary

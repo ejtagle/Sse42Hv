@@ -270,3 +270,77 @@ and OS validation, which this document states rather than claims.
 * `.github/workflows/rig.yml` - `ovmf-s3` (firmware) and `boot-ovmf-s3`
   (required cycle).
 * `.github/scripts/assert-rig.ps1` - `vtx-s3-legacy` / `vtx-s3-pi` assertions.
+
+---
+
+## 8. Three suspend/resume cycles (2026-12-20)
+
+Every S3 test now runs **three** suspend/resume cycles and asserts each one
+(`S3_CYCLES=3` in `hw/ci/guest/init.c`; three `SetSuspendState` round-trips in
+the WinPE ladder; the synthetic blobs re-request S3 in a page counter and print
+`S3-CYCLES-DONE` after the third wake).  All four S3 arms are green on
+`fd88f7d` (rig run **50714417895**, `rig` success): `boot-ovmf-s3` (both
+chains), `boot-linux-s3`, `boot-linux-amd-s3`; the WinPE cells are covered in
+`docs/WINPE_VGPU_S3.md` §3.22.
+
+| arm | per-cycle evidence (assert-rig mode) |
+|---|---|
+| synthetic legacy FACS (`vtx-s3-legacy`) | 3x `RVM346573534476483200006578M334E4753`, 3x `S3 ENTRY: parking 1 AP(s)` + `1/1 AP(s) parked` + real sleep OUT + `ACPI control: suspend to ram`, 3x FACS guest-vector read/publish/restore + stage 3 + VMX rebuild + AP re-park + `VMLAUNCH -> VM86 guest` + `cpu reset: S3 resume, waking vector 0x...`, 2x `VM86 wake guest: S3 OUT 0x2401`, `S3-CYCLES-DONE`, HLT idle |
+| synthetic PI (`vtx-s3-pi`) | 3x `BootScriptExecuteDispatch`/`S3 RESUME: boot-script dispatch`/`S3 resume: 1/1 AP(s) parked`/`S3 resume: BSP re-launched into VMX non-root`/`Transfer to 32bit OS waking vector`/`RVM...M334E4753`, 3x trapped SLP_EN (`S3 IO: OUT 0xB004 <- 0x2401 ... class=1`), `S3-CYCLES-DONE` |
+| Linux PI (`linux-s3`) | per cycle 1..3: `S3INIT: cycle=N/3: writing 'mem' to /sys/power/state`, `S3INIT: WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1`; `GUEST: S3-CYCLES-OK cycles=3`; 3x each driver milestone (SLP_EN trap, FACS publish, ring-0 16-bit transfer, VM86 wake guest, `S3VmxReArm`, AP re-park, BSP relaunch) |
+
+The second and third cycles exposed four repeat-path defects, all fixed:
+
+* **FACS guest-vector restore.**  The wake C stage (`S3WakeChainEntry`) now
+  writes the guest's `FIRMWARE_WAKING_VECTOR` (`FACS+0x0C`) and, when present,
+  `X_FIRMWARE_WAKING_VECTOR` (`FACS+0x18`) back after the guest vector has been
+  stashed.  Before, cycle 1's publish left **our** stub (`0x9D000`) in the FACS,
+  so cycle 2's publish read `0x9D000` as the "guest vector", stashed it and
+  chained the stub to itself.  The publish now sees the guest's own vector
+  every cycle (`guest FWV=0x9D000`), and `S3WakeChainPublishEx` refuses a 0 or
+  >= 1 MiB FWV.
+* **The AP is not re-INITed when it is already in the S3 WAIT_FOR_SIPI park.**
+  After a resume `S3ReArmApsForOs` leaves each AP in the S3 park VMCS with the
+  WAIT_FOR_SIPI activity state (`SipiPark`/`WaitForSipi` set, `ApState == 0`).
+  Such an AP absorbs an INIT, and `S3PerformArmedSleep`'s SIPI fallback made
+  `HandleSipi` treat the SIPI as a *trampoline launch* at the park-slot vector:
+  the park stub then ran as a VM86 guest, its VMLAUNCH failed reason=33
+  (InvalidGuestState), the AP state was corrupt and the **next** resume's park
+  VMLAUNCH failed reason=34 (MsrLoading), so `AP 1 did not park` and the entry
+  refused to sleep (POST 0xE4).  Measured on the first 3-cycle run (`4c69d9f`):
+  both synthetic arms failed at cycle 2's AP park while the Linux arms (whose
+  AP the OS had started, so `SipiPark` was clear and the INIT exit worked)
+  passed.  An AP in the `SipiPark && WaitForSipi && ApState == 0 &&
+  !ParkRequested` park shape is now counted parked with the park flag published
+  and **no IPI**.
+* **The PI relaunch re-arms the BSP VMCS.**  After a wake the preserved BSP
+  VMCS still carries what the VM86 wake guest left: the IA-32e VM-entry control
+  cleared, the EFER MSR-load list at EFER=0, #GP intercept and VM86 interrupt
+  exiting armed, and the PG=0 shadow-paging illusion (`ShadowPaging`).  The
+  synthetic arm requests the next S3 from that VM86 wake guest, so `S3VmxReArm`
+  relaunched the 64-bit firmware context against that state: VMLAUNCH failed
+  reason=33 (InvalidGuestState) field=7 (`entry=0x11FB`, measured `453ab58`),
+  then reason=34 (MsrLoading) at the EFER entry (`SetEFER: attempt to change
+  LME when CR0.PG=1`, `952a94b`).  `S3VmxReArm` now resets the wake-guest
+  bookkeeping (`WakeGuestMode`/`WakeRealMode`/`WakeVm86Phase`), sets
+  `GuestEfer` to the live firmware EFER, clears `ShadowPaging`/`ShadowCr3`, and
+  calls `VmxSetupVmcsHost`/`VmxSetupVmcsControls` before
+  `AsmVmxLaunchTrampoline(0)` - the same rebuild the park VMCS gets.  The 2nd
+  and 3rd 16-bit FACS transfers now take the ring-0 real-mode view again
+  (`16-bit FACS transfer -> RING-0`, far jump, VM86 wake guest).
+* **A VM86 wake guest's S3 write.**  The synthetic blob asks for cycles 2 and 3
+  from inside the VM86 wake guest.  The VM86 I/O handler used to refuse a PM1
+  write (`VM86: REFUSED OUT ... PM1_CNT`); when `WakeGuestMode` is set and the
+  write is an S3-typed PM1 write with the S3 path armed it now runs the armed
+  teardown (`S3PerformArmedSleep`).  Firmware thunks keep the refusal.
+
+The 16-bit transfer's `S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view`
+line is printed while the firmware's relocated AP loop is still printing on the
+same COM2 UART, so on some resumes a CPU1 line interleaves into it (measured
+`4c69d9f`: cycle 1 clean, cycles 2/3 split).  `assert-rig.ps1` therefore
+requires that line at least once and proves each cycle's ring-0 transfer with
+the lines emitted after the AP loop is quiet: 3x far-jump handover, 3x VM86
+wake-guest entry, 3x forward continuation.
+
+Still Bochs-only: the synthetic arm's PI/legacy chains, the Linux guest and the
+2-CPU rig; no board S3 and no fourth cycle has been run here.

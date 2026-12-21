@@ -8,8 +8,12 @@ a real OS in CI; it is not part of the product and it is never shipped.
   `make ARCH=x86_64 defconfig`.
 * `init.c` - the guest's `init`, a static libc-free x86-64 program (raw
   syscalls, no libc, no busybox).  It mounts proc/sys, prints the evidence the
-  assertions read, and in the `S3_ARM` build requests ACPI S3 and reports the
-  resume.
+  assertions read, and in the `S3_ARM` build requests ACPI S3 and reports each
+  of its three suspend/resume cycles (`S3_CYCLES=3`): per cycle
+  `S3INIT: cycle=N/3`, `S3INIT: WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N
+  cpu1_online=1`, then `GUEST: S3-CYCLES-OK cycles=3` and `GUEST: DONE`.  The
+  assertion (`assert-rig.ps1`, modes `linux-s3` / `svm-linux-s3`) requires
+  every cycle and the driver milestones 3x.
 * `mk-cpio.py` - deterministic newc cpio writer (no `cpio` dependency, no
   timestamps).
 * `mk-container.py` - writes the `'SSE4' | hv | kernel | initrd` container the

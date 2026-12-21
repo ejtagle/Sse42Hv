@@ -227,6 +227,21 @@ VMMCALL intercept), and the stub's handshake never runs: the measured symptom is
 resume is refused).  `SvmApS3Repark()` now calls `SvmApBuildParkVmcb()` for
 every AP, which is the same builder the cold-boot park used.
 
+**Update (2026-12-21): the arm runs three suspend/resume cycles.**  `boot-linux-amd-s3`
+boots `guest-s3.bin` built with `S3_CYCLES=3`: `S3INIT: cycle=N/3`,
+`WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1`, `GUEST: S3-CYCLES-OK
+cycles=3`, and `assert-rig.ps1 -Mode svm-linux-s3` requires every cycle's guest
+resume and the driver milestones 3x (`S3-SVM: PM1 write ... 0x2401`, FACS
+publish, `S3 WAKE: stage 3`, FACS restore, `post-reset entry` / `SVM re-enabled`
+/ `AP re-park` / `VMRUN -> guest`).  The shared wake C stage restores the FACS
+to the guest's vectors after each wake, the NMI gate is checked against the
+live IDTR on every resume, and the wake page is rebuilt in place at each S3
+entry (the OS had overwritten its GDT copy; the rebuild must not zero the page
+because the BSP root stack is the wake page's stack after a resume) -
+`docs/S3_SVM_AP_RESUME.md` §8.  Rig run **50714417895** is green; the flat
+WinPE AMD-V cell does three real resumes in winpe run **50714417951**
+(`docs/WINPE_VGPU_S3.md` §3.22).
+
 ## 6. What is still model-only, and what a board must confirm
 
 * The whole path is Bochs (`turion64_tyler`) only.  No K8/K10 board has run the

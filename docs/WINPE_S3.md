@@ -20,6 +20,14 @@ three were open; the answer is the second.
 > still stands for the **ramdisk** (`winpe on`) boot, where the WinPE power
 > policy refuses S3.
 >
+> **Update (2026-12-21, run 50714417951 / `fd88f7d`): three suspend/resume
+> cycles in every WinPE cell.**  All four required cells pass with the
+> nine-marker ladder (`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` for cycle
+> 1..3 + `VGPU-LADDER-DONE`, read from the clean `VGPU-FINAL-START` snapshot),
+> three real resumes on the flat cells, and the flat AMD-V wake page rebuilt in
+> place at each S3 entry.  [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.22; `CI.md`
+> "The four-cell S3 matrix" 2026-12-21 update.
+>
 > **Update (2026-12-16): the later ladder / tool-injection work confirms this.**
 > [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) ran the same WinPE guest with
 > `powercfg`, `pnputil` and `rundll32` injected into the WIM and the

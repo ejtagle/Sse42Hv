@@ -379,3 +379,51 @@ across S3 would lose them, exactly as on bare metal.
   dispatcher; it does not prove an OS's own resume path beyond "entered at a
   real-mode vector below 1 MiB", which is the same contract a real chipset
   offers.
+
+---
+
+## 8. Three suspend/resume cycles (2026-12-20)
+
+Every S3 test now runs **three** cycles.  On AMD-V that is green for the Linux
+rig arm (`boot-linux-amd-s3`, rig run **50714417895**, `svm-linux-s3` PASS:
+`S3INIT: cycle=1..3/3`, `S3INIT: WAKE-OK cycle=1..3`, `GUEST: S3-OK cycle=N
+cpu1_online=1`, `GUEST: S3-CYCLES-OK cycles=3`, and 3x each driver milestone:
+`S3-SVM: PM1 write ... 0x2401`, FACS guest-vector read/publish, stage-3 wake
+entry, FACS restore, `S3-SVM: post-reset entry`, SVM re-enable, AP re-park
+1/1, `VMRUN -> guest at CS:IP ... (the guest's own stashed waking vector)`) and
+for the WinPE cells (ramdisk AMD-V and flat AMD-V; `docs/WINPE_VGPU_S3.md`
+§3.22, winpe run **50714417951**).
+
+Two repeat-path defects were on this chain; both are in the shared wake C
+stage / wake page:
+
+* **FACS guest-vector restore.**  After stashing the guest vector the wake C
+  stage (`S3WakeChainEntry`) writes `FACS+0x0C` (and `FACS+0x18` when the FACS
+  advertises it) back to the guest's own values.  Without it, cycle 2's publish
+  read our stub (`0x9D000`) as the guest's `FIRMWARE_WAKING_VECTOR` and chained
+  the stub to itself.  The publish now reads the guest's vector every cycle.
+* **The wake page is rebuilt in place at every S3 entry - tables only, never
+  the stack.**  The page is reserved below 1 MiB, but the OS that runs between
+  two resumes wrote into it: on the flat WinPE AMD-V 3-cycle run (`4c69d9f`)
+  cycle 2's publish read `gdt2=0xBEB1A0B7` (a page-table-like value) instead of
+  the data descriptor, the stub's 16->32-bit far jump through selector 0x18
+  faulted (`gate type 0 unsupported in long mode`), and the stub's IDT is base
+  0 by design, so the machine triple-faulted and cold-booted instead of
+  resuming.  `S3WakeChainPublishEx` now calls `S3WakeBuildPage` with
+  `Fresh=FALSE`, which copies the stub code and far-pointer immediates
+  (0x000..0x200), rewrites the GDT/GDTR/IDTR/far/stack-field/PML4 in place,
+  leaves the block area to the caller and **does not zero the page**.  The
+  reason for not zeroing is the second half of the bug (`63c2199`): after a
+  wake-chain resume the BSP's root stack **is** the wake page's stack area (the
+  wake VMCB enters the OS with its host RSP at 0x9DEF0), so the guest's next
+  SLP_EN exit runs `S3WakeChainPublishEx` on it; the first version of the
+  rebuild zeroed the page and wiped the running frames (publish returned to
+  RIP=0x10217, third #GP, cold boot instead of cycle 2 on the AMD-V Linux rig
+  arm).  The GDT clobber is fixed and the running stack is preserved.
+* The per-resume NMI gate (live-IDTR check, `10b8e22`) and the wake-VMCB
+  `CS.selector` (`d24a76c`) fixes from §4.1 remain required on every resume
+  (the stale `mSvmHostNmiReady` flag is what §4.1's failure was; the gate is
+  rebuilt on cycle 2 and 3 too).
+
+Still Bochs-only and 2-CPU: no AMD-V board, and no fourth cycle has been run
+here.

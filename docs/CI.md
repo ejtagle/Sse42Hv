@@ -1480,9 +1480,9 @@ none of them is a hardware result.
 
 | cell | backend | guest | required, gated evidence |
 |---|---|---|---|
-| **`boot-linux-s3`** (`rig.yml`) | VT-x | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs | `assert-rig.ps1 -Mode linux-s3`: the SLP_EN write is trapped and not resumed, the AP is parked, OVMF's PI resume runs, the firmware's S3 SIPI is parked, the guest resumes (`S3INIT: WAKE-OK`), the OS brings CPU1 back (`GUEST: S3-OK cpu1_online=1 online=[0-1]`), KAT 0 failed.  `docs/S3_PI_16BIT_TRANSFER.md` §7.8 |
-| **`boot-linux-amd-s3`** (`rig.yml`) | SVM | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs, `turion64_tyler`, `OVMF-ci-linuxlegacy.fd` | `assert-rig.ps1 -Mode svm-linux-s3`: the SLP_EN write is trapped, the FACS is stashed, the AP is parked/re-parked (`[AP-S3-REPARK]`, `[AP-S3-OK]`, `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset`), `S3-SVM: invariant holds - guest_visible_cpus=2`, `S3-SVM: VMRUN -> guest at CS:IP 971D:0000`, `S3INIT: WAKE-OK`, `[AP-START]` after the resume, `GUEST: S3-OK cpu1_online=1 online=[0-1]`, `GUEST: DONE`.  `docs/SVM_AP_START.md` §5 |
-| **WinPE S3 / VT-x** (`winpe.yml`) | VT-x | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1` | `assert-winpe.ps1`: KAT, `NPROC=2`, BDS -> Windows Boot Manager, the Windows loader's `ExitBootServices`, console frame + disk marker, **plus stage 5** - the guest's own S3-ladder journal (`-S3Journal` + `-RequireS3`) carries `VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP`, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE` and `=== powercfg /a ===`.  This is a ladder and a sleep *call*, not a sleep: `powercfg /a` still refuses S3 and no `SLP_EN` is written (`docs/WINPE_VGPU_S3.md`) |
+| **`boot-linux-s3`** (`rig.yml`) | VT-x | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs | `assert-rig.ps1 -Mode linux-s3`: **three cycles** - per cycle `S3INIT: cycle=N/3`, `S3INIT: WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1 online=[0-1]`, then `GUEST: S3-CYCLES-OK cycles=3`; each cycle: the SLP_EN write is trapped and not resumed, the AP is parked, OVMF's PI resume runs, the firmware's S3 SIPI is parked, the guest resumes, the ring-0 16-bit transfer and VM86 wake guest run, and the OS brings CPU1 back; KAT 0 failed.  `docs/S3_PI_16BIT_TRANSFER.md` §7.8 and the 2026-12-21 update, `docs/S3_VTX_AP_RESUME.md` §8 |
+| **`boot-linux-amd-s3`** (`rig.yml`) | SVM | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs, `turion64_tyler`, `OVMF-ci-linuxlegacy.fd` | `assert-rig.ps1 -Mode svm-linux-s3`: **three cycles** (`S3INIT: cycle=N/3`, `WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1 online=[0-1]`, `GUEST: S3-CYCLES-OK cycles=3`); per cycle the SLP_EN write is trapped, the FACS is stashed, the AP is parked/re-parked (`[AP-S3-REPARK]`, `[AP-S3-OK]`, `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset`), `S3-SVM: invariant holds - guest_visible_cpus=2`, `S3-SVM: VMRUN -> guest at CS:IP 971D:0000`, `S3INIT: WAKE-OK`, `[AP-START]` after the resume, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; `GUEST: DONE`.  `docs/SVM_AP_START.md` §5, `docs/S3_SVM_AP_RESUME.md` §8 |
+| **WinPE S3 / VT-x** (`winpe.yml`) | VT-x | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1` | `assert-winpe.ps1`: KAT, `NPROC=2`, BDS -> Windows Boot Manager, the Windows loader's `ExitBootServices`, console frame + disk marker, **plus stage 5** - the guest's own S3-ladder journal (`-S3Journal` + `-RequireS3`) carries the **nine** markers: `VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP cycle=1/2/3`, `VGPU-AFTER-SLEEP rc=0 cycle=1/2/3`, `VGPU-LADDER-DONE` and `=== powercfg /a ===` (three cycles, read from a clean one-pass `VGPU-FINAL-START` snapshot).  This is a ladder and a sleep *call*, not a sleep: `powercfg /a` still refuses S3 and no `SLP_EN` is written (`docs/WINPE_VGPU_S3.md`, §3.22) |
 | **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS` (new 2026-12-16), the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  **Required and red in the first gated run, 49913034330 (2026-12-16):** stages 1-3 pass (`SVM identity map: PASS`, the EBS handoff, first `#VMEXIT` 0x72, `MADT enabled=2 of 2`), but the Windows kernel triple-faults before the console: `int3` at `nt!RtlpBreakWithStatusInstruction` with the IDT gate reported invalid (`interrupt(long mode): gate descriptor is not valid sys seg`), then `#VMEXIT SHUTDOWN 0x7F`; the host SHUTDOWN handler then #GPs at `0x9D008` (the S3-SVM wake page run as 64-bit code).  Stages 4-5 fail; the cell stays required.  `docs/SVM_IDENTITY_MAP_PDPT.md` §5 |
 
 The two WinPE cells' step names in `winpe.yml` (2026-12-16):
@@ -1517,8 +1517,12 @@ hypervisor re-arm and a completed guest resume (`VGPU-AFTER-SLEEP rc=0`,
 `VGPU-LADDER-DONE`) on both back-ends (`docs/WINPE_VGPU_S3.md` §3.20, §3.21).
 The ramdisk rows above remain the required ladder/device cells.
 
-What the matrix does **not** prove: real hardware on either backend, a second
-suspend/resume cycle on any backend, or AMD silicon.  The ramdisk WinPE cells
+What the matrix does **not** prove: real hardware on either backend, a
+fourth-or-later suspend/resume cycle, or AMD silicon.  **Three cycles per cell
+are now proved in Bochs** (2026-12-21: rig run **50714417895** - Linux VT-x,
+Linux AMD-V and the synthetic VT-x legacy/PI arms; winpe run **50714417951** -
+all four WinPE cells; `docs/S3_VTX_AP_RESUME.md` §8, `docs/S3_SVM_AP_RESUME.md`
+§8, `docs/WINPE_VGPU_S3.md` §3.22).  The ramdisk WinPE cells
 do not prove a Windows `SLP_EN`/resume (the WIM-boot guest will not request
 S3); the flat cells do (`docs/WINPE_VGPU_S3.md` §3.20, §3.21).
 WinPE S3 / VT-x ran stages 1-4 in
@@ -1567,6 +1571,26 @@ PnP regression), and `powercfg /a` still refuses S3 for "Windows Preinstallation
 Environment" and "Graphics"; binding the virtio-gpu driver did not clear
 "Graphics", and clearing the BCD `winpe` flag bugchecks the ramdisk boot
 (STOP 0xF8).  Details in "The WinPE S3 cells" -> "Update (2026-12-18b/c ...)".
+
+**Update (2026-12-21): every S3 arm runs three suspend/resume cycles.**  Each
+S3 test now asks for S3 three times and asserts each round: the Linux guest's
+`S3_CYCLES=3` (`S3INIT: cycle=N/3`, `WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N`,
+`GUEST: S3-CYCLES-OK cycles=3`), the synthetic VT-x blobs' three wake entries
+(`RVM...M334E4753` 3x) and `S3-CYCLES-DONE`, and the WinPE ladder's
+`VGPU-BEFORE-SLEEP cycle=N` / `VGPU-AFTER-SLEEP rc=0 cycle=N` (cycle 1..3) +
+`VGPU-LADDER-DONE` (stage 5 now requires nine journal markers).  `rig` run
+**50714417895** (`fd88f7d`) is green for all four rig S3 arms (`boot-ovmf-s3`
+legacy + PI, `boot-linux-s3`, `boot-linux-amd-s3`); `winpe` run **50714417951**
+(`fd88f7d`) is green for all four WinPE cells with the nine-marker journals and
+three real resumes on the flat cells.  The repeat paths needed fixes in the
+wake C stage (FACS restored to the guest's vectors), the AP park (an AP already
+in the S3 WAIT_FOR_SIPI park is not INIT/SIPIed), the PI BSP re-arm (host
+state/controls + live EFER, PG=0 illusion dropped), the VM86 wake guest's S3
+write, and the AMD-V wake page (rebuilt in place at each S3 entry without
+zeroing the BSP root stack).  Counterfactuals, evidence and file list:
+`docs/S3_VTX_AP_RESUME.md` §8, `docs/S3_SVM_AP_RESUME.md` §8,
+`docs/WINPE_VGPU_S3.md` §3.22 (the 2026-12-16/18 text above describes the
+single-cycle gate of that time).
 
 ### The ICH7 SPI flash readback arm (added 2026-12-08)
 
