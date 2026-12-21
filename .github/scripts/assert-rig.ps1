@@ -119,6 +119,16 @@ function Forbid([string]$What, [string]$Text, [string]$Pattern) {
     }
 }
 
+# A milestone that must occur once per S3 cycle: the repeated-cycle arms
+# require AtLeast occurrences, so a hypervisor that stops re-arming after the
+# first resume fails here instead of passing on a stale first-cycle line.
+function NeedCount([string]$What, [string]$Text, [string]$Pattern, [int]$AtLeast) {
+    $n = [regex]::Matches($Text, $Pattern).Count
+    if ($n -lt $AtLeast) {
+        $errors.Add("MISSING: $What  (pattern: $Pattern occurred $n time(s), need at least $AtLeast)")
+    }
+}
+
 # PowerShell variables are case-insensitive: the old script reused the
 # parameter names as the capture text ($com1 = Read-Text $Com1), which is
 # harmless only until something needs the path again.  Keep the paths in
@@ -436,12 +446,23 @@ if ($launcherMode -or $s3LaunchMode) {
 
     if ($Mode -eq "linux-s3") {
         Need "S3 armed in the driver"     $com2 'S3 ARMED: dispatch hook'
-        Need "S3 parked the AP"           $com2 'S3 ENTRY: parking 1 AP\(s\)'
         Need "guest selected deep sleep"  $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
-        Need "guest requested S3"         $com1Guest "S3INIT: writing 'mem' to /sys/power/state"
-        Need "guest resumed"              $com1Guest 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
-        Need "firmware S3 resume dispatch" $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
-        Need "BSP re-launched as guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
+        #
+        # Three suspend/resume cycles (S3_CYCLES in hw/ci/guest/init.c).  The
+        # guest prints one requested/resumed/cpu1-online triple per cycle and a
+        # final S3-CYCLES-OK; every driver milestone below is required once per
+        # cycle, so a hypervisor that only survives the first resume goes red.
+        #
+        foreach ($c in 1..3) {
+            Need "cycle ${c}: guest requested S3"     $com1Guest ("S3INIT: cycle=" + $c + "/3: writing 'mem' to /sys/power/state")
+            Need "cycle ${c}: guest resumed"          $com1Guest ("S3INIT: WAKE-OK cycle=" + $c + " \(suspend returned 0x[0-9a-f]+\)")
+            Need "cycle ${c}: guest cpu1 back online" $com1Guest ("GUEST: S3-OK cycle=" + $c + " cpu1_online=1")
+        }
+        Need "three guest cycles reported" $com1Guest 'GUEST: S3-CYCLES-OK cycles=3'
+        NeedCount "three S3 entries (AP parked each time)" $com2 'S3 ENTRY: parking 1 AP\(s\)' 3
+        NeedCount "three firmware S3 resume dispatches" $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor' 3
+        NeedCount "three BSP re-launches as guest" $com2 'S3 resume: BSP re-launched into VMX non-root' 3
+        NeedCount "three AP re-parks after the reset" $com2 'S3 resume: 1/1 AP\(s\) parked under the hypervisor' 3
         # -------------------------------------------------------------------
         # The PI 16-bit FACS transfer.  This arm is a real Linux guest, whose
         # FACS carries only FIRMWARE_WAKING_VECTOR, so OVMF takes
@@ -449,13 +470,12 @@ if ($launcherMode -or $s3LaunchMode) {
         # at ring 0 in real mode.  Those must run in the RING-0 real-mode view
         # (not as a CPL-3 VM86 guest, which #GP'd them and skipped 721,800
         # bytes), and the transfer's real-mode far jump must hand over to the
-        # VM86 wake guest at the OS's own vector.
+        # VM86 wake guest at the OS's own vector - on every resume.
         # -------------------------------------------------------------------
-        Need "16-bit transfer detected"   $com2 'S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view'
-        Need "far jump handed to wake guest" $com2 'S3 WAKE: ring-0 real-mode transfer: far jmp at rip=0x[0-9A-Fa-f]+ -> [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}'
-        Need "VM86 wake guest entered"    $com2 'S3 WAKE: ring-0 real-mode transfer -> VM86 wake guest at [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), cr0=0x[0-9A-Fa-f]+ cr3=0x[0-9A-Fa-f]+'
-        Need "AP park slot re-published"  $com2 'S3 park: re-published \d+ AP slot\(s\) after the reset'
-        Need "guest cpu1 back online"     $com1Guest 'GUEST: S3-OK cpu1_online=1'
+        NeedCount "three 16-bit transfers detected" $com2 'S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view' 3
+        NeedCount "three far jumps handed to the wake guest" $com2 'S3 WAKE: ring-0 real-mode transfer: far jmp at rip=0x[0-9A-Fa-f]+ -> [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}' 3
+        NeedCount "three VM86 wake guests entered" $com2 'S3 WAKE: ring-0 real-mode transfer -> VM86 wake guest at [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), cr0=0x[0-9A-Fa-f]+ cr3=0x[0-9A-Fa-f]+' 3
+        NeedCount "three AP park slots re-published" $com2 'S3 park: re-published \d+ AP slot\(s\) after the reset' 3
         Forbid "S3 refused"               $com2 'S3 refused'
         Forbid "S3 wake/re-arm failure"   $com2 'S3 wake/re-arm failed'
         Forbid "S3 sleep did not take"    $com2 'S3 sleep did not take'
@@ -482,26 +502,37 @@ if ($Mode -eq "svm-linux-s3") {
     Need "S3 parked the AP"              $com2 '\[AP-PARKED\]'
     Need "every AP parked before sleep"  $com2 'SVM AP invariant: launch allowed - guest_visible=2'
     Need "one AP was pre-staged"         $com2 'AP\(s\) pre-staged'
-    Need "SLP_EN trapped and classified" $com2 'S3-SVM: PM1 write port=0x[0-9A-Fa-f]+ size=[0-9]+ value=0x[0-9A-Fa-f]+ .*class=1 armed=1'
-    Need "both FACS fields stashed"      $com2 'S3 wake: published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed'
+    Need "guest selected deep sleep"     $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
+    #
+    # Three suspend/resume cycles (S3_CYCLES in hw/ci/guest/init.c).  The guest
+    # prints one requested/resumed/cpu1-online triple per cycle and a final
+    # S3-CYCLES-OK; every driver milestone below is required once per cycle, so
+    # a hypervisor that only survives the first resume goes red (the FACS
+    # restore in the wake C stage and the NMI gate rebuild on every resume are
+    # what make the 2nd/3rd cycle work).
+    #
+    foreach ($c in 1..3) {
+        Need "cycle ${c}: guest requested S3"     $com1Guest ("S3INIT: cycle=" + $c + "/3: writing 'mem' to /sys/power/state")
+        Need "cycle ${c}: guest resumed"          $com1Guest ("S3INIT: WAKE-OK cycle=" + $c + " \(suspend returned 0x[0-9a-f]+\)")
+        Need "cycle ${c}: guest cpu1 back online" $com1Guest ("GUEST: S3-OK cycle=" + $c + " cpu1_online=1")
+    }
+    Need "three guest cycles reported"   $com1Guest 'GUEST: S3-CYCLES-OK cycles=3'
+    NeedCount "three SLP_EN writes trapped and classified" $com2 'S3-SVM: PM1 write port=0x[0-9A-Fa-f]+ size=[0-9]+ value=0x[0-9A-Fa-f]+ .*class=1 armed=1' 3
+    NeedCount "three FACS stashes/publishes" $com2 'S3 wake: published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed' 3
     # The AMD S3 exit is not resumed: the handler writes the real OUT and the
     # platform restarts at the published stub.  "S3 WAKE: stage 3 (C) entered"
     # is the measured proof that the OUT reached the chipset, and the bochs.log
     # "cpu reset: S3 resume, waking vector" assertion below is the model's half.
-    Need "real sleep OUT reached the chipset" $com2 'S3 WAKE: stage 3 \(C\) entered'
-    Need "platform reset at the stub"    $log  'cpu reset: S3 resume, waking vector 0x'
-    Need "post-reset entry ran"          $com2 'S3-SVM: post-reset entry'
-    Need "VM_CR read after the reset"    $com2 'S3-SVM: VM_CR=0x[0-9A-Fa-f]+ SVMDIS=[01] LOCK=[01]'
-    Need "SVM re-enabled from reset"     $com2 'S3-SVM: SVM re-enabled from the reset state'
-    Need "VM_HSAVE_PA verified"          $com2 'S3-SVM: SVM re-enabled from the reset state.*VM_HSAVE_PA=0x'
-    Need "VV cache invalidated"          $com2 'S3-SVM: VV capture cache invalidated'
-    Need "every AP re-parked"            $com2 'S3-SVM: AP re-park: 1/1 AP\(s\) back under SVM after the reset'
-    Need "invariant holds after resume"  $com2 'S3-SVM: invariant holds - guest_visible_cpus=2'
-    Need "guest entered at its vector"   $com2 'S3-SVM: VMRUN -> guest at CS:IP [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), real mode'
-    Need "guest selected deep sleep"     $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
-    Need "guest requested S3"            $com1Guest "S3INIT: writing 'mem' to /sys/power/state"
-    Need "guest resumed"                 $com1Guest 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
-    Need "guest S3 verdict"              $com1Guest 'GUEST: S3-OK'
+    NeedCount "three real sleep OUTs reached the chipset" $com2 'S3 WAKE: stage 3 \(C\) entered' 3
+    NeedCount "three platform resets at the stub" $log 'cpu reset: S3 resume, waking vector 0x' 3
+    NeedCount "three post-reset entries" $com2 'S3-SVM: post-reset entry' 3
+    NeedCount "three VM_CR reads after the reset" $com2 'S3-SVM: VM_CR=0x[0-9A-Fa-f]+ SVMDIS=[01] LOCK=[01]' 3
+    NeedCount "three SVM re-enables from reset" $com2 'S3-SVM: SVM re-enabled from the reset state' 3
+    NeedCount "three VM_HSAVE_PA verifications" $com2 'S3-SVM: SVM re-enabled from the reset state.*VM_HSAVE_PA=0x' 3
+    NeedCount "three VV cache invalidations" $com2 'S3-SVM: VV capture cache invalidated' 3
+    NeedCount "three AP re-parks" $com2 'S3-SVM: AP re-park: 1/1 AP\(s\) back under SVM after the reset' 3
+    NeedCount "three invariant holds after resume" $com2 'S3-SVM: invariant holds - guest_visible_cpus=2' 3
+    NeedCount "three guest VMRUN entries at the stashed vector" $com2 'S3-SVM: VMRUN -> guest at CS:IP [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), real mode' 3
     Forbid "S3 refused"                  $com2 'S3-SVM: REFUSED|S3-SVM: nothing serviceable'
     Forbid "S3 fail-closed"              $com2 'S3-SVM: FATAL'
     Forbid "S3 did not suspend"          $com2 'S3-SVM: the platform did not suspend'
@@ -524,14 +555,19 @@ if ($s3LaunchMode) {
     Need "S3 armed for this boot"        $com2 'S3 ARMED'
     Need "guest published its vector"    $com1 'CI-LAUNCHER: S3 test - FACS\+0x0C=0x0x[0-9A-Fa-f]+ FACS\+0x18=0x0x'
     Need "guest requested S3"            $com1 'CI-LAUNCHER: S3 test - writing SLP_TYP=S3\|SLP_EN'
-    Need "SLP_EN classified as S3"       $com2 'S3 IO: OUT 0xB004 <- 0x2401 .*armed=1 .*class=1'
-    Need "AP parked before teardown"     $com2 'S3 ENTRY: parking 1 AP\(s\)'
-    Need "every AP reported parked"      $com2 'S3 entry: 1/1 AP\(s\) parked'
-    Need "real sleep OUT issued"         $com2 'S3 entry: BSP VMX off, issuing real sleep OUT 0x2401'
-    Need "platform suspended"            $log  'ACPI control: suspend to ram'
-    # The guest's own resume blob, entered at the vector it published, under the
-    # hypervisor's CPUID leaf ('R' | 'V' + Sse42HvDxe vendor | 'M' + S3GN).
-    Need "guest entered at its vector"   $com1 'RV346573534476483200006578M334E4753'
+    Need "first SLP_EN classified as S3" $com2 'S3 IO: OUT 0xB004 <- 0x2401 .*armed=1 .*class=1'
+    #
+    # Three suspend/resume cycles: the launcher requests the first S3; the
+    # resume blob then re-requests the 2nd and 3rd from itself (page limit 3)
+    # and prints its per-wake R/V/M marker three times, followed by the final
+    # S3-CYCLES-DONE.  Every teardown/wake milestone is required once per cycle.
+    #
+    NeedCount "three guest entries at the vector (R/V/M per wake)" $com1 'RV346573534476483200006578M334E4753' 3
+    Need "three cycles completed"        $com1 'S3-CYCLES-DONE'
+    NeedCount "three AP parks before teardown" $com2 'S3 ENTRY: parking 1 AP\(s\)' 3
+    NeedCount "three times every AP reported parked" $com2 'S3 entry: 1/1 AP\(s\) parked' 3
+    NeedCount "three real sleep OUTs issued" $com2 'S3 entry: BSP VMX off, issuing real sleep OUT 0x2401' 3
+    NeedCount "three platform S3 suspends" $log 'ACPI control: suspend to ram' 3
     # The PI arm's blob HLTs in 32-bit protected mode, which is a normal HLT
     # exit with no dedicated INFO line in a shipped debug mask; the legacy arm
     # (below) has an explicit VM86 HLT idle line to assert.
@@ -545,17 +581,23 @@ if ($s3LaunchMode) {
         # stack, so the driver owns the FACS waking vector.  The rig forces the
         # branch with the default-FALSE PCD; the firmware's own S3 modules stay
         # in place because removing S3SaveStateDxe breaks QemuFwCfgS3Dxe.
+        # Three cycles: after each wake the C stage restores the FACS to the
+        # guest's vectors, so the next publish reads the guest vector again; the
+        # 2nd/3rd S3 writes come from the VM86 wake guest and are routed to the
+        # armed teardown (the 1st came through the launcher's I/O exit).
         # -------------------------------------------------------------------
         Need "wake-chain branch taken"      $com2 'rig-forced wake chain|no EFI_S3_SAVE_STATE_PROTOCOL'
-        Need "guest vector read from FACS"  $com2 'S3 wake: FACS=0x[0-9A-Fa-f]+ len=0x[0-9A-Fa-f]+ ver=[0-9]+ guest FWV=0x[0-9A-Fa-f]+'
-        Need "both FACS fields stashed"     $com2 'published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed'
-        Need "stub breadcrumbs AMG4PEC3LK"  $com1 'AMG4PEC3LK'
-        Need "stage-3 wake entry entered"   $com2 'S3 WAKE: stage 3 \(C\) entered'
-        Need "VMX rebuilt after the reset"  $com2 'S3 WAKE: block: vmxon=0x[0-9A-Fa-f]+ vmcs=0x[0-9A-Fa-f]+'
-        Need "AP re-parked after the reset" $com2 'S3 WAKE: 1/1 AP\(s\) parked under the hypervisor'
-        Need "guest entered in VM86"        $com2 'S3 WAKE: VMLAUNCH -> VM86 guest at CS:IP = [0-9A-Fa-f]{4}:0000 \(linear 0x[0-9A-Fa-f]+\), the OS.s own wake vector'
-        Need "Bochs resumed at the stub"    $log  'cpu reset: S3 resume, waking vector 0x'
+        NeedCount "three guest vectors read from FACS" $com2 'S3 wake: FACS=0x[0-9A-Fa-f]+ len=0x[0-9A-Fa-f]+ ver=[0-9]+ guest FWV=0x[0-9A-Fa-f]+' 3
+        NeedCount "three FACS field stash/publish runs" $com2 'published stub 0x[0-9A-Fa-f]+ - guest FWV 0x[0-9A-Fa-f]+ stashed' 3
+        NeedCount "three stub breadcrumb runs (AMG4PEC3LK)" $com1 'AMG4PEC3LK' 3
+        NeedCount "three stage-3 wake entries" $com2 'S3 WAKE: stage 3 \(C\) entered' 3
+        NeedCount "three FACS guest-vector restores" $com2 'S3 WAKE: FACS 0x[0-9A-Fa-f]+ restored to the guest' 3
+        NeedCount "three VMX rebuilds after the reset" $com2 'S3 WAKE: block: vmxon=0x[0-9A-Fa-f]+ vmcs=0x[0-9A-Fa-f]+' 3
+        NeedCount "three AP re-parks after the reset" $com2 'S3 WAKE: 1/1 AP\(s\) parked under the hypervisor' 3
+        NeedCount "three VM86 wake-guest launches" $com2 'S3 WAKE: VMLAUNCH -> VM86 guest at CS:IP = [0-9A-Fa-f]{4}:0000 \(linear 0x[0-9A-Fa-f]+\), the OS.s own wake vector' 3
+        NeedCount "three Bochs S3 resumes at the stub" $log 'cpu reset: S3 resume, waking vector 0x' 3
         Need "HLT idle in the VM86 guest"   $com2 'S3 WAKE: HLT idle at rip=0x[0-9A-Fa-f]+'
+        NeedCount "two wake-guest S3 writes routed to the armed teardown" $com2 'VM86 wake guest: S3 OUT 0x2401' 2
         # The S3 wake guest's idle HLT must be EMULATED, not skipped: the old
         # skip policy produced 46,000+ '#GP at rip=0x52' sites in one wake.
         Forbid "VM86 HLT skip flood"        $com2 'VM86: unhandled #GP|VM86: still skipping #GP'
@@ -567,13 +609,16 @@ if ($s3LaunchMode) {
         # the registered DISPATCH entry (S3VmxReArm), which rebuilds VMX,
         # re-parks the APs and re-launches the BSP as a guest; OVMF then
         # transfers to the guest's own FACS vector (32-bit form, paging off).
+        # Three cycles: the blob's 2nd/3rd PM1a writes are normal I/O exits on
+        # the re-launched BSP VMCS and take the same armed teardown as the first.
         # -------------------------------------------------------------------
         Need "PI dispatch registered"       $com2 'S3: PI dispatch hook registered'
-        Need "boot script reached dispatch" $com1 'BootScriptExecuteDispatch'
-        Need "S3VmxReArm ran"               $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
-        Need "AP re-parked after the reset" $com2 'S3 resume: 1/1 AP\(s\) parked under the hypervisor'
-        Need "BSP re-launched as a guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
-        Need "firmware transferred to OS"   $com1 'Transfer to 32bit OS waking vector - [0-9A-Fa-f]+'
+        NeedCount "three boot-script dispatch runs" $com1 'BootScriptExecuteDispatch' 3
+        NeedCount "three S3VmxReArm runs"   $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor' 3
+        NeedCount "three AP re-parks after the reset" $com2 'S3 resume: 1/1 AP\(s\) parked under the hypervisor' 3
+        NeedCount "three BSP re-launches as a guest" $com2 'S3 resume: BSP re-launched into VMX non-root' 3
+        NeedCount "three trapped SLP_EN S3 writes" $com2 'S3 IO: OUT 0xB004 <- 0x2401 .*armed=1 .*class=1' 3
+        NeedCount "three firmware transfers to the OS" $com1 'Transfer to 32bit OS waking vector - [0-9A-Fa-f]+' 3
         Need "Bochs cold-reset S3 path"     $log  'ACPI: no firmware waking vector reported'
         Forbid "PI path used the FACS hook" $com2 'S3 IO: .*chain=1|S3 wake: published stub'
     }
@@ -644,13 +689,13 @@ $claim = if ($Mode -eq "launcher") {
 } elseif ($Mode -eq "svm-linux") {
     "KAT n/a (the VT-x machine-model battery is not run on the AMD path), Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, the guest's MADT advertises both virtualized CPUs, the OS's own INIT-SIPI-SIPI is intercepted and each AP is started as a VMRUN guest at the OS's vector, kernel accepted boot_params, /init ran and both CPUs are online, no crash markers"
 } elseif ($Mode -eq "svm-linux-s3") {
-    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), AMD-V 2-vCPU S3 through the FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, both CPUs advertised and every AP parked, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, APs re-parked, guest VMRUN at its own stashed vector and resumed"
+    "KAT n/a (the VT-x machine-model battery is not run on the AMD path), AMD-V 2-vCPU S3 through the FACS wake chain, THREE suspend/resume cycles: per cycle SLP_EN trapped and not resumed, both FACS fields stashed/patched, real OUT, package reset, VM_CR/EFER.SVME/VM_HSAVE_PA rebuilt, APs re-parked, guest VMRUN at its own stashed vector and resumed with cpu1 back online; every per-cycle driver milestone and guest WAKE-OK/S3-OK line is required three times"
 } elseif ($Mode -eq "vtx-s3-legacy") {
-    "KAT $katTotal/0, VT-x 2-vCPU S3 through the LEGACY FACS wake chain: SLP_EN trapped and not resumed, both FACS fields stashed/patched, 1/1 AP parked, platform reset, stub rebuilt VMX, AP re-parked, guest entered at its own vector in VM86 and idle in HLT"
+    "KAT $katTotal/0, VT-x 2-vCPU S3 through the LEGACY FACS wake chain, THREE suspend/resume cycles: per cycle SLP_EN trapped and not resumed (1st via the launcher I/O exit, 2nd/3rd from the VM86 wake guest), both FACS fields stashed/patched and restored to the guest after each wake, 1/1 AP parked, platform reset, stub rebuilt VMX, AP re-parked, guest entered at its own vector in VM86; the guest's R/V/M marker is required three times and S3-CYCLES-DONE once"
 } elseif ($Mode -eq "vtx-s3-pi") {
-    "KAT $katTotal/0, VT-x 2-vCPU S3 through the PI boot-script dispatch: SLP_EN trapped and not resumed, 1/1 AP parked, platform reset, OVMF replayed the script and called S3VmxReArm, VMX rebuilt, AP re-parked, BSP re-launched, firmware transferred to the guest's own FACS vector under VMX"
+    "KAT $katTotal/0, VT-x 2-vCPU S3 through the PI boot-script dispatch, THREE suspend/resume cycles: per cycle SLP_EN trapped and not resumed, 1/1 AP parked, platform reset, OVMF replayed the script and called S3VmxReArm, VMX rebuilt, AP re-parked, BSP re-launched, firmware transferred to the guest's own FACS vector under VMX; the guest's R/V/M marker is required three times and S3-CYCLES-DONE once"
 } else {
-    "KAT $katTotal/0, Linux 6.10 guest, 2-vCPU ACPI S3 suspend/resume through the Bochs wake-vector patch, AP parked and cpu1 back online, no crash markers"
+    "KAT $katTotal/0, Linux 6.10 guest, 2-vCPU ACPI S3 suspend/resume through the Bochs wake-vector patch, THREE suspend/resume cycles: per cycle the PI 16-bit FACS transfer, ring-0 real-mode view, VM86 wake guest, AP re-park and BSP re-launch are required, and the guest reports WAKE-OK/S3-OK with cpu1 back online each time, no crash markers"
 }
 
 # Public notice with the measured values.  This is the evidence record that
@@ -667,7 +712,8 @@ if ($linuxMode) {
         'GUEST: SMP-OK',
         'GUEST: X2APIC-OK',
         'S3INIT: WAKE-OK[^\r\n]*',
-        'GUEST: S3-OK[^\r\n]*')) {
+        'GUEST: S3-OK[^\r\n]*',
+        'GUEST: S3-CYCLES-OK[^\r\n]*')) {
         $m = [regex]::Match($com1, $pattern)
         if ($m.Success) { $evidence += $m.Value }
     }
@@ -681,7 +727,9 @@ if ($linuxMode) {
 if ($s3LaunchMode) {
     foreach ($pattern in @(
         'S3 IO: OUT 0xB004 <- 0x2401[^\r\n]*',
+        'VM86 wake guest: S3 OUT[^\r\n]*',
         'S3 wake: published stub[^\r\n]*',
+        'S3 WAKE: FACS 0x[0-9A-Fa-f]+ restored[^\r\n]*',
         'S3 entry: 1/1 AP\(s\) parked[^\r\n]*',
         'S3 WAKE: stage 3 \(C\) entered[^\r\n]*',
         'S3 WAKE: 1/1 AP\(s\) parked under the hypervisor[^\r\n]*',
@@ -693,8 +741,10 @@ if ($s3LaunchMode) {
         $m = [regex]::Match($com2 + "`n" + $com1, $pattern)
         if ($m.Success) { $evidence += $m.Value }
     }
-    $blob = [regex]::Match($com1, 'RV346573534476483200006578M334E4753')
-    if ($blob.Success) { $evidence += ("guest resume blob: " + $blob.Value) }
+    $blobCount = [regex]::Matches($com1, 'RV346573534476483200006578M334E4753').Count
+    if ($blobCount -gt 0) { $evidence += ("guest resume blob R/V/M x" + $blobCount) }
+    $done = [regex]::Match($com1, 'S3-CYCLES-DONE')
+    if ($done.Success) { $evidence += "guest cycles complete: S3-CYCLES-DONE" }
 }
 if ($Mode -eq "svm-linux-s3") {
     foreach ($pattern in @(
@@ -704,7 +754,8 @@ if ($Mode -eq "svm-linux-s3") {
         'S3-SVM: SVM re-enabled from the reset state[^\r\n]*',
         'S3-SVM: VMRUN -> guest at CS:IP[^\r\n]*',
         'S3INIT: WAKE-OK[^\r\n]*',
-        'GUEST: S3-OK[^\r\n]*')) {
+        'GUEST: S3-OK[^\r\n]*',
+        'GUEST: S3-CYCLES-OK[^\r\n]*')) {
         $m = [regex]::Match($com2 + "`n" + $com1, $pattern)
         if ($m.Success) { $evidence += $m.Value }
     }

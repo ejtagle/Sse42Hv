@@ -18,11 +18,14 @@
        kernel log says x2APIC is in use *and* the table is x2APIC-only;
     4. prints SMP-OK only when /proc/cpuinfo has two processors and the
        online set covers both;
-    5. in the S3 build (S3_ARM): selects the ACPI "deep" sleep state, writes
-       "mem" to /sys/power/state - the kernel then writes the S3 SLP_TYP to
-       PM1a_CNT, which is the write the hypervisor traps - and after the
-       suspend returns prints S3INIT: WAKE-OK and waits for the kernel to
-       bring cpu1 back online before printing S3-OK;
+    5. in the S3 build (S3_ARM): selects the ACPI "deep" sleep state, then
+       runs S3_CYCLES (3) suspend/resume cycles: each cycle writes "mem" to
+       /sys/power/state - the kernel then writes the S3 SLP_TYP to PM1a_CNT,
+       which is the write the hypervisor traps - and after the suspend returns
+       prints S3INIT: WAKE-OK cycle=N, waits for the kernel to bring cpu1 back
+       online and prints S3-OK cycle=N.  A cycle that does not come back never
+       prints its WAKE-OK; a cycle whose CPU set is incomplete prints
+       S3-FAIL and stops.  After all cycles it prints S3-CYCLES-OK cycles=3;
     6. prints GUEST: DONE and parks, so the workflow's wait loop ends and the
        assertion can decide.
 
@@ -56,6 +59,16 @@
 
 #ifndef S3_ARM
 #define S3_ARM  0
+#endif
+
+//
+// How many suspend/resume cycles the S3 guest runs.  Every S3 arm (Linux
+// VT-x, Linux AMD-V) asserts all of them, so a hypervisor that only survives
+// one resume is caught: the 2nd and 3rd cycle re-arm the wake chain, re-park
+// the APs and bring the guest's CPU1 back each time.
+//
+#ifndef S3_CYCLES
+#define S3_CYCLES  3
 #endif
 
 //
@@ -577,7 +590,7 @@ Cpu1Online (
 
 static void
 WaitForCpu1 (
-  void
+  int  Cycle
   )
 {
   int  Attempt;
@@ -593,7 +606,9 @@ WaitForCpu1 (
     State = Cpu1Online ();
   }
 
-  Puts ("GUEST: s3: cpu1_online=");
+  Puts ("GUEST: s3: cycle=");
+  PutUint ((uint64_t)Cycle);
+  Puts (" cpu1_online=");
   if (State < 0) {
     Puts ("missing");
   } else {
@@ -611,6 +626,7 @@ S3Arm (
   char   State[512];
   char   Sleep[512];
   long   Ret;
+  int    Cycle;
 
   if (ReadFile ("/sys/power/state", State, sizeof (State)) < 0) {
     Puts ("S3INIT: FAIL cannot open /sys/power/state - the kernel has no suspend support\n");
@@ -637,69 +653,114 @@ S3Arm (
     return;
   }
 
-  Ret = WriteFile ("/sys/power/mem_sleep", "deep\n");
-  if (Ret < 0) {
-    Puts ("S3INIT: FAIL writing 'deep' to /sys/power/mem_sleep err=");
-    PutHex ((uint64_t)(-Ret));
-    Puts ("\n");
-    return;
-  }
+  Puts ("S3INIT: cycles=");
+  PutUint ((uint64_t)S3_CYCLES);
+  Puts (" - requesting ACPI S3 this many times\n");
 
-  if (ReadFile ("/sys/power/mem_sleep", Sleep, sizeof (Sleep)) >= 0) {
-    Trim (Sleep);
-    Puts ("GUEST: mem_sleep now = [");
-    Puts (Sleep);
-    Puts ("]\n");
-    if (!StrContains (Sleep, "[deep]")) {
-      Puts ("S3INIT: FAIL 'deep' was not selected - the kernel still prefers another state\n");
+  for (Cycle = 1; Cycle <= S3_CYCLES; Cycle++) {
+    if (Cycle > 1) {
+      /*
+        The kernel keeps its selected mem_sleep state across a resume, but
+        re-assert ACPI S3 before every later cycle: the point of the repeated
+        cycles is that each one really writes SLP_TYP=S3|SLP_EN, not s2idle.
+      */
+      Ret = WriteFile ("/sys/power/mem_sleep", "deep\n");
+      if (Ret < 0) {
+        Puts ("S3INIT: FAIL cycle=");
+        PutUint ((uint64_t)Cycle);
+        Puts (" writing 'deep' to /sys/power/mem_sleep err=");
+        PutHex ((uint64_t)(-Ret));
+        Puts ("\n");
+        return;
+      }
+    }
+
+    if (ReadFile ("/sys/power/mem_sleep", Sleep, sizeof (Sleep)) >= 0) {
+      Trim (Sleep);
+      Puts ("GUEST: mem_sleep now = [");
+      Puts (Sleep);
+      Puts ("] cycle=");
+      PutUint ((uint64_t)Cycle);
+      Puts ("\n");
+      if (!StrContains (Sleep, "[deep]")) {
+        Puts ("S3INIT: FAIL 'deep' was not selected - the kernel still prefers another state\n");
+        return;
+      }
+    }
+
+    Puts ("S3INIT: cycle=");
+    PutUint ((uint64_t)Cycle);
+    Puts ("/");
+    PutUint ((uint64_t)S3_CYCLES);
+    Puts (": writing 'mem' to /sys/power/state (deep = ACPI S3)\n");
+
+    Ret = WriteFile ("/sys/power/state", "mem\n");
+
+    /*
+      Control comes back here only when the machine resumed; a suspend that
+      never returns never prints this line and the CI assertion fails on the
+      missing WAKE-OK for that cycle rather than on a timeout alone.
+    */
+    Puts ("S3INIT: WAKE-OK cycle=");
+    PutUint ((uint64_t)Cycle);
+    Puts (" (suspend returned ");
+    PutHex ((uint64_t)((Ret < 0) ? (uint64_t)(-Ret) : 0));
+    Puts (")\n");
+
+#if EXPECT_CPUS >= 2
+    WaitForCpu1 (Cycle);
+#endif
+
+    if (ReadFile ("/sys/devices/system/cpu/online", Sleep, sizeof (Sleep)) >= 0) {
+      Trim (Sleep);
+      Puts ("GUEST: online now = [");
+      Puts (Sleep);
+      Puts ("] cycle=");
+      PutUint ((uint64_t)Cycle);
+      Puts ("\n");
+      if (OnlineHasAllCpus (Sleep)
+#if EXPECT_CPUS >= 2
+          && (Cpu1Online () == 1)
+#endif
+          )
+      {
+        Puts ("GUEST: S3-OK cycle=");
+        PutUint ((uint64_t)Cycle);
+#if EXPECT_CPUS >= 2
+        Puts (" cpu1_online=1");
+#else
+        Puts (" cpus=");
+        PutUint ((uint64_t)EXPECT_CPUS);
+#endif
+        Puts (" online=[");
+        Puts (Sleep);
+        Puts ("]\n");
+      } else {
+        Puts ("GUEST: S3-FAIL cycle=");
+        PutUint ((uint64_t)Cycle);
+        Puts (" the expected CPU set is not online after the wake\n");
+        return;
+      }
+    } else {
+      Puts ("GUEST: S3-FAIL cycle=");
+      PutUint ((uint64_t)Cycle);
+      Puts (" cannot read /sys/devices/system/cpu/online\n");
       return;
     }
-  }
 
-  Puts ("S3INIT: writing 'mem' to /sys/power/state (deep = ACPI S3)\n");
+    if (Cycle < S3_CYCLES) {
+      struct {
+        long  Sec;
+        long  Nsec;
+      } Ts = { 0, 200 * 1000 * 1000 };   /* settle before the next suspend */
 
-  Ret = WriteFile ("/sys/power/state", "mem\n");
-
-  /*
-    Control comes back here only when the machine resumed; a suspend that
-    never returns never prints this line and the CI assertion fails on the
-    missing WAKE-OK marker rather than on a timeout alone.
-  */
-  Puts ("S3INIT: WAKE-OK (suspend returned ");
-  PutHex ((uint64_t)((Ret < 0) ? (uint64_t)(-Ret) : 0));
-  Puts (")\n");
-
-#if EXPECT_CPUS >= 2
-  WaitForCpu1 ();
-#endif
-
-  if (ReadFile ("/sys/devices/system/cpu/online", Sleep, sizeof (Sleep)) >= 0) {
-    Trim (Sleep);
-    Puts ("GUEST: online now = [");
-    Puts (Sleep);
-    Puts ("]\n");
-    if (OnlineHasAllCpus (Sleep)
-#if EXPECT_CPUS >= 2
-        && (Cpu1Online () == 1)
-#endif
-        )
-    {
-      Puts ("GUEST: S3-OK");
-#if EXPECT_CPUS >= 2
-      Puts (" cpu1_online=1");
-#else
-      Puts (" cpus=");
-      PutUint ((uint64_t)EXPECT_CPUS);
-#endif
-      Puts (" online=[");
-      Puts (Sleep);
-      Puts ("]\n");
-    } else {
-      Puts ("GUEST: S3-FAIL the expected CPU set is not online after the wake\n");
+      Sys2 (SYS_NANOSLEEP, (long)(uintptr_t)&Ts, 0);
     }
-  } else {
-    Puts ("GUEST: S3-FAIL cannot read /sys/devices/system/cpu/online\n");
   }
+
+  Puts ("GUEST: S3-CYCLES-OK cycles=");
+  PutUint ((uint64_t)S3_CYCLES);
+  Puts ("\n");
 }
 
 void

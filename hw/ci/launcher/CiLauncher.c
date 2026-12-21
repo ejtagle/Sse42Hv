@@ -62,17 +62,33 @@
 //
 // At 1 the launcher, after ExitBootServices (i.e. as the hypervisor's guest),
 // does what an OS does on suspend:
-//   1. copies its real-mode resume blob (CiS3Resume.nasm) into a reserved page
-//      below 1 MiB, which it allocated before ExitBootServices;
-//   2. writes that page into the FACS FIRMWARE_WAKING_VECTOR and
+//   1. copies its resume blob (CiS3Resume.nasm; CiS3Resume32.nasm for the
+//      32-bit PI wake path) into a reserved page below 1 MiB, which it
+//      allocated before ExitBootServices;
+//   2. writes a parameter block after the blob (the blob is 0x000..0x1EF and
+//      writes its magic at 0x1F0): page+0x1F4 = wake counter (0),
+//      page+0x1F8 = PM1a_CNT port (the FADT's low 16 bits), page+0x1FC = cycle
+//      limit (3);
+//   3. writes that page into the FACS FIRMWARE_WAKING_VECTOR and
 //      X_FIRMWARE_WAKING_VECTOR - its OWN vector, exactly the value the S3 hook
 //      must read and stash;
-//   3. writes SLP_TYP=S3|SLP_EN to the FADT's PM1a_CNT port.
+//   4. writes SLP_TYP=S3|SLP_EN to the FADT's PM1a_CNT port.
 // The hypervisor's PM1_CNT trap runs the S3 entry: it stashes the vector,
 // publishes its own stub in the FACS and lets the real OUT power the machine
-// down.  After the reset the stub rebuilds SVM, re-parks the APs and VMRUNs the
-// guest AT THIS BLOB.  Its COM1 'R'/'V'/'M' markers are the proof that the
-// guest's own resume path ran under the rebuilt hypervisor.
+// down.  After the reset the stub rebuilds the hypervisor, re-parks the APs and
+// re-enters the guest AT THIS BLOB.  Its COM1 'R'/'V'/'M' markers are the
+// proof that the guest's own resume path ran under the rebuilt hypervisor.
+//
+// THREE CYCLES: the blob re-requests S3 from itself, so one arm run proves the
+// guest can suspend and resume repeatedly.  Every wake prints the same
+// per-wake markers ('R', 'V'+vendor, 'M'+magic, CRLF - the rig's
+// RV346573534476483200006578M334E4753 line appears three times), then
+// increments the counter at page+0x1F4.  While the counter is below the limit
+// at page+0x1FC the blob writes SLP_TYP=S3|SLP_EN (0x2401) to the port at
+// page+0x1F8 and suspends again; if that OUT returns, the sleep write was
+// dropped and the blob prints '!' + CRLF and halts.  On the third wake
+// (counter reaches the limit) it prints the literal 'S3-CYCLES-DONE' + CRLF
+// and halts.  S3-CYCLES-DONE is the arm's final COM1 marker.
 //
 // The rig build flips this in its staged copy only; a stock image compiles the
 // block out and is byte-identical.
@@ -1941,8 +1957,10 @@ CiHltIdleTest (
 /**
   The S3-with-APs test (CI_LAUNCHER_S3).  See the comment at the top.
 
-  Runs as the hypervisor's guest, after ExitBootServices returned.  Nothing
-  here may use boot services; only CPU instructions and port I/O.
+  Runs as the hypervisor's guest, after ExitBootServices returned, and makes
+  the resume blob run THREE suspend/resume cycles (the blob re-requests S3
+  from itself after wakes 1 and 2, then prints S3-CYCLES-DONE).  Nothing here
+  may use boot services; only CPU instructions and port I/O.
 **/
 #if CI_LAUNCHER_S3
 STATIC
@@ -1987,11 +2005,26 @@ CiS3Test (
   }
 
   //
-  // Publish OUR vector, exactly as an OS does: the blob is the real-mode entry
-  // the platform must jump to.  Both FACS pointer paths are written; the S3
-  // hook is expected to read and stash both.
+  // Publish OUR vector, exactly as an OS does: the blob is the entry the
+  // platform must jump to (real-mode in the FACS FWV field, or 32-bit
+  // protected-mode in X_FWV for the PI variant).  Both FACS pointer paths are
+  // written; the S3 hook is expected to read and stash both.
   //
   CopyMem ((VOID *)(UINTN)mCiS3Page, mCiS3ResumeBlob, CI_S3_RESUME_BLOB_SIZE);
+
+  //
+  // Page parameter block the blob reads after its per-wake R/V/M markers.
+  // The blob occupies page+0x000..0x1EF and writes its magic at page+0x1F0;
+  // keep these offsets in step with CiS3Resume.nasm / CiS3Resume32.nasm.
+  //   page+0x1F4  wake counter, incremented by the blob on every wake
+  //   page+0x1F8  PM1a_CNT port the blob writes SLP_TYP=S3|SLP_EN to
+  //   page+0x1FC  cycle limit: wakes 1 and 2 re-request S3, wake 3 prints
+  //               S3-CYCLES-DONE
+  //
+  *(volatile UINT16 *)(UINTN)(mCiS3Page + 0x1F4) = 0;
+  *(volatile UINT16 *)(UINTN)(mCiS3Page + 0x1F8) = (UINT16)Pm1a;
+  *(volatile UINT16 *)(UINTN)(mCiS3Page + 0x1FC) = 3;
+
   Wake32 = (UINT32)mCiS3Page;
   Wake64 = (UINT64)mCiS3Page;
   CiPuts ("CI-LAUNCHER: S3 test - blob at 0x");
@@ -2005,6 +2038,9 @@ CiS3Test (
   CiPuts (" PM1a=0x");
   CiPutHex (Pm1a);
   CiPuts ("\n");
+  CiPuts ("CI-LAUNCHER: S3 test - cycle limit=3 PM1a=");
+  CiPutHex ((UINT64)(UINT16)Pm1a);
+  CiPuts (" (page+0x1F4 counter, page+0x1F8 port, page+0x1FC limit)\n");
 
   *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = Wake32;
   if ((FacsLen > 32) && (FacsVersion >= 1)) {

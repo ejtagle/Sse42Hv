@@ -16,10 +16,11 @@
 #                     CI launcher and the firmware never calls it.
 #   stage 4 console   WinPE user mode is on the screen AND has written a marker
 #                     to the boot disk it was started from.
-#   stage 5 s3 ladder the guest's own virtio-gpu S3 ladder ran and its journal,
-#                     read back out of winpe.img, records the `powercfg /a`
-#                     probe, the pre-sleep marker, a sleep return of 0 and the
-#                     ladder-done marker.
+#   stage 5 s3 ladder the guest's own virtio-gpu S3 ladder ran its three
+#                     suspend/resume cycles and its journal, read back out of
+#                     winpe.img, records the `powercfg /a` probe, a pre-sleep
+#                     marker and a sleep return of 0 for cycles 1, 2 and 3, and
+#                     the ladder-done marker.
 #
 # Stage 4 is two independent observations, because the two channels this arm
 # used before were both blind:
@@ -61,7 +62,8 @@
 #
 # The S3 ladder evidence is the guest's OWN journal, read back out of
 # winpe.img by the boot step and passed as -S3Journal: -RequireS3 makes the
-# five markers in it a required stage 5 (the two WinPE S3 cells both pass it).
+# nine markers in it (three suspend/resume cycles) a required stage 5 (the
+# WinPE S3 cells pass it).
 
 param(
     [Parameter(Mandatory = $true)][string]$Com1,
@@ -84,8 +86,9 @@ param(
     # install/handoff/AP evidence (see assert-rig.ps1's svm-linux mode).
     [switch]$SvmMode,
     # The guest's own S3 ladder journal (vgpu-s3-journal.txt, read back out of
-    # winpe.img by the boot step).  -RequireS3 makes its five guest markers a
-    # required stage 5; both WinPE S3 cells pass -S3Journal and -RequireS3.
+    # winpe.img by the boot step).  -RequireS3 makes its nine guest markers
+    # (three suspend/resume cycles) a required stage 5; the WinPE S3 cells
+    # pass -S3Journal and -RequireS3.
     [string]$S3Journal = "",
     [switch]$RequireS3
 )
@@ -530,14 +533,15 @@ if ($RequireConsole -and $Png -ne "" -and -not [System.IO.File]::Exists($Png)) {
 # ---------------------------------------------------------------------------
 # stage 5: the guest's own S3 ladder evidence, read back out of winpe.img.
 #
-# Both WinPE S3 cells boot with BX_VIRTIO_GPU=1, so the patch-0018 virtio-gpu
+# The WinPE S3 cells boot with BX_VIRTIO_GPU=1, so the patch-0018 virtio-gpu
 # device is present and the device-gated startnet ladder runs in the same
-# guest run: it records the `powercfg /a` probe, echoes the pre-sleep marker,
-# attempts SetSuspendState, records its return code and the ladder-done
-# marker, and copies the journal to every lettered volume.  The boot step
-# reads that journal back out of the disk image bytes into vgpu-s3-journal.txt
-# and passes it as -S3Journal.  This stage requires the GUEST's OWN markers in
-# it; the Bochs log or the host's stop reason is never substituted for them.
+# guest run: it records the `powercfg /a` probe, then attempts SetSuspendState
+# THREE times (cycles 1, 2 and 3), writing a pre-sleep and a post-sleep marker
+# for each cycle, then the ladder-done marker, and copies the journal to every
+# lettered volume.  The boot step reads that journal back out of the disk
+# image bytes into vgpu-s3-journal.txt and passes it as -S3Journal.  This stage
+# requires the GUEST's OWN markers in it; the Bochs log or the host's stop
+# reason is never substituted for them.
 #
 # The read-back is a RAW 64 KiB linear window from the cell's anchor, not a
 # FAT walk: a window that spilled into freed clusters can carry the OTHER
@@ -547,18 +551,24 @@ if ($RequireConsole -and $Png -ne "" -and -not [System.IO.File]::Exists($Png)) {
 # then the VT-x journal, and the stale "-VTX2-... VGPU-LADDER-DONE" passed
 # stage 5 while the AMD-V guest had been stopped 2 s after its first journal
 # write (docs/WINPE_VGPU_S3.md §3.18).  -MarkerPrefix carries the cell token
-# ("...-VTX2" / "...-AMD2"): the four VGPU-* marker lines must carry THIS
-# cell's expanded marker, and stage 5b needs this cell's own
+# ("...-VTX2" / "...-AMD2"): the VGPU-* marker lines for all three cycles must
+# carry THIS cell's expanded marker, and stage 5b needs this cell's own
 # VGPU-POWERCFG-DONE line (written after the PnP workaround, before the
 # viogpudo sections) so the generic binding sections cannot be the previous
 # cell's.  Foreign bytes in the window are reported as a note, not a pass.
 # ---------------------------------------------------------------------------
+# Three suspend/resume cycles: each cycle N carries its own BEFORE-SLEEP and
+# AFTER-SLEEP(rc=0) marker; LADDER-DONE is emitted once after cycle 3.
 $s3Markers = [ordered]@{
-    'VGPU-LADDER-START'     = 'VGPU-LADDER-START'
-    'VGPU-BEFORE-SLEEP'     = 'VGPU-BEFORE-SLEEP'
-    'VGPU-AFTER-SLEEP rc=0' = 'VGPU-AFTER-SLEEP rc=0'
-    'VGPU-LADDER-DONE'      = 'VGPU-LADDER-DONE'
-    '=== powercfg /a ==='   = '=== powercfg /a ==='
+    'VGPU-LADDER-START'             = 'VGPU-LADDER-START'
+    'VGPU-BEFORE-SLEEP cycle=1'     = 'VGPU-BEFORE-SLEEP cycle=1'
+    'VGPU-AFTER-SLEEP rc=0 cycle=1' = 'VGPU-AFTER-SLEEP rc=0 cycle=1'
+    'VGPU-BEFORE-SLEEP cycle=2'     = 'VGPU-BEFORE-SLEEP cycle=2'
+    'VGPU-AFTER-SLEEP rc=0 cycle=2' = 'VGPU-AFTER-SLEEP rc=0 cycle=2'
+    'VGPU-BEFORE-SLEEP cycle=3'     = 'VGPU-BEFORE-SLEEP cycle=3'
+    'VGPU-AFTER-SLEEP rc=0 cycle=3' = 'VGPU-AFTER-SLEEP rc=0 cycle=3'
+    'VGPU-LADDER-DONE'              = 'VGPU-LADDER-DONE'
+    '=== powercfg /a ==='           = '=== powercfg /a ==='
 }
 # The cell token from -MarkerPrefix: "...-VTX2" or "...-AMD2".
 $cellTag = ""
@@ -592,7 +602,7 @@ if ($s3Measured) {
 }
 $stage5 = $s3Measured -and ($s3Missing.Count -eq 0)
 if ($s3Measured) {
-    $stage5Why = if ($stage5) { "the guest's own journal carries all five S3 markers" }
+    $stage5Why = if ($stage5) { "the guest's own journal carries all nine S3 markers (three suspend/resume cycles)" }
                   elseif ($cellTag -ne "") { "the guest's journal lacks: $($s3Missing -join ', ') (each VGPU-* line must carry this cell's -$cellTag- marker)" }
                   else { "the guest's journal lacks: $($s3Missing -join ', ')" }
     Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f $(if ($stage5) { "PASS" } else { "FAIL" }), $stage5Why)
@@ -787,7 +797,7 @@ Write-Output ("stage 4 console   : {0}  ({1})" -f `
     $(if ($stage4) { "screen shows the console and the guest wrote its disk marker" } else { "screen and/or disk marker did not show the console" }))
 Write-Output ("stage 5 s3 ladder : {0}  ({1})" -f `
     $(if ($stage5) { "PASS" } else { "FAIL" }), `
-    $(if ($stage5) { "the guest's own S3 journal has LADDER-START, BEFORE-SLEEP, AFTER-SLEEP rc=0, LADDER-DONE and powercfg /a" } else { "the guest's S3 ladder evidence is missing or incomplete" }))
+    $(if ($stage5) { "the guest's own S3 journal has LADDER-START, BEFORE-SLEEP and AFTER-SLEEP rc=0 for cycles 1, 2 and 3, LADDER-DONE and powercfg /a" } else { "the guest's S3 ladder evidence is missing or incomplete" }))
 Write-Output ("required now      : stage 1-2{0}{1}{2}{3}" -f `
     $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }), $(if ($RequireS3) { ", stage 5" } else { "" }), $(if ($RequireS3) { ", stage 5b (viogpudo bound)" } else { "" }))
 if ($BudgetSeconds -gt 0) { Write-Output ("boot budget       : {0} s" -f $BudgetSeconds) }
@@ -809,7 +819,7 @@ $deepest = if ($stage4) { "the WinPE console is on the corrected framebuffer and
 $kathText = if ($SvmMode) { "SVM backend installed and the guest launched via VMRUN" }
             else { "KAT $katTotal/0 and driver entry path" }
 $s3Pass = if ($stage5) {
-    "; the guest's own S3 ladder journal is complete (VGPU-LADDER-START, VGPU-BEFORE-SLEEP, VGPU-AFTER-SLEEP rc=0, VGPU-LADDER-DONE, powercfg /a)"
+    "; the guest's own S3 ladder journal is complete for three suspend/resume cycles (VGPU-LADDER-START, VGPU-BEFORE-SLEEP and VGPU-AFTER-SLEEP rc=0 cycle=1..3, VGPU-LADDER-DONE, powercfg /a)"
 } else { "" }
 if ($stage5b) {
     $s3Pass += "; viogpudo bound (SUBSYS_11001AF4, viogpudo.sys present, VioGpuDod Display-class device, Status: Started)"

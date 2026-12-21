@@ -3448,6 +3448,49 @@ HandleVm86Privileged (
                                  VmCtx->S5SlpTypValid, VmCtx->S5SlpTyp,
                                  VmCtx->SleepTrusted);
           if (SleepClass != SSE42HV_SLEEP_NONE) {
+            //
+            // The S3 wake guest asking for another suspend: the resumed
+            // guest's own real-mode wake path runs in VM86, so its PM1 write
+            // arrives here as a #GP, not as an I/O exit.  Run the same armed
+            // teardown the I/O-exit path runs.  The wake C stage restored the
+            // guest's FACS vectors, so the publish reads the guest's vector
+            // again (a second suspend from the wake guest is how the synthetic
+            // 3-cycle S3 launcher re-arms; a real OS leaves VM86 and takes the
+            // I/O-exit path).  A firmware real-mode thunk (GuestVm86Mode, not
+            // WakeGuestMode) keeps the refusal below: it must never suspend
+            // behind the VMM's back.
+            //
+            if (VmCtx->WakeGuestMode &&
+                (SleepClass == SSE42HV_SLEEP_S3) &&
+                VmCtx->S3Armed) {
+              UINT16  SleepPort = ((VmCtx->Pm1bCntPort != 0) &&
+                                   ((Port == VmCtx->Pm1bCntPort) ||
+                                    (Port == (UINT16)(VmCtx->Pm1bCntPort + 1))))
+                                    ? VmCtx->Pm1bCntPort
+                                    : Sse42HvAcpiResolveSleepPort (VmCtx->Pm1aCntPort);
+
+              DEBUG ((DEBUG_INFO,
+                      "[Sse42Hv] VM86 wake guest: S3 OUT 0x%x to port 0x%x - "
+                      "running the armed S3 teardown\n",
+                      (UINT32)SleepValue, (UINT32)SleepPort));
+              if (S3PerformArmedSleep (SleepPort, SleepValue)) {
+                //
+                // TRUE: the publish was refused, the write is dropped and the
+                // guest resumes, exactly like the I/O-exit path.
+                //
+                VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
+                return TRUE;
+              }
+              //
+              // FALSE means the publish succeeded and the real OUT did not
+              // suspend the platform: halt rather than resume a guest whose
+              // VMX was switched off (same rule as the I/O-exit path).
+              //
+              DEBUG ((DEBUG_ERROR,
+                      "[Sse42Hv] VM86 wake guest: the platform did not suspend "
+                      "after the S3 OUT - halting\n"));
+              CpuDeadLoop ();
+            }
             DEBUG ((DEBUG_ERROR,
                     "[Sse42Hv] VM86: REFUSED OUT 0x%x to PM1_CNT port 0x%x "
                     "(class=%lu) - forwarding it would suspend outside the S3 "

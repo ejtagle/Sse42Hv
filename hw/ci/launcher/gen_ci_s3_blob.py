@@ -8,6 +8,12 @@ Two blobs, one per ACPI FACS waking-vector form:
   CiS3Resume32.nasm -> CiS3Blob32.h  (32-bit protected mode, paging off:
                                       X_FIRMWARE_WAKING_VECTOR)
 
+Both blobs run THREE suspend/resume cycles: each wake prints the R/V/M markers,
+then the blob re-requests S3 from the page parameter block written by the
+launcher (page+0x1F4 wake counter, page+0x1F8 PM1a_CNT port, page+0x1FC cycle
+limit = 3) after wakes 1 and 2, and prints the literal S3-CYCLES-DONE after
+wake 3.  The magic slot at page+0x1F0 is part of the same page layout.
+
 Usage:  python gen_ci_s3_blob.py [--nasm <path to nasm.exe>]
 """
 import pathlib
@@ -65,7 +71,10 @@ emit(
     [
         "The launcher's real-mode S3 resume path: copied to a reserved page",
         "below 1 MiB, published as the guest's own FACS waking vector, and",
-        "entered by the hypervisor after the S3 reset.",
+        "entered by the hypervisor after the S3 reset.  It prints R/V/M on",
+        "every wake, re-requests S3 from the page parameter block (page+0x1F4",
+        "counter, page+0x1F8 PM1a_CNT port, page+0x1FC limit) after wakes 1",
+        "and 2, and prints the literal S3-CYCLES-DONE after wake 3.",
     ],
 )
 
@@ -75,6 +84,10 @@ emit(
         "The launcher's 32-bit protected-mode S3 resume path (paging disabled),",
         "for an ACPI X_FIRMWARE_WAKING_VECTOR entry: copied to a reserved page",
         "below 1 MiB, published as the guest's own FACS waking vector, and",
-        "entered by the firmware/hypervisor after the S3 reset.",
+        "entered by the firmware/hypervisor after the S3 reset.  It prints",
+        "R/V/M on every wake, re-requests S3 from the page parameter block",
+        "(page+0x1F4 counter, page+0x1F8 PM1a_CNT port, page+0x1FC limit)",
+        "after wakes 1 and 2, and prints the literal S3-CYCLES-DONE after",
+        "wake 3.",
     ],
 )

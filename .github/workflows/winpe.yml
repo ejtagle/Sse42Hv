@@ -1238,9 +1238,10 @@ jobs:
             'rem drivers started: ROOT\BasicDisplay\0000 (Microsoft Basic Display',
             'rem Driver, basicdisplay.inf, Class System) and the Red Hat VirtIO GPU',
             'rem DOD controller (viogpudo).  This experiment disables the Basic',
-            'rem Display device, re-reads powercfg /a and makes the sleep attempt',
-            'rem with only the virtio-gpu driver left; MSBDD is re-enabled BEFORE',
-            'rem the VGPU-AFTER-SLEEP stop marker so the host only stops after the',
+            'rem Display device, re-reads powercfg /a and makes the three sleep',
+            'rem attempts with only the virtio-gpu driver left; MSBDD is',
+            'rem re-enabled AFTER cycle 3, before the cycle-3 VGPU-AFTER-SLEEP /',
+            'rem VGPU-LADDER-DONE stop markers, so the host only stops after the',
             'rem console had its chance to return.  VGPU-MSDD-SNAPSHOT is echoed',
             'rem first and the ladder waits ~15 s so the host can copy the',
             'rem framebuffer while the console is still up; the host saves it as',
@@ -1261,49 +1262,86 @@ jobs:
             'if "%HASPCFG%"=="1" (powercfg /a >> "%JOURNAL%" 2>&1)',
             'echo === powercfg /requests (MSBDD disabled) === >> "%JOURNAL%" 2>&1',
             'if "%HASPCFG%"=="1" (powercfg /requests >> "%JOURNAL%" 2>&1)',
-            'echo [diag] MSBDD disabled, sleep attempt follows',
+            'echo [diag] MSBDD disabled, first sleep attempt follows',
             'rem Land the powercfg/pnputil evidence on disk BEFORE the sleep',
-            'rem attempt: if SetSuspendState hangs (a real possibility in an S3',
+            'rem attempts: if SetSuspendState hangs (a real possibility in an S3',
             'rem test) the end-of-ladder copy never runs, and the host reads the',
             'rem journal back out of winpe.img bytes, so it must already be there.',
             'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
             'echo [diag] after pre-sleep journal copy',
             'if exist "%JOURNAL%" (echo [diag] journal exists on disk) else (echo [diag] journal MISSING on disk)',
-            'echo %MARK% VGPU-BEFORE-SLEEP >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-BEFORE-SLEEP 2>nul 1>>COM2',
+            'rem ---- three suspend/resume cycles (CYCLE 1, 2, 3) ----',
+            'rem The ladder attempts SetSuspendState THREE times (one per cycle).',
+            'rem Each cycle writes "<MARK> VGPU-BEFORE-SLEEP cycle=N" before the',
+            'rem attempt.  Cycles 1 and 2 write "<MARK> VGPU-AFTER-SLEEP rc=<rc>',
+            'rem cycle=N" right after the return and jump back to :vgpu-s3-cycle;',
+            'rem cycle 3 falls through to the once-only post-sleep evidence',
+            'rem (event log, MSBDD re-enable, powercfg) and only THEN writes its',
+            'rem AFTER-SLEEP rc=<rc> cycle=3 marker, immediately before',
+            'rem VGPU-LADDER-DONE - the host stop markers stay adjacent, as in',
+            'rem the old single-cycle ladder.  The journal is copied to every',
+            'rem volume AFTER the BEFORE-SLEEP cycle=N line and before each sleep',
+            'rem attempt, so a hang in cycle N leaves the attempted cycle on disk.',
+            'rem Classic cmd.exe only (no delayed expansion).',
+            'set "CYCLE=1"',
+            ':vgpu-s3-cycle',
+            'echo %MARK% VGPU-BEFORE-SLEEP cycle=%CYCLE% >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-BEFORE-SLEEP cycle=%CYCLE% 2>nul 1>>COM2',
             'rem HARD S3 EVIDENCE channel: the marker is echoed to the screen AND',
             'rem written to a lettered volume BEFORE the sleep attempt.  The',
             'rem framebuffer screenshot is the one channel proven to work on',
             'rem this media, and a root-dir marker file survives even if the',
-            'rem guest hangs inside SetSuspendState (the journal copy loop below',
-            'rem never runs then).  If S3-BEFORE is on screen / on the volume',
-            'rem and S3-AFTER is not, the guest entered sleep and never came',
-            'rem back - that is a hang, distinguishable from a ladder that never',
-            'rem ran.  The guest-side verdict is the S3-AFTER rc, read back here',
-            'rem with a plain `if exist` scan (no where.exe, no pipes).',
+            'rem guest hangs inside SetSuspendState (the final journal copy after',
+            'rem the cycles never runs then).  If S3-BEFORE is on screen / on the',
+            'rem volume and S3-AFTER is not, the guest entered sleep and never',
+            'rem came back - that is a hang, distinguishable from a ladder that',
+            'rem never ran.  The guest-side verdict is the S3-AFTER rc, read back',
+            'rem here with a plain `if exist` scan (no where.exe, no pipes).  The',
+            'rem screen/root-dir marker and VGPU-S3-BEFORE.TXT carry cycle=N.',
             'echo [diag] before S3-BEFORE marker',
-            'echo %MARK% VGPU-S3-BEFORE',
-            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ echo %MARK% VGPU-S3-BEFORE 1>%%d:\VGPU-S3-BEFORE.TXT 2>nul',
-            'echo [diag] before sleep attempt',
+            'echo %MARK% VGPU-S3-BEFORE cycle=%CYCLE%',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ echo %MARK% VGPU-S3-BEFORE cycle=%CYCLE% 1>%%d:\VGPU-S3-BEFORE.TXT 2>nul',
+            'rem Pre-sleep journal copy AFTER the BEFORE-SLEEP cycle=N markers:',
+            'rem if the guest hangs in SetSuspendState the on-disk copies carry',
+            'rem the cycle that was attempted, not just the previous one.',
+            'for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do @if exist %%d:\ copy /y "%JOURNAL%" %%d:\vgpu-s3-journal.txt >nul 2>nul',
+            'echo [diag] after pre-sleep journal copy cycle=%CYCLE%',
+            'if exist "%JOURNAL%" (echo [diag] journal exists on disk) else (echo [diag] journal MISSING on disk)',
+            'echo [diag] before sleep attempt cycle=%CYCLE%',
             'rem The sleep attempt itself: guarded on rundll32 (probed above).',
             'if exist "%WINDIR%\System32\rundll32.exe" (rundll32 powrprof.dll,SetSuspendState 0,1,0) else (echo rundll32 ABSENT - sleep not attempted >> "%JOURNAL%" 2>&1)',
             'rem Latch the rc ONCE: every echo below is a builtin that resets',
             'rem ERRORLEVEL to 0, so re-reading %ERRORLEVEL% per line would read',
-            'rem 0 everywhere except the first.  S3RC is the sleep return code.',
+            'rem 0 everywhere except the first.  S3RC is the sleep return code and',
+            'rem survives the post-sleep evidence commands for cycle 3.',
             'set "S3RC=%ERRORLEVEL%"',
-            'echo [diag] sleep returned rc=%S3RC%',
+            'echo [diag] sleep cycle=%CYCLE% returned rc=%S3RC%',
+            'rem Cycles 1 and 2: echo this cycle AFTER-SLEEP, bump CYCLE and loop.',
+            'rem "%CYCLE%" and "%S3RC%" inside the block expand when the block is',
+            'rem parsed (the cycle just completed); set /a updates CYCLE for the',
+            'rem next pass.  Cycle 3 skips the block and falls through.',
+            'if not "%CYCLE%"=="3" (',
+            '  echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% >> "%JOURNAL%" 2>&1',
+            '  echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% 2>nul 1>>COM2',
+            '  set /a CYCLE+=1',
+            '  ping -n 2 127.0.0.1 >nul 2>nul',
+            '  goto vgpu-s3-cycle',
+            ')',
+            'rem ---- cycle 3 fell through: once-only post-sleep evidence ----',
+            'echo [diag] post-sleep evidence follows (cycle %CYCLE% done, rc=%S3RC%)',
             'rem ---- post-sleep-attempt evidence (2026-12-18) ----',
             'rem The event-log block above ran BEFORE SetSuspendState.  Anything',
             'rem the refusal (or, on a real S3 cycle, the resume) records lands',
             'rem after it.  Query the newest System events again here, BEFORE the',
-            'rem VGPU-AFTER-SLEEP stop marker so the host waits for it, and cap it',
+            'rem VGPU-LADDER-DONE stop marker so the host waits for it, and cap it',
             'rem so the journal stays inside the 64 KiB read-back window.',
-            'echo [diag] querying System event log after the sleep attempt',
-            'echo === wevtutil qe System (newest 8, text, after the sleep attempt) === >> "%JOURNAL%" 2>&1',
+            'echo [diag] querying System event log after the sleep cycles',
+            'echo === wevtutil qe System (newest 8, text, after the sleep cycles) === >> "%JOURNAL%" 2>&1',
             'if "%HASWEVT%"=="1" (wevtutil qe System /c:8 /rd:true /f:text >> "%JOURNAL%" 2>&1) else (echo wevtutil ABSENT - cannot query System after sleep >> "%JOURNAL%" 2>&1)',
             'rem ---- re-enable MSBDD before the stop markers (2026-12-19) ----',
-            'rem The sleep attempt above ran with only the viogpudo display; give the',
-            'rem console back before the host stops on VGPU-AFTER-SLEEP/LADDER-DONE.',
+            'rem The three sleep attempts ran with only the viogpudo display; give',
+            'rem the console back before the host stops on VGPU-LADDER-DONE /',
+            'rem VGPU-AFTER-SLEEP rc=... cycle=3.',
             'echo === pnputil /enable-device /deviceid "ROOT\BASICDISPLAY" (re-enable) === >> "%JOURNAL%" 2>&1',
             'if "%HASPNP%"=="1" (pnputil /enable-device /deviceid "ROOT\BASICDISPLAY" >> "%JOURNAL%" 2>&1)',
             'ping -n 12 127.0.0.1 >nul 2>nul',
@@ -1312,8 +1350,11 @@ jobs:
             'echo === powercfg /a (MSBDD re-enabled) === >> "%JOURNAL%" 2>&1',
             'if "%HASPCFG%"=="1" (powercfg /a >> "%JOURNAL%" 2>&1)',
             'echo [diag] MSBDD re-enabled',
-            'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% >> "%JOURNAL%" 2>&1',
-            'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% 2>nul 1>>COM2',
+            'rem Cycle 3 AFTER-SLEEP and LADDER-DONE: adjacent, after the once-only',
+            'rem post-sleep evidence, so the host fallback stop marker lands with',
+            'rem (not before) the ladder-done evidence the assertion requires.',
+            'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% >> "%JOURNAL%" 2>&1',
+            'echo %MARK% VGPU-AFTER-SLEEP rc=%S3RC% cycle=%CYCLE% 2>nul 1>>COM2',
             'echo %MARK% VGPU-LADDER-DONE >> "%JOURNAL%" 2>&1',
             'echo %MARK% VGPU-LADDER-DONE 2>nul 1>>COM2',
             'echo %MARK% VGPU-S3-AFTER rc=%S3RC%',
@@ -2499,9 +2540,9 @@ jobs:
             '# one guest run.  The Penryn model with a second vCPU; the gate',
             '# must select VT-x, the guest must report 2 CPUs online and reach',
             '# the console, AND BX_VIRTIO_GPU=1 (set below) adds the patch-0018',
-            '# virtio-gpu 2D device so the device-gated startnet ladder runs a',
-            '# real S3 attempt in this same guest run.  Stop at the ladder''s',
-            '# own evidence or the budget.',
+            '# virtio-gpu 2D device so the device-gated startnet ladder runs the',
+            '# three S3 cycles in this same guest run.  Stop at the end of the',
+            '# third cycle or the budget.',
             'megs: 3072',
             "romimage: file=`"$fw`", address=0xffc00000",
             "vgaromimage: file=`"$vga`"",
@@ -2637,10 +2678,11 @@ jobs:
           $poll = 0
           # The driver's EBS/handoff line is launch evidence, NOT a stop
           # condition: the guest keeps running for minutes after EBS, and the
-          # ladder needs the whole post-EBS window for its S3 attempt.  Stop at
-          # the ladder's own evidence - its COM2 markers OR the disk journal
-          # (the primary channel; COM2 is best-effort on this media) - a
-          # definitive boot death, the widened post-EBS grace, or the budget.
+          # ladder needs the whole post-EBS window for its three S3 cycles.
+          # Stop at the END of the ladder - VGPU-LADDER-DONE, or the cycle-3
+          # VGPU-AFTER-SLEEP fallback, from COM2 OR the disk journal (the
+          # primary channel; COM2 is best-effort on this media) - a definitive
+          # boot death, the widened post-EBS grace, or the budget.
           # Measured on run 49235504966: the guest reached the console and
           # wrote its marker, but the COM2 echo never arrived and the old loop
           # stopped only on COM2, so the cell burned its whole budget and read
@@ -2663,9 +2705,9 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             # The ladder's own progress is recorded as evidence, never as a
-            # reason to stop the run before the S3 attempt completes: the disk
-            # marker is written BEFORE the ladder, so stopping on it would cut
-            # the S3 experiment off.  Only the ladder's END stops the run.
+            # reason to stop the run before the three S3 cycles complete: the
+            # disk marker is written BEFORE the ladder, so stopping on it would
+            # cut the S3 experiment off.  Only the ladder's END stops the run.
             if (-not $snapEarly -and ($c2 -match 'VGPU-CONSOLE-SNAPSHOT')) {
               # Early console snapshot: the ladder echoes this ~15 s before the
               # PnP workaround binds viogpudo, so the copy is taken while the
@@ -2707,8 +2749,11 @@ jobs:
               }
               Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
-            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            # Stop only at the END of the three-cycle ladder: VGPU-LADDER-DONE
+            # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
+            # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -2755,9 +2800,12 @@ jobs:
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
-                $stopWhy = 'after-sleep-disk'
-                Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+              # Fallback only for the END of the three-cycle ladder: the
+              # cycle-3 AFTER-SLEEP marker.  Cycles 1 and 2 must not stop the
+              # run (stopping at cycle 1 would kill the VM before cycles 2/3).
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP rc=\d+ cycle=3')) {
+                $stopWhy = 'after-sleep-cycle3-disk'
+                Write-Output ("+{0:N0} s: S3 cycle 3 completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
             }
@@ -2962,15 +3010,15 @@ jobs:
           # CPUID vendor probe - see the startnet.cmd injection).  It is
           # ASSERTION evidence (stage 4, NPROC=2), not a stop condition: the
           # marker is written BEFORE the S3 ladder, so stopping on it would
-          # cut the S3 attempt off (the VT-x merged cell has the same rule).
+          # cut the S3 cycles off (the VT-x merged cell has the same rule).
           $chs = $env:WINPE_CHS.Split(',')
           $cfg = @(
             '# CI-only REQUIRED: the WinPE S3 / AMD-V cell - one image, one guest',
             '# run.  turion64_tyler, 2 vCPUs; the gate must select SVM, the guest',
             '# must report 2 CPUs online and reach the console, AND BX_VIRTIO_GPU=1',
             '# (set below) adds the patch-0018 virtio-gpu 2D device so the',
-            '# device-gated startnet ladder runs a real S3 attempt in this same',
-            '# guest run.  Stop at the ladder''s own evidence or the budget.',
+            '# device-gated startnet ladder runs the three S3 cycles in this',
+            '# same guest run.  Stop at the end of the third cycle or the budget.',
             'megs: 3072',
             "romimage: file=`"$fw`", address=0xffc00000",
             "vgaromimage: file=`"$vga`"",
@@ -3126,12 +3174,13 @@ jobs:
           # The driver's EBS/handoff line ('SVM: ExitBootServices handoff') is
           # launch evidence, NOT a stop condition: the guest keeps running for
           # minutes after EBS and the ladder needs the whole post-EBS window for
-          # its S3 attempt.  Stop at the ladder's own evidence - its COM2 markers
-          # OR the disk journal (the primary channel; COM2 is best-effort on
-          # this media) - a definitive boot death, the widened post-EBS grace,
-          # or the budget.  The guest's disk marker is ASSERTION evidence only:
-          # it is written BEFORE the ladder, so stopping on it would cut the S3
-          # attempt off (same rule as the VT-x merged cell).
+          # its three S3 cycles.  Stop at the END of the ladder -
+          # VGPU-LADDER-DONE, or the cycle-3 VGPU-AFTER-SLEEP fallback, from
+          # COM2 OR the disk journal (the primary channel; COM2 is best-effort
+          # on this media) - a definitive boot death, the widened post-EBS
+          # grace, or the budget.  The guest's disk marker is ASSERTION
+          # evidence only: it is written BEFORE the ladder, so stopping on it
+          # would cut the S3 cycles off (same rule as the VT-x merged cell).
           $ebsAt   = $null
           $ladderDone = $false
           $snapPre = $false
@@ -3188,8 +3237,11 @@ jobs:
               }
               Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
-            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            # Stop only at the END of the three-cycle ladder: VGPU-LADDER-DONE
+            # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
+            # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -3241,9 +3293,12 @@ jobs:
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
-                $stopWhy = 'after-sleep-disk'
-                Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+              # Fallback only for the END of the three-cycle ladder: the
+              # cycle-3 AFTER-SLEEP marker.  Cycles 1 and 2 must not stop the
+              # run (stopping at cycle 1 would kill the VM before cycles 2/3).
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP rc=\d+ cycle=3')) {
+                $stopWhy = 'after-sleep-cycle3-disk'
+                Write-Output ("+{0:N0} s: S3 cycle 3 completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
             }
@@ -3464,9 +3519,9 @@ jobs:
             '# one guest run.  The Penryn model with a second vCPU; the gate',
             '# must select VT-x, the guest must report 2 CPUs online and reach',
             '# the console, AND BX_VIRTIO_GPU=1 (set below) adds the patch-0018',
-            '# virtio-gpu 2D device so the device-gated startnet ladder runs a',
-            '# real S3 attempt in this same guest run.  Stop at the ladder''s',
-            '# own evidence or the budget.',
+            '# virtio-gpu 2D device so the device-gated startnet ladder runs the',
+            '# three S3 cycles in this same guest run.  Stop at the end of the',
+            '# third cycle or the budget.',
             'megs: 3072',
             "romimage: file=`"$fw`", address=0xffc00000",
             "vgaromimage: file=`"$vga`"",
@@ -3595,10 +3650,11 @@ jobs:
           $poll = 0
           # The driver's EBS/handoff line is launch evidence, NOT a stop
           # condition: the guest keeps running for minutes after EBS, and the
-          # ladder needs the whole post-EBS window for its S3 attempt.  Stop at
-          # the ladder's own evidence - its COM2 markers OR the disk journal
-          # (the primary channel; COM2 is best-effort on this media) - a
-          # definitive boot death, the widened post-EBS grace, or the budget.
+          # ladder needs the whole post-EBS window for its three S3 cycles.
+          # Stop at the END of the ladder - VGPU-LADDER-DONE, or the cycle-3
+          # VGPU-AFTER-SLEEP fallback, from COM2 OR the disk journal (the
+          # primary channel; COM2 is best-effort on this media) - a definitive
+          # boot death, the widened post-EBS grace, or the budget.
           # Measured on run 49235504966: the guest reached the console and
           # wrote its marker, but the COM2 echo never arrived and the old loop
           # stopped only on COM2, so the cell burned its whole budget and read
@@ -3621,9 +3677,9 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             # The ladder's own progress is recorded as evidence, never as a
-            # reason to stop the run before the S3 attempt completes: the disk
-            # marker is written BEFORE the ladder, so stopping on it would cut
-            # the S3 experiment off.  Only the ladder's END stops the run.
+            # reason to stop the run before the three S3 cycles complete: the
+            # disk marker is written BEFORE the ladder, so stopping on it would
+            # cut the S3 experiment off.  Only the ladder's END stops the run.
             if (-not $snapEarly -and ($c2 -match 'VGPU-CONSOLE-SNAPSHOT')) {
               # Early console snapshot: the ladder echoes this ~15 s before the
               # PnP workaround binds viogpudo, so the copy is taken while the
@@ -3665,8 +3721,11 @@ jobs:
               }
               Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
-            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            # Stop only at the END of the three-cycle ladder: VGPU-LADDER-DONE
+            # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
+            # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -3712,9 +3771,12 @@ jobs:
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
-                $stopWhy = 'after-sleep-disk'
-                Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+              # Fallback only for the END of the three-cycle ladder: the
+              # cycle-3 AFTER-SLEEP marker.  Cycles 1 and 2 must not stop the
+              # run (stopping at cycle 1 would kill the VM before cycles 2/3).
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP rc=\d+ cycle=3')) {
+                $stopWhy = 'after-sleep-cycle3-disk'
+                Write-Output ("+{0:N0} s: S3 cycle 3 completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
             }
@@ -3917,9 +3979,9 @@ jobs:
             '# one guest run.  The Penryn model with a second vCPU; the gate',
             '# must select VT-x, the guest must report 2 CPUs online and reach',
             '# the console, AND BX_VIRTIO_GPU=1 (set below) adds the patch-0018',
-            '# virtio-gpu 2D device so the device-gated startnet ladder runs a',
-            '# real S3 attempt in this same guest run.  Stop at the ladder''s',
-            '# own evidence or the budget.',
+            '# virtio-gpu 2D device so the device-gated startnet ladder runs the',
+            '# three S3 cycles in this same guest run.  Stop at the end of the',
+            '# third cycle or the budget.',
             'megs: 3072',
             "romimage: file=`"$fw`", address=0xffc00000",
             "vgaromimage: file=`"$vga`"",
@@ -4048,10 +4110,11 @@ jobs:
           $poll = 0
           # The driver's EBS/handoff line is launch evidence, NOT a stop
           # condition: the guest keeps running for minutes after EBS, and the
-          # ladder needs the whole post-EBS window for its S3 attempt.  Stop at
-          # the ladder's own evidence - its COM2 markers OR the disk journal
-          # (the primary channel; COM2 is best-effort on this media) - a
-          # definitive boot death, the widened post-EBS grace, or the budget.
+          # ladder needs the whole post-EBS window for its three S3 cycles.
+          # Stop at the END of the ladder - VGPU-LADDER-DONE, or the cycle-3
+          # VGPU-AFTER-SLEEP fallback, from COM2 OR the disk journal (the
+          # primary channel; COM2 is best-effort on this media) - a definitive
+          # boot death, the widened post-EBS grace, or the budget.
           # Measured on run 49235504966: the guest reached the console and
           # wrote its marker, but the COM2 echo never arrived and the old loop
           # stopped only on COM2, so the cell burned its whole budget and read
@@ -4074,9 +4137,9 @@ jobs:
               Write-Output ("+{0:N0} s: 2-CPU VT-x EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
             # The ladder's own progress is recorded as evidence, never as a
-            # reason to stop the run before the S3 attempt completes: the disk
-            # marker is written BEFORE the ladder, so stopping on it would cut
-            # the S3 experiment off.  Only the ladder's END stops the run.
+            # reason to stop the run before the three S3 cycles complete: the
+            # disk marker is written BEFORE the ladder, so stopping on it would
+            # cut the S3 experiment off.  Only the ladder's END stops the run.
             if (-not $snapEarly -and ($c2 -match 'VGPU-CONSOLE-SNAPSHOT')) {
               # Early console snapshot: the ladder echoes this ~15 s before the
               # PnP workaround binds viogpudo, so the copy is taken while the
@@ -4118,8 +4181,11 @@ jobs:
               }
               Write-Output ("+{0:N0} s: late framebuffer snapshot {1}" -f $sw.Elapsed.TotalSeconds, $(if ($snapPre) { 'taken' } else { 'FAILED' }))
             }
-            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            # Stop only at the END of the three-cycle ladder: VGPU-LADDER-DONE
+            # first, then the cycle-3 AFTER-SLEEP fallback.  The cycle 1/2
+            # AFTER-SLEEP lines must not stop the run (cycles 2 and 3 still run).
             if ($c2 -match 'VGPU-LADDER-DONE') { $ladderDone = $true; $stopWhy = 'ladder-done'; break }
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
             # The disk journal is the ladder's primary channel: COM2 does not
             # carry the guest's cmd echoes on this media (measured run
             # 50431021911: no VGPU-* line in the COM2 capture, only the driver's
@@ -4165,9 +4231,12 @@ jobs:
                 Write-Output ("+{0:N0} s: S3 ladder DONE found in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
-              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP')) {
-                $stopWhy = 'after-sleep-disk'
-                Write-Output ("+{0:N0} s: S3 sleep completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
+              # Fallback only for the END of the three-cycle ladder: the
+              # cycle-3 AFTER-SLEEP marker.  Cycles 1 and 2 must not stop the
+              # run (stopping at cycle 1 would kill the VM before cycles 2/3).
+              if ($dj -match ($cellMark + ' VGPU-AFTER-SLEEP rc=\d+ cycle=3')) {
+                $stopWhy = 'after-sleep-cycle3-disk'
+                Write-Output ("+{0:N0} s: S3 cycle 3 completed in the disk journal - stopping" -f $sw.Elapsed.TotalSeconds)
                 break
               }
             }
@@ -4498,9 +4567,11 @@ jobs:
             $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
             $c2 = Read-Shared $com2
-            # The ladder's own progress markers are the stop evidence.
+            # The ladder's own progress markers are the stop evidence: stop
+            # only at the END of the three-cycle ladder - VGPU-LADDER-DONE
+            # first, then the cycle-3 AFTER-SLEEP fallback.
             if ($c2 -match 'VGPU-LADDER-DONE') { $stopWhy = 'ladder-done'; break }
-            if ($c2 -match 'VGPU-AFTER-SLEEP') { $stopWhy = 'after-sleep'; break }
+            if ($c2 -match 'VGPU-AFTER-SLEEP rc=\d+ cycle=3') { $stopWhy = 'after-sleep-cycle3'; break }
             if ($c2 -match 'VGPU-DEVICE-FOUND') {
               Write-Output ("+{0:N0} s: virtio-gpu device seen by the guest - ladder running" -f $sw.Elapsed.TotalSeconds)
             }

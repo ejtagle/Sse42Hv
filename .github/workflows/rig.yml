@@ -1904,11 +1904,15 @@ jobs:
           mkdir -p rig
           python3 tools/kat_registration.py | tee rig/kat-audit.txt
 
-      - name: "Run the AMD-V S3 cycle on turion64_tyler"
+      - name: "Run the AMD-V S3 cycles (x3) on turion64_tyler"
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
           cp rig/ovmf/OVMF-ci-linuxlegacy.fd rig/ovmf/OVMF.fd
+          # guest-s3.bin runs S3_CYCLES=3 suspend/resume cycles (hw/ci/guest/
+          # init.c): each cycle re-publishes the FACS stub, resets the package,
+          # rebuilds SVM, re-parks the AP and VMRUNs the guest; the wake C stage
+          # restores the FACS to the guest's vectors each time.
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --cpu-model turion64_tyler \
             --guest rig/guest/guest-s3.bin \
@@ -2120,6 +2124,8 @@ jobs:
           set -euo pipefail
           chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
           cp rig/ovmf/OVMF-ci-linux.fd rig/ovmf/OVMF.fd
+          # guest-s3.bin runs S3_CYCLES=3 suspend/resume cycles (hw/ci/guest/
+          # init.c); the assert requires every per-cycle milestone three times.
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --guest rig/guest/guest-s3.bin \
             --marker "GUEST: DONE" --timeout 900 2>&1 | tee rig/run-rig.log
@@ -2190,18 +2196,25 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # THE VT-x S3 CYCLE - REQUIRED.  Both resume mechanisms the driver implements,
-  # against the AMD-V proof's standard (docs/S3_VTX_AP_RESUME.md):
+  # THE VT-x S3 CYCLES - REQUIRED.  THREE suspend/resume cycles for each of the
+  # two resume mechanisms the driver implements, against the AMD-V proof's
+  # standard (docs/S3_VTX_AP_RESUME.md):
   #   * the guest (CiLauncher with the test-only CI_LAUNCHER_S3 block) publishes
-  #     its OWN FACS waking vector and writes SLP_TYP=S3|SLP_EN;
-  #   * the PM1_CNT trap parks every AP, stashes and overwrites both FACS
-  #     fields (legacy branch only - the PI branch leaves the FACS to the OS),
-  #     executes the REAL OUT and never resumes the exit;
+  #     its OWN FACS waking vector and writes SLP_TYP=S3|SLP_EN; the resume blob
+  #     it publishes re-requests S3 twice from itself (page limit 3) and prints
+  #     its R/V/M marker three times, then S3-CYCLES-DONE;
+  #   * per cycle the PM1_CNT trap parks every AP, stashes and overwrites both
+  #     FACS fields (legacy branch only - the PI branch leaves the FACS to the
+  #     OS), executes the REAL OUT and never resumes the exit;
   #   * the platform resets;
   #   * the wake chain rebuilds VMX, re-parks the APs and enters the guest at
-  #     its own stashed vector, where it runs under the hypervisor and idles;
+  #     its own stashed vector (the legacy branch also restores the FACS to the
+  #     guest's vectors, so the next publish reads the guest vector again);
   #   * the PI branch does the same through OVMF's S3 boot script and the
-  #     registered EFI_BOOT_SCRIPT_DISPATCH_OPCODE entry (S3VmxReArm).
+  #     registered EFI_BOOT_SCRIPT_DISPATCH_OPCODE entry (S3VmxReArm), on every
+  #     resume;
+  #   * on the legacy branch the 2nd/3rd S3 writes come from the VM86 wake guest
+  #     and are routed to the armed teardown (the 1st is the launcher's I/O exit).
   # S3 is a feature the machine had before the hypervisor, so a regression here
   # is a required-gate failure, not an experiment.
   # ---------------------------------------------------------------------------
@@ -2233,26 +2246,32 @@ jobs:
           mkdir -p rig
           python3 tools/kat_registration.py | tee rig/kat-audit.txt
 
-      - name: Run the LEGACY FACS wake-chain S3 cycle
+      - name: Run the LEGACY FACS wake-chain S3 cycles (x3)
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
           mkdir -p rig/ovmf rig/legacy
           cp rig/ovmf-s3/OVMF-ci-s3legacy.fd rig/ovmf/OVMF.fd
+          # The launcher's resume blob re-requests S3 twice from itself (page
+          # limit 3) and prints the per-wake R/V/M marker three times; the run
+          # stops at the blob's final S3-CYCLES-DONE, not at the first wake.
           bash .github/scripts/run-rig.sh --cpu 2 --mode launcher \
-            --marker "M334E4753" --timeout 480 2>&1 | tee rig/run-legacy.log
+            --marker "S3-CYCLES-DONE" --timeout 480 2>&1 | tee rig/run-legacy.log
           for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
             [ -f "rig/$f" ] && mv "rig/$f" "rig/legacy/$f"
           done
           cat rig/legacy/run-status.txt
 
-      - name: Run the PI boot-script S3 cycle
+      - name: Run the PI boot-script S3 cycles (x3)
         run: |
           set -euo pipefail
           mkdir -p rig/pi
           cp rig/ovmf-s3/OVMF-ci-s3launcher.fd rig/ovmf/OVMF.fd
+          # Same three-cycle blob; here every S3 write is a trapped I/O exit on
+          # the re-launched BSP VMCS and OVMF's boot script calls S3VmxReArm on
+          # each resume.  Stop at the blob's final S3-CYCLES-DONE.
           bash .github/scripts/run-rig.sh --cpu 2 --mode launcher \
-            --marker "M334E4753" --timeout 480 2>&1 | tee rig/run-pi.log
+            --marker "S3-CYCLES-DONE" --timeout 480 2>&1 | tee rig/run-pi.log
           for f in com1.out com2.out bochs.log run-status.txt bochs.stdout.txt bochs.stderr.txt; do
             [ -f "rig/$f" ] && mv "rig/$f" "rig/pi/$f"
           done

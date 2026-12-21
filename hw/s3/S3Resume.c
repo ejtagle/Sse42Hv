@@ -3183,6 +3183,43 @@ S3WakeChainEntry (
   }
 
   //
+  // Leave the FACS the way the guest left it.  The publish overwrote
+  // FIRMWARE_WAKING_VECTOR with our stub (and zeroed X_FIRMWARE_WAKING_VECTOR)
+  // so the platform would start THIS stub; the platform has now consumed that
+  // vector and control is here.  Restoring the guest's own fields is what makes
+  // a second suspend possible: the next SLP_EN trap calls
+  // S3WakeChainPublishEx(), which reads the FACS again.  An OS that publishes
+  // its vector once - or the synthetic S3 launcher blob, which cannot reach the
+  // FACS from the VM86 wake guest - would otherwise hand the hypervisor our own
+  // stub address as the "guest vector", and the next wake chain would enter
+  // the stub page as a guest instead of the OS.
+  //
+  {
+    UINT64          FacsPa = *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_FACS);
+    UINT64          Raw32  = *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC32_RAW);
+    UINT64          Raw64  = *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC64_RAW);
+    volatile UINT8  *Facs;
+
+    if (FacsPa != 0) {
+      Facs = (volatile UINT8 *)(UINTN)FacsPa;
+      *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = (UINT32)Raw32;
+      //
+      // Only write the ACPI 2.0+ field when the guest's own value was
+      // non-zero: then the field exists (the publish only read it when the
+      // FACS advertised it) and we zeroed it.  A zero original is already the
+      // current value, and a FACS without the field is left untouched.
+      //
+      if (Raw64 != 0) {
+        *(volatile UINT64 *)(UINTN)(Facs + 0x18) = Raw64;
+      }
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3 WAKE: FACS 0x%lx restored to the guest's vectors "
+              "(FWV=0x%x X_FWV=0x%lx) - a later S3 re-publishes the stub\n",
+              FacsPa, (UINT32)Raw32, Raw64));
+    }
+  }
+
+  //
   // Which rebuild path?  The wake block names the backend, so the decision was
   // made BEFORE the reset (in the SLP_EN trap) and survives it.  The AMD-V
   // entry re-enables SVM from the reset state and VMRUNs the guest at the
@@ -4407,6 +4444,22 @@ S3VmxReArm (
   EFI_STATUS        Status;
 
   Ctx = &gVmxContext[0];
+
+  //
+  // A previous resume left the VT-x wake-guest bookkeeping set: WakeGuestMode
+  // (and the real-mode / VM86 phase flags) survive the resumed guest, and
+  // nothing clears them before the NEXT resume.  The PI 16-bit FACS transfer
+  // is recognised in the CR0 handler only while S3WakeTransferArmed is set AND
+  // WakeGuestMode is clear (VmxExit.c, HandleCrAccess); with the stale flag the
+  // second resume's AsmTransferControl would take the "OS wake code goes back
+  // to real mode" branch (VmxEnterWakeVm86) instead of the ring-0 real-mode
+  // view, its rdmsr/wrmsr/mov cr4 would #GP as CPL-3 VM86 code and the wake
+  // would stall.  This is the start of a new resume: clear them before
+  // S3WakeTransferArmed is armed below.
+  //
+  Ctx->WakeGuestMode = FALSE;
+  Ctx->WakeRealMode  = FALSE;
+  Ctx->WakeVm86Phase = FALSE;
 
   //
   // The S3 hardware reset cleared the UART (Bochs) or left it in an
