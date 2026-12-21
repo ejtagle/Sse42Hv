@@ -298,19 +298,26 @@ Write-Log (("loader envelope check: Efildr20Pure 0x{0:X} ({1} B) fits under " +
 
 $fvHash = (Get-FileHash $fv -Algorithm SHA256).Hash
 $efildrHash = (Get-FileHash $efildr -Algorithm SHA256).Hash
+$pureHash = (Get-FileHash $pure -Algorithm SHA256).Hash
 Write-Log ("FV        {0} {1}" -f $fvHash, (Get-Item $fv).Length)
 Write-Log ("Efildr20  {0} {1} (Pure {2})" -f $efildrHash, (Get-Item $efildr).Length, $pureBytes)
+Write-Log ("Efildr20Pure {0} {1}" -f $pureHash, $pureBytes)
 
-if ($fvHash -ne $ExpectedFvSha256) {
-    throw "rebuilt FV is $fvHash, expected $ExpectedFvSha256 - the patch series no longer reproduces the shipped volume"
-}
-
-# Only a fully validated pair is published.
+# Publish the rebuilt pair before the pin comparison below.  The re-pin workflow
+# needs the bytes when a patch series legitimately changes the volume, and the
+# job is red either way; the gate semantics are unchanged - a mismatch still
+# throws here, after the copy.  hw/blobs/SHA256SUMS pins all three files, so the
+# artifact's SHA256SUMS carries Pure too.
 Copy-Item $fv (Join-Path $OutDir "DUETEFIMAINFV.Fv") -Force
 Copy-Item $efildr (Join-Path $OutDir "Efildr20") -Force
 Copy-Item $pure (Join-Path $OutDir "Efildr20Pure") -Force
 @(
     "$fvHash  DUETEFIMAINFV.Fv",
-    "$efildrHash  Efildr20"
+    "$efildrHash  Efildr20",
+    "$pureHash  Efildr20Pure"
 ) | Set-Content (Join-Path $OutDir "SHA256SUMS") -Encoding ascii
+
+if ($fvHash -ne $ExpectedFvSha256) {
+    throw "rebuilt FV is $fvHash, expected $ExpectedFvSha256 - the patch series no longer reproduces the shipped volume"
+}
 Write-Log "DUET FV REPRODUCED: $fvHash"
