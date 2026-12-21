@@ -249,7 +249,7 @@ jobs:
   # moved the pin on to 7E12BCDE... - the value build_fv_ci.ps1 carries and the
   # job compares against on every run.  The unified FV is 1,048,576 B (16
   # blocks), the loader is 495,616 B after the page-table move, and the pure
-  # loader is 469,290 B (1,750 B under the 0x73000 table offset).
+  # loader is 469,160 B (1,880 B under the 0x73000 table offset).
   # ---------------------------------------------------------------------------
   duet-fv:
     name: DUET firmware volume from the thirteen-patch series
