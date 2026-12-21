@@ -472,9 +472,18 @@ if ($launcherMode -or $s3LaunchMode) {
         # bytes), and the transfer's real-mode far jump must hand over to the
         # VM86 wake guest at the OS's own vector - on every resume.
         # -------------------------------------------------------------------
-        NeedCount "three 16-bit transfers detected" $com2 'S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view' 3
+        # The "16-bit FACS transfer -> RING-0 real-mode view" line is printed
+        # while the firmware's relocated AP loop is still printing on the same
+        # COM2 UART, so on some resumes a CPU1 line interleaves into it (measured
+        # on the 3-cycle run: cycle 1 clean, cycles 2/3 split).  Require it at
+        # least once, and prove each cycle's ring-0 transfer with the two lines
+        # emitted AFTER the AP loop has gone quiet: the far-jump handover (only
+        # VmxWakeRealModeGp, i.e. the ring-0 real-mode view, prints it) and the
+        # VM86 wake-guest entry.
+        Need "16-bit transfer detected" $com2 'S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view'
         NeedCount "three far jumps handed to the wake guest" $com2 'S3 WAKE: ring-0 real-mode transfer: far jmp at rip=0x[0-9A-Fa-f]+ -> [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}' 3
         NeedCount "three VM86 wake guests entered" $com2 'S3 WAKE: ring-0 real-mode transfer -> VM86 wake guest at [0-9A-Fa-f]{4}:[0-9A-Fa-f]{4} \(linear 0x[0-9A-Fa-f]+\), cr0=0x[0-9A-Fa-f]+ cr3=0x[0-9A-Fa-f]+' 3
+        NeedCount "three ring-0/VM86 forward continuations" $com2 'S3 WAKE: forward continuation - CR0\.PE=1 at rip=0x' 3
         NeedCount "three AP park slots re-published" $com2 'S3 park: re-published \d+ AP slot\(s\) after the reset' 3
         Forbid "S3 refused"               $com2 'S3 refused'
         Forbid "S3 wake/re-arm failure"   $com2 'S3 wake/re-arm failed'

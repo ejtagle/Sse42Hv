@@ -4738,6 +4738,31 @@ S3PerformArmedSleep (
     Expected++;
 
     //
+    // Already in the S3 WAIT_FOR_SIPI park?  S3ReArmApsForOs (the previous
+    // resume) leaves every AP in the park VMCS with the WAIT_FOR_SIPI activity
+    // state and SipiPark/WaitForSipi set, ApState == 0.  Such an AP executes
+    // nothing; an INIT is absorbed there and a SIPI arrives as a reason-4 exit
+    // that HandleSipi turns into a *trampoline launch* at the park-slot vector.
+    // Sending either would run the park stub as a VM86 guest (measured on the
+    // 3-cycle synthetic VT-x arms: cycle 2's fallback SIPI launched the stub at
+    // 0x9E000, its VMLAUNCH failed reason=33 and the AP state was left corrupt,
+    // so the next resume's park VMLAUNCH failed reason=34 as well).  The AP is
+    // already halted under VMX: count it parked, publish the park flag and
+    // power down with it stopped.  An AP the OS had started and INIT-ed has
+    // SipiPark clear (HandleSipi clears it at launch), so it still takes the
+    // INIT-exit path below.
+    //
+    if (gVmxContext[i].SipiPark && gVmxContext[i].WaitForSipi &&
+        (gVmxContext[i].ApState == 0) && !gVmxContext[i].ParkRequested) {
+      *(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr = 1;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3 entry: AP %lu already in the WAIT_FOR_SIPI park - "
+              "counted parked without an IPI\n", (UINT64)i));
+      Parked++;
+      continue;
+    }
+
+    //
     // Request the park and clear the flag before the INIT (see the resume
     // path - the INIT-exit handler parks the AP without needing a SIPI).
     //
