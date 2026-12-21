@@ -323,7 +323,7 @@ new file mode 100644
 index 0000000..d81a2c2
 --- /dev/null
 +++ b/DuetPkg/Int13BlockIoDxe/Int13BlockIo.c
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,540 @@
 +/** @file
 +  INT 13h block I/O: enumerate the BIOS disk drives and publish each one as
 +  EFI_BLOCK_IO_PROTOCOL / EFI_BLOCK_IO2_PROTOCOL.
@@ -605,10 +605,6 @@ index 0000000..d81a2c2
 +    return Status;
 +  }
 +
-+  if (Legacy8259 != NULL) {
-+    InitializeInterruptRedirection (Legacy8259);
-+  }
-+
 +  Status = Int13BlockIoAllocateBuffers ();
 +  if (EFI_ERROR (Status)) {
 +    FreePool (ThunkContext);
@@ -873,7 +869,7 @@ new file mode 100644
 index 0000000..ae479f5
 --- /dev/null
 +++ b/DuetPkg/Int13BlockIoDxe/Int13BlockIo.h
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,397 @@
 +/** @file
 +  INT 13h as the one storage path: every BIOS disk drive exposed as an
 +  EFI_BLOCK_IO_PROTOCOL (and EFI_BLOCK_IO2_PROTOCOL) so that the standard
@@ -969,19 +965,22 @@ index 0000000..ae479f5
 +#define INT13_MAX_DRIVES          20
 +
 +//
-+// A transfer presented to the BIOS is capped at 0xFE00 bytes (127 sectors of
++// A transfer presented to the BIOS is capped at 0x3E00 bytes (125 sectors of
 +// 512 B).  With the bounce buffer 16-byte aligned and described at offset 0 of
 +// a segment, such a transfer can never cross a 64 KiB boundary: the BIOS sees
 +// a 16-bit offset that stays below 0x10000.
 +//
-+#define INT13_MAX_TRANSFER_SIZE   0xFE00
++#define INT13_MAX_TRANSFER_SIZE   0x3E00
 +#define INT13_MAX_EDD_BLOCKS      0x7F
 +
 +//
 +// Buffers below 1 MB: the EDD address packet, the AH=48h parameter block and
-+// the 0xFE00-byte bounce buffer.  17 pages of 4 KB is ample.
++// the 0x3E00-byte bounce buffer.  4 pages of 4 KB: the packet (0x28) and the
++// parameter block (0x41) start page one, the bounce buffer is the rest
++// (0x3E70 <= 0x4000); the sub-1-MiB window is scarce and the kernel needs a
++// free page below it for its real-mode trampoline.
 +//
-+#define INT13_BUFFER_PAGES        17
++#define INT13_BUFFER_PAGES        4
 +
 +#define INT13_BLOCK_IO_DEV_SIGNATURE  SIGNATURE_32 ('i', '1', '3', 'b')
 +
@@ -1215,11 +1214,6 @@ index 0000000..ae479f5
 +  IN OUT THUNK_CONTEXT  *ThunkContext
 +  );
 +
-+VOID
-+InitializeInterruptRedirection (
-+  IN EFI_LEGACY_8259_PROTOCOL  *Legacy8259
-+  );
-+
 +BOOLEAN
 +EFIAPI
 +LegacyBiosInt86 (
@@ -1346,7 +1340,7 @@ index 0000000..7f86b4b
 +
 +  Every transfer is bounced through a buffer allocated below 1 MB and described
 +  to the BIOS at offset 0 of a 16-byte aligned real-mode segment.  Because the
-+  offset is zero and a chunk is at most 0xFE00 bytes (127 sectors of 512 B),
++  offset is zero and a chunk is at most 0x3E00 bytes (125 sectors of 512 B),
 +  the 16-bit offset never wraps and the transfer cannot cross a 64 KiB
 +  boundary - the two forms of failure a legacy USB INT 13h emulation is least
 +  likely to survive.
@@ -1377,7 +1371,7 @@ index 0000000..7f86b4b
 +
 +/**
 +  Allocate the below-1MB buffers used by every INT 13h call: the EDD address
-+  packet, the AH=48h parameter block and the 0xFE00-byte bounce buffer.
++  packet, the AH=48h parameter block and the 0x3E00-byte bounce buffer.
 +
 +  @retval EFI_SUCCESS  Buffers are ready.
 +  @retval Others       Allocation failed.
@@ -1440,15 +1434,15 @@ index 0000000..7f86b4b
 +  Address = (UINTN) mParams + sizeof (EDD_DRIVE_PARAMETERS);
 +
 +  //
-+  // 0xFE00-byte bounce buffer, 16-byte aligned: (buffer >> 4) is then exact,
++  // 0x3E00-byte bounce buffer, 16-byte aligned: (buffer >> 4) is then exact,
 +  // so the seg:offset handed to the BIOS starts at offset 0 of a segment and a
-+  // 127-sector transfer stays inside it.
++  // 125-sector transfer stays inside it.
 +  //
 +  mBounceBuffer = (UINT8 *) ALIGN_VALUE (Address, 16);
 +
 +  if ((UINTN) mBounceBuffer + INT13_MAX_TRANSFER_SIZE > End) {
 +    //
-+    // Cannot happen with INT13_BUFFER_PAGES = 17; refuse rather than describe
++    // Cannot happen with INT13_BUFFER_PAGES = 4; refuse rather than describe
 +    // memory that was not allocated to the BIOS.
 +    //
 +    return EFI_BUFFER_TOO_SMALL;
@@ -2177,8 +2171,8 @@ index 0000000..7f86b4b
 +/**
 +  Read BufferSize bytes from Lba into Buffer.
 +
-+  EDD drives are split into chunks of at most 0xFE00 bytes (or 0x7F sectors,
-+  whichever is smaller); CHS drives additionally never cross a track.  The
++  EDD drives are split into chunks of at most 0x3E00 bytes (124 sectors of
++  512 B); CHS drives additionally never cross a track.  The
 +  caller's buffer is arbitrary memory, which is why every chunk is bounced.
 +
 +  @param  Dev         Drive to read.
@@ -2545,7 +2539,7 @@ new file mode 100644
 index 0000000..f3b19c7
 --- /dev/null
 +++ b/DuetPkg/Int13BlockIoDxe/LegacyThunk.c
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,218 @@
 +/** @file
 +  Provide legacy thunk interface for accessing BIOS interrupts (INT 13h).
 +
@@ -2595,6 +2589,17 @@ index 0000000..f3b19c7
 +
 +  AsmGetThunk16Properties (&RealModeBufferSize, &ExtraStackSize);
 +  LegacyRegionSize = (((RealModeBufferSize + ExtraStackSize) / EFI_PAGE_SIZE) + 1) * EFI_PAGE_SIZE;
++  //
++  // Four pages is the floor: the 16-bit transition code and its shadowed GDT
++  // live at the low end, the INT-stub at offset 0xF00 and the real-mode stack
++  // at the top of the region (LegacyBiosInt86).  Below four pages the stub and
++  // the stack would overlap.  This is a floor, not a budget: the sub-1-MiB
++  // window is scarce on this firmware chain and the kernel needs a free page
++  // below it for its real-mode trampoline (docs/CI.md).
++  //
++  if (EFI_SIZE_TO_PAGES (LegacyRegionSize) < 4) {
++    LegacyRegionSize = 4 * EFI_PAGE_SIZE;
++  }
 +  LegacyRegionBase = 0x100000;
 +  Status = gBS->AllocatePages (
 +                  AllocateMaxAddress,
@@ -2620,69 +2625,6 @@ index 0000000..f3b19c7
 +  AsmPrepareThunk16 (ThunkContext);
 +
 +  return EFI_SUCCESS;
-+}
-+
-+/**
-+  Initialize interrupt redirection code and entries, because IDT vectors
-+  0x68-0x6f must be redirected to IDT vectors 0x08-0x0f, or the interrupt will
-+  be lost when we do the thunk.  NOTE: we do not reset the 8259 vector base,
-+  because it would cause pending interrupts to be lost.
-+
-+  @param  Legacy8259  Instance pointer for EFI_LEGACY_8259_PROTOCOL.
-+
-+**/
-+VOID
-+InitializeInterruptRedirection (
-+  IN EFI_LEGACY_8259_PROTOCOL  *Legacy8259
-+  )
-+{
-+  EFI_STATUS            Status;
-+  EFI_PHYSICAL_ADDRESS  LegacyRegionBase;
-+  UINTN                 LegacyRegionLength;
-+  volatile UINT32       *IdtArray;
-+  UINTN                 Index;
-+  UINT8                 ProtectedModeBaseVector;
-+  STATIC CONST UINT32   InterruptRedirectionCode[8] = {
-+    0x90CF08CD, // INT8; IRET; NOP
-+    0x90CF09CD, // INT9; IRET; NOP
-+    0x90CF0ACD, // INTA; IRET; NOP
-+    0x90CF0BCD, // INTB; IRET; NOP
-+    0x90CF0CCD, // INTC; IRET; NOP
-+    0x90CF0DCD, // INTD; IRET; NOP
-+    0x90CF0ECD, // INTE; IRET; NOP
-+    0x90CF0FCD  // INTF; IRET; NOP
-+  };
-+
-+  LegacyRegionLength = sizeof (InterruptRedirectionCode);
-+  LegacyRegionBase   = 0x100000;
-+  Status = gBS->AllocatePages (
-+                  AllocateMaxAddress,
-+                  EfiACPIMemoryNVS,
-+                  EFI_SIZE_TO_PAGES (LegacyRegionLength),
-+                  &LegacyRegionBase
-+                  );
-+  if (EFI_ERROR (Status)) {
-+    return;
-+  }
-+
-+  CopyMem ((VOID *) (UINTN) LegacyRegionBase, (VOID *) &InterruptRedirectionCode[0], sizeof (InterruptRedirectionCode));
-+
-+  //
-+  // Get VectorBase; it should be 0x68.
-+  //
-+  Status = Legacy8259->GetVector (Legacy8259, Efi8259Irq0, &ProtectedModeBaseVector);
-+  if (EFI_ERROR (Status)) {
-+    return;
-+  }
-+
-+  //
-+  // Patch IVT 0x68 ~ 0x6f.
-+  //
-+  IdtArray = (volatile UINT32 *) 0;
-+  for (Index = 0; Index < 8; Index++) {
-+    IdtArray[ProtectedModeBaseVector + Index] =
-+      ((INT13_SEGMENT (LegacyRegionBase + Index * 4)) << 16) | (INT13_OFFSET (LegacyRegionBase + Index * 4));
-+  }
 +}
 +
 +/**
