@@ -922,9 +922,6 @@ Sse42HvPanicShow (
   if (mPanicShown) {
     return;
   }
-  if (!FeaturePcdGet (PcdSse42HvPanicScreen)) {
-    return;
-  }
 
   mPanicShown          = TRUE;
   mPanicIsBsp          = (BOOLEAN)(Info->IsBsp != 0);

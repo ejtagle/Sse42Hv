@@ -2743,7 +2743,7 @@ EmulateVm86SoftwareInterrupt (
 //------------------------------------------------------------------------------
 // VM86 privileged-instruction handler.
 //
-// With SSE42HV_SIPI_VM86 an AP runs in virtual-8086 mode.  The stub's 16-bit
+// An AP runs in virtual-8086 mode.  The stub's 16-bit
 // instructions execute natively, but its privileged ones - LGDT, LIDT, MOV CR0,
 // MOV CR4 - raise #GP because VM86 is privilege level 3.  Emulate exactly those
 // and let everything else be reported.
@@ -4177,7 +4177,7 @@ HandleVm86Privileged (
         // its first CR3 load is the initial page-table load - it can never
         // legitimately be a live switch, whatever the stub believes CR0 says.
         //
-        if (SSE42HV_SHADOW_PAGING) {
+        {
           if (!gVmxContext[SpCpu].ShadowPaging) {
             UINTN  SpCr3 = 0;
 
@@ -4218,8 +4218,6 @@ HandleVm86Privileged (
           //
           VmxWrite (VMCS_CR0_READ_SHADOW,
                     ((RequestedCr0 & BIT31) == 0) ? RequestedCr0 : Value);
-        } else {
-          VmxWrite (VMCS_CR0_READ_SHADOW, Value);
         }
       }
       #if SSE42HV_TRACE_EXITS
@@ -12900,7 +12898,6 @@ HandleCrAccess (
         return ExitActionHalt;
       }
       CurGuestCr0 = (CurGuestCr0 & HostOwned0) | (NewCr0 & ~HostOwned0);
-#if SSE42HV_SHADOW_PAGING
         //
         // The REAL state must stay legal: CR0_FIXED0 requires PG, and there is no
         // Unrestricted Guest here, so a guest CR0 with PG=0 fails VM entry.  The
@@ -12910,7 +12907,6 @@ HandleCrAccess (
         // guest's "unpaged" accesses translating 1:1.
         //
         CurGuestCr0 |= CR0_PE | BIT31;
-#endif
       //
       // V23-5: the value the processor actually loads must satisfy the
       // IA32_VMX_CR0_FIXED0/FIXED1 contract, whichever path composed it.
@@ -12989,8 +12985,8 @@ HandleCrAccess (
           return ExitActionResume;
         }
         //
-        // Shadow paging (compile-time SSE42HV_SHADOW_PAGING; the
-        // PcdSse42HvShadowPaging it used to name was removed as a dead PCD -
+        // Shadow paging (always compiled in; the PcdSse42HvShadowPaging this
+        // path used to name was removed as a dead PCD -
         // docs/V48_AUDIT_FIXES.md L-13).
         //
         // A legal guest here always has PG=1: CR0_FIXED0 contains PG and this CPU
@@ -13004,7 +13000,7 @@ HandleCrAccess (
         // merged value never fires: PG is not host-owned, so the merge keeps the
         // real PG=1.
         //
-        if (SSE42HV_SHADOW_PAGING) {
+        {
           UINTN  SpCpu = VmxGetCurrentCpuIndex ();
           if (SpCpu < SSE42HV_MAX_VCPU) {
             if ((NewCr0 & BIT31) == 0 && !gVmxContext[SpCpu].ShadowPaging) {
@@ -13233,7 +13229,7 @@ HandleCrAccess (
   //
   if (CrNum == 3 && (AccessType == 0 || AccessType == 1)) {
     UINTN   SpCpu  = VmxGetCurrentCpuIndex ();
-    BOOLEAN Shadow = SSE42HV_SHADOW_PAGING && SpCpu < SSE42HV_MAX_VCPU &&
+    BOOLEAN Shadow = SpCpu < SSE42HV_MAX_VCPU &&
                      gVmxContext[SpCpu].ShadowPaging;
     //
     // CR3 read/write trace (bounded).  The audit question this answers is
@@ -13518,7 +13514,6 @@ HandleCrAccess (
       //
       CurGuestCr4 = (CurGuestCr4 & RealHostOwned) |
                     ((UINT64)NewCr4 & ~RealHostOwned);
-#if SSE42HV_SHADOW_PAGING
         //
         // While shadow paging is active the REAL CR4 must keep PAE set: the
         // identity tables are 4-level and PG is forced on, so PAE=0 would be an
@@ -13527,7 +13522,6 @@ HandleCrAccess (
         if (gVmxContext[VmxExitCpuIndex ()].ShadowPaging) {
           CurGuestCr4 |= BIT5;
         }
-#endif
       //
       // V23-5: same FIXED0/FIXED1 hardening as CR0.  This is what keeps a
       // guest bit the processor does not actually support (e.g. an OSXSAVE

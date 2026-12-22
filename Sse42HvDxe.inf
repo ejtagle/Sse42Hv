@@ -154,12 +154,10 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvSerialLog
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole
   #
-  # Hardware-profile panic path: the screen is compiled in always and gated by
-  # PcdSse42HvPanicScreen; the platform reset is PCD-gated (default FALSE).
+  # Hardware-profile panic path: the screen is compiled in always; the platform
+  # reset is PCD-gated (default FALSE).
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx
   #
   # Launch point: FALSE (default) = ExitBootServices, TRUE = driver entry.
   # The DEC/DSC set FALSE; see Sse42HvDxe.dec / DxeMain.c's launch-point comment.
@@ -168,7 +166,6 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse
-gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain
 gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts
 gSse42HvTokenSpaceGuid.PcdSse42HvS3ForceWakeChain
 gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat

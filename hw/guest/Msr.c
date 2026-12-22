@@ -2135,7 +2135,7 @@ HandleMsrWrite (
         // whole destination set is owned - the same all-or-nothing rule the
         // INIT branch applies through AllParked.
         //
-        if (!(SSE42HV_SIPI_SENDER_LAUNCH && (Ap != CpuIndex) &&
+        if (!((Ap != CpuIndex) &&
               gVmxContext[Ap].VmxOn)) {
           AllOwned = FALSE;
         }
@@ -2175,12 +2175,7 @@ HandleMsrWrite (
           // The compare-exchange is also the double-launch guard against a SIPI
           // VM exit: a part that does deliver one advances the state itself, and
           // whoever loses the 2 -> 3 transition must not launch again.
-          //
-          // The whole sender-side state machine is compiled out when the launch
-          // is disabled: with the switch OFF the SIPI must remain a plain
-          // forwarded ICR write (the old, verified single-CPU behaviour).
-          //
-          if (SSE42HV_SIPI_SENDER_LAUNCH) {
+          {
             UINT32  PrevState;
 
             //

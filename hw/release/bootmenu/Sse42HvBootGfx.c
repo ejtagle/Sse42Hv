@@ -1422,7 +1422,7 @@ Sse42HvBootGfxBegin (
       mGfxProtocol = NULL;
     }
     if (mGfxProtocol == NULL) {
-      Sse42HvGfxVideoInit (TRUE, 0x60000);
+      Sse42HvGfxVideoInit (0x60000);
     }
     mGfxInited = TRUE;
   }

@@ -122,8 +122,7 @@ Sse42HvGfxInit (
 {
   EFI_STATUS  Status;
 
-  Sse42HvGfxVideoInit (FeaturePcdGet (PcdSse42HvPanicGfx),
-                       SSE42HV_GFX_PANIC_THUNK_MAX);
+  Sse42HvGfxVideoInit (SSE42HV_GFX_PANIC_THUNK_MAX);
 
   if (mGfxProtocolInstalled || (gBS == NULL) || (gBS->InstallProtocolInterface == NULL)) {
     return;
@@ -255,9 +254,6 @@ Sse42HvGfxTestSetVbeMode (
   IN UINT16  Mode
   )
 {
-  if (!FeaturePcdGet (PcdSse42HvPanicGfx)) {
-    return FALSE;
-  }
   return Sse42HvGfxVideoSetVbeMode (Mode);
 }
 

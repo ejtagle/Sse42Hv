@@ -10,9 +10,8 @@
   and the VBE 4F00-family parsing.  Sse42HvGfxPanic.c keeps only the panic
   screen itself.
 
-  The module does not touch PCDs: the driver passes FeaturePcdGet
-  (PcdSse42HvPanicGfx) as Enable and keeps its exact gating; the boot manager
-  passes TRUE for its own splash.
+  The graphics layer is always enabled: both the driver's panic screen and the
+  boot manager's splash use it.
 
   Licence: BSD-2-Clause-Patent (shared with the BSD boot manager; see
   Sse42HvGfxDraw.h).
@@ -128,7 +127,6 @@ typedef struct {
 } SSE42HV_VBE_MODE_INFO;
 #pragma pack()
 
-STATIC BOOLEAN                mVideoEnabled;
 STATIC BOOLEAN                mVideoInitDone;
 STATIC BOOLEAN                mGopValid;
 STATIC SSE42HV_GFX_MODE       mGopMode;
@@ -793,7 +791,6 @@ GfxCacheEntryVbeMode (
 
 VOID
 Sse42HvGfxVideoInit (
-  IN BOOLEAN                Enable,
   IN EFI_PHYSICAL_ADDRESS   MaxLowAddress
   )
 {
@@ -801,10 +798,6 @@ Sse42HvGfxVideoInit (
     return;
   }
   mVideoInitDone = TRUE;
-  mVideoEnabled  = Enable;
-  if (!mVideoEnabled) {
-    return;
-  }
 
   GfxCacheGopMode ();
 
@@ -818,7 +811,7 @@ Sse42HvGfxVideoRefresh (
   VOID
   )
 {
-  if (!mVideoEnabled || !mVideoInitDone) {
+  if (!mVideoInitDone) {
     return;
   }
   //
@@ -838,7 +831,7 @@ Sse42HvGfxVideoSelectMode (
   OUT SSE42HV_GFX_MODE  *Mode
   )
 {
-  if ((Mode == NULL) || !mVideoEnabled || !mVideoInitDone) {
+  if ((Mode == NULL) || !mVideoInitDone) {
     return FALSE;
   }
   ZeroMem (Mode, sizeof (*Mode));

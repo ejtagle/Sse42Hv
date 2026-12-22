@@ -244,12 +244,11 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole|FALSE
 
   #
-  # Hardware-profile panic path (see the DEC).  The screen is ON by default (a
-  # dead machine that says where it died is the point); the platform reset is
-  # OFF by default (a reboot destroys the evidence).  The test switch is a
-  # FixedAtBuild PCD and lives in that section above.
+  # Hardware-profile panic path (see the DEC).  The screen is always compiled in
+  # and painted (a dead machine that says where it died is the point); the
+  # platform reset is OFF by default (a reboot destroys the evidence).  The test
+  # switch is a FixedAtBuild PCD and lives in that section above.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen|TRUE
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE
 
   #
@@ -264,13 +263,11 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE
   #
-  # Graphics-mode panic screen.  On by default: it is last-resort code and the
-  # text screen is still painted first.  The "active framebuffer probe" this
-  # comment used to describe was never implemented - no source file read its
-  # switch - so PcdSse42HvPanicGfxProbe was removed on 2026-12-12 and no cached
-  # framebuffer base is ever written to.
+  # Graphics-mode panic screen.  Always compiled in and enabled: it is
+  # last-resort code and the text screen is still painted first.  The "active
+  # framebuffer probe" this comment used to describe was never implemented, so
+  # no cached framebuffer base is ever written to.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx|TRUE
 
   #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image

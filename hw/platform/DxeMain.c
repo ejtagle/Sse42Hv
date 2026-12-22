@@ -5421,7 +5421,7 @@ Sse42HvDxeEntryFromCopy (
   // ExitBootServices deferral).  After the BSP's VMLAUNCH the firmware runs
   // as a VMX guest, so its real-mode BIOS/disk thunks (CloverEFI's
   // BiosVideo/BiosBlockIO) become VM exits and are turned into VM86 guests
-  // by VmxEnterVm86RealMode (SSE42HV_VM86_REALMODE_THUNKS).
+  // by VmxEnterVm86RealMode.
   //
 
   //
@@ -5449,48 +5449,6 @@ Sse42HvDxeEntryFromCopy (
     EmuCryptoSelfTest ();
     CpuidSelfTest ();
     XsaveSelfTest ();
-    //
-    // v0.24.1: Sipi interpreter self-test - exercises the new opcode
-    // groups (0x66 prefix, or/xor/and, shl, mov-moffs, 0x66-lgdt,
-    // mov cr3, PE|PG transition) against a synthetic trampoline built
-    // in low memory.  Confirms the interpreter can boot a Windows-class
-    // AP trampoline (see CHANGES_v0.24.1.md -9.4).
-    //
-    // The interpreter is compiled only when SSE42HV_SIPI_VM86 is 0 (its
-    // only remaining callers are these self-tests), so the calls are
-    // inside the same guard.
-    //
-#if !SSE42HV_SIPI_VM86
-    {
-      EFI_STATUS  SipiSt = SipiRunSelfTest ();
-      if (EFI_ERROR (SipiSt)) {
-        DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test SIPI FAIL status=%r\n", SipiSt));
-      }
-    }
-    //
-    // v0.24.1: SIPI Win11-actual-bytes self-test - exercises the real
-    // Win11 25H2 HalpRMStub opcode sequence extracted from ntoskrnl.exe
-    // (0x83 /1 ib "or eax, 0x11" + 0xFF /5 "jmp far [edi+0x60]") and
-    // the Win11-specific exit condition (PE set, PG deferred to the
-    // 32-bit HalpPMStub continuation).  See CHANGES_v0.24.1.md -9.4.1.
-    //
-    {
-      EFI_STATUS  SipiSt = SipiRunSelfTestWin11 ();
-      if (EFI_ERROR (SipiSt)) {
-        DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test SIPI-Win11 FAIL status=%r\n", SipiSt));
-      }
-    }
-#endif // !SSE42HV_SIPI_VM86
-    //
-    // v0.25.7: SIPI paging-aware interpreter self-test is NOT run from
-    // DXE entry on Bochs/OVMF - it allocates low physical pages (page
-    // directory + page table) that collide with OVMF's BIOS-reserved
-    // region and destabilise the boot.  The self-test is exercised by
-    // the host-side Scripts/test_sipi_interpreter.sh harness instead.
-    // The SipiRunSelfTestPaging() entry point remains available for
-    // callers that can safely allocate low memory.
-    //
-    //
     // Comprehensive per-opcode KAT harness.  Runs 28 known-answer
     // tests across all 14 emulator handlers (POPCNT, CRC32, PCMPEQQ,
     // PCMPGTQ, PTEST, PMULLD, PBLENDW, PINSRD, PEXTRD, PCMPISTRI/M,

@@ -21,7 +21,6 @@ param(
   [string]$EfiTag = "",
   [string]$Target = "RELEASE",
   [ValidateSet("none", "s3")][string]$Initrd = "none",
-  [ValidateSet("on", "off")][string]$WakeChain = "on",
   [ValidateSet("none", "no-publish")][string]$Variant = "none",
   [switch]$SkipBuild
 )
@@ -86,17 +85,6 @@ Copy-Item (Join-Path $repo "harness\BootProtocolAsm.S") (Join-Path $pkg "SelfTes
 
 $dscLine = Select-String -Path (Join-Path $pkg "Sse42HvDxe\Sse42HvDxe.dsc") -Pattern 'PcdSse42HvTestTriggerS3' | Select-Object -First 1
 if ($dscLine.Line -notmatch 'FALSE') { throw "synced DSC has PcdSse42HvTestTriggerS3 not FALSE: $($dscLine.Line)" }
-
-# A/B only: force the wake chain OFF in the SYNCED DSC (the repo DSC is untouched)
-if ($WakeChain -eq "off") {
-  $dscPath = Join-Path $pkg "Sse42HvDxe\Sse42HvDxe.dsc"
-  $txt = [System.IO.File]::ReadAllText($dscPath)
-  $needle = 'gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE'
-  if (-not $txt.Contains($needle)) { throw "synced DSC: TestTriggerS3 line not found for the wake-chain-off override" }
-  $txt = $txt.Replace($needle, $needle + "`r`n  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain|FALSE")
-  [System.IO.File]::WriteAllText($dscPath, $txt)
-  Write-Output "synced DSC: PcdSse42HvS3WakeChain|FALSE (A/B build)"
-}
 
 # A/B only: drop the new AcpiPublishToContext() re-apply in the SYNCED Vmx.c
 if ($Variant -eq "no-publish") {
