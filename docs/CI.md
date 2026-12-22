@@ -2262,9 +2262,12 @@ The earlier "guest dies after the handoff" finding (run 49076427712, commit
 Re-measured in run **51171561174** (the cell's `why=ebs` stop removed, 45-min
 budget, the four S3 cells skipped): after `exit-summary why=ebs` at 676.9 s the
 guest wrote `WINPE-CONSOLE-REACHED-51171561174-21512-23912` to the WinPE disk
-(`boot-menu disk evidence: boot-menu guest marker(s): ...`).  The evidence
-chain is in the history section ("The boot-menu chain's guest dies after the
-handoff - evidence chain and retraction").
+(`boot-menu disk evidence: boot-menu guest marker(s): ...`).  The first full
+`winpe` run with the marker required is **51183879770**: all four S3 cells green,
+the boot-menu cell ran its 25-min budget (1,504.9 s) and the attributable marker
+was `WINPE-CONSOLE-REACHED-51183879770-13706-2587`.  The evidence chain is in
+the history section ("The boot-menu chain's guest dies after the handoff -
+evidence chain and retraction").
 
 One caveat the marker scan handles explicitly: **the cells share `winpe.img`**
 and the four S3 cells run first, so the disk already carries their markers;
@@ -4462,7 +4465,11 @@ finished in one job): EBS at 676.9 s, then the same PM1a exchange, and the
 guest wrote its marker to the WinPE disk
 (`boot-menu disk evidence: boot-menu guest marker(s):
 WINPE-CONSOLE-REACHED-51171561174-21512-23912`).  The cell's assertion stayed
-green and the workflow run succeeded.  The guest reaches WinPE user mode; the
+green and the workflow run succeeded.  The first full `winpe` run with the
+marker required (51183879770, 2026-12-22) was green: four S3 cells green, the
+boot-menu cell ran 1,504.9 s and the attributable marker was
+`WINPE-CONSOLE-REACHED-51183879770-13706-2587` (the flat cells' markers were
+excluded).  The guest reaches WinPE user mode; the
 post-EBS trace is the same as the healthy OVMF cells (S3 `armed=1 chain=1`,
 PM1a `class=0`).  A local Windows-host run of the same release image and a
 WinPE 25H2 media (`1800 s`, no `why=ebs` stop) showed the same post-EBS trace
