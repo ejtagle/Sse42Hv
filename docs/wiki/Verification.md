@@ -25,12 +25,12 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `winpe.yml` | `workflow_dispatch`, nightly + push | a real Microsoft **WinPE** boots on an OVMF that embeds the driver and **no launcher**: OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, the Windows loader calls `ExitBootServices` under the hypervisor, and (budget permitting) WinPE user mode reports its processor count; the WinPE S3 cells run three suspend/resume cycles each (the flat cells complete the real SLP_EN/resume cycle) | a full Windows installation, the legacy chain, or hardware |
 | `release.yml` | `workflow_run` of the four gates | the distribution gate: `gate -> image -> probe -> publish`, where `publish` needs a **passing probe**, and the probe boots the image over OHCI USB and ATA with the USB arm's ATA channels disabled | anything about a stick made from the image on a real machine |
 | `rig.yml` `bootmenu-gpt` | per push, **required** | the GPT/ESP install path: the disk boots the chain with no stick (ATA and USB), the installer writes the committed bytes and reads them back, repair is a no-op, uninstall restores the code area, FAT16 is refused | a real Windows-created ESP, a 4K-native disk, BitLocker, or the board |
-| `rig.yml` `bootmenu-pcivga` | per push, **required** since 2026-12-08 | the target board's **PCI-VGA** topology, where the DUET thunk triple-faulted at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
+| `rig.yml` `bootmenu-pcivga` | per push, **required** | the target board's **PCI-VGA** topology, where the DUET thunk's BDS fault lives | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
 | `rig.yml` `boot-spi` | per push, **required** | the unmodified `VtxReadRom()` reads a synthetic 1 MiB flash through ICH7, AMD SB and nVidia MCP; each dump is byte-identical and a program opcode is refused | real SPI silicon, ROM Armor, GPIO routing or part size |
 | `rig.yml` `bootmenu-vtx` | per push, **required** | the `[V]` flow in Bochs: offer, one-bit + checksum write, read-back, cold reset, both report branches and every refusal/restore arm | **no CMOS write and no `rdmsr` on a board** |
 | `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (928 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
 | `verify.yml` `vtx-enable-flow` | every push + PR | the pure decision/plan/text host test over a synthetic AMI image and a CMOS array | the adapter path on a real firmware |
-| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | a board, S3 or a real stick.  **Green at `a555ded`** |
+| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | a board, S3 or a real stick.  **Green** |
 | `rig.yml` x2APIC arms | per push, **EXPERIMENTAL** | the x2APIC Linux boot arm | `continue-on-error`; it is not part of the required gate |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
@@ -122,10 +122,10 @@ what is not exercised is listed in [Tools](Tools) §1.
 The target board's graphics is a **PCI** device (Intel G41 IGD), while every
 release-gate boot leaves the VGA on Bochs's ISA adapter.  DUET's
 `BiosVideoThunkDxe` binds only to a PCI VGA and calls the VGA BIOS `INT 10h`
-through a 16-bit thunk; with `slot1=pcivga` the thunk's return path popped an
-uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS.  The mechanism is
-confirmed by instrumenting the word and by a seeding A/B (`0x0102` faults,
-`0x0202` does not), fixed in DUET patch 0007, and the fixed image reaches the
+through a 16-bit thunk; with `slot1=pcivga`, without the fix the thunk's return
+path pops an uninitialised `EFLAGS` with `TF=1` and triple-faults BDS.  The
+mechanism is confirmed by instrumenting the word and by a seeding A/B (`0x0102`
+faults, `0x0202` does not); DUET patch 0007 fixes it, and the image reaches the
 menu and boots a payload
 ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 
@@ -215,7 +215,7 @@ size and timing remain unproven
 and `verify.yml` `vtx-enable-flow` cover the flow at two levels:
 
 * the CI job **`enable-virtualization flow - offer, write, cold reset, next-boot
-  report`** at run **48290850820** (job `148278215299`, commit `240d005`) passed
+  report`** passed
   all eight arms: offer, write, read-back, cold reset and the `reverted` report;
   a second process seeded with the persisted NVRAM reporting `took effect`;
   checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back
@@ -253,8 +253,15 @@ Notes moved from the body:
 * **The Linux arms.**  `boot-linux-2cpu` is **gating** and green at `a555ded`; the x2APIC and S3 arms and the boot-matrix cells are `continue-on-error` and still red or unproven.  A green `bootmenu-linux` cell would prove the *chain and ordering*, not a kernel boot.
 * S3 stayed the (experimental) OVMF arm's business.
 
+### Provenance moved out of the body
+
+* `bootmenu-pcivga` has been **required** on every push since 2026-12-08.
+* `boot-linux-2cpu` was measured green at `a555ded`.
+* The `enable-virtualization flow - offer, write, cold reset, next-boot report` CI job passed all eight arms at run `48290850820` (job `148278215299`, commit `240d005`).
+
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |

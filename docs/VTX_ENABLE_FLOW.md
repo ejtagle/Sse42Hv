@@ -228,8 +228,7 @@ after the dry run: the plan comparison must refuse) and mode 4 (drop the first
 checksum write: the read-back must fail and the restore must put the original
 bytes back), plus full 256-byte before/after CMOS logging in every mode.
 These modes are compiled only into the `-DSSE42HV_BOOTMENU_VTX_AUTOTEST`
-build; the CI `bootmenu-vtx` arm drives them and is green at commit `240d005`
-(run `48290850820`, job `148278215299`).
+build; the CI `bootmenu-vtx` arm drives them and is green.
 
 ## 5. The host test
 
@@ -278,9 +277,15 @@ and two Award images are a local acceptance run, like the analyser's.
 
 ## 7. Evidence
 
+## History notes
+
+* The `bootmenu-vtx` arm's autotest run was green at commit `240d005`
+  (run `48290850820`, job `148278215299`).
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |

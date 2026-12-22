@@ -18,13 +18,13 @@ a one-off, and this tool is not needed to build or boot the driver (section 7).
 | item | value |
 |---|---|
 | repository | <https://github.com/coreboot/bios_extract> |
-| pinned commit | **`0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0`** (`dell_inspiron_1100_unpacker: Add module type 0x52`) |
+| pinned commit | **the upstream commit `dell_inspiron_1100_unpacker: Add module type 0x52`** (full hash in History notes) |
 | upstream branch | `main` (the commit is also `HEAD` of the repository as published) |
 | licence | **GNU GPL-2.0-or-later** (`COPYING`; every `src/*.c` header) |
 | vendored tree | 38 files, the complete upstream source tree at that commit |
 | our delta | the three patches in `patches/`, already applied + `msvc/`, `tests/`, this README |
 
-**The committed tree is the fork**: upstream `0a7bc1d` + `patches/0001`..`0003`.
+**The committed tree is the fork**: the pinned upstream commit + `patches/0001`..`0003`.
 It is committed so that the tree builds without network access and so that a
 `git clone` of Sse42Hv gets a working, fixed tool.  The patches are the
 authoritative delta; `verify.yml` proves the fork is exactly upstream + series
@@ -41,7 +41,8 @@ explains: this host has `core.autocrlf=true` system-wide.
 
 ```sh
 git clone https://github.com/coreboot/bios_extract.git bios_extract-src
-git -C bios_extract-src checkout 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0
+# the full hash of the pinned commit is recorded under History notes
+git -C bios_extract-src checkout <pinned-commit>
 for p in hw/bios_extract/patches/0*.patch; do
     git -C bios_extract-src -c core.autocrlf=false apply -p1 "$p"
 done
@@ -85,7 +86,7 @@ same "Kraft sum" failure the C decoder reports as `Bad table (case b)`.
 
 On Linux the oversized mapping is not the whole story - the tool would also
 follow the false entry's `PrePart` into whatever follows - which is why the fix
-bounds the chain as well as the expansion.  On Windows the earlier analysis
+bounds the chain as well as the expansion.  On Windows the analysis
 survived only because the MSVC shim's heap mapping returned zeros
 (`msvc/shim/winposix.c`); that is a property of the harness, not of the tool.
 
@@ -104,8 +105,8 @@ the pinned upstream commit, so it can be offered upstream unchanged.
 
 ### 0001 - the decoder returns, and the callers listen
 
-* `make_table()` case c used to `exit(1)` from inside the decoder; it now
-  returns `-1`, which `read_pt_len()` / `read_c_len()` already propagate to
+* `make_table()` case c returns `-1` from inside the decoder instead of calling
+  `exit(1)`; `read_pt_len()` / `read_c_len()` already propagate it to
   `LH5Decode()`.
 * The match-copy loop in `LH5Decode()` is bounded: a match that would write
   past `OutputBufferSize` fails instead of overflowing the output mapping.
@@ -120,7 +121,7 @@ the pinned upstream commit, so it can be offered upstream unchanged.
 
 ### 0002 - validate the part header, bound the sizes, keep the chain
 
-The AMI95 loop now validates before it maps or copies anything:
+The AMI95 loop validates before it maps or copies anything:
 
 * the part address (an absolute ROM address, `PrePart`/`Begin`) must lie inside
   the mapping `BIOSOffset..BIOSOffset+BIOSLength`, with room for a part header;
@@ -215,7 +216,8 @@ builds reject the part before the mapping exists.
 
 ```sh
 git clone https://github.com/coreboot/bios_extract.git /tmp/bios_extract-src
-git -C /tmp/bios_extract-src checkout 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0
+# the full hash of the pinned commit is recorded under History notes
+git -C /tmp/bios_extract-src checkout <pinned-commit>
 for p in hw/bios_extract/patches/0*.patch; do
     git -C /tmp/bios_extract-src -c core.autocrlf=false apply -p1 "$p"
 done
@@ -262,8 +264,8 @@ python hw\bios_extract\tests\selftest.py --tool hw\bios_extract\msvc\bios_extrac
 *literal-only* one is 30 lines and decisive: every literal is an 8-bit canonical
 code, so a block is 16 bits of symbol count, the "all lengths 8, no matches"
 table headers, then 8 bits per byte.  The stream is produced by the committed
-script and was validated by decoding it with the unpatched upstream tool before
-any fix existed; the patched tool must expand it exactly.  That is enough to
+script and decodes identically under the unpatched upstream tool; the patched
+tool must expand it exactly.  That is enough to
 prove the decoder path, the length bound and the good-part regression.
 
 **CI.**  `verify.yml` runs this on every push in two jobs:
@@ -279,7 +281,7 @@ and the same self-test, so the MSVC path is kept honest too).
 Measured with the MSVC build on Windows (the Linux build is the same sources;
 CI builds and self-tests it).  Working on a copy, original untouched:
 
-| | before the fix | after the fix |
+| | unpatched upstream | patched fork |
 |---|---|---|
 | exit status | 0 | **1** |
 | `amipci_1969_1083.rom` | 51,753,006-byte zero file | **not written** |
@@ -305,7 +307,7 @@ stop-at-the-first-error fix would have lost - all decode identically:
 The first twelve outputs (including the decoded SLAB, `7EEB58AE6FC01826...`)
 and the 262,144-byte `amiboot.rom` carve (`1B2D8BAD84A7E8FE...`) are identical
 too: 22 of 22 comparable files, 0 differences.  The false entry is the only
-part that changed behaviour, and it now changes it by *not* being extracted.
+part whose behaviour differs: it is *not* extracted.
 
 ---
 
@@ -353,18 +355,25 @@ warranty of merchantability or fitness for a particular purpose.
 * **The two-faked-bytes tolerance** is validated on this image's 14 LH5 parts
   (all needed 0).  A future encoder that pads a stream differently could need
   more; the message names the count.
-* **Only `0a7bc1d` is verified.**  The patches are small and localised and will
-  probably apply to nearby upstream revisions with fuzz, but only the pinned
-  commit is tested.
+* **Only the pinned upstream commit is verified.**  The patches are small and
+  localised and will probably apply to nearby upstream revisions with fuzz, but
+  only the pinned commit is tested.
 * **The MSVC shim is not POSIX.**  Its `mmap()` is a heap emulation with a
   256 MiB cap; the Linux build is the reference for library behaviour.
 * The 22-file byte-identity claim was measured with the Windows build; the CI
   job builds the same sources on Linux and runs the fixture self-test, but the
   ROM comparison itself is a one-off (section 7).
 
+## History notes
+
+* The pinned upstream commit of the fork is
+  `0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0`
+  (`dell_inspiron_1100_unpacker: Add module type 0x52`).
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-08 | f3451fd | feat(bios_extract): fork the AMI95 extractor and bound the part chain |

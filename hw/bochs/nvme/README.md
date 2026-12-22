@@ -129,7 +129,7 @@ GPT/ESP target (`mkgptdisk.py --zero-stage1`), flips one byte in the target's
 COM1 and no NVMe bind/read/write in the model log.  Exit code 0 means the
 requested mode passed.
 
-## Measured evidence (2026-12-12)
+## Measured evidence
 
 Local MSVC build of the pinned baseline + all 17 patches, Bochs `rombios`,
 `core2_penryn_t9600`, 1 GiB, `ips=400000000`, patch-0017 controller backed by
@@ -199,10 +199,17 @@ the same 18-patch Bochs build, the autotest menu build, `mk_bootusb.py`,
 this script with `-Negative` as the second step.  The manual rig is the
 documented evidence until that job exists.
 
+## History notes
+
+* The measured evidence above is the local capture of 2026-12-12: an MSVC build
+  of the pinned baseline plus all 17 patches, Bochs `rombios`,
+  `core2_penryn_t9600`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | c9b6aca | hw/bochs: add a simple NVMe controller (patch 0017) and prove the DUET driver |

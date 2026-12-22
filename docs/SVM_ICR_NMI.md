@@ -8,7 +8,7 @@ One image carries both back-ends and the CPU gate selects one at runtime from
 the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
 Scope: worktree `tmp/nmi-doorbell/repo` (branch `task/nmi-doorbell`, base
-`task/icr-capture` `48084e0`, plus the `task/icr-doorbell` `54042f3` docs/test
+`task/icr-capture`, plus the `task/icr-doorbell` docs/test
 cherry-picked), scratch `G:\nmi-doorbell`.  Two models, both the local patched
 16-patch Bochs with `BX_SUPPORT_SVM=1`, `turion64_tyler`:
 
@@ -78,7 +78,7 @@ is never dropped.
 **Why the intercept is never dropped** is a measured counterfactual, not a
 preference.  Drop `SVM_INTERCEPT_NMI` once every parked AP carries a `VV`
 (`SvmApVvDoorbellDisarm()`, on the theory that the doorbell has no work left)
-and WinPE AMD-V run **50348414996** (`0bd941f`) hits the race: the capture
+and the WinPE AMD-V cell hits the race: the capture
 resolves on the first ring while the AP is still ringing during the BSP's scan,
 the pending NMI sits latched at the sender, the `[AP-VV-DB] drop` clears the
 guard, and the guest takes that NMI as a hardware one - Windows bugchecks
@@ -444,7 +444,7 @@ python hw\svm\gen_ap_park_blob.py --nasm <copy>\nasm.exe `
   `mSvmApPrepared`, and `gSvmVcpu[Cpu].Data` through `SvmApStatus()`) must be
   published in `SvmArmDeferredLaunch` right after `SvmApPrepareLaunch`, not
   only from `SvmApParkAfterEbs` (which runs after the launch).  The first
-  product run of this round failed exactly there.
+  product run failed exactly there.
 * **The opportunistic arm runs on every exit, including `0x61`.**  Exclude
   the NMI exit from it, and make the arm idempotent, or the doorbell logs
   "armed via sender exit" on its own exit and restarts the TSC window.
@@ -461,10 +461,21 @@ python hw\svm\gen_ap_park_blob.py --nasm <copy>\nasm.exe `
 * **The NMI latch is one bit.**  `COALESCE` is a real architectural case, not
   a test bug; the run above reproduces it deterministically in the model.
 
+## History notes
+
+* The NMI work ran on branch `task/nmi-doorbell`, based on `task/icr-capture`
+  `48084e0` with the `task/icr-doorbell` `54042f3` docs/test cherry-picked
+  (2026-12-10).
+* WinPE AMD-V run **50348414996** (2026-12-18, commit `0bd941f`) hit the race:
+  the capture resolved on the first ring while the AP was still ringing, the
+  pending NMI sat latched, and dropping the intercept delivered it as
+  `NMI_HARDWARE_FAILURE` (0x80).
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |

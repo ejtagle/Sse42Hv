@@ -68,14 +68,14 @@ the guest's own `VMRUN`, and the terminal HLT exit never reaches it.  What the
 machine does *after* the stop is not a resume of the guest; it is the firmware
 unwinding from the launch point.
 
-### 1.1 The recovered capture, and the gap this round closed
+### 1.1 The capture, and the stronger check
 
-The first capture of this proof (`bb108b4`) printed `ticks=11` on each wake
+The recovered capture printed `ticks=11` on each wake
 line, but read the tick counter **after** the post-HLT COM1 output.  That
 proved the timer was running and the guest went on, not that an interrupt had
 caused the resume: the timer fires again while the line is printing, so the
 number would be nonzero even if the guest had resumed with nothing pending.
-The payload now reads the counter **immediately after** the `HLT`, before any
+The payload reads the counter **immediately after** the `HLT`, before any
 output, and fails if it is zero (section 4.1).  The run in section 4 is the
 stronger one.
 
@@ -337,10 +337,17 @@ this branch.
   forever; a single-CPU guest that does that is stuck by architecture, not by
   the VMM.
 
+## History notes
+
+* The first capture of this proof (commit `bb108b4`, 2026-12-11) printed
+  `ticks=11` on each wake line but read the tick counter after the post-HLT
+  COM1 output; the payload now reads it immediately after the `HLT`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |

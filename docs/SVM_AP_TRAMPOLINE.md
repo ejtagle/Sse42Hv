@@ -8,10 +8,8 @@
 > One image carries both back-ends and the CPU gate selects one at runtime from
 > the CPUID vendor string; current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Date: 2026-12-10, with the 18-build Windows survey in §4 and a second,
-independent Windows/Linux survey.  Branch
-`task/ap-trampoline` at `7b78d5b` (base `origin/master` `624ded3`, the merge of
-`task/ap-park-phase-a`).  Linux source: kernel 6.10.14 files fetched from
+The 18-build Windows survey in §4 and a second, independent Windows/Linux
+survey underpin this page.  Linux source: kernel 6.10.14 files fetched from
 `gregkh/linux v6.10.14` into `G:\ap-trampoline\linux`.
 Windows: `ntoskrnl.exe` and `hal.dll` from the WinPE `BOOT.WIM`
 (`work\duet\winpe\SOURCES\BOOT.WIM`), SHA256 equal to
@@ -23,7 +21,8 @@ the repo, or retained as an asset — only hashes and conclusions are recorded
 16-patch local build `G:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe`,
 2,686,464 B, SHA256 `2A2B63534AE9B41FECEEA608D77AD40F3A1D6E0391BF8530B14D0741B53C3264`,
 `BX_SUPPORT_SVM=1`, `turion64_tyler`, 3 CPUs, `ips=1e9`.  No product code was
-changed; the refusal is untouched, and the Bochs series was then the 16 patches (17 since patch 0017, 2026-12-12).
+changed; the refusal is untouched, and the Bochs series is the 17 patches
+including patch 0017.
 
 **One-line answer.**  Both operating systems keep **one** trampoline in
 reserved physical memory per boot (normally below 1 MiB) and never move it:
@@ -428,7 +427,7 @@ exercises.
 
 ---
 
-## 4. Windows low-stub build survey (18 x64 builds, 2026-12-10)
+## 4. Windows low-stub build survey (18 x64 builds)
 
 This section is the evidence behind §2.3 and §3.2–§3.4, and the gate in §4.6.
 Seventeen x64 `ntoskrnl.exe` builds were downloaded from
@@ -918,10 +917,19 @@ The rig's own source is `tools/ap-trampoline/apcache.asm`; the log is
 `docs/logs/svm-ap-trampoline-cache.txt`; the Bochs timeline is
 `docs/logs/svm-ap-trampoline-timeline.txt`.
 
+## History notes
+
+* This investigation is dated 2026-12-10.  It ran on branch
+  `task/ap-trampoline` at `7b78d5b`, based on `origin/master` `624ded3` (the
+  merge of `task/ap-park-phase-a`).
+* At the time the Bochs series was the 16 patches; patch 0017 (2026-12-12)
+  made it 17.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |

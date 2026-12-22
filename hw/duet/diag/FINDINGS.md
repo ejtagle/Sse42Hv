@@ -1,23 +1,23 @@
 # Native USB on DUET: what the artefacts say, and the instrument that settles it
 
-> **Dated investigation record (rounds 2026-12-09 to 2026-12-11).**  The rounds
-> below record what each diagnostic measured at the time; for the current state
-> see [`README.md`](README.md) and [`../README.md`](../README.md).
+> **Diagnostic findings.**  The sections below record what the diagnostic
+> instrument measured; for the current state see [`README.md`](README.md) and
+> [`../README.md`](../README.md).
 
-Round 2026-12-09.  Scope: **diagnosis**, not a re-land.  The brief that opened
-the round assumed the native USB stack had been removed because binding EHCI
-clears the BIOS's legacy bit; the record says otherwise, and the user's field
-observation ("with the USB stack present on the EDK, no volumes were
-enumerated at all") is the fact to explain.
+Scope: **diagnosis**, not a re-land.  The working assumption to test was that
+the native USB stack had been removed because binding EHCI clears the BIOS's
+legacy bit; the record says otherwise, and the user's field observation ("with
+the USB stack present on the EDK, no volumes were enumerated at all") is the
+fact to explain.
 
 Everything below is either **measured** (byte counts, hashes, Bochs screens,
 run ids) or **read** (source/DEC/FDF/PCD values).  Nothing is inferred about
-the board: no board was available in this round.
+the board: these measurements did not use a board.
 
 ## 1. Was the stack in the firmware volume at all?  Yes — measured
 
-The pre-removal volume is still in git (`hw/blobs/duet/fv/DUETEFIMAINFV.Fv` at
-`ffa4d29`, 1,048,576 B, sha256 `999D54D8…F0699`).  Enumerating its FFS files
+The pre-removal volume is in git (`hw/blobs/duet/fv/DUETEFIMAINFV.Fv`,
+1,048,576 B, sha256 `999D54D8…F0699`).  Enumerating its FFS files
 (`/opt` none; the tree's `.inf` FILE_GUIDs were used to name each file):
 
 ```
@@ -27,7 +27,7 @@ The pre-removal volume is still in git (`hw/blobs/duet/fv/DUETEFIMAINFV.Fv` at
 0x0C6268  UsbKbDxe.inf              15,196
 0x0C9DC8  UsbMassStorageDxe.inf     13,948
 0x0B1B28  ScsiDisk.inf              28,060   (+ ScsiBus, AtaBus, AtaAtapiPassThru)
-0x0E3628  BiosBlockIoDxe.inf        12,308   (the CSM INT13 thunk of that round)
+0x0E3628  BiosBlockIoDxe.inf        12,308   (the CSM INT13 thunk)
 0x0E6640  Fat.inf                   28,604
 0x0D8D48  DiskIoDxe.inf              8,188
 0x0DB9C8  PartitionDxe.inf          15,388
@@ -46,7 +46,7 @@ Consequences for the four mechanisms on the checklist:
 | 1 | companion driver missing from the FV | **not this image**: UHCI and EHCI are both present.  Note: `edk2-stable201808` has **no `OhciDxe` at all** (only `UhciDxe`, `EhciDxe`, `XhciDxe`), so an OHCI board would genuinely have no native driver — irrelevant to an ICH7 board. |
 | 2 | BDS asked too early | **not a race**: `UsbBusDxe` (201808) enumerates *synchronously* inside `UsbBusStart()`, with `gBS->Stall()` delays and no timer event, so by the time `ConnectController` returns the device is there or it is not. |
 | 2b | BDS never connects the controller (`BootOrder` gate) | **measured and rejected**: patch 0006 made `BdsLibConnectAll()` unconditional in `BdsEntry.c:202`, and a rebuilt volume with that hunk reverted (`-PreFixedBds`) produced the *same* screen — a `UsbIo` appeared at 17.0 s in both.  DUET's console device path list also contains `gUsbClassKeyboardDevicePath` (`DuetPkg/Library/DuetBdsLib/PlatformData.c:48`), so `BdsLibConnectAllDefaultConsoles()` connects the host controllers on its own. |
-| 3 | SMM / legacy-support handoff | **was a live defect in the tree this round found**; fixed in patch 0009, see §3. |
+| 3 | SMM / legacy-support handoff | **the handoff is disabled without the PCD**; patch 0009 restores it, see §3. |
 | 4 | controller not visible / device elsewhere | the instrument answers this per port, see §2. |
 
 ## 2. The instrument: `DuetPkg/UsbDiagDxe` (diagnostic build only)
@@ -101,26 +101,24 @@ WORLD 3: driver bound, NO root-hub port reports a connection
 Both screens are the instrument working: it names the controller, the bound
 driver, the port state and the missing producer.
 
-**CORRECTION (2026-12-09, release round): `cls=8/6/80` was decimal 80 = 0x50,
-not UAS.**  The row printed the protocol with `%d`, and the Bochs disk model
-reports the Bulk-Only interface, protocol **0x50**; decimal 80 is that same
-value.  The earlier reading of this screen ("the model gave 8/6/80, UAS, and
-the driver skipped it") was wrong, and so was the inference that a UAS stick
-would explain the board's `No media found`.  The instrument now prints class,
-subclass and protocol in **hex** (`cls=08/06/50`) and prints the two
-mass-storage verdicts in words (non-BOT protocol vs BOT-present-but-no-volume),
-so this misreading cannot recur.  The `WORLD 5` in the run above is a BOT
-interface on a **UHCI full-speed** model that produced no BlockIo: the
-protocol is the one the driver wants, so the failure is in `Start()`, the BOT
-reset/media state, the partition table or FAT - not a protocol mismatch.  On
-the EHCI model the same device enumerated and then the model dropped the port
-(`WORLD 3`); the 2026-12-05 probe with `speed:high, proto:bbb` bound it (four
-`BlockIo`, two volumes), so neither screen is evidence about the board.
+**`cls=8/6/80` is decimal 80 = 0x50, not UAS.**  The row prints the protocol
+with `%d`, and the Bochs disk model reports the Bulk-Only interface, protocol
+**0x50**; decimal 80 is that same value, and a UAS stick does not explain the
+board's `No media found`.  The instrument prints class, subclass and protocol
+in **hex** (`cls=08/06/50`) and prints the two mass-storage verdicts in words
+(non-BOT protocol vs BOT-present-but-no-volume), so the protocol cannot be
+misread.  The `WORLD 5` in the run above is a BOT interface on a **UHCI
+full-speed** model that produced no BlockIo: the protocol is the one the driver
+wants, so the failure is in `Start()`, the BOT reset/media state, the partition
+table or FAT - not a protocol mismatch.  On the EHCI model the same device
+enumerated and then the model dropped the port (`WORLD 3`); a probe with
+`speed:high, proto:bbb` binds it (four `BlockIo`, two volumes), so neither
+screen is evidence about the board.
 
-The 2026-12-05 probe with the same Bochs build and `speed:high, proto:bbb` did
-bind (four `BlockIo`, two volumes, booted from the stick), so the UHCI
-full-speed result is a harness limitation of *this* configuration, not a
-firmware finding - it is recorded as such, not as evidence about the board.
+A probe with the same Bochs build and `speed:high, proto:bbb` binds (four
+`BlockIo`, two volumes, booted from the stick), so the UHCI full-speed result is
+a harness limitation of *this* configuration, not a firmware finding - it is
+recorded as such, not as evidence about the board.
 
 ## 3. The legacy-support handoff is PCD-gated, and the current tree disables it
 
@@ -136,15 +134,14 @@ and the same gate on UHCI (`MdeModulePkg/Bus/Pci/UhciDxe/Uhci.c:1692` →
 `UhciTurnOffUsbEmulation()` → clear `USB_LEGKEY` at PCI 0xC0).
 
 `MdeModulePkg.dec` defaults `PcdTurnOffUsbLegacySupport` to **FALSE**.
-Patch `0005` set it TRUE in `DuetPkgX64.dsc`; patch `0008` **deleted the
-`[PcdsFeatureFlag]` section**.  So any re-add of the USB drivers into the
-current tree without restoring that PCD keeps the BIOS's SMM owner in place and
-never performs the handoff.
+Patch `0009-duetpkg-restore-usb-legacy-handoff-pcd.patch` sets it TRUE in
+`DuetPkgX64.dsc`; without that PCD the BIOS's SMM owner stays in place and the
+handoff never happens.
 
-**Fixed in patch `0009-duetpkg-restore-usb-legacy-handoff-pcd.patch`.**  It
-restores the section with a "DO NOT DELETE" comment; `build_usb_diag.ps1` no
-longer adds the PCD itself and instead *fails* if the platform DSC does not set
-it, and it can remove it only with `-LegacyPcdOff` (a labelled A/B fixture).
+**Patch `0009-duetpkg-restore-usb-legacy-handoff-pcd.patch`** restores the
+section with a "DO NOT DELETE" comment; `build_usb_diag.ps1` does not add the
+PCD itself and instead *fails* if the platform DSC does not set it, and it can
+remove it only with `-LegacyPcdOff` (a labelled A/B fixture).
 Measured in Bochs with the diagnostic volume built twice from the same source
 and the `-ClearLegacy` A/B fixture (it erases an unbound controller's legacy
 register, because Bochs's SeaBIOS claims EHCI itself and would otherwise mask
@@ -183,7 +180,7 @@ keyboard — i.e. the serial terminal is a console input device in this build.
 A serial *input* test (bytes into COM1) was not run; the count is the evidence
 available here.
 
-## 5. FV budget: measured, and it is not the blocker the brief feared
+## 5. FV budget: measured, and it is not the blocker
 
 The FV is not a fixed 852 KiB region: GenFds sizes it by content, rounded up to
 its `BlockSize` (0x10000).  Measured:
@@ -192,7 +189,7 @@ its `BlockSize` (0x10000).  Measured:
 |---|---|---|---|---|---|
 | shipped (INT13 only) | 42 | 851,968 (0xD0000) | 40,426 | 483,328 | 398,794 |
 | + UHCI, EHCI, UsbBus, UsbKb, UsbMassStorage, UsbDiag, no INT13 | 48 | 917,504 (0xE0000) | 18,096 | 483,328 | 427,607 |
-| + the same, INT13 kept (earlier measurement) | 48 | 917,504 | 2,650 | 483,328 | 431,398 |
+| + the same, INT13 kept | 48 | 917,504 | 2,650 | 483,328 | 431,398 |
 
 The USB stack's files measure 84,844 B (UHCI 16,412 + EHCI 19,292 + UsbBus
 19,996 + UsbKb 15,196 + UsbMassStorage 13,948); `UsbDiagDxe` is 18,468 B.
@@ -239,25 +236,25 @@ On the target board's AMI setup, one boot each, with the same stick:
 Record which change moves the screen from `WORLD 3/5` to `OK`; that names the
 mechanism without a debugger.
 
-## 8. What was *not* done in this round
+## 8. Scope: what the diagnostic does not change
 
 * No shipped FV, blob, workflow or boot-menu change: the diagnostic is a
   separate platform variant (`DuetPkgUsbDiag.fdf` / `DuetPkgX64UsbDiag.dsc`)
   generated into a scratch tree; the shipped volume and its hash are untouched.
   The three regressions (config save/reload, install MBR/VBR/ESP + installed
   boot, NVF persistence) therefore run against unchanged shipped bytes; no CI
-  run was triggered from this host (no push credentials, see the round report).
+  run is triggered from this host.
 * `NVF` over a native USB medium: patch 0001 discovers the store by matching
   the first sector against the four legacy-IDE channels.  A native USB volume's
   device path has no `Ata()` node, so the discovery would not match and the
   runtime flush would report `raw=0`.  The diagnostic volume re-adds USB *in
   addition to* INT13, so NVF keeps working through INT13; extending the probe to
-  a USB-backed `BlockIo` is a patch-0001 change and is not in this round.
+  a USB-backed `BlockIo` is a patch-0001 change and is not part of this diagnostic.
 
-## v2 (2026-12-10): the PCI map, and what it measured in Bochs
+## v2: the PCI map, and what it measures in Bochs
 
-The diagnostic grew a third question - *is the controller on the bus at all?* -
-because the board reported WORLD 1 while Linux/Windows list all five ICH7
+The diagnostic's third question is *is the controller on the bus at all?* -
+the board reported WORLD 1 while Linux/Windows list all five ICH7
 controllers.  v2 adds a PCI block to page 1, two more pages (the full PciIo
 handle list with BAR attributes, and the raw config space of bus 0) and the
 1d fn0-7= presence mask; all pages are dumped to COM1.
@@ -310,19 +307,19 @@ What that proves, and what it does not:
   condition patch 0013 fixes; the board's v2 photograph is what confirms that
   condition on the board.
 
-## v3 (2026-12-10): the 17-block diagnostic image, and the panic that was not the envelope
+## v3: the 17-block diagnostic image, and the panic that was not the envelope
 
 The v2 pages add enough code to push the unified thirteen-patch volume from 16
-to **17 blocks**, so the shipped loader's `0x73000` page table no longer has
+to **17 blocks**, so the shipped loader's `0x73000` page table does not have
 room for the compressed payload.  Measured from the clean patched tree
-(`edk2-stable201808` at `cb5f4f45` + patches 0001-0013, VS2019 14.29,
+(`edk2-stable201808` + patches 0001-0013, VS2019 14.29,
 Python 2.7.18, NASM 2.16.03, BaseTools `bt32`):
 
 | | measured |
 |---|---:|
 | `DUETEFIMAINFV.Fv` | **1,114,112 B (17 x 64 KiB)**, 50,856 B free, SHA256 `CF8B726B...2E607174` |
 | `Efildr20Pure` | **476,821 B (0x74695)** |
-| page-table file offset | **0x78000** (was 0x73000) |
+| page-table file offset | **0x78000** (the shipped volume: 0x73000) |
 | page-table runtime base / end | **0x98000 / 0x9E000** |
 | `Efildr20` | **516,096 B (0x7E000)**, SHA256 `7A2E3AA3...738A20E2` |
 
@@ -330,23 +327,23 @@ Python 2.7.18, NASM 2.16.03, BaseTools `bt32`):
 `EFI_PAGE_BASE_OFFSET_IN_LDR` in `GenPage.c`, the two immediates in each of
 `St16_64.com`/`St32_64.com`/`Start64.com` (`0x98000` at offset 0x306, `0x78000`
 at 0x344), and the three `GenPage.exe` calls in `PostBuild.bat` (`-f 0x78000
--b 0x98000`).  The then-shipped FV (`C9AC7280...`, the 0013-era pin, since
-re-pinned to `7E12BCDE...`) and its `C27A16BF...` loader are not touched.
+-b 0x98000`).  The diagnostic build does not touch the shipped FV or its
+loader.
 
 Reproducibility on this host: a build from a deleted `Build/` tree and a
-GenFds/PostBuild rerun on the completed tree both produced the same
+GenFds/PostBuild rerun on the completed tree both produce the same
 `DUETEFIMAINFV.Fv` (`CF8B726B...2E607174`) and the same `Efildr20`
 (`7A2E3AA3...738A20E2`); the image assembled from that loader with
 `mk_bootusb.py --diag` is 269,980,672 B, SHA256
 `71A24A790D5AF309BC607334E3E2F83DC5D83DDFC2CF25C76CFEAE341AB58213`.
 `Efildr20` is not promised byte-reproducible in general (PostBuild
-LZMA-compresses PE files), but these two runs agree; the FV is the
+LZMA-compresses PE files), but the two builds agree; the FV is the
 reproducibility contract, as for the shipped volume.
 
-### The earlier panic was a truncated loader, not the 17 blocks
+### The panic was a truncated loader, not the 17 blocks
 
-The first 17-block artifact (`tmp/0013-build/out-diag`, 2026-12-10 07:19)
-already had the 17-block FV but its `Efildr20Pure` was **36,970 B**, not
+A 17-block artifact (`tmp/0013-build/out-diag`) had the 17-block FV but its
+`Efildr20Pure` was **36,970 B**, not
 476,821 B.  Its PostBuild log is the proof:
 
 ```
@@ -366,7 +363,7 @@ in Bochs's APIC model at t=32 s:
 ```
 
 That is the truncated loader executing, **not** the 17-block FV failing to fit.
-The script now refuses to report an image unless `DxeCore.efi` exists,
+The script refuses to report an image unless `DxeCore.efi` exists,
 `Efildr20Pure <= offset`, and `Efildr20 == offset + 0x6000`.
 
 ### Bochs proof of the 17-block image
@@ -394,11 +391,10 @@ The screen is text-mode (the diagnostic driver paints `0xB8000`), so this run
 does not exercise the VBE painter; that is the `[D]` menu's path, covered by
 `docs/screenshots/diag-page-gfx-800x600.png`.
 
-A cosmetic defect found while checking the pages: page 2's header was
-`SSE42HV PCI MAP 1/3` (copy-paste), which would mislabel the board photograph;
-it is now `2/3`.
+Page 2's header is `SSE42HV PCI MAP 2/3` (a copy-paste of `1/3` would
+mislabel the board photograph).
 
-## v4 (2026-12-10): why the board screen went black, and the GOP painter
+## v4: why the board screen went black, and the GOP painter
 
 The board's 17-block image painted its early frame (the `1d fn0-7=PPPP---P`
 page) and then the display went black after two or three seconds; it never
@@ -427,10 +423,10 @@ and `SetMode` on it forwards to the `BiosVideo` VBE GOP.  From that moment the
 setup front page paints through `ConOut` into `0xB8000` and this driver does the
 same - and **nothing scans out 0xB8000**.  The screen is not resetting,
 halting, or receiving a fault: it is a video-mode transition the instrument
-never followed.  That is why "it never reaches FINAL" was a misreading - COM1
+never followed.  The "it never reaches FINAL" reading is a misreading - COM1
 says `t=25.0s ... FINAL` in the same run whose screen is blank.
 
-**Reproduction (old image, Bochs, `slot1=pcivga`)**
+**Reproduction (image without the GOP painter, Bochs, `slot1=pcivga`)**
 
 * COM1: `SSE42HV USB DIAG v2 ... t=25.0s samples=50 FINAL`, `WORLD 3`.
 * `0xB8000` dump: 2,025 bytes of spaces - BDS's `ClearScreen` after the mode
@@ -439,7 +435,7 @@ says `t=25.0s ... FINAL` in the same run whose screen is blank.
   the adapter's live window is `0xC0000000-0xC0FFFFFF`, and the frame there is
   flat too.  There is no report on the surface the operator sees.
 
-**Fix: paint the report on both surfaces.**  `UsbDiagDxe` now writes the same
+**The report is painted on both surfaces.**  `UsbDiagDxe` writes the same
 80x25 rows to the active GOP as well as to `0xB8000` (an 8x16 font taken from
 the driver's own panic-screen font, integer 1x/2x scale, cell-centred).  The
 GOP is looked up on `gST->ConsoleOutHandle` first (the surface BDS itself
@@ -448,31 +444,52 @@ unchanged, so a machine whose BDS never switches (or has no GOP) still shows
 the report on the VGA text buffer.  The final paint happens inside the timer
 callback before the freeze, so BDS cannot switch the mode again afterwards.
 
-**A/B, same image and Bochs configuration (test image, old vs new source)**
+**A/B, same image and Bochs configuration (GOP painter off vs on)**
 
 | build | display capture | COM1 |
 |---|---|---|
-| old | `BX_VGA_RGB: capture FAILED (FLAT-FRAME)` (no frame written) | `FINAL` at t=25.0 s |
-| new | `BX_VGA_RGB: frame 0xc0000000 800x600x32 = 1920000 bytes, 3 distinct byte values`; the PNG shows the report (17,765 non-black pixels) | `FINAL` at t=25.0 s |
-| new, no `slot1=pcivga` | `BX_VGA_DUMP` final screen is the report (text-mode path unchanged) | `FINAL` at t=25.0 s |
+| no GOP painter | `BX_VGA_RGB: capture FAILED (FLAT-FRAME)` (no frame written) | `FINAL` at t=25.0 s |
+| GOP painter | `BX_VGA_RGB: frame 0xc0000000 800x600x32 = 1920000 bytes, 3 distinct byte values`; the PNG shows the report (17,765 non-black pixels) | `FINAL` at t=25.0 s |
+| GOP painter, no `slot1=pcivga` | `BX_VGA_DUMP` final screen is the report (text-mode path unchanged) | `FINAL` at t=25.0 s |
 
 The 3 distinct byte values are the painter's palette: `0x00` background,
 `0xAA` body (`DIAG_TEXT_ATTR` 0x07) and `0xFF` header (`DIAG_HEAD_ATTR` 0x0F).
-The diagnostic FV in that new test image is `D82150D3...` (1,114,112 B,
+The diagnostic FV in the test image with the GOP painter is `D82150D3...` (1,114,112 B,
 48,008 B free) and its `Efildr20` is `8CE1EE8A...` (516,096 B); the old
-17-block image was FV `CF8B726B...` / loader `7A2E3AA3...`.  The
-**then-shipped** FV (`C9AC7280...`, the 0013-era pin) and loader
-(`C27A16BF...`) are untouched.
+17-block image was FV `CF8B726B...` / loader `7A2E3AA3...`.  The shipped FV
+and loader are untouched.
 
 **Conclusion for the operator:** the black screen is the **video mode**, not
-the instrument, not a BDS failure and not a hardware fault.  The new image
-keeps the report visible after BDS leaves VGA text mode; the old image's COM1
-output was always complete.
+the instrument, not a BDS failure and not a hardware fault.  The image with
+the GOP painter keeps the report visible after BDS leaves VGA text mode; the
+COM1 output is complete either way.
+
+## History notes
+
+* The investigation rounds ran from 2026-12-09 to 2026-12-11; the opening
+  2026-12-09 round was scoped as diagnosis, not a re-land.
+* The pre-removal volume (`hw/blobs/duet/fv/DUETEFIMAINFV.Fv`) was at commit
+  `ffa4d29`; the v3 build used `edk2-stable201808` at `cb5f4f45`.
+* The 2026-12-09 release round corrected the `cls=8/6/80` reading: the row
+  printed the protocol with `%d`, so decimal 80 was the Bulk-Only protocol
+  0x50, not UAS.  The earlier reading ("the model gave 8/6/80, UAS, and the
+  driver skipped it") and the inference that a UAS stick would explain the
+  board's `No media found` were wrong.
+* The 2026-12-05 probe with the same Bochs build and `speed:high, proto:bbb`
+  bound the device (four `BlockIo`, two volumes, booted from the stick).
+* Patch 0005 set `PcdTurnOffUsbLegacySupport` TRUE in `DuetPkgX64.dsc`;
+  patch 0008 deleted the `[PcdsFeatureFlag]` section; patch 0009 restored it.
+* The v2, v3 and v4 revisions are dated 2026-12-10.  The first 17-block
+  artifact was `tmp/0013-build/out-diag`, 2026-12-10 07:19.
+* At the v3 round the then-shipped FV was `C9AC7280...` (the 0013-era pin,
+  since re-pinned to `7E12BCDE...`) with loader `C27A16BF...`; the cosmetic
+  page-2 header defect (`1/3` printed where `2/3` was meant) was corrected then.
 
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
 | 2026-12-10 | 55f5618 | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |

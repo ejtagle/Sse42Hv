@@ -24,10 +24,10 @@ have:
    guest's first intercept ended the run, so a real OS AP (kernel code, its own
    page tables, MSRs, idle HLTs) had nowhere to go.
 
-(2) already existed when this work started: the VV cascade
-(`docs/SVM_AP_CASCADE.md`) resolves the vector by scanning the guest's own
-real-mode trampoline, reusing a boot cache, or sampling the sender's ICR on a
-PAUSE/RDTSC window forced by the AP's NMI doorbell.  (1) and (3) are this round.
+(2) is provided by the VV cascade (`docs/SVM_AP_CASCADE.md`): it resolves the
+vector by scanning the guest's own real-mode trampoline, reusing a boot cache,
+or sampling the sender's ICR on a PAUSE/RDTSC window forced by the AP's NMI
+doorbell.  (1) and (3) are this arm.
 
 ## 2. The design
 
@@ -139,8 +139,8 @@ INIT triggered it: the OS's trampoline does not move during a boot, so a second
 bring-up of the same AP (or the next AP) needs neither the ICR nor the doorbell.
 The NMI intercept itself is never dropped: it stays armed for the guest's whole
 life, so a ring in flight at resolution time is consumed in the host rather than
-delivered to the guest (WinPE run 50348414996 bugchecked `NMI_HARDWARE_FAILURE`
-when it was dropped; the marker is now `[AP-VV-DB] keep`).
+delivered to the guest (dropping it bugchecks the WinPE AMD-V guest with
+`NMI_HARDWARE_FAILURE`; the marker is `[AP-VV-DB] keep`).
 
 ## 3. What was measured
 
@@ -166,9 +166,9 @@ GUEST: SMP-OK
 GUEST: DONE
 ```
 
-(The `[AP-VV-DB]` line read `drop` in the committed capture; the NMI intercept
-now stays armed and the line reads `keep` - see the 2026-12-18 note in §2 and
-`docs/SVM_ICR_NMI.md`.)
+The NMI intercept stays armed and the line reads `[AP-VV-DB] keep`; the
+committed capture retains the earlier `drop` form (see History notes and
+`docs/SVM_ICR_NMI.md`).
 
 The committed capture is `docs/logs/svm-ap-start-2cpu.txt` (with the pre-fix counterfactual), and `docs/logs/svm-ap-s3-2cpu.txt` is the S3 cycle.  `[AP-VECTOR]` is Linux's `trampoline_start` byte for byte (`cli; wbinvd; ljmpw
 $0x9600,$0x1008`), so the scan's vector and the state the AP starts in agree
@@ -209,7 +209,7 @@ markers above:
 
 ## 5. The S3 arm
 
-The S3 cycle re-parks every AP after the package reset (`SvmApS3Repark`) and now
+The S3 cycle re-parks every AP after the package reset (`SvmApS3Repark`) and
 asks the invariant about the set the guest was given, not the old BSP-only pin
 (`SvmHostGuestCpuCount()`), re-installs the NMI gate before the re-park and arms
 the NMI intercept in the wake VMCB, so a re-parked AP's post-resume INIT can
@@ -217,9 +217,8 @@ still give the BSP the exit that runs the resolution (the VV cache is
 invalidated with the sleep).
 
 One defect this arm found, again only with a started AP: **the re-park must
-rebuild the AP's park VMCB, not patch the one in RAM.**  Before this round the
-AP was never started, so its VMCB was always the cold-boot park state and
-re-arming the VMMCALL intercept and RIP was enough.  With a started AP the page
+rebuild the AP's park VMCB, not patch the one in RAM.**  A cold-boot park VMCB
+only needs the VMMCALL intercept and RIP re-armed.  With a started AP the page
 holds the *OS-start* state (CS.base = `VV << 12`, the INIT intercept armed, no
 VMMCALL intercept), and the stub's handshake never runs: the measured symptom is
 `[AP-S3-REPARK]` followed by `[AP-S3-TIMEOUT]` with every status field zero and
@@ -227,7 +226,7 @@ VMMCALL intercept), and the stub's handshake never runs: the measured symptom is
 resume is refused).  `SvmApS3Repark()` now calls `SvmApBuildParkVmcb()` for
 every AP, which is the same builder the cold-boot park used.
 
-**Update (2026-12-21): the arm runs three suspend/resume cycles.**  `boot-linux-amd-s3`
+**The arm runs three suspend/resume cycles.**  `boot-linux-amd-s3`
 boots `guest-s3.bin` built with `S3_CYCLES=3`: `S3INIT: cycle=N/3`,
 `WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1`, `GUEST: S3-CYCLES-OK
 cycles=3`, and `assert-rig.ps1 -Mode svm-linux-s3` requires every cycle's guest
@@ -238,9 +237,8 @@ to the guest's vectors after each wake, the NMI gate is checked against the
 live IDTR on every resume, and the wake page is rebuilt in place at each S3
 entry (the OS had overwritten its GDT copy; the rebuild must not zero the page
 because the BSP root stack is the wake page's stack after a resume) -
-`docs/S3_SVM_AP_RESUME.md` §8.  Rig run **50714417895** is green; the flat
-WinPE AMD-V cell does three real resumes in winpe run **50714417951**
-(`docs/WINPE_VGPU_S3.md` §3.22).
+`docs/S3_SVM_AP_RESUME.md` §8.  The rig is green, and the flat WinPE AMD-V
+cell does three real resumes (`docs/WINPE_VGPU_S3.md` §3.22).
 
 ## 6. What is still model-only, and what a board must confirm
 
@@ -260,10 +258,29 @@ WinPE AMD-V cell does three real resumes in winpe run **50714417951**
 * `EXPECT_CPUS` media, the `[AP-START]`/`[AP-EXIT]` markers and the `svm-linux`
   assertions are CI-side; see `docs/CI.md`.
 
+## History notes
+
+* WinPE AMD-V run **50348414996** (2026-12-18) hit the NMI race: the capture
+  resolved on the first ring while the AP was still ringing, and dropping the
+  intercept delivered the pending NMI as `NMI_HARDWARE_FAILURE` (0x80).  The
+  committed `svm-ap-start-2cpu.txt` capture predates that fix and shows
+  `[AP-VV-DB] drop`; current code emits `[AP-VV-DB] keep`.
+* The three-cycle S3 arm (2026-12-21) was green in rig run **50714417895**;
+  winpe run **50714417951** recorded three real resumes in the flat WinPE
+  AMD-V cell.
+* The earlier S3 re-park defect: before a started AP existed, the park VMCB was
+  always the cold-boot state, so re-arming the VMMCALL intercept and RIP was
+  enough.  A started AP's VMCB holds the OS-start state, which is why
+  `SvmApS3Repark()` rebuilds it with `SvmApBuildParkVmcb()`.
+* (2) already existed when this work started: the VV cascade was already in
+  place and resolves the sender's vector; (1) and (3) are the AP-start arm's
+  work.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |

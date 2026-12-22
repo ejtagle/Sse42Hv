@@ -6,7 +6,7 @@ exit is guaranteed to report, so a poll is a sampling race rather than a
 deterministic capture.
 
 Scope: worktree `tmp/icr-readback/repo` (branch `task/icr-readback`, from
-`origin/master` `39944cc`), scratch `G:\icr-readback`.  Everything below is
+`origin/master`), scratch `G:\icr-readback`.  Everything below is
 measured in the local patched Bochs; no K8/K10 board was used.
 
 **One-line answer.**  The xAPIC ICR at `0xFEE00300` *does* read back the
@@ -345,10 +345,16 @@ through port `0x8900`.  The SVM test used the local patched tree rebuilt with
 `BX_SUPPORT_SVM=1`; the build script is `tools/icr-readback/build-svm.ps1`
 (scratch copy only - the shared tree is not modified).
 
+## History notes
+
+* The read-back work ran on branch `task/icr-readback`, based on
+  `origin/master` `39944cc` (2026-12-10).
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
 | 2026-12-10 | 48084e0 | svm: capture VV from the sender's ICR on a PAUSE/RDTSC clock, start the parked AP at VV<<12 |

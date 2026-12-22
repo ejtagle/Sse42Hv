@@ -1,9 +1,8 @@
 # ISA baseline: what the target CPU can execute, and what our binaries may contain
 
-Status: audit record and machine-checked policy.  Introduced by the 2026-12-07
-ISA audit after the CI-built Linux guest was found to have been compiled for
-x86-64-v3 (BMI2) instead of the Wolfdale/Penryn target; see `docs/CI.md`,
-"The Linux guest arms".
+Status: audit record and machine-checked policy.  It exists because a CI-built
+Linux guest was found to have been compiled for x86-64-v3 (BMI2) instead of the
+Wolfdale/Penryn target; see `docs/CI.md`, "The Linux guest arms".
 
 The point of this file is to answer one question with evidence, not with
 assumptions:
@@ -45,9 +44,9 @@ for the DXE driver is not "Wolfdale" but the **intersection** of the three:
 guest-visible CPUID can be richer than that, because the guest's unsupported
 instructions are emulated.
 
-**The 65 nm claim is now tested, in the emulator.**  `rig.yml`'s `boot-merom`
+**The 65 nm claim is tested, in the emulator.**  `rig.yml`'s `boot-merom`
 job boots the same launcher firmware and the same shipped boot-menu image on
-the Merom model.  Measured 2026-12-08: the KAT battery reports its full total
+the Merom model.  The KAT battery reports its full total
 with `0 failed`, the guest self-test reports `15 passed, 0 failed`, the guest
 CPUID overlay reads back identically to the Penryn run
 (`ecx=0x84B8639D` with SSE4.1/SSE4.2/POPCNT/XSAVE set), and the
@@ -200,7 +199,7 @@ The `[BuildOptions]` override in `Sse42HvDxe.dsc` and
 
 ### 3.1 The flag chain, quoted
 
-Pinned EDK II (`edk2-stable202611`, commit `556dcfb4`), `Conf/tools_def.txt`:
+Pinned EDK II (`edk2-stable202611`), `Conf/tools_def.txt`:
 
 ```
 DEFINE CLANGPDB_X64_TARGET           = -target x86_64-pc-windows-msvc
@@ -280,11 +279,10 @@ in the guest" is an explicit fail-skip condition).
 
 ## 5. The audit result
 
-Audited 2026-12-07 at repository commit `b025265` for the driver and
-`ba10678` for the boot menu (the tree tip while the audit ran; the boot-menu
-commits between the two touch only the menu application).  Every image was
-disassembled with `llvm-objdump -d` (function names from the lld `.map`) and
-classified against the policy above.
+The audit covers the driver and the boot menu at the two audit points recorded
+in the history notes (the boot-menu commits between them touch only the menu
+application).  Every image was disassembled with `llvm-objdump -d` (function
+names from the lld `.map`) and classified against the policy above.
 
 | Binary | Instructions | Disallowed | Reviewed guest probes |
 |---|---|---|---|
@@ -402,9 +400,20 @@ exits 1 and prints all 13 guest probes, e.g.
 
 ## 8. References
 
+## History notes
+
+* The ISA audit was introduced on 2026-12-07, after the CI-built Linux guest
+  was found to have been compiled for x86-64-v3 (BMI2) instead of the
+  Wolfdale/Penryn target.
+* The Merom (`boot-merom`) measurements were taken on 2026-12-08.
+* The audit was run on 2026-12-07 at repository commit `b025265` for the driver
+  and `ba10678` for the boot menu (the tree tip while the audit ran).
+* The pinned EDK II is `edk2-stable202611` at commit `556dcfb4`.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |

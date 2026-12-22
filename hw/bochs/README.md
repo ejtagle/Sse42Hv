@@ -22,14 +22,14 @@ model table and the evidence; the model is patch 0006.
 |---|---|
 | version | `3.1.devel` (`configure.ac`: `VERSION="3.1.devel"`, `VER_DEVFLAG 1`) |
 | `CHANGES` marker | `Changes after Bochs 3.1 release:` / `(up to date with commits done till 15 Nov 2026)` |
-| exact upstream commit | **`8012eb41ac32fbab381307a0f2debe75a59902d9`** (`Fixed convert/resize mode in bximage.`, 2026-11-17 19:47:10 +0100) |
+| exact upstream commit | **`Fixed convert/resize mode in bximage.`** (full hash and date in History notes) |
 | repository | <https://github.com/bochs-emu/Bochs> |
 | baseline we were supplied | `C:\Users\ejtagle\Downloads\ttt\ttt.zip`, SHA256 `90EE8BB2FDEE2F8A97FD1DD3BB2A6F6E7DFF5019714B0880F4BCFDEA557D56C`, subtree `Bochs/` |
 | source root inside it | `Bochs/bochs/` (1246 files) |
 
 The baseline was identified, not assumed: all 1246 baseline files were
 SHA256-compared against the upstream commit tree, and against every candidate
-commit of 13-19 Nov 2026. `8012eb41a` is the unique minimum, with **2 residual
+commit in the surrounding window. The pinned commit is the unique minimum, with **2 residual
 differences and both are pure CRLF-vs-LF rewrites** (no semantic change):
 `build/win32/nsis/bochs.nsi.in` and `patches/bochs-bios-win32.diff` are stored
 with CRLF in the supplied archive and with LF in git.
@@ -50,7 +50,8 @@ this repository for the model patch 0006 adds, chosen to match the CPU class
 
 ```sh
 git clone https://github.com/bochs-emu/Bochs.git
-git -C Bochs checkout 8012eb41ac32fbab381307a0f2debe75a59902d9
+# full hash of the pinned commit is recorded under History notes
+git -C Bochs checkout <pinned-baseline-commit>
 # Bochs source root is Bochs/bochs/
 ```
 
@@ -95,7 +96,7 @@ and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP
 lines - and edits `iodev/devices.cc`, `iodev/Makefile.in`, `plugin.h` and the
 `vs2019` `iodev.vcxproj`, 18 insertions across the four; the series total is
 1754/0 for that patch.  The totals above are the full series applied to the
-pinned baseline and re-measured on 2026-12-14.
+pinned baseline.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -409,11 +410,11 @@ arm proves and what it does not.
 
 The harness could change what a USB disk *is* only at power-on: the bochsrc
 naming `portN=disk, optionsN="path:..."` is read once, and the boot manager's
-`R`/`Esc` rescan used to re-run `OpenVolumes()` only - the mounted FAT volume
+`R`/`Esc` rescan would re-run `OpenVolumes()` only - the mounted FAT volume
 kept the root directory it had read at mount time - so nothing in the rig could
 ask the question in `docs/INSTALL_FLOW.md` section 2: *if an already-enumerated
 device's backing file is replaced, does the menu's rescan see the new
-contents?*  The menu's rescan is now a **deep** one (`ConnectAllDrivers()` then
+contents?*  The menu's rescan is a **deep** one (`ConnectAllDrivers()` then
 `RemountVolumes()`, `hw/release/bootmenu/Sse42HvBootMenu.c`), so the command
 below is what measures whether the mechanism actually works.  This section
 documents the harness command; the measured answers are in `docs/CI.md`.
@@ -454,16 +455,15 @@ also adds **`BX_DBG_BREAK=<path>`**: one byte appended to that file requests
 one break, the same file-tailing model as `BX_KEYINJECT`, with no SIGINT and
 no console. It is inert when the variable is unset.
 
-**First measured answer, before the deep rescan** (2026-12-08, Windows host,
-and hosted `rig` run **47980022017** - `bootmenu-gpt` green with both swap arms
-on the shallow rescan of commit `cef8a60`): the shallow rescan **did** re-read
+**What the shallow rescan measured** (Windows host, hosted `rig` `bootmenu-gpt`
+green with both swap arms on the shallow rescan): the shallow rescan **did** re-read
 the block device - the menu's volume line changed to the new image's FAT
 label - but the firmware's mounted FAT volume still served the **old** file
 list. In the reverse direction the menu kept listing `\shellx64.efi` after it
 had been swapped for an image that did not contain it, now labelled with the
 new volume. That is the measurement that motivated the deep rescan.
 
-**Measured answer after the deep rescan** (2026-12-08, Windows host, the
+**What the deep rescan measures** (Windows host, the
 release-candidate menu built from this tree; `R` presses `ConnectAllDrivers()`
 then `RemountVolumes()` before it re-enumerates):
 
@@ -474,7 +474,7 @@ then `RemountVolumes()` before it re-enumerates):
   connect=Success`, `rescan done volumes=1 remounted=1 refused=0 failed=0`.
   Enter then boots that entry **through the volume the rescan just tore down
   and re-mounted**: `SSE42HV-PROBE-PAYLOAD: started` on COM1.  The probe's
-  `--expect label-only` run now **fails** with `measured 'deep-rescan'`.
+  `--expect label-only` run **fails** with `measured 'deep-rescan'`.
 * reverse (`INSTALL` -> `SSE42HV`): the entry list goes from one
   `\shellx64.efi` entry to **none** - the stale entry the shallow rescan used
   to keep is gone - with the same clean connect-all + remount evidence.
@@ -498,7 +498,7 @@ the run ids and the exact captures.
 call does consult the memory-handler table - it is not a raw RAM copy - but the
 table is keyed by *address*, and a guest may move the address: Linux re-assigns
 the VGA's PCI BAR while it enumerates the bus (measured: tick
-85,422,258,804 in `rig` run 48081617616's `bochs.log`, `Memory access handlers
+85,422,258,804 in the `rig` `bochs.log`, `Memory access handlers
 unregistered: 0x80000000 - 0x80ffffff` immediately followed by
 `Register memory access handlers: 0xc0000000 - 0xc0ffffff` /
 `BAR #0: mem base address = 0xc0000000`).  The loader's
@@ -508,7 +508,7 @@ unregistered: 0x80000000 - 0x80ffffff` immediately followed by
 returns for an address no handler covers.  The adapter had moved its window; no
 pixels were lost by the hook.
 
-The capture now asks the adapter itself:
+The capture asks the adapter itself:
 
 * `bx_vga_c::get_lfb_base()` / `get_lfb_size()` (new, declared on the stub in
   `iodev/iodev.h` and implemented in `iodev/display/vga.{h,cc}`) report the
@@ -705,7 +705,7 @@ log lines (the backing-store line naming the image size, the default RCBA line,
 and the `REJECTED - this model is read-only` line from the program-opcode
 test), so a green run names the mechanism as well as the result.
 
-Locally measured (MSVC build of baseline + the twelve patches the series ended at on 2026-12-09):
+Locally measured (MSVC build of baseline + the twelve patches the series ended at):
 
 ```
 romimage  bios.bin-1.16.0  262144 bytes
@@ -748,7 +748,7 @@ AMI95 fixture at offset 0, `AMIBIOSC` at `size-0x16`, `0800` after it, 0xFF
 elsewhere.  `VtxReadRom`'s own 1/2/4/8 MiB list finds the marker at 1 MiB on
 rung 1; **no size parameter is passed**, and no line of the reader is changed.
 
-Measured locally (MSVC build, `--mode reader`, 2026-12-08):
+Measured locally (MSVC build, `--mode reader`):
 
 ```
 CPU rom   bios.bin-1.16.0  262144 bytes
@@ -767,16 +767,16 @@ pair on every run rather than pinning this value.)
 or the reader on a board; it does prove the unmodified C reader and the
 emulated controller agree end to end.
 
-**Timing hazard: why presence is opt-in, not always-on.**  The first version
-instantiated the device on every 440FX machine.  The extra PCI function at
-`0:1f.0` shifted the timing of the gating GPT/ESP USB-rescan arm enough that
-its first `usbswap` met an OHCI bulk transfer in flight (`rig` run
-`48162532358`, `swap-forward` step: `usbswap: ohci port 1: a bulk transfer is
-in flight; retry when the guest is idle`) and the job went red.  A harness
-feature must not perturb the arms it is not part of, so `BX_ICH7_SPI=1` is
-required to instantiate it; every other arm runs the machine it ran before.
-Future harness devices should default off for the same reason: a few
-microseconds of extra PCI enumeration can move a timing-sensitive boot arm.
+**Timing hazard: why presence is opt-in, not always-on.**  Instantiating the
+device on every 440FX machine would put an extra PCI function at `0:1f.0`;
+that shifts the timing of the gating GPT/ESP USB-rescan arm enough that its
+first `usbswap` can meet an OHCI bulk transfer in flight (`usbswap: ohci port 1:
+a bulk transfer is in flight; retry when the guest is idle`) and the job goes
+red.  A harness feature must not perturb the arms it is not part of, so
+`BX_ICH7_SPI=1` is required to instantiate it; every other arm runs the machine
+it ran before.  Future harness devices should default off for the same reason:
+a few microseconds of extra PCI enumeration can move a timing-sensitive boot
+arm.
 
 > **Emulation coverage (patch 0009).**  Patch 0009 models the ICH7 LPC bridge
 > and a read-only SPI controller, so rung 1 is testable in emulation.  The
@@ -800,17 +800,13 @@ READ (`0x03`) at reset, and `SPID0..` returns `n` bytes.  `SPIC.DS` is not
 required.  Everything else (`PREOP`, `BBAR`, `PBR*`, `OPTYPE`, `SME`) is
 stored but does not gate a read.
 
-This contract was first checked against the C side that landed on master
-(`hw/bios/vtx_rom_read.c`, commit `ef22a6d`), which used opcode slot 2, left
-`SPIC.DS` clear and wrote a `0x03 + address` pre-op header into `SPID`.  Patch
-0009's model accepted that sequence, which is why the round-trip arm passed
-before the reader was corrected.  The reader was then corrected against
-`flashrom/ichspi.c:ich7_run_opcode()`: it reads `OPMENU` and uses the slot
-that contains `0x03` (slot 2 in this model's reset table, slot 1 after
-flashrom's `O_ST_M25P` is programmed), sets `SPIC.DS` for the read data cycle,
-puts the address in `SPIA`, and writes no pre-op header into the data buffer.
-The model accepts the corrected sequence as well; the round-trip arm runs the
-reader **unmodified** against it.  Its own 1/2/4/8 MiB candidate list and
+This contract is checked against the C side (`hw/bios/vtx_rom_read.c`): it
+reads `OPMENU` and uses the slot that contains `0x03` (slot 2 in this model's
+reset table, slot 1 after flashrom's `O_ST_M25P` is programmed), sets
+`SPIC.DS` for the read data cycle, puts the address in `SPIA`, and writes no
+pre-op header into the data buffer.  The model accepts that sequence; the
+round-trip arm runs the reader **unmodified** against it.  Its own 1/2/4/8 MiB
+candidate list and
 marker validation are untouched and no size parameter is passed;
 `BX_ICH7_SPI_FLASH` supplies the
 1 MiB AMI-marked flash while the CPU boots SeaBIOS, so rung 0 refuses and rung
@@ -861,7 +857,7 @@ pair; each is a no-op otherwise.  The backing file is `BX_AMD_SPI_FLASH` /
 that made the ICH7 round-trip meaningful: the CPU can boot SeaBIOS (rung 0
 refuses) while the controller reads a synthetic 1 MiB AMI-marked flash.
 
-**Acceptance run, 2026-12-09 (MSVC x64 Release, `spi_probe.py`):**
+**Acceptance run (MSVC x64 Release, `spi_probe.py`):**
 
 ```
 reader      status=OK rung=1 size=0x100000 cycles=0x4001 bar=0xfed1c000
@@ -907,7 +903,7 @@ has two facts the pinned Bochs could not express, and one it expressed
    does not require.
 2. **The HSAVE page is modelled** (`cpu/svm.cc`, `cpu/svm.h`):
    * `SvmEnterSaveHostState()` still fills the internal copy (that is what
-     `#VMEXIT` restores) and now also serializes the architectural host subset
+     `#VMEXIT` restores) and also serializes the architectural host subset
      into the page: ES/CS/SS/DS, GDTR, IDTR, EFER, CR0, CR3, CR4, DR7, RFLAGS,
      RIP, RSP, RAX.  The layout is the **VMCB save-area layout** (`0x400`-based,
      `SVM_HSAVE_*` aliases in `cpu/svm.h`); that is what QEMU writes
@@ -953,11 +949,10 @@ errata, not in the SVM interface this backend uses).  A rev F model would buy
 CPUID fidelity, not a single different code path; it is left as a future
 harness addition and recorded here so the choice is visible.
 
-**Verified.**  The series applies to a clean baseline
-`8012eb41ac32fbab381307a0f2debe75a59902d9` with
+**Verified.**  The series applies to a clean pinned baseline with
 `git -c core.autocrlf=false apply -p1` and produces **47 files changed,
 7369 insertions(+), 15 deletions(-)** (40 modified + 7 added), recomputed for
-the eighteen-patch series on 2026-12-14.  A local MSVC
+the eighteen-patch series.  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **does not set the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1016,7 +1011,7 @@ timing reason.  The transfer cannot be completed inside the debugger command
 either: the command runs with the CPU stopped, so the emulated seek timer that
 would complete it never fires, and a wall-clock wait can only time out.
 
-**What it does.**  `swap_media()` now **queues** the request and leaves the
+**What it does.**  `swap_media()` **queues** the request and leaves the
 medium untouched when `s.packet != NULL`; the reply says `queued` and names the
 retry contract.  A later `usbswap` call with the controller idle clears the
 queue and performs the swap.  The request is one slot in `usb_msd_state`
@@ -1114,7 +1109,7 @@ ordering is off.  Everything is behind `BX_SUPPORT_SVM`, and the new ordering is
 path, so no arm that existed before this patch changes behaviour (the rule
 0009/0010/0012 follow).
 
-**Measured (2026-12-09, `turion64_tyler`, 2 CPUs, OVMF rig).**  The SVM
+**Measured (`turion64_tyler`, 2 CPUs, OVMF rig).**  The SVM
 backend's M3c I/O guest runs at CPL 0 with `IOPM[0x3F8..0x3FF]` = 0xFF.  With
 `BX_SVM_IOPM_ALL_CPL=1` the guest's ten `out dx, al` marker bytes took
 `EXITCODE 0x7B`; the handler decoded `EXITINFO1 = 0x3F80110` (port `0x3F8`,
@@ -1220,9 +1215,9 @@ not extended, matching the static build the rigs use.
 `hw/bochs/nvme/README.md`) boots the DUET chain from the shipped `Efildr20`
 on an ATA disk, with the patch-0017 controller backed by a 128 MiB GPT/ESP
 image, and runs the boot menu's test-only `SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`
-build.  On 2026-12-12 the driver bound (`Identify Controller`, `Identify
-Namespace`, `Create I/O CQ/SQ` qid 1 and 2), the namespace enumerated as
-`PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)`, and the installer wrote stage 1 and
+build.  The driver binds (`Identify Controller`, `Identify Namespace`,
+`Create I/O CQ/SQ` qid 1 and 2), the namespace enumerates as
+`PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)`, and the installer writes stage 1 and
 one ESP file through the model:
 
 ```
@@ -1265,7 +1260,7 @@ NVMe marker - the must-fail.
 `iodev/Makefile.in` (+9), `iodev/devices.cc` (+4), `plugin.h` (+2) and the
 upstream `vs2019` `iodev.vcxproj` (+2).  The patch changes 6 files, 1438
 insertions and no deletions.  The full 18-patch series is 47 files, 7369/15
-when applied to `8012eb41a`.
+when applied to the pinned baseline.
 
 **Specification.**  NVMe 1.3: section 3 and figures 39-45 (register model,
 `CAP`/`CC`/`CSTS`/`AQA`/`ASQ`/`ACQ` and doorbells), section 4 (admin command
@@ -1360,7 +1355,7 @@ XSAVE-family instructions therefore `#UD` and are emulated on both models.
 What the Penryn model does bypass is SSE4.1, whose instructions are gated by
 CPUID.1:ECX[19] alone and execute natively when it is set.
 
-**The Merom arm's evidence (local, 2026-12-08).**  The OVMF launcher firmware
+**The Merom arm's evidence (local).**  The OVMF launcher firmware
 booted on `core2_duo_merom_t7700` with `[KAT] === Summary: 173 passed, 0
 failed ===` (the 173 is the firmware built before the last KAT addition; the
 CI firmware reports its own total and asserts it against the source floor),
@@ -1565,7 +1560,7 @@ pinned baseline provides - nothing else is used.
 
 **Nothing the harness uses is missing from the patch series.** The one thing
 that is *not* a patch is the build configuration (`config.h`), and both
-variants are now committed.
+variants are committed.
 
 ### Stock Bochs features used as-is
 
@@ -1591,16 +1586,15 @@ variants are now committed.
 * committed binary: `bochs-3.1-usb-uhci-ehci-ohci.exe`, 2,621,440 bytes,
   SHA256 `2F03B8D8C2885265C36FAC9967972CB4986B09E8E75029DC42C79662C41E5321`
   - identical to `work\duet\bochs_usb\obj-release\bochs.exe`, i.e. the file the
-  USB rig actually runs.  **That binary predates patches 0006-0014 and therefore
+  USB rig actually runs.  **That binary does not include patches 0006-0014: it
   has neither the `core2_duo_merom_t7700` model, nor the `usbswap` command, nor
   the device-side framebuffer read, nor the ICH7/AMD/nVidia SPI models, the SVM
   fidelity fix, the FEATURE_CONTROL/CMOS models or the idle-queue fix**; the
   Merom and swap arms, every framebuffer capture, the `boot-spi`/`bootmenu-vtx`
   arms and the `[V]` flow use the source-built binary from CI (`rig.yml`'s
   `bochs` job), never this committed file.  A local MSVC x64 Release build of
-  baseline + all seventeen patches (2026-12-09) accepts every addition; an
-  earlier fourteen-patch build of the same tree was 2,646,016 bytes, and 0015
-  and 0016 add no device model.  It is not
+  baseline + all seventeen patches accepts every addition; 0015 and 0016 add
+  no device model.  It is not
   committed because the executable embeds a timestamp and because the CI build
   is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
@@ -1616,27 +1610,14 @@ build inputs on both platforms:
   `obj-release\bochs.exe`, 2,462,208 bytes for baseline + this series.  The
   executable embeds a build timestamp, so its SHA256 changes between builds;
   the build is reproducible in function, not byte-for-byte.  With patch 6 the
-  same MSVC build is 2,625,536 bytes (the USB layer now carries the swap
+  same MSVC build is 2,625,536 bytes (the USB layer carries the swap
   command and the device-side medium replacement).
-* **Linux / configure && make** (CI `rig.yml`): `bochs/bochs`, **14,710,920
-  bytes** in run 47966385377 (the then-five-patch series), SHA256
-  `01c2c727fe287581bc6678003f5ede98c45da60afec1078b10840d76e583aeec`.  The
-  executable embeds a build stamp, so the hash differs between builds (the
-  preceding run's binary, same size and feature set, was
-  `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
-  size and the feature set are the reproducible part.  The series has since
-  grown to seventeen patches: 0006 adds one CPUDB translation unit, 0007 the USB
-  swap command and medium replacement, 0008 the VGA adapter accessors, 0009 the
-  ICH7 SPI controller, 0010 the AMD SB and nVidia MCP controllers, 0011 the SVM
-  HSAVE/intercept fidelity, 0012 the FEATURE_CONTROL POST model, 0013 the
-  CMOS/NVRAM persistence model, 0014 the `usbswap` idle queue, 0015 the ACPI
-  32-bit PCI window and 0016 the SVM IOPM timing.  The current
-  sizes are the ones printed by `rig.yml` on every rebuild (it prints the
-  cold-build seconds and the binary size); the 14,710,920-byte figure above is
-  the historical five-patch series, not this one.
-  The cold configure+make took **39 s** on that runner, and the five USB
+* **Linux / configure && make** (CI `rig.yml`): the size and the feature set
+  are the reproducible part; the executable embeds a build stamp, so the hash
+  differs between builds.  The cold configure+make took **39 s** on the runner,
+  and the five USB
   controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`,
-  `ohci_core`) compile in **4.4 s** of it (run 47965856322).  The run's
+  `ohci_core`) compile in **4.4 s** of it.  The
   startup check printed `USB support: UHCI OHCI EHCI`, and
   `dbg-channel-smoke.py` connected to `/tmp/bochsdbg`, ran a command,
   disconnected, reconnected and saw the same `<bochs:0> ` framing as the
@@ -1657,7 +1638,7 @@ build inputs on both platforms:
   every object matches).
 * The patches are against **this** baseline commit. They are small and
   localised, so they will probably apply to nearby upstream revisions with
-  fuzz, but only `8012eb41a` is verified.
+  fuzz, but only the pinned baseline is verified.
 * Patch 0006's `core2_duo_merom_t7700` is **our model**, not upstream Bochs.
   It is reconstructed from a real T7700 CPUID dump and the Core 2 leaves the
   Penryn model already had; it is adequate for booting and for exercising the
@@ -1678,10 +1659,55 @@ Bochs is LGPL-2.1-or-later. The patched sources and the redistributed
 executable are covered by that licence; the patches are offered under the same
 terms.
 
+## History notes
+
+* The pinned upstream baseline is commit
+  `8012eb41ac32fbab381307a0f2debe75a59902d9`
+  (`Fixed convert/resize mode in bximage.`, 2026-11-17 19:47:10 +0100); the
+  baseline search compared every candidate commit of 13-19 Nov 2026.  The
+  series totals were re-measured on 2026-12-14.
+* The shallow-rescan measurement was taken on 2026-12-08 on the Windows host,
+  with hosted `rig` run `47980022017` (`bootmenu-gpt` green with both swap
+  arms) on the shallow rescan of commit `cef8a60`; the deep-rescan measurement
+  is also from 2026-12-08 on the Windows host.  The VGA BAR move was observed
+  at tick 85,422,258,804 in `rig` run `48081617616`'s `bochs.log`.
+* The ICH7 reader measurements were taken on 2026-12-08 and the twelve-patch
+  build ended on 2026-12-09; the acceptance run is from 2026-12-09.
+* The timing hazard was found with the first version, which instantiated the
+  device on every 440FX machine: `rig` run `48162532358`'s `swap-forward` step
+  met the OHCI bulk transfer in flight and the job went red.
+* The register contract was first checked against the C side at commit
+  `ef22a6d`, which used opcode slot 2, left `SPIC.DS` clear and wrote a
+  `0x03 + address` pre-op header into `SPID`; patch 0009's model accepted that
+  sequence, so the round-trip arm passed before the reader was corrected
+  against `flashrom/ichspi.c:ich7_run_opcode()`.
+* The eighteen-patch totals apply to
+  `8012eb41ac32fbab381307a0f2debe75a59902d9`; the baseline hash is the one
+  verified by `git apply`.  The SVM measurement is from 2026-12-09
+  (`turion64_tyler`, 2 CPUs, OVMF rig); the NVMe rig measurement is from
+  2026-12-12; the Merom-arm evidence is local (2026-12-08).
+* The local MSVC x64 Release build of baseline + all seventeen patches dates
+  from 2026-12-09.
+* An earlier fourteen-patch build of the same tree was 2,646,016 bytes.
+* Linux/CI history: `bochs/bochs` was 14,710,920 bytes in run `47966385377`
+  with the then-five-patch series, SHA256
+  `01c2c727fe287581bc6678003f5ede98c45da60afec1078b10840d76e583aeec` (the
+  preceding run's binary was
+  `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`).  The
+  series has since grown to seventeen patches: 0006 adds one CPUDB translation
+  unit, 0007 the USB swap command and medium replacement, 0008 the VGA adapter
+  accessors, 0009 the ICH7 SPI controller, 0010 the AMD SB and nVidia MCP
+  controllers, 0011 the SVM HSAVE/intercept fidelity, 0012 the FEATURE_CONTROL
+  POST model, 0013 the CMOS/NVRAM persistence model, 0014 the `usbswap` idle
+  queue, 0015 the ACPI 32-bit PCI window and 0016 the SVM IOPM timing.  The
+  4.4 s controller compile and the startup check were measured in run
+  `47965856322`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | dd646ee | docs: repair the section-sign mojibake the bochs-nvme merge reintroduced |

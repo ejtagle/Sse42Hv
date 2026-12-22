@@ -544,11 +544,10 @@ instead of fighting a GUI build.
 ### 6.1 What `awdbedit`'s source encodes — and what it does not
 
 `awdbedit` was cloned read-only to `tmp\bios\awd\awdbedit` from
-`https://codeberg.org/KOLANICH-mirrors/awdbedit`, commit
-**`8159a66a076dde22aff00278c0a0410979cdc424`** (2022-08-05, "Create a basic workflow for
-building").  The mirror is a **single squashed import** of the SourceForge tree (every file
-still carries `$Id: ... 2004/04/11`); its GitHub twin is archived and points at Codeberg,
-and SourceForge answered this host with HTTP 403, so there is no newer source to use.  The
+`https://codeberg.org/KOLANICH-mirrors/awdbedit`.  The mirror is a **single squashed
+import** of the SourceForge tree (every file still carries `$Id: ... 2004/04/11`); its
+GitHub twin is archived and points at Codeberg, and SourceForge answered this host with
+HTTP 403, so there is no newer source to use.  The
 licence is **GPL-2.0-or-later** (`COPYING.md`, `LICENSES/`).  Only its text was read for
 format knowledge; the scripts here are independently written, and the quotes below are
 short identification snippets, not code taken for reuse.
@@ -1164,13 +1163,18 @@ python tools/bios/award_item.py   --fseg fseg.bin --find "Virtualization Technol
 
 Working copies, decoded members and JSON dumps live under `tmp\bios\awd\` and are not
 committed.  `awdbedit` was cloned (read-only reference) to `tmp\bios\awd\awdbedit` from
-`https://codeberg.org/KOLANICH-mirrors/awdbedit` at commit
-`8159a66a076dde22aff00278c0a0410979cdc424`; only its source was read, it was not built, and
-it is GPL-2.0-or-later (see §6.1).
+`https://codeberg.org/KOLANICH-mirrors/awdbedit`; only its source was read, it was not
+built, and it is GPL-2.0-or-later (see §6.1).
+
+## History notes
+
+* `awdbedit` was read at commit `8159a66a076dde22aff00278c0a0410979cdc424`
+  (2022-08-05, "Create a basic workflow for building").
 
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-08 | d51659f | feat(bios): find the Award item table in Gigabyte's System BIOS |
 | 2026-12-08 | 75299ec | feat(bios): answer the Award VT-x item from _ITEM.BIN, no F-segment needed |
 | 2026-12-08 | 36ba618 | docs(bios): quote the complete status block and the CMOS local |

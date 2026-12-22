@@ -8,9 +8,6 @@ runtime from the CPUID vendor string (`SSE42HV_SVM_LAUNCH` is fixed at 1; no
 build can drop the AMD-V back-end).  Current status:
 [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Round 2026-12-09.  Branch `feat/usb-native-harvest`, based on
-`volumes/int13-board-probe` (`309e0a8`).
-
 The question this page answers: the DUET firmware volume can see a medium
 through the BIOS's INT 13h, but its **own** UHCI/EHCI stack either was not in
 the volume or did not produce a volume.  Clover's `CloverEFI` (`boot6`/`boot7`)
@@ -40,9 +37,9 @@ what board-specific code they carry, what we had, and what was ported.
 
 | project | commit / tag | how it was used | verification |
 |---|---|---|---|
-| OpenCorePkg (contains `OpenDuetPkg.dsc`/`.fdf` and `Legacy/BootPlatform/`) | `1a97812d7572739c64f9b0fb0c09763ce3d50746` (master at harvest) | manifest, `PciRootBridgeDxe`, `LegacyRegion2Dxe`, `EfiLdr` | `OpenDuetPkg.dsc`, `OpenDuetPkg.fdf`, `OpenDuetPkgDefines.fdf.inc`, `PciRootBridgeDxe/PcatPciRootBridgeIo.c`, `LegacyRegion2Dxe/LegacyRegion2.c` are byte-identical between the workspace copy and that commit (`sha256`, section 9) |
-| CloverBootloader (`CloverEFI`, `rEFIt_UEFI`) | `f9e97c85b001efae4015dcfbd9f52605de95aa28` (master at harvest) | manifest, `rEFIt_UEFI/Platform/usbfix.cpp` (`FixOwnership`) | `usbfix.cpp` is byte-identical between the workspace copy and that commit; `Clover.fdf`/`Clover.dsc` in the workspace copy are an older snapshot, so the driver list below was re-read from `git show f9e97c8:Clover.fdf`/`Clover.dsc` |
-| our tree | `edk2-stable201808` `cb5f4f45` + `hw/duet/patches/0001..0008` | baseline | the nine-patch series applies to a clean `cb5f4f45` worktree (`git -c core.autocrlf=false apply`), section 9 |
+| OpenCorePkg (contains `OpenDuetPkg.dsc`/`.fdf` and `Legacy/BootPlatform/`) | pinned at harvest (History notes) | manifest, `PciRootBridgeDxe`, `LegacyRegion2Dxe`, `EfiLdr` | `OpenDuetPkg.dsc`, `OpenDuetPkg.fdf`, `OpenDuetPkgDefines.fdf.inc`, `PciRootBridgeDxe/PcatPciRootBridgeIo.c`, `LegacyRegion2Dxe/LegacyRegion2.c` are byte-identical between the workspace copy and that commit (`sha256`, section 9) |
+| CloverBootloader (`CloverEFI`, `rEFIt_UEFI`) | pinned at harvest (History notes) | manifest, `rEFIt_UEFI/Platform/usbfix.cpp` (`FixOwnership`) | `usbfix.cpp` is byte-identical between the workspace copy and that commit; `Clover.fdf`/`Clover.dsc` in the workspace copy are an older snapshot, so the driver list below was re-read from that pinned commit |
+| our tree | `edk2-stable201808` + `hw/duet/patches/0001..0008` | baseline | the nine-patch series applies to a clean `edk2-stable201808` worktree (`git -c core.autocrlf=false apply`), section 9 |
 
 The 2008-era hardware class this is about: ICH7-class southbridge, i.e. UHCI
 companion controllers plus one EHCI controller, no OHCI, no XHCI.  The target
@@ -76,7 +73,7 @@ on-request port this branch adds.
 `UsbMassStorageDxe`** → (core/console/PCI/ACPI drivers around them).  It has
 no OHCI, and no USB keyboard in the FV.
 
-**Clover's FV** (`Clover.fdf` at `f9e97c8`, storage half):
+**Clover's FV** (`Clover.fdf` as pinned, storage half):
 `SataControllerDxe` → `AtaAtapiPassThru` → `AtaBusDxe` → `ScsiBusDxe` →
 `ScsiDiskDxe`/DVD → `NvmExpressDxe` → **`UhciDxe` → `EhciDxe` → `OhciDxe` →
 `XhciDxe` → `UsbBusDxe` → `UsbKbDxe` → `UsbMouseDxe` → `UsbMassStorageDxe`**
@@ -123,7 +120,7 @@ before 0008 (after `VgaClassDxe`, before ISA/DiskIo): `UhciDxe` → `EhciDxe` �
   `BIT15` is the legacy-support enable ("BIOS owns the emulation"); writing 0
   disables the emulation and releases the controller's legacy state.
 
-### 3.2 Clover: `FixOwnership()` (`rEFIt_UEFI/Platform/usbfix.cpp`, verified at `f9e97c8`)
+### 3.2 Clover: `FixOwnership()` (`rEFIt_UEFI/Platform/usbfix.cpp`, verified at the pinned revision)
 
 Clover runs it from `rEFIt_UEFI/Platform/Events.cpp` when
 `Devices/USB/FixOwnership` is true (the config sample defaults it to true).
@@ -264,11 +261,11 @@ maintained implementation to port; it is not part of this USB change.
 | keyboard | **no PS/2, no USB keyboard in the FV** (both commented out; `OpenUsbKbDxe` only as an optional binary) | PS/2 + ISA serial + TerminalDxe, and (0009) a gated `UsbKbDxe` | OpenCore gets input from its own `OpenUsbKbDxe` inside the OpenCore picker; a bare DUET menu needs a keyboard in the FV |
 | OHCI/XHCI | no OHCI, no XHCI | none | ICH7 has neither |
 
-## 5. What was ported (this branch)
+## 5. What was ported
 
 ### 5.1 `hw/duet/patches/0009-duetpkg-usb-native-on-request.patch`
 
-Applies after `0008`; verified to apply to a clean `cb5f4f45` + 0001-0008
+Applies after `0008`; verified to apply to a clean `edk2-stable201808` + 0001-0008
 (CRLF-faithful, section 9).
 
 | change | provenance |
@@ -407,12 +404,12 @@ must be tested with `[U]` at hand.
 
 | item | value |
 |---|---|
-| nine-patch series applies to clean `cb5f4f45` | **yes**, `git -c core.autocrlf=false apply -p1` for 0001-0009, no rejects |
+| nine-patch series applies to clean `edk2-stable201808` | **yes**, `git -c core.autocrlf=false apply -p1` for 0001-0009, no rejects |
 | DUET FV rebuild with `build_fv_ci.ps1` (VS2019 14.29, Python 2.7.18, NASM 3.02) | **succeeds**; FV SHA256 `90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA` (917,504 B), `Efildr20` `697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB` (483,328 B), `Efildr20Pure` `1A4981F48D901BEC6DFAEE66D22794A1C02332000C5A3EDBD94709545BF704C9` (427,525 B) |
 | FV reproducibility (the contracted artifact) | **proved twice**: clean builds in two different trees produced `90EC6656...` and a byte-identical `DUETEFIMAINFV.z` (331,155 B). The loader is **not** byte-reproducible: `DxeMain.z` differed (59,400 vs 59,334 B, a PE build timestamp), so `Efildr20` differed even though the FV payload was the same |
 | policy GUID occurrences in the FV | **5** (one DXE_DEPEX section per gated driver) |
 | FFS order in the FV (USB part) | `UhciDxe` (0xA4B48) → `EhciDxe` (0xA8C58) → `UsbBusDxe` (0xAD9E8) → `UsbKbDxe` (0xB28F8) → `UsbMassStorageDxe` (0xB6548) |
-| provenance check of the workspace OpenCorePkg/Clover sources | six OpenCore files and Clover `usbfix.cpp` byte-identical to the pinned commits; Clover `Clover.fdf/.dsc` differ (older snapshot), so the manifest was re-read from `f9e97c8` |
+| provenance check of the workspace OpenCorePkg/Clover sources | six OpenCore files and Clover `usbfix.cpp` byte-identical to the pinned commits; Clover `Clover.fdf/.dsc` differ (older snapshot), so the manifest was re-read from the pinned Clover revision |
 
 ### 9.2 What Bochs measured, and what it did not
 
@@ -443,7 +440,7 @@ mass-storage class driver does not publish a mountable volume on this model.
 That is the next thing to fix or to attribute to the emulator, and the board
 is where the `[D]` page and `[U]` action have to answer it.
 
-#### The `[USBMSD]` line is a warning, not the failure (2026-12-09)
+#### The `[USBMSD]` line is a warning, not the failure
 
 The raw log line
 `[USBMSD] The first request after an initial reset must be the Device Descriptor request...`
@@ -500,9 +497,9 @@ does not.
 > reorders anything.  The model was exonerated by reading it, not by patching
 > it.  **Do not add a Bochs patch for this line.**
 
-#### The connect ordering fix: connect until the handle set is stable (2026-12-09)
+#### The connect ordering fix: connect until the handle set is stable
 
-The gap above is now fixed in the only path that asks for native USB.  After
+The gap above is fixed in the only path that asks for native USB.  After
 the five drivers are dispatched and the host controller has been connected,
 `Sse42HvUsbConnectUntilStable()` (`Sse42HvUsbProbe.c`, called from
 `Sse42HvUsbNativeClaim()`) walks the `UsbIo` handles, then the whole handle
@@ -525,11 +522,10 @@ keyboard (the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test build).
 
 #### Why the boot menu did not start: the menu, not the firmware volume
 
-The PR's boot-menu arms were red from the first run after the merge.  The
-release candidate boots DUET to `WELCOME TO EFI WORLD!`, loads the menu, prints
-`begin`, the config lines, `font KAT passed`, `layout KAT passed`, and then the
-machine resets - the next serial text is another `Enter DUET Loader...`.  The
-Bochs log of the failing boot ends with:
+The boot menu's real-mode thunk had a NULL `RealModeState` pointer.  The failing
+boot reached `WELCOME TO EFI WORLD!`, loaded the menu, printed `begin`, the
+config lines, `font KAT passed`, `layout KAT passed`, and then reset; the Bochs
+log ends with:
 
 ```
 read_virtual_checks(): read beyond limit
@@ -544,12 +540,10 @@ the `int13 probe done` line.
 **Root cause.**  The probe's `THUNK_CONTEXT.RealModeState` pointer was never
 initialised: `AsmPrepareThunk16()` leaves it NULL, and `AsmThunk16()` then reads
 the register set from address 0, so it enters real mode with `CS:EIP = 0000:0000`
-and executes the interrupt vector table.  The branch had merged the probe at
-`309e0a8`, before the fix.  `volumes/int13-board-probe` carries it as
-`752023c` (`mThunk.RealModeState = &mRealModeState;`) plus the follow-ups
-`0a75c47`/`69dc27b`/`e8a6e7a` (never read a floppy-type drive, no AH=08h when
-EDD already answered, the driver's exact one-page thunk layout).  Merging that
-branch into `feat/usb-native-harvest` (`9353e51`) is the boot-menu fix.
+and executes the interrupt vector table.  `volumes/int13-board-probe` carries
+the fix (`mThunk.RealModeState = &mRealModeState;`) plus the follow-ups (never
+read a floppy-type drive, no AH=08h when EDD already answered, the driver's
+exact one-page thunk layout), and the boot-menu branch includes them.
 
 **The firmware volume is exonerated; the bisect.**  The same release image was
 booted with only `EFILDR20` replaced:
@@ -572,7 +566,7 @@ probe fix.  The bootstrap block is the menu, not the volume.
 * **DUET FV with `0009`: built.**  Hash and contents in 9.1 (5 policy-GUID
   depex sections, one per gated driver; FFS order `UhciDxe` -> `EhciDxe` ->
   `UsbBusDxe` -> `UsbKbDxe` -> `UsbMassStorageDxe`).
-* **Boot-menu `[D]`/`[U]` changes: compile-clean and booted (2026-12-09).**
+* **Boot-menu `[D]`/`[U]` changes: compile-clean and booted.**
   The menu builds with `tools/build_bootmenu_local.ps1` against the local
   `edkenv` EDK II tree and boots in Bochs: `begin`, both KATs, `int13 probe
   done=1`, `driver ACTIVE`, `entries=0` and `no bootable media - the timeout
@@ -606,7 +600,7 @@ before and after:
 
 ## 11. The staged plan to remove INT 13h
 
-1. **now (this branch, `0009`)**: default boot is unchanged — INT 13h is the
+1. **current (`0009`)**: default boot is unchanged — INT 13h is the
    only block producer at startup; native USB is present, gated, and reachable
    only through `[U]` with a confirmation and a reboot-is-recovery message.
 2. **board-proven native**: after `[U]` has enumerated the stick on the user's
@@ -641,10 +635,32 @@ change, not a rewrite.
 * No ROM and no credential is committed.  The new files are source and one
   patch.
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-09: the harvest was made on branch `feat/usb-native-harvest`, based on
+  `volumes/int13-board-probe` at `309e0a8`.
+* Pinned source revisions at harvest: OpenCorePkg
+  `1a97812d7572739c64f9b0fb0c09763ce3d50746` (master at harvest),
+  CloverBootloader `f9e97c85b001efae4015dcfbd9f52605de95aa28` (master at
+  harvest), and our tree `edk2-stable201808` `cb5f4f45` +
+  `hw/duet/patches/0001..0008`.  `usbfix.cpp` and the Clover manifest were
+  verified at `f9e97c8`.
+* The boot-menu branch had merged the INT 13h probe at `309e0a8`, before the
+  fix.  `volumes/int13-board-probe` carries it as `752023c`
+  (`mThunk.RealModeState = &mRealModeState;`) plus the follow-ups
+  `0a75c47`/`69dc27b`/`e8a6e7a`; merging that branch (`9353e51`) into
+  `feat/usb-native-harvest` is the boot-menu fix.
+* 2026-12-09: the `[USBMSD]` line was identified as a warning, not the failure;
+  the connect-until-stable ordering fix was made; the boot-menu `[D]`/`[U]`
+  changes were compile-clean and booted.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |

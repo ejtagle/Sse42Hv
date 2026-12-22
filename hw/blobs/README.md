@@ -23,8 +23,8 @@ payloads and upstream source trees are **not** here; see `MANIFEST.md`.
 The `hw_hw` binary matches the hash quoted in the final DUET README exactly:
 `F0C59473CFA9FA22CE1264530288E3F28487B6F0E3388D3CC206BA231117FC88`.
 The source for the shipped v57d/delivered images is in the hypervisor repo
-history (`work\Sse42HvDxe_hw` @ `aeeac4b` / `a40c856`); these files are kept
-because rebuilding requires the private EDK2 environment described in
+history; these files are kept because rebuilding requires the private EDK2
+environment described in
 `../duet/README.md` and because the exact `hw` PCD set is not a named commit.
 
 ## `duet/` - DUET firmware pieces
@@ -42,15 +42,16 @@ because rebuilding requires the private EDK2 environment described in
 | `bootsector/bootsect.com`, `bs16.com` | 512 each | stock DUET boot-sector stages, for comparison |
 | `bootsector/Start32.com` | 4,096 | stock 32-bit start stage |
 
-The FV and `Efildr20` were rebuilt on 2026-12-21 with the **unified thirteen-patch
+The FV and `Efildr20` are built from the **unified thirteen-patch
 series** (master 0001-0009, native USB on request 0010, ATA/SCSI/NVMe and the
 one-BlockIo-per-medium dedup rule 0011, OHCI 0012, the PCI function-0 scan 0013),
 plus the no-media LUN, zero-`BlockSize` and FAT logical-sector-size corrections
-in 0010.  This round also carries the **CSM low-memory shrink** in 0008: the INT13
+in 0010.  The series also carries the **CSM low-memory shrink** in 0008: the INT13
 bounce buffer drops from 17 to 4 pages, the transfer cap from `0xFE00` to `0x3E00`,
 the 8259 redirect is kept, and the thunk region gets a 4-page floor - all
 to hand the kernel 13 free sub-1-MiB pages for its real-mode trampoline (see
-`hw/duet/patches/0008-*.patch` and `docs/CI.md`, "The boot matrix").  They are now
+`hw/duet/patches/0008-*.patch` and `docs/CI.md`, "The boot matrix").  The pinned
+SHA-256 digests are
 `745AD0476CEFAD627F1729CE938E8C9F1CDAC6CE499BA9F3097470FBBC3130D3` (1,048,576 B,
 16 x 64 KiB blocks - the six native storage drivers and the five gated USB
 drivers do not fit the old 15-block envelope; no driver was dropped) and
@@ -60,15 +61,13 @@ drivers do not fit the old 15-block envelope; no driver was dropped) and
 The loader is 495,616 B because the page table sits at `0x73000` (absolute
 `0x93000`, ending at `0x99000`) instead of the nine-patch `0x70000`; patch 0011
 carries that offset in `GenPage` and in the three `St*_64.com` boot stubs.
-`Efildr20Pure` is 469,277 B, 1,763 B under the offset, so this round did not
-need another move.
+`Efildr20Pure` is 469,277 B, 1,763 B under the offset.
 The release gate assembles the boot image from this `Efildr20` plus the
 driver/menu built by the same commit and records the image hash in the release;
 the boot-image hash is not pinned here because it is not a DUET artifact.
 
 The FV and loader were the exact inputs used to build
-`out\Sse42Hv_DUET_csm_final.img` (that CSM image predates the 2026-12-07
-rebuild); the image is 639,959,040 bytes and its current SHA256 is
+`out\Sse42Hv_DUET_csm_final.img`; the image is 639,959,040 bytes and its current SHA256 is
 `D1E656ED8B718C2DA59D41902FE604B19E5F882C7DBF3465D217F80E779F11BD`.
 The old `out\Sse42Hv_DUET_csm_final.sha256.txt` records the pre-regeneration
 hash; use the manifest.
@@ -116,7 +115,7 @@ The instrumented trace loaders were made by rebuilding the start block and
 splicing the stock payload from `0xE00`; the two worked examples
 (`boot7trace_lo` 450,048 B `2C291136...`, `boot7trace_hi` 482,816 B
 `4A0E196E...`) are **not preserved** - their `tmp\v62\` images were deleted and
-the hashes are quoted from the earlier round.
+the hashes are quoted from the trace-loader investigation.
 
 ### Hardware status
 
@@ -138,10 +137,20 @@ acceptable; committing the 610 MB-1 GB images would not be. The images are
 recorded by SHA256 and rebuild recipe in `MANIFEST.md` / `MANIFEST.sha256`
 instead.
 
+## History notes
+
+* The FV and `Efildr20` were rebuilt on 2026-12-21 with the unified
+  thirteen-patch series (the CSM low-memory shrink in 0008 and the 0011 loader
+  offset change were part of that rebuild).
+* `out\Sse42Hv_DUET_csm_final.img` predates the 2026-12-07 rebuild.
+* The hypervisor repo history for the shipped v57d/delivered images is
+  `work\Sse42HvDxe_hw` at `aeeac4b` / `a40c856`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-21 | 2d47092 | blobs: re-pin the DUET pair rebuilt with the 8259 redirect restored - earlier FV/loader pins: `AFD9A29B...`/`06BF6CB5...` (reverted read-only INT13 attempt), `E64FBF2E...`/`D26888A4...` (seven-patch series), `7D32DA0D…`/`311E951C…` (before the PCI-VGA fix) |
 | 2026-12-21 | 41019f8 | blobs: re-pin the DUET pair rebuilt from the CSM-shrink patch series |

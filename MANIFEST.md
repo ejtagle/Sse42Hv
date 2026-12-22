@@ -1,12 +1,12 @@
 # Manifest: what is in git, what is not, and how to rebuild it
 
-This repository now versions the **source, scripts, patches, documentation and
+This repository versions the **source, scripts, patches, documentation and
 small binaries** of the Sse42Hv project. The multi-gigabyte disk images,
 upstream source trees and build environments are deliberately **not** in git.
 This file is the bridge: every large artifact is named, sized, hashed and tied
 to a rebuild recipe.
 
-Date of this inventory: **2026-12-06**. Paths are relative to the workspace
+Paths in this inventory are relative to the workspace
 root, `C:\Users\ejtagle\Documents\deepseek-harness\default-workspace`.
 
 Two files:
@@ -54,7 +54,7 @@ DUET firmware volume/PCDs and the hypervisor driver in the root directory.
 | `out/Sse42Hv_DUET.img` | 639,959,040 | `FA93659888AE7E25AB874085E48A996D0EDC4A334ECAE4029B2C387FCFA59E47` | base DUET image (before the CSM block driver), profile `hw_hw`. Rebuild: `build_duet_rel.cmd` -> `build_fv.cmd` -> `build_image.cmd` with `DUET_DRIVER=hw/blobs/hypervisor/Sse42HvDxe_hw_hw.efi` |
 | `out/Sse42Hv_DUET_csm.img` | 639,959,040 | `9C78AE8ABD0406E518FDD225BED8C9F42DE2A74F7BDDCD894FD8D81AC45E2062` | first CSM image (adds `BiosBlockIoDxe`, launches at driver entry; hangs after `VMLAUNCH`). Rebuild: same, with `PcdSse42HvLaunchAtEntry=TRUE` and `BiosBlockIoDxe` in the FV |
 | `out/Sse42Hv_DUET_csm_ebs.img` | 639,959,040 | `C8E06D9D5C0985D999AEBFF669C7462AB4F99B6E4BA28E0BA21EC4503EEB79FE` | CSM + launch deferred to `ExitBootServices`, **before** the VM86 HLT fix (`Sse42Hv_DUET_csm_ebs_README.md`) |
-| `out/Sse42Hv_DUET_csm_final.img` | 639,959,040 | `D1E656ED8B718C2DA59D41902FE604B19E5F882C7DBF3465D217F80E779F11BD` | **final deliverable**: HLT fix + EBS-default launch, shipped driver `F0C59473...FC88`. Rebuild from `work/Sse42HvDxe_hw` @ `aeeac4b`/`a40c856` with `-Profile hw`, RELEASE FV, `Efildr20Pure`, WinPE payload; the README documents that byte-identity was not reproduced after the NV-write regeneration |
+| `out/Sse42Hv_DUET_csm_final.img` | 639,959,040 | `D1E656ED8B718C2DA59D41902FE604B19E5F882C7DBF3465D217F80E779F11BD` | **final deliverable**: HLT fix + EBS-default launch, shipped driver `F0C59473...FC88`. Rebuild from `work/Sse42HvDxe_hw` with `-Profile hw`, RELEASE FV, `Efildr20Pure`, WinPE payload; the README documents that byte-identity was not reproduced after the NV-write regeneration |
 
 Note: `out/Sse42Hv_DUET_csm_final.sha256.txt` still says
 `C144E6AB...6F02` (pre-regeneration). The manifest hash is current.
@@ -190,14 +190,14 @@ section 5.
 
 ## 3. Large trees and build environments (not committed)
 
-These are directories, not single artifacts; sizes are the on-disk totals on
-2026-12-06. None is needed in git, but their provenance matters.
+These are directories, not single artifacts; sizes are the on-disk totals.
+None is needed in git, but their provenance matters.
 
 ### 3.1 EDK2 / DUET
 
 | tree | size | status |
 |---|---|---|
-| `work/duet/edk2-201808` | 776 MB, 25,500 files | upstream clone at `edk2-stable201808` (`cb5f4f45`) + our 34 modified + 39 new files. **Our diff is the thirteen patches in `hw/duet/patches`**; the clone itself is reproducible with `git clone` + `git apply` |
+| `work/duet/edk2-201808` | 776 MB, 25,500 files | upstream clone at `edk2-stable201808` + our 34 modified + 39 new files. **Our diff is the thirteen patches in `hw/duet/patches`**; the clone itself is reproducible with `git clone` + `git apply` |
 | `work/duet/bt32` | 40 MB | frozen EDK2 BaseTools binaries (`GenFds.exe`, `GenFw.exe`, ...) used by `build_fv.cmd`. Upstream EDK2 BaseTools build output; replaceable by building BaseTools from the same tag |
 | `work/duet/py27` | 57 MB | Python 2.7 runtime for GenFds/PostBuild; replaceable |
 | `work/duet/vsroot` | 2.9 GB | Visual Studio 2019/2015 toolchain subset; replaceable |
@@ -224,10 +224,10 @@ rebuildable from source** (and it is byte-reproducible); the payload and both
 
 The upstream baselines are pinned in [`hw/clover/README.md`](hw/clover/README.md):
 
-| baseline | upstream commit | supplied archive SHA256 |
-|---|---|---|
-| `CloverBootloader-master` (post-r5176 trunk) | `f9e97c85b001efae4015dcfbd9f52605de95aa28` | `C4BD837738FA311800A7B27DB0ADD3EC943FC289B5DF728AD4CB4A3651BC70AC` |
-| `OpenCorePkg-master` (Clover fork, 1.0.9) | `c13ae0ffe5cbddfe7aaaab706e661e83e8676a1c` | `6696699419568191056582183407010F779BF898CFD9A6D31F3A48B609C034E7` |
+| baseline | supplied archive SHA256 |
+|---|---|
+| `CloverBootloader-master` (post-r5176 trunk) | `C4BD837738FA311800A7B27DB0ADD3EC943FC289B5DF728AD4CB4A3651BC70AC` |
+| `OpenCorePkg-master` (Clover fork, 1.0.9) | `6696699419568191056582183407010F779BF898CFD9A6D31F3A48B609C034E7` |
 
 They are unmodified apart from the six patches in `hw/clover/patches/`
 (11 files). The digest rows below hash the *working* `clover_*` trees with the
@@ -355,10 +355,20 @@ is running, stop it before re-verifying (the images are writable by Bochs).
 Nothing under `bochstest\`, `out\`, `clover_*\`, `edkenv\` or `tmp\` was moved
 or deleted; every import was a copy into `work\Sse42HvDxe`.
 
+## History notes
+
+### Provenance moved out of the body
+
+* The inventory was taken on 2026-12-06: the dates of the tree totals in §3 and the build/artifact references in §1-2 are as of that date (paths and hashes included).
+* `out/Sse42Hv_DUET_csm_final.img` was rebuilt from `work/Sse42HvDxe_hw` at `aeeac4b`/`a40c856`.
+* `work/duet/edk2-201808` is an upstream clone at `edk2-stable201808` (`cb5f4f45`) plus our 34 modified and 39 new files.
+* The Clover/OpenCore baseline upstream commits are `f9e97c85b001efae4015dcfbd9f52605de95aa28` (CloverBootloader-master) and `c13ae0ffe5cbddfe7aaaab706e661e83e8676a1c` (OpenCorePkg-master). The supplied archive SHA256 digests remain in the §3.2 table.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
 | 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |

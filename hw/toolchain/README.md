@@ -12,15 +12,15 @@ the one local modification we needed is carried as a patch.
 
 | tool | version | host path | modified by us? | artifact SHA256 |
 |---|---|---|---|---|
-| ACPICA / IASL | `ACPI_CA_VERSION 0x20260930` (2026-09-30) | `edkenv\acpica` (source) | **yes - 1 file** | `iasl.exe` `739C597B...A5DF9` |
-| NASM | 3.02 (compiled 2026-06-28) | `tools\nasm-3.02\nasm.exe`, source `edkenv\nasm` | no | `04EC2385...28F51` |
+| ACPICA / IASL | `ACPI_CA_VERSION 0x20260930` (release 20260930) | `edkenv\acpica` (source) | **yes - 1 file** | `iasl.exe` `739C597B...A5DF9` |
+| NASM | 3.02 (built 20260628) | `tools\nasm-3.02\nasm.exe`, source `edkenv\nasm` | no | `04EC2385...28F51` |
 | Python (EDK2 BaseTools) | 2.7.18 (MSC v.1500, 64-bit) | `work\duet\py27` | no | `python.exe` `9856AEB5...7F43A4` |
 | Perl (EDK2 build scripts) | Strawberry Perl 5.42.3.1-64bit | `tools\perl` | no | `perl.exe` `D4FA3A6E...473F42` |
 | GNU m4 | 1.4.18 | `edkenv\gnu-m4` | no | - |
 | flex | 2.6.16 | `edkenv\flex` | no | - |
 | bison | 3.8.2 | `edkenv\bison` | no | - |
 | MSVC / MSBuild | VS2019 BuildTools, MSVC 14.29.30133 | `C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools` | no | - |
-| Bochs | 3.1.devel @ `8012eb41a` | see [`../bochs/README.md`](../bochs/README.md) | **yes - 40 files modified, 7 added** | `2F03B8D8...E5321` |
+| Bochs | 3.1.devel | see [`../bochs/README.md`](../bochs/README.md) | **yes - 40 files modified, 7 added** | `2F03B8D8...E5321` |
 
 ## How "pristine" was established
 
@@ -44,7 +44,7 @@ version and hash is all that is needed.
 ## ACPICA / IASL
 
 * version: `source/include/acpixf.h` -> `#define ACPI_CA_VERSION 0x20260930`
-  (ACPICA release of 2026-09-30)
+  (ACPICA release 20260930)
 * tree: `edkenv\acpica` (1988 files)
 * patch: [`patches/0001-acpica-msvc-snprintf.patch`](patches/0001-acpica-msvc-snprintf.patch)
 
@@ -121,7 +121,7 @@ tool in the toolchain, and the failure mode (unterminated strings) is silent.
 
 ## NASM
 
-* binary: `tools\nasm-3.02\nasm.exe`, version 3.02 (compiled 2026-06-28)
+* binary: `tools\nasm-3.02\nasm.exe`, version 3.02 (built 20260628)
   SHA256 `04EC2385879F7E1C45DBE76C4020970555DE48EEB97C23F59620EDE061328F51`
 * `tools\nasm-3.02\ndisasm.exe`
   SHA256 `81F1DE14F5B2B4C443CC148897B6102FFF67202789EFCA82C5B6E1B8B9C81E17`
@@ -176,9 +176,14 @@ only.
 4. Put `tools\nasm-3.02` on `PATH`; point the EDK2 build at
    `work\duet\py27` and `work\duet\bt32`; Perl from `tools\perl`.
 
+## History notes
+
+* The Bochs baseline in the summary table is upstream commit `8012eb41a`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-06 | 3489272 | hw: recover the Bochs source modifications as a five-patch series |

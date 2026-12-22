@@ -7,8 +7,8 @@ clock once it is armed on the sender.
 One image carries both back-ends and the CPU gate selects one at runtime from
 the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Scope: worktree `tmp/icr-window-clock/repo` (branch `task/icr-readback`,
-`c480aa7`), scratch `G:\icr-window-clock`.  Everything below is measured in the
+Scope: worktree `tmp/icr-window-clock/repo` (branch `task/icr-readback`),
+scratch `G:\icr-window-clock`.  Everything below is measured in the
 local `BX_SUPPORT_SVM=1` Bochs (`G:\icr-readback\bochs-svm\bochs-svm.exe`,
 sha256 `352FEFB5...3B8C61`, `turion64_tyler`, 2 CPUs, `ips=1e9`); no K8/K10
 board was used.
@@ -92,7 +92,7 @@ stall; ReactOS's `ApicStartApplicationProcessor()`
 
 What the stall is built from is weaker.  Windows does not publish the HAL
 body.  The modern ReactOS HALPC98 `_KeStallExecutionProcessor@4` is an
-RDTSC loop (commit `82ef7e5`), and older ReactOS HAL used a `dec/jnz` loop
+RDTSC loop, and older ReactOS HAL used a `dec/jnz` loop
 scaled by `StallScaleFactor`.  So the Windows 200 us stall is **inferred**
 to contain RDTSC on a TSC-capable HAL, and would be interceptable by the
 RDTSC intercept; if the HAL in question uses the old scaled ALU loop, the
@@ -343,10 +343,16 @@ real-mode VMCBs used `0x0092`/`0x009A` and that is why they worked.  With
 driver's `SVM_SEG_ATTR_DATA32` (`0x0C93`) and `SVM_SEG_ATTR_CODE32`
 (`0x0C9B`) are correct.
 
+## History notes
+
+* The clock work ran on branch `task/icr-readback` `c480aa7` (2026-12-10).
+* The ReactOS HALPC98 RDTSC-loop reference is ReactOS commit `82ef7e5`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |

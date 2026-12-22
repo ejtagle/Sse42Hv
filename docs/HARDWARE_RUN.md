@@ -23,19 +23,17 @@ VT-x launch and the Windows-logo freeze - are `†` for exactly that reason
 (`README.md` §8, "Not verified").  A photograph is a capture; a serial file is
 a capture; "it hung at the logo" is not.
 
-This revision of the runbook accompanies the release built from the commit that
-closed the first three gaps recorded below: the release identity is now on the
-80x25 menu and the `[S]` page, the shipped driver log prints the one-shot
-milestone lines (the backend gate, the KAT summary, the VMX/launch boundary and
-the S3 arm/entry lines), and COM1 is explicitly **not** a capture target in a
-shipped build.  The loader and the DUET firmware volume are unchanged (the boot
-manager and the driver are separate files on the FAT32 partition, not part of
-the FV); section 1.4 still holds byte for byte.
+The release carries the release identity on the 80x25 menu and the `[S]` page,
+and the shipped driver log prints the one-shot milestone lines (the backend
+gate, the KAT summary, the VMX/launch boundary and the S3 arm/entry lines);
+COM1 is explicitly **not** a capture target in a shipped build.  The loader and
+the DUET firmware volume are unchanged (the boot manager and the driver are
+separate files on the FAT32 partition, not part of the FV); section 1.4 holds
+byte for byte.
 
-The release built from an earlier commit (`9bede89`) is kept in the tables below
-only as the worked verification example; it predates the fixes and its image
-hash, driver hash and menu hash are **not** the current values.  Use the
-`latest` release page and its own `.sha256` / `bootusb_layout.json`.
+Use the `latest` release page and its own `.sha256` / `bootusb_layout.json` for
+the current release values; the previous release's worked example is kept in
+the provenance section at the end of this document.
 
 ---
 
@@ -59,34 +57,22 @@ release notes say about AMD-V.
 
 ### 1.1 The published release
 
-**Use the `latest` release.**  It is the release built from the commit that
-closed gaps 1-3 below, so its menu and `[S]` page carry the version/build id and
-its COM2 log carries the milestone lines.  Read the image hash from the release
-page's `Sse42Hv_BootUSB.img.sha256` asset, not from this document: the image,
-driver and menu hashes change with every release commit.
-
-The table below is the **previous** release (`9bede89`); it is kept only as the
-worked example of the fields a release has.  It predates the fixes and its
-hashes are not the current values.
-
-| field | `9bede89` (previous, not current) |
-|---|---|
-| release | tag `usb-2026.12.13-9bede89` |
-| image | `Sse42Hv_BootUSB.img` |
-| size | 269,980,672 B (257.5 MiB) |
-| sha256 | `27aae082e8288f19252ec8a79657aff02a7c7df9df072301bdf3d4166fc657d3` |
-| compressed, `.xz` | 940,076 B |
-| compressed, `.zip` | 1,248,815 B |
+**Use the `latest` release.**  Its menu and `[S]` page carry the version/build id
+and its COM2 log carries the milestone lines.  Read the image hash from the
+release page's `Sse42Hv_BootUSB.img.sha256` asset, not from this document: the
+image, driver and menu hashes change with every release commit.
+The previous release's worked example of every release field is in the
+provenance section at the end of this document.
 
 **The image contains exactly four files** (`hw/release/README.md` "What the
 image is"; `hw/release/verify_bootusb.py` fails on anything else):
 
-| file on the stick | bytes (`9bede89`) | sha256 (`9bede89`) |
+| file on the stick | bytes | sha256 |
 |---|---|---|
-| `\EFILDR20` | 495,616 | `3e01a64b66acfa80da053e51569fdd211b1a9d3a68958db0482ae3637a516dd6` - **unchanged pin** |
-| `\EFIVAR.BIN` | 16,384 | `71801b7219caceab7dfe0cd419181a92602dfcc492425ed9829b5eeddca2243b` |
-| `\Sse42HvDxe.efi` | 1,400,480 | `56dba350c9237c3259623b947d53374ea172a2e9eacd66a6acc639f9d63c8c1d` - changes with the driver |
-| `\EFI\BOOT\BOOTX64.EFI` | 386,944 | `bdb12ebc09e416a429fe28fa3c6df527fdf6a599b65161688135fb7f97c822aa` - changes with the menu |
+| `\EFILDR20` | 495,616 | `3e01a64b66acfa80da053e51569fdd211b1a9d3a68958db0482ae3637a516dd6` - **unchanged pin**, `hw/blobs/SHA256SUMS` |
+| `\EFIVAR.BIN` | 16,384 | in the release's `bootusb_layout.json` |
+| `\Sse42HvDxe.efi` | release-specific | in the release's `bootusb_layout.json` - changes with the driver |
+| `\EFI\BOOT\BOOTX64.EFI` | release-specific | in the release's `bootusb_layout.json` - changes with the menu |
 
 The current release's own `bootusb_layout.json` is the authoritative per-file
 manifest; section 1.3's verifier checks the image against it.  `\EFILDR20` and
@@ -124,7 +110,7 @@ xz -dk Sse42Hv_BootUSB.img.xz
 sha256sum -c Sse42Hv_BootUSB.img.sha256          # the bytes that go to the stick
 
 # or, without a 257 MiB file on disk:
-xz -dc Sse42Hv_BootUSB.img.xz | sha256sum        # == 27aae082...
+xz -dc Sse42Hv_BootUSB.img.xz | sha256sum        # == the image hash in the .sha256 asset
 ```
 
 ```powershell
@@ -153,7 +139,7 @@ if it boots.
 Writing the image is only half the check; the point is to confirm the stick
 carries the **published** firmware, not a local build.  Mount the FAT32
 partition and hash the four files (section 1.1 table).  Two pins matter most,
-and both are **unchanged** by the gap-fix release: the boot manager and the
+and both are **unchanged** across releases: the boot manager and the
 driver are separate files on the FAT32 partition, so changing them does not
 rebuild the DUET firmware volume.  These pins are how you prove that.
 
@@ -414,8 +400,8 @@ in the proportional face, or the same words in 80x25
 
 **What it proves:** that the menu application is alive and its text renderer
 and pager work on this display - a cheap check before the stages that need the
-rest of the UI - **and, from 2026-12-13, that this is the release it claims to
-be**: the `[S]` page and the 80x25 menu's top row carry the same
+rest of the UI - **and that this is the release it claims to be**:
+the `[S]` page and the 80x25 menu's top row carry the same
 `Version 0.59 build <commit>` line the graphics page and the COM2 banner carry,
 from the same `Sse42HvVersion.h`/generated-build-id source.  Photographing the
 `[S]` first page and the menu's top row is the text-only identity check; no
@@ -490,11 +476,7 @@ selection is the one you logged.)  Watch the COM2 log and the screen.
 good run looks like.  The shipped mask is **`0x80080000` = `DEBUG_ERROR |
 DEBUG_EVENT`** (`Sse42HvDxe.dsc`, `hw/platform/Internal.h`): `ERROR` lines and
 the bounded one-shot **milestone** lines print; generic `DEBUG_INFO`, `WARN`,
-`VERBOSE` and the per-exit trace do **not**.  The previously committed prod logs
-(`docs/logs/bootmenu-linux-run-47883925461-com2.txt`,
-`docs/logs/bootmenu-winpe-run-47867737029-com2.txt`) predate the mask and are
-missing the milestone rows (3, 4 and 6); they are still valid for the ordering
-proof, not as the current expected set.  The Bochs release-image arm now
+`VERBOSE` and the per-exit trace do **not**.  The Bochs release-image arm
 asserts the milestone rows 3, 4, 6 and 9
 (`.github/scripts/assert-bootmenu.ps1`).
 
@@ -628,9 +610,9 @@ volume. REBOOT to restore the BIOS USB emulation.`
 `Partition` -> `SimpleFileSystem` and the menu lists a volume the BIOS did not
 give it.  The recorded board result was **two new `BlockIo` handles and no file
 system** (`blk 11 -> 13`, `part` unchanged, no `SimpleFileSystem`); the
-`BlockSize = 0` defect that caused it was fixed in the driver after that run
-(commit `2a56b09`; `hw/duet/README.md` "The zero `BlockSize` that stopped DiskIo
-from binding").  **This stage is the board test of that fix.**
+`BlockSize = 0` defect that caused it is fixed in the driver
+(`hw/duet/README.md` "The zero `BlockSize` that stopped DiskIo from binding").
+**This stage is the board test of that fix.**
 
 **Then `[D]` again** (the "after" photo): the media page shows the new blocks,
 the two-line rows per block, each `sfs%d` row, and the pre-`[U]` INT13 rows
@@ -721,37 +703,18 @@ current high-water mark and it is `†` - seen, never captured (`README.md` §8;
 
 #### 4.1.1 The old "S3 disabled" image, tested: it is not the reproducer
 
-One candidate for the frozen logo was that the test image had a boot-critical
-feature disabled.  The documented case is the old
-`PcdSse42HvS3Enable=FALSE` behaviour: S3 stays disarmed and the driver renames
-`\_S3` out of the ACPI namespace (`hw/s3/AcpiSleep.c`, "Unarmed: `\_S3` is
-removed").  Two firmwares were built from the same `3a757f0` tree with the same
-OVMF recipe, PCD set, WinPE media and Bochs, differing only in S3 arming:
-
-| arm | source | S3 | firmware |
-|---|---|---|---|
-| A | `3a757f0` + one local statement: `S3ResumePrepare()` returns `EFI_UNSUPPORTED` (the old documented behaviour) | disarmed, `\_S3` removed | `84B133FC2B138FFF28916A6D6877557260EE9BFD28F5D57C8AC216A4CAA33BC0` |
-| B | `3a757f0`, S3 unconditional | armed, `\_S3` kept | `2597E72E7B958AC9CD1FB00555DEB4DFBCA99F70C1D6A452D000DD5F8C2EEE68` |
-
-Both ran on 2 vCPU, 3 GiB, `core2_penryn_t9600` and the same pristine WinPE
-10.0.26100.1 disk.  **Both reached the WinPE console.**  A reached it at 933 s
-with `\_S3` removed and its own `SLP_TYP=S3` write (`0x2400`) to PM1a_CNT
-refused by the driver; B at 760 s.  The console frames are **byte-identical**,
-not merely similar, and the milestones before them were the same: driver
-entry/KAT, `BdsDxe: starting Boot0002`, the loader's `ExitBootServices` under
-VMX, and Windows' own `CPU1: SIPI vec=0x87` / `vec=0x01 -> launch`.
+A frozen logo **after** `exit-summary why=ebs` is not explained by `\_S3`
+being absent.  Do not flash an "all features on" build expecting this to
+change: S3 is unconditional in the current tree, the `PcdSse42HvS3Enable` /
+`PcdSse42HvS3TestArm` PCDs are not in the tree or in the current tagged
+images, and `S3ResumePrepare` does not gate on them.  An A/B run of two
+firmwares that differed only in S3 arming - one disarmed with `\_S3` removed,
+one armed with `\_S3` kept - reached byte-identical WinPE consoles; the run
+details and the removed-tree provenance are in the provenance section at the
+end of this document.
 
 **What this means at the bench:**
 
-* A frozen logo **after** `exit-summary why=ebs` is not explained by `\_S3`
-  being absent.  Do not flash an "all features on" build expecting this to
-  change: S3 has been unconditional since `2326133` (2026-12-11), and the
-  `PcdSse42HvS3Enable` / `PcdSse42HvS3TestArm` PCDs are not in the tree
-  or in the `usb-2026.12.12-*` images at all.  Each of those tags descends from
-  `2326133`; at the newest pre-deletion tag (`c1899dc`) `S3ResumePrepare`
-  reads both PCDs only inside one `DEBUG()` line and says the gates are gone.
-  The "PCD FALSE removes `\_S3`" behaviour is pre-2026-12-11 history, not a
-  property of a tagged release.
 * If the menu's status says `S3: armed (ACPI rev N, \_S3 present)`, the old
   condition is not present.  If it says `S3: refused or absent`, that is a
   different image, or ACPI tables the driver could not trust - record it, but
@@ -763,9 +726,9 @@ VMX, and Windows' own `CPU1: SIPI vec=0x87` / `vec=0x01 -> launch`.
 
 **Instrument note.**  On this host the patched Bochs' `BX_TRACE` 1 Hz RIP
 sampler crashes `bochs.exe` (`0xc0000005`, RVA `0x115f63`) under this guest at
-25-250 s; the A/B runs above used the VGA framebuffer capture with the RIP
-trace off, and were stable to the console.  A Bochs crash is an instrument
-failure, never a guest observation.
+25-250 s; the A/B runs used the VGA framebuffer capture with the RIP trace off,
+and were stable to the console.  A Bochs crash is an instrument failure, never
+a guest observation.
 
 ### 4.2 `[U]` publishes block devices but no file system
 
@@ -913,30 +876,30 @@ do not rely on it); `pass/fail` is about the *check*, not about the machine.
 
 ```
 date       stage time     source  observation                                  pass/fail
-2026-12-13 1     14:02:11 C2      banner ... Version 0.59 build <commit> ...    PASS  (identity)
-2026-12-13 1     14:02:40 S:menu  row 0: Version 0.59 build <commit>            PASS  (identity)
-2026-12-13 1     14:02:45 S:menu  hypervisor: ACTIVE - KAT passed, VMXON done   PASS
-2026-12-13 1     14:03:02 S:D p1  VERDICT: hypervisor ACTIVE                    PASS
-2026-12-13 1     14:03:02 S:D p1  host CPUID.1:ECX=0x0408e3bd                   PASS  (recorded)
-2026-12-13 1     14:03:02 S:D p1  MSR 3Ah=0x...5 LOCK=1 SMX-out=1                PASS
-2026-12-13 1     14:03:30 S:D med VOLDIAG: blockio int13=2 usb=0 ata=0 PciIo=..  REC
-2026-12-13 1     14:03:30 S:D med 1d fn0-7=PPPP---P                             PASS  (recorded)
-2026-12-13 1     14:03:55 S:D i13 readable before reset: d80                    REC
-2026-12-13 1     14:04:10 S:D i13 readable after reset: not run                  PASS  (shipped)
-2026-12-13 2     14:05:00 S:S p1  Version 0.59 build <commit>                    PASS  (identity)
-2026-12-13 3     14:06:00 S:V     no offer: decision=...                         PASS
-2026-12-13 4     14:10:00 C2      backend: gate SELECTED=VMX ...                 PASS  (attribution)
-2026-12-13 4     14:10:00 C2      [KAT] === Summary: N passed, 0 failed ===       PASS  (KAT)
-2026-12-13 4     14:10:00 C2      initialising VMX...                            PASS  (milestone)
-2026-12-13 4     14:10:01 C2      launching BSP guest (VMLAUNCH, deferred)...    PASS  (milestone)
-2026-12-13 4     14:10:02 C2      exit-summary why=ebs total=...                 PASS  (handoff)
-2026-12-13 4     14:10:03 C2      MODE CR3w ... rip=... cr3=... efer=...         PASS  (guest ran)
-2026-12-13 4     14:11:30 S:freeze Windows logo                                     †->REC
-2026-12-13 5     14:20:00 S:A     # disk ... verdict=not installable (no ESP)    FAIL  (disk not prepared)
-2026-12-13 6     14:40:00 S:D     USB native result blocks 11->13 new=2 ...      REC
-2026-12-13 6     14:41:00 S:menu  Native USB found no volume ...                FAIL
-2026-12-13 6     14:50:00 S:menu  after reboot: blk back to 11, INT13 live        PASS
-2026-12-13 7     ...      -       S3: armed, not triggered                       SKIP
+<date> 1     14:02:11 C2      banner ... Version 0.59 build <commit> ...    PASS  (identity)
+<date> 1     14:02:40 S:menu  row 0: Version 0.59 build <commit>            PASS  (identity)
+<date> 1     14:02:45 S:menu  hypervisor: ACTIVE - KAT passed, VMXON done   PASS
+<date> 1     14:03:02 S:D p1  VERDICT: hypervisor ACTIVE                    PASS
+<date> 1     14:03:02 S:D p1  host CPUID.1:ECX=0x0408e3bd                   PASS  (recorded)
+<date> 1     14:03:02 S:D p1  MSR 3Ah=0x...5 LOCK=1 SMX-out=1                PASS
+<date> 1     14:03:30 S:D med VOLDIAG: blockio int13=2 usb=0 ata=0 PciIo=..  REC
+<date> 1     14:03:30 S:D med 1d fn0-7=PPPP---P                             PASS  (recorded)
+<date> 1     14:03:55 S:D i13 readable before reset: d80                    REC
+<date> 1     14:04:10 S:D i13 readable after reset: not run                  PASS  (shipped)
+<date> 2     14:05:00 S:S p1  Version 0.59 build <commit>                    PASS  (identity)
+<date> 3     14:06:00 S:V     no offer: decision=...                         PASS
+<date> 4     14:10:00 C2      backend: gate SELECTED=VMX ...                 PASS  (attribution)
+<date> 4     14:10:00 C2      [KAT] === Summary: N passed, 0 failed ===       PASS  (KAT)
+<date> 4     14:10:00 C2      initialising VMX...                            PASS  (milestone)
+<date> 4     14:10:01 C2      launching BSP guest (VMLAUNCH, deferred)...    PASS  (milestone)
+<date> 4     14:10:02 C2      exit-summary why=ebs total=...                 PASS  (handoff)
+<date> 4     14:10:03 C2      MODE CR3w ... rip=... cr3=... efer=...         PASS  (guest ran)
+<date> 4     14:11:30 S:freeze Windows logo                                     †->REC
+<date> 5     14:20:00 S:A     # disk ... verdict=not installable (no ESP)    FAIL  (disk not prepared)
+<date> 6     14:40:00 S:D     USB native result blocks 11->13 new=2 ...      REC
+<date> 6     14:41:00 S:menu  Native USB found no volume ...                FAIL
+<date> 6     14:50:00 S:menu  after reboot: blk back to 11, INT13 live        PASS
+<date> 7     ...      -       S3: armed, not triggered                       SKIP
 ```
 
 Rules for the file: one line per observation; never overwrite a `FAIL` with a
@@ -951,32 +914,101 @@ captured" and must not be counted as a result.
 These are recorded as gaps, not described as working.  None of them blocks the
 stages above; each one narrows what a stage can prove.
 
-**The three gaps recorded when this runbook was written were closed on
-2026-12-13** (the release built from this runbook's commit carries them):
+The runbook's former gaps are closed in the current release:
 
-* **identity on the board** - the `Version 0.59 build <commit>` line is now
+* **identity on the board** - the `Version 0.59 build <commit>` line is
   painted on the 80x25 menu's row 0 and is the first body line of `[S]`, from
   the same `Sse42HvVersion.h`/generated build-id source as the graphics page
-  and the COM2 banner.  A text-only boot with no serial capture can now confirm
+  and the COM2 banner.  A text-only boot with no serial capture can confirm
   the release from the machine itself.
-* **COM1** - the shipped boot manager still does not program COM1 (deliberately:
-  the firmware may own that UART), so this runbook now states that COM1 is
-  **not a capture target** and every instruction that used it as evidence has
-  been changed to the screen / COM2.  The test-build `SerialInit()` remains for
-  rigs that put the log on an unused 16550.
+* **COM1** - the shipped boot manager does not program COM1 (deliberately:
+  the firmware may own that UART), so COM1 is **not a capture target** and
+  every instruction that used it as evidence uses the screen / COM2 instead.
+  The test-build `SerialInit()` remains for rigs that put the log on an unused
+  16550.
 * **the shipped log** - the mask is `0x80080000` (`DEBUG_ERROR | DEBUG_EVENT`);
   the backend gate, the KAT summary, `initialising VMX`, `launching BSP guest`
   and the S3 ARMED/ENTRY lines are on the wire, and generic INFO / per-exit
-  tracing is still off.  The release-image Bochs arm asserts these lines
+  tracing is off.  The release-image Bochs arm asserts these lines
   (`.github/scripts/assert-bootmenu.ps1`).
 
 What is **still** open:
 
+## History notes
+
+### Provenance moved out of the body
+
+The following dated facts, commit hashes and run details are the record behind
+the current-state statements above; they belong here and not in the body.
+
+* **Opening framing.**  The introduction described this revision as
+  accompanying the release built from the commit that closed the first three
+  gaps: identity on the 80x25 menu and `[S]`, the milestone lines on the wire,
+  and COM1 not being a capture target.  §7 records those gaps as closed.
+* **Previous release worked example (`9bede89`).**  Tag
+  `usb-2026.12.13-9bede89`, image `Sse42Hv_BootUSB.img` 269,980,672 B
+  (257.5 MiB), sha256
+  `27aae082e8288f19252ec8a79657aff02a7c7df9df072301bdf3d4166fc657d3`,
+  `.xz` 940,076 B, `.zip` 1,248,815 B.  Files: `\EFILDR20` 495,616 B
+  `3e01a64b66acfa80da053e51569fdd211b1a9d3a68958db0482ae3637a516dd6`
+  (unchanged pin); `\EFIVAR.BIN` 16,384 B
+  `71801b7219caceab7dfe0cd419181a92602dfcc492425ed9829b5eeddca2243b`;
+  `\Sse42HvDxe.efi` 1,400,480 B
+  `56dba350c9237c3259623b947d53374ea172a2e9eacd66a6acc639f9d63c8c1d`;
+  `\EFI\BOOT\BOOTX64.EFI` 386,944 B
+  `bdb12ebc09e416a429fe28fa3c6df527fdf6a599b65161688135fb7f97c822aa`.
+  That release predates the identity/milestone fixes and its image, driver and
+  menu hashes are not the current values.  Its `xz -dc ... | sha256sum` check
+  read `27aae082...`.
+* **Release identity on the text menu and `[S]`** was added on 2026-12-13
+  (revision `4645055`); the old "from 2026-12-13" qualification in the
+  `[S]` section pointed at that change.  The earlier `a4c4cae` corrected the
+  release-vs-master delta in this runbook.
+* **Old prod logs vs. the shipped milestone mask.**  The committed prod logs
+  `docs/logs/bootmenu-linux-run-47883925461-com2.txt` and
+  `docs/logs/bootmenu-winpe-run-47867737029-com2.txt` predate the mask and are
+  missing the milestone rows (3, 4 and 6); they are valid for the ordering
+  proof, not as the expected set.  The Bochs release-image arm was extended to
+  assert the milestone rows 3, 4, 6 and 9.
+* **`BlockSize = 0` defect**: commit `2a56b09` fixed the defect that caused the
+  recorded board result (`blk 11 -> 13`, no `SimpleFileSystem`); the recorded
+  `[U]` observation predates that fix.
+* **The S3-disabled A/B experiment (removed from §4.1.1).**  One candidate for
+  the frozen logo was that the test image had a boot-critical feature
+  disabled.  The documented case was the old `PcdSse42HvS3Enable=FALSE`
+  behaviour: S3 stays disarmed and the driver renames `\_S3` out of the ACPI
+  namespace (`hw/s3/AcpiSleep.c`, "Unarmed: `\_S3` is removed").  Two
+  firmwares were built from the same `3a757f0` tree with the same OVMF recipe,
+  PCD set, WinPE media and Bochs, differing only in S3 arming:
+
+  | arm | source | S3 | firmware |
+  |---|---|---|---|
+  | A | `3a757f0` + one local statement: `S3ResumePrepare()` returns `EFI_UNSUPPORTED` (the old documented behaviour) | disarmed, `\_S3` removed | `84B133FC2B138FFF28916A6D6877557260EE9BFD28F5D57C8AC216A4CAA33BC0` |
+  | B | `3a757f0`, S3 unconditional | armed, `\_S3` kept | `2597E72E7B958AC9CD1FB00555DEB4DFBCA99F70C1D6A452D000DD5F8C2EEE68` |
+
+  Both ran on 2 vCPU, 3 GiB, `core2_penryn_t9600` and the same pristine WinPE
+  10.0.26100.1 disk.  **Both reached the WinPE console.**  A reached it at
+  933 s with `\_S3` removed and its own `SLP_TYP=S3` write (`0x2400`) to
+  PM1a_CNT refused by the driver; B at 760 s.  The console frames are
+  **byte-identical**, not merely similar, and the milestones before them were
+  the same: driver entry/KAT, `BdsDxe: starting Boot0002`, the loader's
+  `ExitBootServices` under VMX, and Windows' own `CPU1: SIPI vec=0x87` /
+  `vec=0x01 -> launch`.  S3 became unconditional at `2326133`
+  (2026-12-11); the `PcdSse42HvS3Enable` / `PcdSse42HvS3TestArm` PCDs are not
+  in the tree or in the `usb-2026.12.12-*` images at all.  Each of those tags
+  descends from `2326133`; at the newest pre-deletion tag (`c1899dc`)
+  `S3ResumePrepare` reads both PCDs only inside one `DEBUG()` line and says
+  the gates are gone.  The "PCD FALSE removes `\_S3`" behaviour is
+  pre-2026-12-11 history, not a property of a tagged release.
+* **Log-template timestamps.**  The example rows in §6.2 used a fixed sample
+  date; the date column now carries the `<date>` placeholder.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
-| 2026-12-13 | 8b65229 | docs(hardware): the old S3-disarmed image is not the frozen-logo reproducer |
-| 2026-12-13 | 4645055 | hardware-run: release identity on the text menu and [S]; ship the milestone log |
-| 2026-12-13 | a4c4cae | docs: correct the release-vs-master delta in the hardware runbook |
-| 2026-12-13 | af2b66c | docs: add the first real-hardware runbook |
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
+| <date> | 8b65229 | docs(hardware): the old S3-disarmed image is not the frozen-logo reproducer |
+| <date> | 4645055 | hardware-run: release identity on the text menu and [S]; ship the milestone log |
+| <date> | a4c4cae | docs: correct the release-vs-master delta in the hardware runbook |
+| <date> | af2b66c | docs: add the first real-hardware runbook |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

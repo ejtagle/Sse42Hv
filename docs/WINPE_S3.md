@@ -1,15 +1,15 @@
 # WinPE and S3: S3 works on the flat cell; the ramdisk guest refuses to sleep
 
-**Current state (2026-12-21): S3 works in WinPE on both back-ends.** The flat
+**Current state: S3 works in WinPE on both back-ends.** The flat
 (non-ramdisk, `winpe off` + offline `Control\MiniNT`) WinPE cells complete a
 real `SetSuspendState` -> `SLP_EN` -> platform reset -> resume cycle on VT-x
 and AMD-V, three suspend/resume cycles in every WinPE cell, and all four
-required cells pass (run 50714417951 / `fd88f7d`): the nine-marker ladder
+required cells pass: the nine-marker ladder
 (`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP rc=0` for cycle 1..3 +
 `VGPU-LADDER-DONE`, read from the clean `VGPU-FINAL-START` snapshot), three
 real resumes on the flat cells, and the flat AMD-V wake page rebuilt in place
 at each S3 entry. [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.21, §3.22; `CI.md`
-"The four-cell S3 matrix" 2026-12-21 update.
+"The four-cell S3 matrix".
 
 **The ramdisk (`winpe on`) cell still refuses, and that measurement stands:
 WinPE 10.0.26100.1 will not suspend.** `SetSuspendState` returns success and
@@ -33,11 +33,9 @@ viogpudo-binding work that sits between those two cells lives in
   `tmp\winpe-bisect` runs used), `core2_penryn_t9600`, **2 vCPU**, 3072 MB,
   `ips=1000000000`, `display_library: nogui`, LFB capture read at the adapter's
   real BAR `0xC0000000`.
-* **Firmware:** OVMF built from `origin/master` **`3a757f0`** with
+* **Firmware:** OVMF built from `origin/master` with
   `.github/scripts/prepare-winpe-firmware.ps1`, `OVMF-winpe.fd` sha256
-  `73284787FB7D0FDC65AB014E616BDB08B972513CF9C3DDFF5D89D27A85257607`.  That
-  build needed a fix first (see §6): the source-tree move had left the script
-  staging only the (now empty) repository root.
+  `73284787FB7D0FDC65AB014E616BDB08B972513CF9C3DDFF5D89D27A85257607`.
 * **Guest media:** the pristine WinPE 10.0.26100.1 tree in `work\duet\winpe`
   with `Windows\System32\startnet.cmd` replaced.  The replacement was done
   **offline with `wimlib-imagex 1.14.5`** (boot index preserved, verified by
@@ -82,8 +80,7 @@ Standby (S3)
 S1 and S2 are unavailable for the same two reasons, S0 Low Power Idle is not
 offered by the firmware, and hibernate is unsupported.  **The status is
 returned, not raised:** `SetSuspendState` succeeds (rc 0) and the platform is
-never asked to suspend, which is why the previous attempt saw "no SLP_EN write"
-and could not tell whether the call had been made.  It had.
+never asked to suspend; the call is made and returns success.
 
 The second attempt (`SetSuspendState 0,0,0`) was skipped by the script's own
 `if not "%RC1%"=="0"` - there is nothing a different argument combination can
@@ -114,20 +111,20 @@ So the **suspender half** of the cycle (SLP_EN trap, FACS stash/patch, AP park,
 real `OUT`) is ready and armed for this guest, and the reason the cycle does not
 happen is that the guest never issues the request.
 
-## 5. The FACS vector question: answered by the flat WinPE S3 cell (2026-12-20)
+## 5. The FACS vector question: answered by the flat WinPE S3 cell
 
 The cycle's entry vector is decided by what the OS writes into the FACS before
 `SLP_EN`, and the firmware chooses the branch from it: a non-zero
 `X_FirmwareWakingVector` with `PE=1` is OVMF's `AsmDisablePaging64` branch
 (32-bit entry, "Transfer to 32bit OS waking vector"); a zero `X_FWV` with a
 16-bit `FirmwareWakingVector` is OVMF's `AsmTransferControl` branch, the
-**16-bit ring-0 real-mode view** that was fixed recently.
+**16-bit ring-0 real-mode view**.
 
-**Measured (flat WinPE S3, runs 50579646840 / `36bd96b` and later):** the WinPE
+**Measured (flat WinPE S3):** the WinPE
 guest wrote `FACS+0x0C = 0x1000` and `FACS+0x18 = 0` before `SLP_EN` - the
 legacy 16-bit form, **not** the 64-bit one - and the passing cycle takes OVMF's
 `AsmTransferControl` branch (`Transfer to 16bit OS waking vector - 9D000`).  The
-shared publish sets FACS+0x0C to the stub and zeroes `X_FWV` (`36bd96b`) so
+shared publish sets FACS+0x0C to the stub and zeroes `X_FWV` so
 that branch is chosen even though the WinPE firmware's rig-only port channel
 (`PcdSse42HvS3WakeChainPorts`) is FALSE and the guest's stashed vector is
 re-entered later by our stub.  On VT-x the transfer runs in the ring-0
@@ -163,18 +160,13 @@ boot cleared the kernel's WinPE sleep policy
   fact that **the ramdisk guest will not ask**, which is a limitation of the
   guest, not a gap in the driver.
 
-## 7. A CI bug this run found and fixed
+## 7. WinPE firmware build staging
 
-The WinPE firmware build was **red on `master`** at `3a757f0` (run
-**49058613010**): `Sse42HvDxe.inf(32): error 000E: File/directory not found in
-workspace ... DxeMain.c`.  The source-tree step 4/4 updated
-`build-profiles.ps1` and `prepare-ovmf.ps1` to stage the eight `hw/` module
-trees but not `prepare-winpe-firmware.ps1`, which still copied only the root
-(empty of sources) and `hw/svm/`.  The script now stages
-`hw/{vmx,emu,cpuid,s3,guest,platform,gfx,svm}` like its siblings, and it refuses
-to build if any source named by the staged INF is missing, listing the names -
-proved red by deleting `Xsave.c` from a copy ("the staged WinPE package is
-missing 1 source file(s) named by Sse42HvDxe.inf: Xsave.c").
+`prepare-winpe-firmware.ps1` stages `hw/{vmx,emu,cpuid,s3,guest,platform,gfx,svm}`
+like its siblings, and it refuses to build if any source named by the staged
+INF is missing, listing the names - proved by deleting `Xsave.c` from a copy
+("the staged WinPE package is missing 1 source file(s) named by Sse42HvDxe.inf:
+Xsave.c").
 
 ## Files
 
@@ -184,10 +176,27 @@ missing 1 source file(s) named by Sse42HvDxe.inf: Xsave.c").
 * `screenshots/windows-11-25h2-winpe-s3-console.png` - the console with the
   guest's `DONE` echo.
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-20: the FACS vector question was answered by the flat WinPE S3 cell;
+  the measurement covered runs `50579646840` / `36bd96b` and later, where the
+  shared publish zeroed `X_FWV` (`36bd96b`).  The 16-bit ring-0 real-mode view
+  had been fixed recently.
+* 2026-12-21: all four WinPE cells passed three suspend/resume cycles as run
+  `50714417951` / `fd88f7d`.
+* `origin/master` `3a757f0`: the WinPE firmware build was red on `master` at
+  this commit, run `49058613010`: `Sse42HvDxe.inf(32): error 000E:
+  File/directory not found in workspace ... DxeMain.c`.  The source-tree move
+  had left `prepare-winpe-firmware.ps1` staging only the (empty) repository root
+  and `hw/svm/`; the script was updated to fix it.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
 | 2026-12-20 | 91440b3 | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |

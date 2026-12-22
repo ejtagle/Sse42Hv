@@ -6,14 +6,14 @@ inside the STARTUP-to-next-ICR-write window, and the AP then starts at `VV << 12
 One image carries both back-ends and the CPU gate selects one at runtime from
 the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Scope: worktree `tmp/icr-capture/repo` (branch `task/icr-capture`, from
-`task/ap-park-phase-a` `867a446`: the EBS-wrapper park), scratch `G:\icr-capture`.
+Scope: worktree `tmp/icr-capture/repo` (branch `task/icr-capture`, from the
+`task/ap-park-phase-a` tree that added the EBS-wrapper park), scratch `G:\icr-capture`.
 Every number below is Bochs/Bochs-SVM, `turion64_tyler`, `ips=1e9`; no K8/K10
 board was used.
 
 **One-line answer.**  The sender's ICR is a usable clock only if the VMM gets
-an exit *inside* the STARTUP-to-next-ICR-write window.  This round implements
-that: the first sender `#VMEXIT` after the parked AP reports its intercepted
+an exit *inside* the STARTUP-to-next-ICR-write window.  The implementation:
+the first sender `#VMEXIT` after the parked AP reports its intercepted
 INIT arms `PAUSE` (bit 23, `0x077`) and `RDTSC` (bit 14, `0x06E`) in the
 sender's launch VMCB; the first such exit after the STARTUP store reads
 `0xFEE00300`, classifies delivery mode `110b`, takes `Vector[7:0]` as `VV` under
@@ -184,9 +184,9 @@ PAUSE/RDTSC intercepts, the AP is parked, and the host handler reads ICR
 and sees HLT `0x78`, `RAX=0xBEEF`, RIP 3, `CS.Base=0x9000`.  Its measured
 controls: HLT-only VMCB = 0 exits in 200 us and a later ICR write `0x45`;
 RDTSC-armed = 2 exits in both 200 us and 500 us windows and the same capture.
-The unarmed post-SIPI loop has 10,256 PAUSE sites in 200 us.  That round is the
-control for "the exit really is inside the window"; this round adds the product
-path (arming, mask, bounds, AP start, fallback).
+The unarmed post-SIPI loop has 10,256 PAUSE sites in 200 us.  The standalone
+race test is the control for "the exit really is inside the window"; the
+product path adds arming, mask, bounds, AP start and fallback.
 
 *(Rig evidence is in section 7; the measured 2-CPU run is 55.8 s.)*
 
@@ -195,7 +195,7 @@ path (arming, mask, bounds, AP start, fallback).
 A Bochs `#VMEXIT` in this harness costs roughly 200 us of host time, and the
 emulated TSC advances at the instruction rate (`ips=1e9`), so the cost model is
 brutal: every armed RDTSC in a 10 ms stall would be an exit, and a 10 s AP wait
-would be ~2,000 s.  This round therefore does **not** arm at launch.  It arms
+would be ~2,000 s.  The implementation therefore does **not** arm at launch.  It arms
 on the first sender exit after the AP's INIT and disarms in the capture exit
 itself:
 
@@ -234,7 +234,7 @@ back-end is built.
 The pin is unchanged: `SvmPinGuestCpuSet()` leaves exactly one MADT processor
 entry enabled (the BSP) and clears every AP entry, and
 `SvmApVerifyLaunchInvariant()` still refuses unless `GuestVisibleCpus == 1`
-and every other machine CPU was pre-staged.  The AP started by this round is a
+and every other machine CPU was pre-staged.  The AP started here is a
 **test guest** the launcher starts while the OS-visible set is one; it is not
 advertised to the OS.  The invariant the task asks for - *guest-visible CPUs <=
 virtualized CPUs, refused if unprovable* - is therefore preserved exactly, and
@@ -247,12 +247,12 @@ OS reads it, and a miss at that point could not "fall back" to one CPU.
 | claim | state |
 |---|---|
 | ICR at `0xFEE00300` reads back a STARTUP with vector in bits 7:0 | **proved in Bochs** (`docs/SVM_ICR_READBACK.md`) and used here |
-| a sender PAUSE/RDTSC exit inside the post-SIPI window reads the STARTUP | **proved in Bochs** by the standalone race test and this round's launcher run |
+| a sender PAUSE/RDTSC exit inside the post-SIPI window reads the STARTUP | **proved in Bochs** by the standalone race test and the launcher run |
 | arming on the first sender exit after the AP's INIT is possible | **proved in the rig** (the launcher's marker is that exit) |
 | a real OS takes such an exit | **not proved**; Windows' pre-SIPI 10 ms `KeStallExecutionProcessor` is an RDTSC loop, not an I/O exit.  The identified extension is a doorbell (NMI or a controlled IPI) from the AP's INIT exit, or owning the SIPI path (x2APIC/MSRPM) - neither is implemented here |
 | the AP's INIT stays pending, GIF=0, no reset | **proved by the APM** (Table 15-12, section 15.13.4) and modelled/accepted by the park |
-| `VM_CR.R_INIT` turns the pending INIT into guest `#SX` vector 30 | **proved in Bochs** by the ICR-chain model and this round |
-| the `#SX` IVT gate starts the guest at `VV << 12` | **proved in Bochs** (model and this round); not measured on silicon |
+| `VM_CR.R_INIT` turns the pending INIT into guest `#SX` vector 30 | **proved in Bochs** by the ICR-chain model and the launcher run |
+| the `#SX` IVT gate starts the guest at `VV << 12` | **proved in Bochs** (model and the launcher run); not measured on silicon |
 | reserved ICR bits are stored in Bochs and zero on silicon | **model fact** (`docs/SVM_ICR_READBACK.md`); the mask is the architectural answer |
 | the Windows HAL counter pointer -> `HalpTscQueryCounter` | **inferred** from the symbolised disassembly, not measured on a board |
 
@@ -364,10 +364,19 @@ on the launcher's completion marker).  The capture window itself is the
 launcher's 10 ms INIT delay plus the 200 us deassert delay and the POST-SIPI
 loop - a fraction of the run.  One clock exit was enough.
 
+## History notes
+
+* The capture work (2026-12-10) ran on branch `task/icr-capture`, based on
+  `task/ap-park-phase-a` `867a446` (the EBS-wrapper park).
+* The standalone race test was the control for "the exit really is inside the
+  window"; the product path (arming, mask, bounds, AP start, fallback) was
+  added after it.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |

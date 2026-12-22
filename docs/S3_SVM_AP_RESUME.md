@@ -1,16 +1,13 @@
 # S3 with the hypervisor and every AP: the FACS hook, the AMD-V resume, the re-park
 
-**Outcome (current state, 2026-12-21):** AMD-V S3 with every AP is proved in
-Bochs and gated into CI; every S3 test now runs three suspend/resume cycles
-(`fd88f7d`, run 50714417951).  One image carries both back-ends and the CPU
+**Outcome (current state):** AMD-V S3 with every AP is proved in Bochs and
+gated into CI; every S3 test runs three suspend/resume cycles.  One image
+carries both back-ends and the CPU
 gate selects one at runtime from the CPUID vendor string (`SSE42HV_SVM_LAUNCH`
 is fixed at 1; no build can drop the AMD-V back-end).  Current status:
-[`docs/CAPABILITIES.md`](CAPABILITIES.md).  The record below is dated
-2026-12-11 and describes the fix as first built.
+[`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Date: 2026-12-11.  Task: "do our best to make S3 work in the OS with all APs" -
-"if it works on the emulator, it is not optional, it will always be compiled
-in".  Base `origin/master` (fetched 2026-12-11).  Scope: the S3/wake path
+Scope: the S3/wake path
 (`S3Resume.c`, `DxeMain.c`, `hw/svm/SvmS3.c`, the S3 rows in `Svm.c`/`SvmAp.c`)
 and the rig launcher.  No `hw/svm` VV-cascade work, no bootmenu, no
 `.github/scripts`, no `hw/blobs`, no Bochs change.
@@ -21,29 +18,7 @@ an OS result unless it says so.
 
 ---
 
-## 1. What the policy this change replaced did, and why it cannot work under a real reset
-
-### 1.1 What it did
-
-The policy before this change (2026-12-11; the two arming PCDs below were deleted
-on 2026-12-12, so this is a description of what was removed) had three parts:
-
-1. **Arming.**  `S3ResumePrepare` built a plan behind two PCDs:
-   `PcdSse42HvS3Enable` ("S3 may be armed at all", default **FALSE**) and
-   `PcdSse42HvS3TestArm` ("multi-vCPU arm allowed", default **FALSE**).  With
-   either refusing, `S3Armed` stayed FALSE, `Sse42HvAcpiApplyS3Policy(FALSE)`
-   renamed `\_S3` out of the DSDT/SSDTs and an S3-typed `SLP_EN` write was
-   dropped by the I/O handler.
-2. **Entry.**  On the VT-x path, `HandleIoInstruction` classified the
-   `PM1a_CNT` write with the learned `\_S3`/`\_S5` `SLP_TYP` values, parked the
-   APs, executed `VMXOFF`, wrote the FACS waking vector (32-bit field only) and
-   then performed the **real** `OUT` - the machine powers down.
-3. **Resume.**  Legacy firmware (no `EFI_S3_SAVE_STATE_PROTOCOL`): the driver
-   itself is the platform's waking vector; a < 1 MiB stub re-enables VMX and
-   `VMLAUNCH`es a VM86 guest at the guest's vector.  PI firmware: a boot-script
-   dispatch entry calls `S3VmxReArm` before the wake vector.
-
-### 1.2 Why the "resume" model has to be a **package reset** model
+## 1. Why the "resume" model has to be a **package reset** model
 
 S3 is a rail-level power-down: DRAM is retained, the CPUs are reset.  On both
 target backends that destroys every piece of non-architectural state:
@@ -68,9 +43,9 @@ path did not exist at all (the S3 policy was never armed on that backend: its
 gate returns from the driver entry early, and the SVM IOPM did not trap
 `PM1_CNT`).
 
-So the change is in three parts: (a) make the hook stash both guest vectors and
+So the design is in three parts: (a) make the hook stash both guest vectors and
 publish its stub so both FACS pointer paths reach it (FACS+0x0C; X_FWV zeroed
-since `36bd96b`, see §2); (b) prove that the exit is never resumed;
+to force the real-mode transfer, see §2); (b) prove that the exit is never resumed;
 (c) give the AMD-V backend a real resume: `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA`,
 the host state, the BSP VMCB at the stashed vector, a re-run of the AP park and
 invalidation of the pre-sleep VV capture.
@@ -79,7 +54,7 @@ invalidation of the pre-sleep VV capture.
 
 ## 2. The FACS waking-vector hook, as implemented
 
-`S3WakeChainPublishEx` (in `S3Resume.c`) is now the ONE implementation, shared
+`S3WakeChainPublishEx` (in `S3Resume.c`) is the ONE implementation, shared
 by both backends and by both S3-entry paths.  At the `PM1_CNT` write that
 carries `SLP_TYP=S3|SLP_EN` it:
 
@@ -94,7 +69,7 @@ carries `SLP_TYP=S3|SLP_EN` it:
    firmware must use the ACPI 2.0 **real-mode** transfer; a non-zero `X_FWV`
    sends OVMF through `AsmDisablePaging64` (32-bit protected-mode entry), where
    the stub's first `movw %ax,%ss` `#GP`s.  That is measured on the flat WinPE
-   AMD-V cell (`36bd96b`; `docs/WINPE_VGPU_S3.md` §3.21,
+   AMD-V cell (`docs/WINPE_VGPU_S3.md` §3.21,
    `docs/S3_PI_16BIT_TRANSFER.md` §3.1).  The guest's own 64-bit value is
    still stashed in `S3_WB_OSVEC64_RAW`.  The FADT's 32-bit `FIRMWARE_CTRL` and
    64-bit `X_FIRMWARE_CTRL` are followed to the same FACS;
@@ -108,7 +83,7 @@ the machine down or halts; it never advances the guest's RIP and never returns
 to the guest.  On the refusal path (no 32-bit vector, no FACS, no wake page) it
 drops the write and resumes - the existing fail-closed contract, unchanged.
 
-Additional detail: the wake block layout is now in `S3Wake.h` (it is shared ABI
+Additional detail: the wake block layout is in `S3Wake.h` (it is shared ABI
 between the C writer, the 16-bit stub and the AMD-V wake entry), and
 `S3WakeBlockMarkFailure` writes the `"S3RF"|step|detail` marker the failed
 resume leaves for the next boot.
@@ -144,10 +119,10 @@ from the relocated copy, after the platform reset.  Order:
    decoration:** the OS trampoline at the waking vector derives DS from CS and
    then runs `addr32 lgdt [0xC]` through DS.  A zero selector makes DS.base 0,
    so the LGDT reads the zeroed IVT at 0x000C, GDTR stays 0x0/0x0 and the
-   protected-mode far jump triple-faults.  Measured in the flat WinPE AMD-V
-   cell (`36bd96b`: `#VMEXIT 0x7F` at `rip=0x675`, GDTR 0x0/0x0); fixed in
-   `d24a76c` (`docs/WINPE_VGPU_S3.md` §3.21).  The AP SIPI path enters the same
-   trampoline with CS = `VV << 8`, so the BSP wake entry now matches it.
+   protected-mode far jump triple-faults.  The wake entry supplies the
+   translated selector; the flat WinPE AMD-V measurement and fix are in
+   `docs/WINPE_VGPU_S3.md` §3.21.  The AP SIPI path enters the same trampoline
+   with CS = `VV << 8`, so the BSP wake entry matches it.
 4. **AP re-park, VV invalidation, invariant** - sections 3.3-3.4.
 5. **`VMRUN`** through the normal exit trampoline (`AsmSvmRunLoop`), so every
    later guest exit still flows through `SvmExitDispatch` and the emulator.  A
@@ -157,13 +132,13 @@ from the relocated copy, after the platform reset.  Order:
 ### 3.2 VT-x: unchanged in mechanism
 
 The VT-x wake chain keeps its proven shape (`VMXON`, `VMCLEAR`/`VMPTRLD`,
-`VMLAUNCH` into a VM86 guest).  It now also receives the stashed 64-bit vector
+`VMLAUNCH` into a VM86 guest).  It also receives the stashed 64-bit vector
 in the block and reads the backend tag, but the VT-x path's behaviour is the
-same; the FACS patch is shared.  The VT-x cycle itself was measured end to end
-on 2026-12-11 - both the legacy FACS wake chain and the PI boot-script dispatch,
-with 2 vCPUs - in `docs/S3_VTX_AP_RESUME.md`; that document also records the
-three VT-x-only defects the measurement found (the relocated-copy arm state,
-`CR4.PAE` during the PG=0 illusion, and the VM86 HLT idle).
+same; the FACS patch is shared.  The VT-x cycle is measured end to end - both
+the legacy FACS wake chain and the PI boot-script dispatch, with 2 vCPUs - in
+`docs/S3_VTX_AP_RESUME.md`; that document also records the three VT-x-only
+defects (the relocated-copy arm state, `CR4.PAE` during the PG=0 illusion, and
+the VM86 HLT idle).
 
 ### 3.3 All APs: the park has to re-run
 
@@ -177,9 +152,9 @@ re-runs the same INIT-SIPI-SIPI to the same low-memory park stub, with the same
 status-page handshake, the same per-AP VMCB/HSAVE pages and the same
 fail-closed rule: an AP that does not re-park stops the resume.  The LAPIC SVR
 enable bit is re-set first (the reset cleared it).  The host NMI gate is rebuilt
-right before the re-park (`SvmHostInstallNmiGate()` from the wake entry; since
-`10b8e22` it keys off the **live IDTR**, not the RAM `mSvmHostNmiReady` flag,
-and admits the wake stub's `0/0xFFFF` IDTR), so `SvmApS3Repark()` records
+right before the re-park (`SvmHostInstallNmiGate()` from the wake entry; it keys
+off the **live IDTR**, not the RAM `mSvmHostNmiReady` flag, and admits the wake
+stub's `0/0xFFFF` IDTR), so `SvmApS3Repark()` records
 `DoorbellEnable=1` and a re-parked AP's later INIT rings the BSP's doorbell
 exactly as on the cold boot.  Without that rebuild the resumed host kept the
 wake stub's real-mode IDTR and the first doorbell NMI triple-faulted at `STGI`
@@ -228,10 +203,9 @@ patched harness series (patches 0001-0015; **no** patch 0016), `BX_SUPPORT_SVM
 1`, `turion64_tyler`, 2 CPUs, 1 GiB, no disk.  Firmware `OVMF-ci-s3launcher.fd`
 (4,194,304 B, SHA256 `7DDE72C6EA641450E9842D1709E44E5AA7DAFF94E62E160510C7D3019DBFB5FC`);
 the firmware build asserted the compiled PCDs (S3Enable/S3TestArm/
-S3WakeChainPorts TRUE, x2APIC FALSE).  The shipped-profile driver built from the
-same sources contained **0** SVM instructions under the old two-profile policy;
-the shipped image now carries both back-ends and the one-image gate asserts
-exactly **8** (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
+S3WakeChainPorts TRUE, x2APIC FALSE).  The shipped image carries both back-ends
+and the one-image gate asserts exactly **8** SVM instructions (3 `vmrun`,
+`vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
 
 **What the launcher (as the guest) does**, exactly like an OS:
 
@@ -242,14 +216,14 @@ exactly **8** (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
 3. writes `SLP_TYP=S3|SLP_EN` (`0x2401`) to the FADT's `PM1a_CNT` port.
 
 The driver's `PM1_CNT` I/O intercept fires, the hook stashes the launcher's
-vector, publishes its own < 1 MiB stub in FACS+0x0C (zeroing X_FWV since
-`36bd96b`; §2 item 3) and performs the real
+vector, publishes its own < 1 MiB stub in FACS+0x0C (zeroing X_FWV; §2 item 3)
+and performs the real
 `OUT` - the machine powers down.  Bochs restarts the BSP at the stub (the rig
 reads the vector from its private port block), the stub rebuilds SVM, re-parks
 the APs, invalidates the VV cache, re-verifies the invariant and `VMRUN`s the
 blob **at the launcher's stashed vector**.
 
-**Milestones, measured (run r9; the committed logs are
+**Milestones, measured (the committed logs are
 [`logs/s3-svm-ap-resume-com1.txt`](logs/s3-svm-ap-resume-com1.txt),
 [`-com2.txt`](logs/s3-svm-ap-resume-com2.txt) and
 [`-bochs.txt`](logs/s3-svm-ap-resume-bochs.txt)).**
@@ -259,7 +233,7 @@ blob **at the launcher's stashed vector**.
 | M0 Bochs suspends and will resume at OUR stub | bochs: `ACPI control: suspend to ram` / `ACPI: S3 resume will start at firmware waking vector 0x0009d000` / `cpu reset: S3 resume, waking vector 0x0009d000` |
 | M1 the guest's own vector is published in both FACS fields | com1: `CI-LAUNCHER: S3 test - FACS+0x0C=0x000000000009C000 FACS+0x18=0x000000000009C000` |
 | M2 the trap classifies the write and the arm state is armed | com2: `S3-SVM: PM1 write port=0xB004 size=2 value=0x2401 -> pm1=0x2401 SLP_TYP=1 class=1 armed=1` |
-| M3 the hook stashes both and publishes the stub | com2: `S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9C000 X_FWV=0x9C000 page=0x9D000 backend=2` and `published stub 0x9D000 - guest FWV 0x9C000 stashed (block+0x68), X_FWV 0x9C000 stashed (block+0x70); FACS+0x0C=0x9D000` (original measurement: both fields were written; since `36bd96b` the publish sets FACS+0x0C to the stub and **zeroes** X_FWV - §2 item 3) |
+| M3 the hook stashes both and publishes the stub | com2: `S3 wake: FACS=0x3FBFB000 len=0x40 ver=2 guest FWV=0x9C000 X_FWV=0x9C000 page=0x9D000 backend=2` and `published stub 0x9D000 - guest FWV 0x9C000 stashed (block+0x68), X_FWV 0x9C000 stashed (block+0x70); FACS+0x0C=0x9D000`; the publish sets FACS+0x0C to the stub and **zeroes** X_FWV - §2 item 3 |
 | M4 the stub runs after the reset, stage by stage | com1: the wake stub's own breadcrumbs `A M G 4 P E C 3 L K` (the stub emits `A M G 4 P E C F 3 L K`; the emulated UART dropped the `F` - a one-byte loss in a guest-mode DEBUG stream, not in any evidence-critical value) |
 | M5 SVM is rebuilt from the reset state | com2: `S3-SVM: VM_CR=0x0 SVMDIS=0 LOCK=0`, `SVM re-enabled from the reset state - EFER=0x1500 (SVME=1), VM_HSAVE_PA=0x3F945000` |
 | M6 the VV cache is invalidated | com2: `S3-SVM: VV capture cache invalidated (Vv/scan result cleared: ...)` |
@@ -273,7 +247,7 @@ ACPI scan, FACS cached, arm state re-read, all four armed inputs true (`?` =
 
 ---
 
-## 4.1 Defects this round found and fixed (all on the AMD-V/S3 path)
+## 4.1 Defects fixed on the AMD-V/S3 path
 
 * **The SVM I/O exit decoded only the first byte at the guest RIP.**  A C
   compiler's `outw %ax, %dx` is `66 EF`; the 0x66 was refused as "does not
@@ -384,20 +358,19 @@ across S3 would lose them, exactly as on bare metal.
 
 ---
 
-## 8. Three suspend/resume cycles (2026-12-20)
+## 8. Three suspend/resume cycles
 
-Every S3 test now runs **three** cycles.  On AMD-V that is green for the Linux
-rig arm (`boot-linux-amd-s3`, rig run **50714417895**, `svm-linux-s3` PASS:
+Every S3 test runs **three** cycles.  On AMD-V that is green for the Linux rig
+arm (`boot-linux-amd-s3`, `svm-linux-s3` PASS:
 `S3INIT: cycle=1..3/3`, `S3INIT: WAKE-OK cycle=1..3`, `GUEST: S3-OK cycle=N
 cpu1_online=1`, `GUEST: S3-CYCLES-OK cycles=3`, and 3x each driver milestone:
 `S3-SVM: PM1 write ... 0x2401`, FACS guest-vector read/publish, stage-3 wake
 entry, FACS restore, `S3-SVM: post-reset entry`, SVM re-enable, AP re-park
 1/1, `VMRUN -> guest at CS:IP ... (the guest's own stashed waking vector)`) and
 for the WinPE cells (ramdisk AMD-V and flat AMD-V; `docs/WINPE_VGPU_S3.md`
-§3.22, winpe run **50714417951**).
+§3.22).
 
-Two repeat-path defects were on this chain; both are in the shared wake C
-stage / wake page:
+Two repeat-path defects are fixed in the shared wake C stage / wake page:
 
 * **FACS guest-vector restore.**  After stashing the guest vector the wake C
   stage (`S3WakeChainEntry`) writes `FACS+0x0C` (and `FACS+0x18` when the FACS
@@ -406,7 +379,7 @@ stage / wake page:
   the stub to itself.  The publish now reads the guest's vector every cycle.
 * **The wake page is rebuilt in place at every S3 entry - tables only, never
   the stack.**  The page is reserved below 1 MiB, but the OS that runs between
-  two resumes wrote into it: on the flat WinPE AMD-V 3-cycle run (`4c69d9f`)
+  two resumes wrote into it: on the flat WinPE AMD-V 3-cycle run
   cycle 2's publish read `gdt2=0xBEB1A0B7` (a page-table-like value) instead of
   the data descriptor, the stub's 16->32-bit far jump through selector 0x18
   faulted (`gate type 0 unsupported in long mode`), and the stub's IDT is base
@@ -415,25 +388,69 @@ stage / wake page:
   `Fresh=FALSE`, which copies the stub code and far-pointer immediates
   (0x000..0x200), rewrites the GDT/GDTR/IDTR/far/stack-field/PML4 in place,
   leaves the block area to the caller and **does not zero the page**.  The
-  reason for not zeroing is the second half of the bug (`63c2199`): after a
+  reason for not zeroing is the second half of the bug: after a
   wake-chain resume the BSP's root stack **is** the wake page's stack area (the
   wake VMCB enters the OS with its host RSP at 0x9DEF0), so the guest's next
   SLP_EN exit runs `S3WakeChainPublishEx` on it; the first version of the
   rebuild zeroed the page and wiped the running frames (publish returned to
   RIP=0x10217, third #GP, cold boot instead of cycle 2 on the AMD-V Linux rig
   arm).  The GDT clobber is fixed and the running stack is preserved.
-* The per-resume NMI gate (live-IDTR check, `10b8e22`) and the wake-VMCB
-  `CS.selector` (`d24a76c`) fixes from §4.1 remain required on every resume
+* The per-resume NMI gate (live-IDTR check) and the wake-VMCB
+  `CS.selector` fixes from §4.1 remain required on every resume
   (the stale `mSvmHostNmiReady` flag is what §4.1's failure was; the gate is
   rebuilt on cycle 2 and 3 too).
 
 Still Bochs-only and 2-CPU: no AMD-V board, and no fourth cycle has been run
 here.
 
+## History notes
+
+### The policy replaced by the package-reset design (2026-12-11)
+
+The policy before this change (2026-12-11; the two arming PCDs below were deleted
+on 2026-12-12, so this is a description of what was removed) had three parts:
+
+1. **Arming.**  `S3ResumePrepare` built a plan behind two PCDs:
+   `PcdSse42HvS3Enable` ("S3 may be armed at all", default **FALSE**) and
+   `PcdSse42HvS3TestArm` ("multi-vCPU arm allowed", default **FALSE**).  With
+   either refusing, `S3Armed` stayed FALSE, `Sse42HvAcpiApplyS3Policy(FALSE)`
+   renamed `\_S3` out of the DSDT/SSDTs and an S3-typed `SLP_EN` write was
+   dropped by the I/O handler.
+2. **Entry.**  On the VT-x path, `HandleIoInstruction` classified the
+   `PM1a_CNT` write with the learned `\_S3`/`\_S5` `SLP_TYP` values, parked the
+   APs, executed `VMXOFF`, wrote the FACS waking vector (32-bit field only) and
+   then performed the **real** `OUT` - the machine powers down.
+3. **Resume.**  Legacy firmware (no `EFI_S3_SAVE_STATE_PROTOCOL`): the driver
+   itself is the platform's waking vector; a < 1 MiB stub re-enables VMX and
+   `VMLAUNCH`es a VM86 guest at the guest's vector.  PI firmware: a boot-script
+   dispatch entry calls `S3VmxReArm` before the wake vector.
+
+### Provenance moved out of the body
+
+* 2026-12-11: the task was "do our best to make S3 work in the OS with all APs" -
+  "if it works on the emulator, it is not optional, it will always be compiled
+  in".  Base `origin/master` was fetched 2026-12-11.  The record was dated
+  2026-12-11 and described the fix as first built.
+* `36bd96b`: the publish changed to set FACS+0x0C to the stub and **zero**
+  X_FWV.  The original M3 measurement wrote both fields; the measured logs
+  remain the committed `logs/s3-svm-ap-resume-*` files from run r9.
+* `10b8e22`: the host NMI gate was changed to key off the live IDTR; `d24a76c`:
+  the wake-VMCB `CS.selector` fix.  The flat WinPE AMD-V cell measured
+  `#VMEXIT 0x7F` at `rip=0x675` with GDTR 0x0/0x0 before the selector fix.
+* Under the old two-profile policy, the shipped-profile driver built from the
+  same sources contained **0** SVM instructions; the one-image policy carries
+  both back-ends and asserts exactly 8.
+* 2026-12-20: three suspend/resume cycles were added.  On AMD-V the Linux rig
+  arm was green as rig run `50714417895`; the WinPE cells were run in
+  `50714417951`.  The flat WinPE AMD-V 3-cycle run was `4c69d9f`; `63c2199` is
+  the second half of the wake-page zeroing bug, and the NMI gate and selector
+  fixes were `10b8e22` and `d24a76c`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
