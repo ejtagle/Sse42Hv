@@ -32,9 +32,9 @@
     * SVM has no NRIP and no decode assists on K8/K10.  The VMM must decode
       the intercepted instruction to advance RIP; there is no architectural
       "instruction length" field to read (the VT-x path reads one).
-    * The release profiles compile all of this out: SSE42HV_SVM_LAUNCH is 0 by
-      default and the assembly bodies are #if'd on it, so the Wolfdale image
-      contains no SVM instruction.
+    * The release profiles compile this in: SSE42HV_SVM_LAUNCH is 1 (the
+      header #errors on 0); the CPU gate selects SVM on an AuthenticAMD CPU and
+      the shipped image carries 8 SVM instructions.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>

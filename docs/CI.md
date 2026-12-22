@@ -1189,17 +1189,19 @@ back-end, and the run at `8c84d63` confirms it: both VT-x S3 legs pass
 (`armed=1`, 1/1 AP parked and re-parked, the real OUT, the guest entered at its
 vector).
 **Not proven.**  Any AMD silicon (no AMD board has ever run this driver), a
-second suspend/resume cycle, and WinPE on AMD as a *passing* cell: WinPE S3 /
-AMD-V is required from 2026-12-16, but the identity-map fix it needs is not yet
-CI-verified (`SVM_IDENTITY_MAP_PDPT.md`).  Two CPUs on AMD and the Linux AMD S3
-cycle are no longer in this list: `boot-linux-amd` and `boot-linux-amd-s3` are
-required and pass their assertions on their own captures (measured locally on
-the firmware this branch builds) - the OS brings its own AP up under SVM (`smp:
-Brought up 1 node, 2 CPUs`, `GUEST: online=[0-1]`) and the S3 arm completes the
+fourth suspend/resume cycle, and the VT-x LAPIC-base assumption.  WinPE on AMD
+is a *passing* required cell: WinPE S3 / AMD-V is required from 2026-12-16 and
+passes all five stages (run **50361762297**, 2026-12-18), three cycles per arm
+since 2026-12-21 (winpe run **50714417951**); the identity-map fix it needed
+(`docs/SVM_IDENTITY_MAP_PDPT.md`) is CI-verified - stage 1 passed at `dc623d3`
+and the cell was green at `8c1df88`.  Two CPUs on AMD and the Linux AMD S3
+cycle pass too: `boot-linux-amd` and `boot-linux-amd-s3` are required and pass
+their assertions - the OS brings its own AP up under SVM (`smp: Brought up 1
+node, 2 CPUs`, `GUEST: online=[0-1]`) and the S3 arm completes the
 package-reset/resume cycle (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1`).
-The WinPE guest still refuses S3 itself (see "The WinPE S3 cells"), so no
-Windows S3 sleep or wake vector is proved; the board remains the open question
-for every AMD row.
+S3 works in WinPE on both back-ends in the flat 2-CPU cells; the ramdisk cells
+gate the ladder and their `SetSuspendState` returns rc=0 without sleeping (see
+"The WinPE S3 cells").  The board remains the open question for every AMD row.
 
 
 
