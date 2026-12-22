@@ -306,6 +306,14 @@ the reader to reconstruct the state themselves; that is unacceptable.  Rules:
 - **The body states only the current state.**  When a fact changes, edit the
   statement in place to the new fact.  Do not leave the old fact standing with
   a "was / no longer / superseded / corrected" note attached to it in the body.
+- **No project dates, commit hashes, run IDs or "first/since" milestone prose in
+  the body.**  A date such as `2026-12-12`, a commit sha, a CI run/job id, and
+  "since 2026-12-16" / "the first green" / "was fixed in" are history, not
+  current state: they belong only in the document's history section (or a
+  milestone record).  State the current fact without them; cite the evidence
+  page, not the run that measured it.  A pinned artifact's SHA-256 digest and
+  hardware facts that carry a year (45 nm Core 2, 2008-era) are not project
+  history and stay in the body.
 - **History moves to the end.**  Dated narrative ("what was true, then what
   changed") belongs in a **Document history** table at the end of the document:
   `| Date | Revision | What changed |`, generated from `git log --follow`.  A
