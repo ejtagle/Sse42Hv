@@ -97,7 +97,7 @@ on:
         type: boolean
         default: true
       require_console:
-        description: "Fail unless the WinPE console is on the framebuffer and its disk marker is present (stage 4).  Required on the merged 2-CPU VT-x cell - the single boot cell of this job since 2026-12-15; the boot-menu cell captures the same observations as evidence only - its guest dies after the handoff on the legacy DUET chain today (docs/CI.md, 'The boot-menu chain's guest dies after the handoff')."
+        description: "Fail unless the WinPE console is on the framebuffer and its disk marker is present (stage 4).  Required on the merged 2-CPU VT-x cell - the single boot cell of this job since 2026-12-15.  On the boot-menu cell the framebuffer console cannot be observed (the legacy DUET chain has no GOP framebuffer) but the guest's disk marker is required by the boot arm itself (docs/CI.md, 'The boot-menu chain's WinPE guest reaches user mode')."
         type: boolean
         default: true
       boot_budget_minutes:
@@ -4802,30 +4802,30 @@ jobs:
           # guest run from the merged cell above (which boots the same WinPE
           # disk); both cells boot Windows.
           #
-          # The console observations below are captured as EVIDENCE on this
-          # cell, never required: the boot-menu guest dies after the handoff
-          # on the legacy DUET chain (measured in run 49076427712 - MODE CR3w
-          # thrash on two kernel RIPs, a PM1a write with armed=0 because the
-          # chain publishes no ACPI tables, then a canonical-failure loop;
-          # the finding is recorded in docs/CI.md), so a required console
-          # here would assert something reality cannot support.  The OVMF
-          # cell above keeps the required console (stage 4).  When the
-          # post-EBS death is fixed, promoting the console to required on
-          # this cell is flipping one flag.
+          # The cell does NOT stop at the handoff: the guest runs on into
+          # WinPE user mode and writes the workflow's startnet marker
+          # (WINPE-MARK.TXT) to the WinPE disk.  The disk-marker scan below
+          # requires an attributable marker - that is the user-mode proof on
+          # this legacy DUET chain, which has no GOP linear framebuffer (VGA
+          # text only) and no guest text on COM1/COM2.
           #
-          # The console stop is a FRAMEWORK observation, not a serial token:
-          # the WinPE guest writes its marker to the disk, not to COM2 (this
-          # media has no COM2 device), so no serial regex can see the console.
-          # The probe watches the framebuffer live (--console-settled) and
-          # stops as soon as two consecutive captures show the WinPE desktop +
-          # console signature; the frame check below records what the run
-          # proved, and stops the run early when a console ever appears.
+          # The earlier "guest dies after the handoff" finding (run 49076427712,
+          # commit 07f7b3f) was a misreading of that run's evidence: the MODE
+          # trace stopped at the 96-line print cap (94 CR3w + 2 EFER = 96;
+          # SSE42HV_MODE_EVT_PRINTS), the canonical-failure / XGETBV lines also
+          # occur in the healthy OVMF cells, armed=0 was the sub-1-MiB OOM
+          # fixed in 19ed47d (now armed=1 chain=1), and console_settled_s=null
+          # is structural on a chain with no framebuffer.  Re-measured in run
+          # 51171561174 (this stop removed, 45-min budget): the guest wrote
+          # WINPE-CONSOLE-REACHED-51171561174-21512-23912 to the WinPE disk.
+          # See docs/CI.md, "The boot-menu chain's WinPE guest reaches user
+          # mode".
           #
-          # The stop-marker also includes `why=ebs`: this guest dies after the
-          # handoff today, so without it the cell would burn its whole 25-min
-          # budget to assert markers that all arrive within the first ~500 s.
+          # The probe still runs with --console-settled (it cannot fire here);
+          # the run ends at the budget after the marker has been written, and
+          # the disk scan proves user mode.
           $budget = [int]$env:BOOTMENU_BUDGET_MINUTES
-          $stopMarkers = 'WINPE-CONSOLE-REACHED|WINPE-WPEINIT-START|why=ebs'
+          $stopMarkers = 'WINPE-CONSOLE-REACHED|WINPE-WPEINIT-START'
           Write-Output ("boot-menu + WinPE: rc={0} bytes, payload={1:N1} MB, budget={2} min" -f `
             (Get-Item $rc).Length, ((Get-Item $image).Length/1MB), $budget)
           $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -4861,13 +4861,11 @@ jobs:
           # step keeps the same rule as every other arm: a missing marker is a
           # failure, never a skipped step.
           if ($rcProbe -ne 0) { exit $rcProbe }
-          # Console observations, captured as EVIDENCE on this cell and never
-          # required: this guest dies after the handoff on the legacy DUET
-          # chain (docs/CI.md, "The boot-menu chain's guest dies after the
-          # handoff"), so a required console here would assert something
-          # reality cannot support.  The probe keeps --console-settled, so a
-          # console that ever appears still stops the run early; everything
-          # below only records what the run showed, and nothing here fails.
+          # The framebuffer console is never required on this cell: the legacy
+          # DUET chain has no GOP framebuffer (VGA text only), so the 1280x800
+          # frame score cannot be met here.  The user-mode proof is the guest's
+          # own disk marker below, which IS required.  The frame verdict is
+          # still recorded as evidence.
           $rgb = Join-Path $root 'frame_bootmenu.bin'
           $frameVerdict = 'no framebuffer capture - the guest never painted a frame'
           if (Test-Path $rgb) {
@@ -4923,14 +4921,17 @@ jobs:
           # carries the markers of the cells that ran before this one: a bare
           # "marker found" is NOT evidence of this guest.  Scan for all markers
           # and attribute: anything recorded by an earlier cell's assertion is
-          # not the boot-menu guest's.  The earlier cells are the two merged
-          # 2-CPU cells, both REQUIRED (WinPE S3 / VT-x and WinPE S3 / AMD-V);
-          # each writes "<prefix>[-suffix]-<rand>-<rand>" and its own assertion
-          # names the marker it saw, so this reads every earlier assertion file
-          # and excludes what they account for.
+          # not the boot-menu guest's.  The earlier cells are the four WinPE S3
+          # cells (two merged, two flat; all REQUIRED); each writes
+          # "<prefix>[-suffix]-<rand>-<rand>" and its own assertion file names
+          # the marker it saw, so this reads every earlier assertion
+          # (assertion.txt, assertion_vtx2.txt, assertion_amd2.txt,
+          # assertion_flat.txt, assertion_flatamd.txt) and excludes what they
+          # account for.  The boot-menu guest is 1 vCPU, so its marker carries
+          # no -VTX2/-AMD2 suffix and is attributable by construction.
           $pattern = [regex]::Escape($env:WINPE_MARKER_PREFIX) + '-[A-Z0-9]*-?\d{1,5}-\d{1,5}'
           $knownMarkers = @()
-          foreach ($assertFile in @('assertion.txt', 'assertion_vtx2.txt', 'assertion_amd2.txt')) {
+          foreach ($assertFile in @('assertion.txt', 'assertion_vtx2.txt', 'assertion_amd2.txt', 'assertion_flat.txt', 'assertion_flatamd.txt')) {
             $path = Join-Path $env:WINPE_WORK "run\$assertFile"
             if (Test-Path $path) {
               foreach ($om in [regex]::Matches((Get-Content $path -Raw), $pattern)) {
@@ -4969,6 +4970,13 @@ jobs:
           })
           Write-Output ("boot-menu disk evidence: {0}" -f $markerVerdict)
           "bootmenu_console_disk_evidence=$markerVerdict" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          # The user-mode proof is REQUIRED: a boot-menu guest that stops at
+          # the handoff writes no marker.  An earlier cell's marker is not
+          # enough (the attribution above excludes it), so this fails loudly.
+          if ($menuMarkers.Count -eq 0) {
+            Write-Output "::error title=BOOTMENU WINPE::no attributable WinPE user-mode marker after the handoff - the boot-menu guest never reached user mode"
+            exit 1
+          }
 
       # No if: always(): if the boot-menu cell above was skipped or failed,
       # this assert is skipped with it (default cascade) instead of scoring
@@ -5021,7 +5029,7 @@ jobs:
             if (Test-Path $png) {
               echo ("| console PNG | ``{0}`` ({1:N0} bytes) |" -f $png, (Get-Item $png).Length)
             } else {
-              echo "| console PNG | not captured (expected today: the boot-menu guest dies after the handoff on this chain - docs/CI.md) |"
+              echo "| console PNG | not captured (expected: the legacy DUET chain has no GOP framebuffer; the user-mode proof is the guest's disk marker) |"
             }
             echo "| boot log | com1_bootmenu.out / com2_bootmenu.out / bochs_bootmenu.log (artifact) |"
             echo "| assertion | bootmenu-assertion.txt (artifact) |"
