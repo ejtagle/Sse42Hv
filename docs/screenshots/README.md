@@ -491,7 +491,7 @@ boot one anyway`.  It is a real screen from the same hold run; the target's
 boot files were never executed.
 
 The `bochs.exe` with patches 0001-0008 used for these three frames was built with the
-recipe in [`hw/bochs/README.md`](../hw/bochs/README.md) §5.1 (baseline + the
+recipe in [`hw/bochs/README.md`](../../hw/bochs/README.md) §5.1 (baseline + the
 committed patches in `patches/series`, including `0008-vga-lfb-capture-through-
 the-adapter.patch`, MSVC x64 Release); the capture tool takes its path with
 `--bochs`.
