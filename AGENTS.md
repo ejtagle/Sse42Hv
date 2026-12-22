@@ -294,3 +294,7 @@ Each design doc names its own model limits; this list is the common ones.
   still name superseded values).
 - **When you finish a change**, state which gate proves it and which part
   remains emulator-only. "It boots" is not a result; the marker is.
+- **Merge verified work into `master` — do not let it linger on a task
+  branch.** Once a fix or improvement is proved by its gate (the marker, on
+  the same commit), open the PR and merge it; then delete the branch (local
+  and remote). A green branch left unmerged is not finished work.
