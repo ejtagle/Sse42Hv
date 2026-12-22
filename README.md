@@ -1116,8 +1116,8 @@ no-crash check.
 The root-mode busy-wait budgets (AP teardown, S3 park, ICR handshakes) calibrate
 the ticks-per-millisecond figure at boot against the ACPI PM timer (FADT
 `PM_TMR_BLK`, the fixed 3.579545 MHz counter), falling back to CPUID.15H/16H
-and then to the conservative 3.2 GHz constant; the path taken is logged, a
-measured reference outside 0.5-5 GHz is rejected, and the value is published
+and then to the conservative 5 GHz constant (the top of the band); the path
+taken is logged, a measured reference outside 0.5-5 GHz is rejected, and the value is published
 into the relocated runtime image before the OS handoff so the S3 code can read
 it after ExitBootServices.  The CI rig's virtual TSC advances at its
 instruction rate (~100 MHz), which the band rejects, so the rig keeps the

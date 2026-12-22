@@ -1660,7 +1660,7 @@ VmxCpuIndexFromHostStack (
 // never loop iterations.
 //
 // v60 (audit N-4): the ticks-per-millisecond figure is MEASURED at boot, not
-// assumed.  It used to be the 3.2 GHz constant below, which is the wrong
+// assumed.  It used to be a hard-coded 3.2 GHz constant, which was the wrong
 // machine for the 2.93 GHz Wolfdale target: every nominal 10 ms phase ran
 // 10.9 ms there, and a part faster than 3.2 GHz would have run the same
 // teardown deadlines SHORT - the unsafe direction.  The published value is:
@@ -1668,8 +1668,10 @@ VmxCpuIndexFromHostStack (
 //   1. calibrated against the ACPI PM timer (FADT PM_TMR_BLK; the ACPI spec
 //      fixes that counter at 3.579545 MHz) when a sane FADT + counter exists;
 //   2. else CPUID.15H (crystal Hz * EBX/EAX) or CPUID.16H (base MHz);
-//   3. else the conservative 3.2 GHz default, which over-waits on every
-//      slower part and is the safe direction for a teardown timeout.
+//   3. else the TOP OF THE BAND as the conservative default: 5 GHz over-waits
+//      for every part inside the 0.5-5 GHz acceptance band.  (The old 3.2 GHz
+//      default over-waited only for parts slower than 3.2 GHz; a faster part
+//      whose calibration failed would have run the same deadlines short.)
 //
 // AcpiSleep.c owns the calibration and logs the path taken.  It is a runtime
 // variable, not a #define, because S3Resume.c reads it after ExitBootServices
@@ -1679,15 +1681,15 @@ VmxCpuIndexFromHostStack (
 // emulator's virtual TSC advances at its instruction rate (~MHz), not at a
 // plausible CPU frequency, so a rig keeps the conservative default.
 //
-#define SSE42HV_TSC_TICKS_PER_MS_DEFAULT  3200000ULL   // 3.2 GHz, conservative
 #define SSE42HV_TSC_TICKS_PER_MS_MIN      500000ULL    // 0.5 GHz
 #define SSE42HV_TSC_TICKS_PER_MS_MAX      5000000ULL   // 5 GHz
+#define SSE42HV_TSC_TICKS_PER_MS_DEFAULT  SSE42HV_TSC_TICKS_PER_MS_MAX
 #define SSE42HV_ACPI_PM_TIMER_HZ          3579545ULL   // ACPI spec, fixed
 
 //
 // Which reference produced mTscTicksPerMs.  Logged and pinned by the KAT.
 //
-#define SSE42HV_TSC_SRC_CONSTANT  0u   ///< no usable reference: 3.2 GHz default
+#define SSE42HV_TSC_SRC_CONSTANT  0u   ///< no usable reference: band-top default
 #define SSE42HV_TSC_SRC_CPUID16   1u   ///< CPUID.16H base frequency
 #define SSE42HV_TSC_SRC_CPUID15   2u   ///< CPUID.15H crystal * EBX/EAX
 #define SSE42HV_TSC_SRC_PM_TIMER  3u   ///< ACPI PM timer measurement
@@ -1699,6 +1701,18 @@ VmxCpuIndexFromHostStack (
 //
 extern UINT64  mTscTicksPerMs;
 extern UINT32  mTscCalibSource;
+
+/**
+  TRUE when the TSC calibration found a real reference (ACPI PM timer or
+  CPUID.15H/16H), i.e. mTscTicksPerMs is a measured wall-clock rate rather
+  than the conservative band-top default.  Callers that need a real time base
+  (the SVM AP park wait) use the TSC only when this is TRUE; the emulator's
+  virtual TSC is rejected by the band and keeps the fixed pause budget.
+**/
+BOOLEAN
+Sse42HvTscIsCalibrated (
+  VOID
+  );
 
 /**
   Convert milliseconds to TSC ticks using the calibrated value.  Every

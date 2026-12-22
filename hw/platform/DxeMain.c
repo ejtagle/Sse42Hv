@@ -1508,6 +1508,17 @@ ShouldRunHereAmd (
     EFI_STATUS  ArmStatus;
     EFI_STATUS  HookStatus;
 
+    //
+    // The AP pre-stage inside SvmArmDeferredLaunch waits with SvmApWaitMs /
+    // SvmApWaitForValue.  On hardware those use the calibrated TSC, so try the
+    // calibration here first: a firmware that already publishes its ACPI
+    // tables in the configuration table (the legacy-BIOS board) gives a real
+    // ticks-per-ms.  Where the tables are not published yet (OVMF) the rig's
+    // pause budget stays in force, and the later entry / ReadyToBoot
+    // calibrations still publish the measured value.
+    //
+    Sse42HvTscCalibrate ();
+
     ArmStatus = SvmArmDeferredLaunch (gImageHandle);
     if (EFI_ERROR (ArmStatus)) {
       DEBUG ((DEBUG_ERROR,
@@ -5096,6 +5107,91 @@ ApSelfStartProbeSipiWake (
 }
 
 /**
+  v61: derive the legacy-PAE PDPT RAM bound from the firmware memory map.
+
+  VmxLegacyPdpteIsDecoded()/VmxSanitizeLegacyPdptBuffer() used the fixed
+  0xE0000000 "below the PCI/LAPIC MMIO hole".  That placement is a platform
+  property (TOLUD is 0xC0000000-0xE0000000 on G41 boards), not an x86 constant:
+  a CR3 in the PCI window below 0xE0000000 would be treated as a PDPT page and
+  rewritten, and a valid PDPT above the old bound rejected.  The bound is the
+  highest end address of a RAM-typed descriptor below 4 GiB; reserved / MMIO /
+  port descriptors do not count.  Runs before the KAT (which calls the
+  sanitiser) and while boot services are usable.  A map failure leaves the
+  historical fallback value in place.
+**/
+STATIC
+VOID
+Sse42HvCapturePdptRamMax (
+  VOID
+  )
+{
+  EFI_STATUS             Status;
+  UINT32                 DescriptorVersion;
+  UINTN                  MapSize;
+  UINTN                  MapKey;
+  UINTN                  DescriptorSize;
+  VOID                   *Map;
+  UINTN                  Index;
+  EFI_MEMORY_DESCRIPTOR  *Desc;
+  UINT64                 Top;
+  UINT64                 End;
+
+  Top               = 0;
+  DescriptorVersion = 0;
+  MapSize           = 0;
+  Status = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescriptorSize,
+                              &DescriptorVersion);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    return;
+  }
+  Map = AllocatePool (MapSize);
+  if (Map == NULL) {
+    return;
+  }
+  Status = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescriptorSize,
+                              &DescriptorVersion);
+  if (EFI_ERROR (Status) || (DescriptorSize == 0)) {
+    FreePool (Map);
+    return;
+  }
+  for (Index = 0; Index < (MapSize / DescriptorSize); Index++) {
+    Desc = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index * DescriptorSize);
+    if (Desc->NumberOfPages == 0) {
+      continue;
+    }
+    switch (Desc->Type) {
+      case EfiLoaderCode:
+      case EfiLoaderData:
+      case EfiBootServicesCode:
+      case EfiBootServicesData:
+      case EfiRuntimeServicesCode:
+      case EfiRuntimeServicesData:
+      case EfiConventionalMemory:
+      case EfiACPIReclaimMemory:
+      case EfiACPIMemoryNVS:
+      case EfiPersistentMemory:
+        break;
+      default:
+        continue;             // reserved / MMIO / port: not RAM for a PDPT
+    }
+    if (Desc->PhysicalStart >= 0x100000000ULL) {
+      continue;
+    }
+    End = Desc->PhysicalStart + ((UINT64)Desc->NumberOfPages * EFI_PAGE_SIZE);
+    if (End > 0x100000000ULL) {
+      End = 0x100000000ULL;
+    }
+    if (End > Top) {
+      Top = End;
+    }
+  }
+  FreePool (Map);
+  if (Top != 0) {
+    VmxSetPdptRamMax (Top);
+  }
+}
+
+/**
   Driver entry body - runs from the RELOCATED IMAGE COPY.
 
   Sse42HvDxeEntry() (the PE entry point) copies the image early and calls
@@ -5183,6 +5279,13 @@ Sse42HvDxeEntryFromCopy (
   }
 
   Sse42HvHwConsole (L"Sse42Hv: CPU gate PASS\r\n");
+
+  //
+  // v61: the legacy-PAE PDPT sanitiser must not trust a hard-coded "below the
+  // PCI hole" limit; derive it from this machine's memory map while the boot
+  // services that hold it are still usable (before the KAT and the launch).
+  //
+  Sse42HvCapturePdptRamMax ();
 
   if (gSse42HvBackend == Sse42HvBackendSvm) {
     //

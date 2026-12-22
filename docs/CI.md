@@ -167,7 +167,7 @@ default.  Observed in the `rig` run:
 
 ```
 [Sse42Hv] TSC: no usable reference (no ACPI PM timer, no CPUID.15H/16H)
-          - keeping the conservative 3.2 GHz default (3200000 ticks/ms)
+          - keeping the conservative 5 GHz default (top of the band, 5000000 ticks/ms)
 [Sse42Hv] TSC: ACPI PM timer measurement (dPm=17898 dTsc=1999935)
           implies an implausible TSC rate - reference rejected
 [KAT] PASS TSC_CALIBRATION
@@ -176,7 +176,7 @@ default.  Observed in the `rig` run:
 `dPm=17898` over the 5 ms window (3.579545 MHz) and `dTsc=1999935` is
 ~100 MHz, outside the 0.5-5 GHz acceptance band, so the reference is rejected
 instead of trusted.  On the 2.93 GHz target the PM-timer path is accepted and
-the old 3.2 GHz constant is replaced by the measured rate.
+the band-top default is replaced by the measured rate.
 
 
 ## The workflows

@@ -210,6 +210,17 @@ VmxSanitizeLegacyPdptBuffer (
   OUT    UINT32   *Cleared
   );
 
+//
+// v61: set the exclusive upper bound of guest RAM below 4 GiB that the
+// legacy-PAE PDPT sanitiser trusts.  Derived from the firmware memory map at
+// driver entry (Sse42HvCapturePdptRamMax in DxeMain.c); the old fixed
+// 0xE0000000 assumed this board's PCI/MMIO hole placement.
+//
+VOID
+VmxSetPdptRamMax (
+  IN UINT64  RamMax
+  );
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (

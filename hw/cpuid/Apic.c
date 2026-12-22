@@ -879,10 +879,11 @@ ApicIcrWaitIdle (
   UINT64  Start;
 
   //
-  // v48 (audit F-11): bound by TSC time (~1 ms at the conservative 3.2 GHz
-  // tick rate), not by an iteration count.  The old 10,000-iteration loop was
-  // only approximately a millisecond and scaled with the host's clock; a
-  // wedged LAPIC must not hold VMX root (IF=0) longer than the policy limit.
+  // v48 (audit F-11): bound by TSC time (Sse42HvTscMsToTicks (1), the
+  // calibrated ticks-per-ms), not by an iteration count.  The old
+  // 10,000-iteration loop was only approximately a millisecond and scaled with
+  // the host's clock; a wedged LAPIC must not hold VMX root (IF=0) longer than
+  // the policy limit.
   //
   Start = AsmReadTsc ();
   for (Spin = 0; Spin < APIC_ICR_SPIN_LIMIT; Spin++) {
