@@ -53,3 +53,10 @@ The two large patches in that tree (`BATCH_E_WIP.patch` 102 KB and
 `BATCH_E_WIP_core.patch` 74 KB) are historical work-in-progress bundles. They
 are committed because they are text and part of the record, but the final
 source is in the hypervisor git history.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-06 | 0f9c960 | hw/docs: import the DUET/CSM/USB evidence docs and the docs archive |

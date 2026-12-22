@@ -1,10 +1,11 @@
 # Native USB on 2008-era boards: what Clover and OpenDuetPkg solved, and what we ported
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome:** patch `0009` ports the native USB stack and the boot menu's
+`[D]`/`[U]` instruments; the DUET FV is built and static-verified, the menu
+builds and boots in Bochs, and Bochs does not yet show a native USB volume
+(section 9).  One image carries both back-ends and the CPU gate selects one at
+runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted (it
+gated nothing).  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
 Round 2026-12-09.  Branch `feat/usb-native-harvest`, based on
 `volumes/int13-board-probe` (`309e0a8`).
@@ -25,8 +26,10 @@ what board-specific code they carry, what we had, and what was ported.
 > (patch `0009`: gated drivers, Clover-grade EHCI handoff, policy protocol).
 > The default boot path is unchanged: the BIOS keeps the controllers and
 > serves INT 13h; nothing native binds at startup.  The boot menu's `[D]`
-> probe and `[U]` action are source-complete and compile-clean but were **not
-> booted**: the local EDK II build did not finish the menu PE (section 9.3).
+> probe and `[U]` action are source-complete and compile-clean; the menu builds
+> and boots in Bochs (section 9.3), and the `[U]` connect-until-stable loop is
+> exercised by the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test build, not by
+> the shipped image.
 > Bochs does not yet show a native USB volume: UHCI binds and reaches `UsbIo`,
 > but `UsbMassStorageDxe` publishes no mountable volume on that model, and the
 > Bochs EHCI model reports no port connection (section 9.2).  Do not ship this
@@ -560,9 +563,8 @@ So none of the candidates (the five depex-gated drivers, the depex sections,
 `DuetPkg.dec`, the extra 64 KiB block, the tighter loader envelope) is involved:
 the crash happens in the menu's real-mode thunk, before any USB code runs, and
 the master FV with a different block count and driver set fails identically.
-The earlier "the new FV does not start the boot menu" reading is corrected: the
-new FV is unchanged (`90EC6656...`) and boots once the menu carries the probe
-fix.  The bootstrap block is the menu, not the volume.
+The new FV is unchanged (`90EC6656...`) and boots once the menu carries the
+probe fix.  The bootstrap block is the menu, not the volume.
 
 ### 9.3 Build status of the two deliverables
 
@@ -570,8 +572,7 @@ fix.  The bootstrap block is the menu, not the volume.
   depex sections, one per gated driver; FFS order `UhciDxe` -> `EhciDxe` ->
   `UsbBusDxe` -> `UsbKbDxe` -> `UsbMassStorageDxe`).
 * **Boot-menu `[D]`/`[U]` changes: compile-clean and booted (2026-12-09).**
-  The earlier "final PE was not produced on this host" note is stale.  The
-  menu now builds with `tools/build_bootmenu_local.ps1` against the local
+  The menu builds with `tools/build_bootmenu_local.ps1` against the local
   `edkenv` EDK II tree and boots in Bochs: `begin`, both KATs, `int13 probe
   done=1`, `driver ACTIVE`, `entries=0` and `no bootable media - the timeout
   expired`.  The `[U]` path is source-complete; the connect-until-stable loop
@@ -634,7 +635,17 @@ change, not a rewrite.
   `build_fv_ci.ps1`'s default and the `duet-fv` job's nine-patch count.  The
   loader is not byte-reproducible (`DxeMain.efi`'s PE timestamp changes
   `DxeMain.z`); the FV inside it is.
-* `SSE42HV_SVM_BACKEND=0` and every other build gate are untouched: `0009`
-  only changes DUET platform files and the boot menu.
+* No build gate is touched: `0009` only changes DUET platform files and the
+  boot menu.
 * No ROM and no credential is committed.  The new files are source and one
   patch.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |

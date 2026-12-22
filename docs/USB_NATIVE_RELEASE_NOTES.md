@@ -107,3 +107,10 @@ failure from a UHCI-only one.
   `[D]` before/after pages and the BIOS setting used.
 * **After reboot**: the pre-`[U]` state exactly - BIOS-owned controllers, INT
   13h volumes, no native `USB2_HC` binding.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |

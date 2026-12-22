@@ -572,3 +572,29 @@ script's pinned `ExpectedFvSha256` (`hw/duet/README.md`,
 `hw/blobs/SHA256SUMS` before using it, so the image provably contains the
 firmware built from this repository's patch series rather than an arbitrary
 blob; `docs/CI.md` records what the job does and does not prove.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-13 | 4645055 | hardware-run: release identity on the text menu and [S]; ship the milestone log |
+| 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | 894e2da | fix(duet): restore the legacy-USB handoff PCD; ship the USB diagnostic |
+| 2026-12-09 | 99f0f05 | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-08 | 588b6d8 | fix(bootmenu): empty media is a state, and NOT ACTIVE now says why |
+| 2026-12-08 | fa06e77 | feat(release): ship the boot image compressed, byte-identically verified |
+| 2026-12-08 | b9b4101 | fix(release): probe copies, so booting cannot rewrite the released image |
+| 2026-12-08 | 2f215e9 | fix(release): give publish a flat, verified payload |
+| 2026-12-07 | 87cb281 | ci(bochs): build USB models into the Linux rig and un-skip the USB arm |
+| 2026-12-07 | 1db7019 | feat(bootmenu): unlink the four legacy font faces from the binary |
+| 2026-12-07 | c3d198d | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-07 | f625d6f | fix(bootmenu): circular logo crop and a proportional body face |
+| 2026-12-07 | 2b190ff | feat(banner): identity banner, graphical splash with the project logo, support page |
+| 2026-12-07 | 8bb05a5 | ci(matrix): boot the release-candidate image with Linux and WinPE payload disks |
+| 2026-12-07 | 69a866e | ci(release): queue on master, and prove the deferred VMLAUNCH for the menu chain |
+| 2026-12-07 | ec5ad00 | feat(release): boot manager, generic legacy-BIOS USB image and release pipeline |

@@ -4,14 +4,14 @@ Status: **emulator-only** (Bochs 3.1, OVMF PI S3 resume + real Linux 6.10.14
 guest).  No silicon, no board S3.  This document is the design record for the
 `boot-linux-s3` arm.
 
-**The transfer defect in this document is fixed and measured**: the kernel now
-resumes on the PI path (`S3INIT: WAKE-OK`).  The AP half is fixed too, and
+**Outcome: the transfer defect in this document is fixed and measured** - the
+kernel now resumes on the PI path (`S3INIT: WAKE-OK`).  The AP half is fixed too, and
 measured end to end: the firmware's own relocated AP loop runs under VMX, its
 `mov cr3` is honoured, its halt is turned into the `WAIT_FOR_SIPI` park before
 the OS resumes, and the OS's own `INIT-SIPI-SIPI` brings CPU1 back
 (`GUEST: S3-OK cpu1_online=1`, `online now = [0-1]`).  `boot-linux-s3` is now a
-**required** `rig` job, and the fail-closed AP containment it used to hit is
-still reachable but no longer in this path.  Section 7 records, in order: the
+**required** `rig` job, and the fail-closed AP containment is still reachable
+elsewhere but is not in this path.  Section 7 records, in order: the
 park-page fix (7.1), the last round's falsified SIPI-drop attempt and the exact
 firmware requirement it violated (7.2-7.4), the prescription (7.5), and this
 round's fix with its measured result (7.8).
@@ -203,7 +203,7 @@ do on hardware".  Every hit in the tree, with a verdict:
 | 2 | `SipiSetupVm86Guest` (AP SIPI trampoline) | AP reset state -> VM86 CPL 3 | **Benign and measured.** The SIPI trampoline sets `PE` (its `mov cr0`) *before* any ring-0-only instruction, so it leaves VM86 into 16-bit protected mode and its `rdmsr/wrmsr/mov cr4` run natively (log: `CPU1 left VM86 at rip=0x35 -> protected mode`).  This round's runs re-exercise it on every cold boot and every S3 resume. |
 | 3 | `VmxSetupWakeVm86Guest` / `VmxEnterWakeVm86` (legacy S3 wake guest) | OS real-mode wake vector -> VM86 CPL 3 | **Benign and proved with the real kernel**, and unchanged by this fix.  The OS's real-mode prologue uses only instructions the `#GP` handler emulates architecturally (LGDT/LIDT, `mov cr0`, CLI/STI, POPF, `mov ss`), which is why the legacy chain completes with `CPU1 is up`.  An OS whose real-mode wake code used `rdmsr` in real mode would hit defect #1's shape - the ring-0 view now exists for that class. |
 | 4 | `VmxEnterWakeReal` / `VmxWakeRealModeGp` (this fix) | firmware 16-bit transfer -> **16-bit CPL 0 protected mode with a PE=0 view** | **The fix.**  Privileged instructions run natively; the one operation that cannot be modelled (a real-mode selector) is handed to the proven VM86 wake guest at the exact instruction where the two differ. |
-| 5 | the generic VM86 unhandled-`#GP` skip (all three VM86 phases) | an unemulated privileged instruction is skipped | **Bounded now.**  It can no longer loop (runaway tripwire, §4) and it is distinguishable in the log. It is still a "pretend the instruction was not there" fallback for thunks; the ring-0 view never uses it. |
+| 5 | the generic VM86 unhandled-`#GP` skip (all three VM86 phases) | an unemulated privileged instruction is skipped | **Bounded.**  It cannot loop (runaway tripwire, §4) and it is distinguishable in the log. It is still a "pretend the instruction was not there" fallback for thunks; the ring-0 view never uses it. |
 | 6 | `HandleVm86Privileged` emulations (IN/OUT, CLI/STI, POPF, MOV Sreg, LGDT/LIDT, `mov cr0`, HLT) | CPL 0 instructions at CPL 3, emulated | **Benign by construction**: each is emulated architecturally (not skipped) and each was added after a measured failure.  They are the reason a 16-bit OS/BIOS blob can run as VM86 at all. |
 | 7 | AMD-V/SVM CR0 policy, `SvmCr0RejectLongModePe` | none - it *refuses* a transition | **Not the same defect, but a named limitation that would block this transfer on AMD-V**: the classifier refuses `PE 1->0 while EFER.LME=1`, which is exactly what `AsmTransferControl`'s `mov cr0` does (and which SVM could otherwise run natively).  Fail-closed, not silent; the AMD S3 arm uses the legacy chain, so no regression.  Follow-up if an AMD-V PI S3 target appears. |
 | 8 | `hw/svm` CPL 0 real mode | nothing substituted - SVM runs real mode natively at CPL 0 (`Svm.c`, `SvmCr0ClearPe`) | **Not a hit.**  The AMD-V backend does not have this class of defect; it refuses the one transition it cannot model (row 7) instead. |
@@ -574,7 +574,7 @@ regression on either S3 backend.
   the page table is inside the kernel's ACPI-NVS range (e820 and the two PM
   messages), the allocation postdates the snapshot, and the page is zero by the
   time of the fault.  Which write zeroed it is not instrumented; the fix does
-  not depend on it (the AP no longer executes under that table at all).
+  not depend on it (the AP does not execute under that table at all).
 * `EFER.LME` during the transfer window: hardware has `LME=1, LMA=0, PE=0,
   PG=0` for the few instructions between the `mov cr0` and the `wrmsr`.  The
   view presents `LME=0` (the same choice the VM86 thunk and wake entries make),
@@ -652,3 +652,15 @@ transfer then exposed (`d24a76c`), is in `docs/WINPE_VGPU_S3.md` §3.21.
   round's counterfactual and attempted-fix runs in
   `tmp/fix-s3-ap-sipi-window/`; the first OS-half proof in
   `tmp/s3-linux-real-os/evidence/`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | 43c46a1 | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-12 | fc88c59 | docs(s3): record the required arm's first hosted run; scope the 7.3 tense to that round |
+| 2026-12-12 | c162994 | S3: park the firmware's relocated AP at its halt so the PI resume's AP survives |
+| 2026-12-12 | d301372 | docs(s3): record why the PI AP-SIPI window cannot work, and two audit limitations |
+| 2026-12-12 | ec1b9bc | S3: run OVMF's 16-bit FACS transfer in a ring-0 real-mode view |

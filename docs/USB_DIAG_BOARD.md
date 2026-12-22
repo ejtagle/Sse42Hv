@@ -297,3 +297,18 @@ still fits the v4 payload.
 measurement; `-SeedBootOrder` and `-PreFixedBds` are the older A/B fixtures.
 None of them is for an image handed to an operator.  `-NoBuild` re-runs only
 GenFds + PostBuild when the compiled modules have not changed.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-10 | 55f5618 | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | 91fbb8e | tools(diag): derive the visibility geometry; build the 17-block diagnostic image |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | 4d1fb23 | fix(duet,bootmenu): enumerate a hidden PCI function 0; paint [D] on the menu's surface |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | 894e2da | fix(duet): restore the legacy-USB handoff PCD; ship the USB diagnostic |

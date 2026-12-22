@@ -160,3 +160,16 @@ python tools/bios/vtx_revision_transfer.py --results tmp/fc9/results_r9.json \
   `analyse`/`scan`/`dump-parts` it has `bitmap` (every claim, item by item) and
   `transfer` (apply a labelled inference to a refused image).  `analyse` prints
   the AMD fields (`svm_*`) beside the Intel ones.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-09 | 4f62ecc | feat(bios): AMD SVM target (VM_CR) with token, direct and inline gates |
+| 2026-12-09 | aa486a0 | feat(bios): item-CMOS bit map, collision check, hidden items, labelled transfer |
+| 2026-12-08 | eadc920 | fix(bios): widen the AMI cross-check by its measured structure |
+| 2026-12-08 | 2d387f4 | docs(bios): resolve the CMOS checksums that cover the VT-x toggle |
+| 2026-12-08 | ced7ba3 | feat(bios): derive the VT-x CMOS bit for all ten P5G41T-M LX BIOS versions |
+| 2026-12-08 | c102ce3 | docs(bios): decode the container - Intel microcode + LH5 parts, and the real 0x3A gate |
+| 2026-12-08 | fec0fca | docs(bios): land the MSR-0x3A trace and the scripts that produced it |

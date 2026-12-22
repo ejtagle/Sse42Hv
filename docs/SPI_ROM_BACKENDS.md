@@ -1,12 +1,11 @@
 # The SPI read backends: ICH7, AMD SB, nVidia MCP
 
 **Status:** implemented, mock-tested and **executed in Bochs**; never run on
-silicon.  `VtxReadRom()` now has four rungs instead of two.  Rung 0 (the 4 GiB
-alias) is unchanged.  Rung 1 (Intel ICH7) was corrected against the
-open-source implementation.  Rungs 2 and 3 are new: an AMD
-SB600/SB700/710/750/SB800/810/850 legacy-FIFO reader and an nVidia
-MCP55/61/65/67/68/MCP78/MCP79/MCP89 GPIO bit-bang reader.  Bochs patch `0010`
-models the two new controllers, and the unmodified reader reads a synthetic
+silicon.  `VtxReadRom()` has four rungs: rung 0 (the 4 GiB alias); rung 1
+(Intel ICH7, matching the open-source implementation); rung 2 (an AMD
+SB600/SB700/710/750/SB800/810/850 legacy-FIFO reader); and rung 3 (an nVidia
+MCP55/61/65/67/68/MCP78/MCP79/MCP89 GPIO bit-bang reader).  Bochs patch `0010`
+models the AMD and nVidia controllers, and the unmodified reader reads a synthetic
 1 MiB flash through each one byte-identically (section 5).
 
 **Labels used below**
@@ -515,3 +514,11 @@ real-ROM matrix is skipped because the ROMs are not committed).  Each Bochs
 reader arm prints `PASS` and leaves `RESULT_vtx_reader.json` with the flash and
 dump SHA-256; the three must be equal, and the arm also asserts the
 program-opcode refusal (section 5).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-09 | f4a740d | docs: the three SPI rungs are now exercised in Bochs, not board-only |
+| 2026-12-09 | d03e50b | feat(bios): AMD SB and nVidia MCP SPI read backends, and Bochs models |

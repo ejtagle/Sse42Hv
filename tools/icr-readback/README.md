@@ -41,3 +41,12 @@ Upstream Bochs rejects a VMCB whose VMRUN-intercept bit is clear.  The SVM
 test sets that bit (the guest never executes VMRUN, so the intercept is
 inert); the project's patched tree removes the check.  No Bochs source is
 patched by this directory - the build script only flips `BX_SUPPORT_SVM`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-10 | 48084e0 | svm: capture VV from the sender's ICR on a PAUSE/RDTSC clock, start the parked AP at VV<<12 |
+| 2026-12-10 | c480aa7 | svm: the sender's ICR as a VV source - read-back, race window, end-to-end chain |

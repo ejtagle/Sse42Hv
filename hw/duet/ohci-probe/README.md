@@ -23,3 +23,11 @@ All eight checks PASS, including `usb2hc_on_ohci`, `usb_volume_on_ohci` and
 `blockio_usb` (the three that fail for the legacy-only Clover-era driver).
 The `USBIO`/`SimpleFileSystem` handles in the result are the native USB2 path
 on `Pci(0x2,0x0)`.
+
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |

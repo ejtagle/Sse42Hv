@@ -84,5 +84,6 @@ The device is ready. The blocker is the environment, not the code.
 | Date | Revision | What changed |
 |---|---|---|
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-22 | c0137d3 | docs: restructure the SVM/VTX/ROM investigation docs to current-state-first (AGENTS.md 11) |
 | 2026-12-16 | dc623d3 | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |
 | 2026-12-15 | 4d4d818 | docs: WinPE virtio-gpu S3 dead-end verdict (tool environment, not device) |

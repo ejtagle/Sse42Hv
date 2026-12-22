@@ -229,7 +229,7 @@ single-drive `BiosBlockIoDxe` stay out.
 | `MdeModulePkg/Bus/Usb/UsbKbDxe` | USB keyboard; no host controller remains for it |
 | `MdeModulePkg/Bus/Usb/UsbMassStorageDxe` | USB mass storage -> `EFI_BLOCK_IO_PROTOCOL`; native block producer |
 | `IntelFrameworkModulePkg/Bus/Isa/IsaFloppyDxe` | ISA floppy -> `EFI_BLOCK_IO_PROTOCOL`; native block producer |
-| `DuetPkg/BiosBlockIoDxe` (patch 0003) | superseded by the multi-drive module; removed from the FV so drive `0x80` cannot be published twice.  Its sources stay in the patch for provenance |
+| `DuetPkg/BiosBlockIoDxe` (patch 0003) | replaced by the multi-drive module; kept out of the FV so drive `0x80` cannot be published twice.  Its sources stay in the patch for provenance |
 
 Patch 0011 re-adds `SataControllerDxe`, `AtaAtapiPassThru`,
 `AtaBusDxe`, `ScsiBusDxe`, `ScsiDiskDxe` and `NvmExpressDxe`, and
@@ -291,16 +291,15 @@ OpenDuetPkg UoL path.  The patch changes 14 files and adds the header;
 duplicate it.  The default boot path is unchanged: the BIOS keeps the
 controllers and serves INT 13h until someone asks for `[U]`.
 
-**No-media LUN, block-size and FAT sector-size fixes (this round).**  `UsbMassInitMedia()`
-used to start every LUN at `MediaId = 1`; on `EFI_NO_MEDIA` it now leaves
-`MediaPresent = FALSE`, `LastBlock = 0` and `MediaId = 0`, and
-`UsbMassInitMultiLun()` logs the empty LUN it still publishes.  `MediaId = 0`
-is the UEFI no-media value, so the first successful `UsbBootDetectMedia()`
-changes it to 1; with the old value the first insert was invisible to a
-consumer that cached the handle, and the empty LUN looked like a present
-zero-capacity disk.  Failing `Start` was rejected: a multi-slot reader may
-legitimately have one empty slot, and skipping the LUN would remove the only
-handle through which an insertion could ever be noticed.
+**No-media LUN, block-size and FAT sector-size fixes.**  `UsbMassInitMedia()`
+leaves `MediaPresent = FALSE`, `LastBlock = 0` and `MediaId = 0` on
+`EFI_NO_MEDIA`, and `UsbMassInitMultiLun()` logs the empty LUN it still
+publishes.  `MediaId = 0` is the UEFI no-media value, so the first successful
+`UsbBootDetectMedia()` changes it to 1; with `MediaId = 1` the first insert is
+invisible to a consumer that cached the handle, and the empty LUN would look
+like a present zero-capacity disk.  Failing `Start` is rejected: a multi-slot
+reader may legitimately have one empty slot, and skipping the LUN would remove
+the only handle through which an insertion could ever be noticed.
 
 **The zero `BlockSize` that stopped DiskIo from binding.**  A published
 no-media LUN could still carry `BlockSize = 0`.  `UsbBootReadCapacity16()`
@@ -337,15 +336,13 @@ no-media LUN keeps its `BlockIo`: the alternative, not publishing it, makes a
 later insertion invisible through the only handle that could ever notice it.
 `[D]` therefore shows one row for it - `bs=512 last=0 id=0 rm=1 mp=0 dio=1`
 (the board's reader reports the INQUIRY removable bit, so `rm=1`),
-`read=No Media`, `part=0`, no `SimpleFileSystem` - while `part` no longer
-changes.
+`read=No Media`, `part=0`, no `SimpleFileSystem` - while `part` stays `0`.
 
-`FatOpenDevice()` now refuses a BPB whose `SectorSize` is below the parent
+`FatOpenDevice()` refuses a BPB whose `SectorSize` is below the parent
 `BlockIo->Media->BlockSize` (Linux's "logical sector size too small for
-device") and DEBUG-logs both values; it previously accepted a 512-byte BPB on
-a 2048-byte-block device and read every cluster at the wrong offset.  The
-patch now changes 14 files (adds `UsbMassImpl.c`, `UsbMassBoot.c` and
-`EnhancedFatDxe/Init.c`).
+device") and DEBUG-logs both values; a 512-byte BPB on a 2048-byte-block
+device reads every cluster at the wrong offset.  The patch changes 14 files
+(adds `UsbMassImpl.c`, `UsbMassBoot.c` and `EnhancedFatDxe/Init.c`).
 
 **Reachability in this series.**  This is the patch side only: nothing here
 installs `gSse42HvUsbNativePolicyProtocolGuid`, so the five drivers stay
@@ -435,7 +432,7 @@ break; 0013 does the same in:
   scanned even when function 0 does not answer; the `IS_PCI_MULTI_FUNC`
   shortcut is kept for the case where function 0 *was* read;
 * `DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c` - a missing
-  function no longer ends the device scan, so every answering function's BARs
+  function does not end the device scan; every answering function's BARs
   reach the root bridge's published apertures.
 
 The full reasoning, the Clover diff and the Bochs control are in
@@ -587,8 +584,8 @@ SSE42HV-BOOTMENU: entries=1
 ```
 
 `block_handles=4` is two disks x (whole disk + partition); the two INT 13h
-whole-disk handles were suppressed before `PartitionDxe` could bind them.  The
-old behaviour was four volumes (`hd0p1`..`hd3p1`).
+whole-disk handles were suppressed before `PartitionDxe` could bind them
+(without that, four volumes, `hd0p1`..`hd3p1`).
 
 **The installer picks the native path.** Install autotest mode 1 scans exactly
 two disks and selects disk 1:
@@ -913,7 +910,7 @@ Scripts, in order:
    image. It needs `work\duet\winpe` (Microsoft WinPE `BOOT.WIM`,
    `BOOTMGFW.EFI`, `BCD`, `BOOT.SDI`) and a hypervisor driver `.efi`.
 4. `build_csm.cmd` - rebuilds only the patch-0003 `BiosBlockIoDxe` module
-   (kept for provenance; it is no longer in the firmware volume).
+   (kept for provenance; it is not in the firmware volume).
 
 Rebuilt for the unified thirteen-patch series on 2026-12-10 with exactly this
 recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02): `build_duet_rel.cmd`
@@ -1053,3 +1050,34 @@ release candidate, the assembled image the Bochs proof above booted is
 inputs differ, so it records that image's hash in the release instead of
 pinning it here.  `hw/blobs/SHA256SUMS` pins the loader the builder verifies,
 so a stale `Efildr20` cannot silently be shipped after a DUET source change.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | c5697b4 | docs: correct the DUET patch-series path counts (73/34 -> 76/37) |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-11 | 2a56b09 | duet: publish a sane BlockSize for a no-media USB LUN |
+| 2026-12-11 | 6fbeb18 | docs: make the repin's own numbers add up, and describe the merged [D] page |
+| 2026-12-10 | 3ba9799 | duet: publish no-media LUNs as empty, refuse short FAT BPB - no-media LUN leaves MediaPresent = FALSE, LastBlock = 0 and MediaId = 0 (the earlier MediaId = 1 hid the first insert); FatOpenDevice refuses a 512-byte BPB on a 2048-byte-block device, which read every cluster at the wrong offset |
+| 2026-12-10 | 55f5618 | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | 1771405 | duet: fail the build when PostBuild cannot assemble the loader |
+| 2026-12-10 | 91fbb8e | tools(diag): derive the visibility geometry; build the 17-block diagnostic image |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | 4d1fb23 | fix(duet,bootmenu): enumerate a hidden PCI function 0; paint [D] on the menu's surface |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 856c26e | fix(rig): the NVF arm proves the native path, not the suppressed INT 13h copy |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices - the undeduplicated handles gave four volumes (hd0p1..hd3p1) |
+| 2026-12-09 | 894e2da | fix(duet): restore the legacy-USB handoff PCD; ship the USB diagnostic |
+| 2026-12-09 | 99f0f05 | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-08 | f5eec94 | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | a8cee0f | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-07 | df74c3b | ci(duet): gate the DUET FV job now that the hosted run is green |
+| 2026-12-07 | cf838a2 | ci(duet): apply the committed DUET patches byte-exactly |
+| 2026-12-07 | ebd858e | build(duet): rebuild the FV in CI from source |
+| 2026-12-07 | c3d198d | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-06 | ca222b2 | hw/duet: correct the invented copyright holder and drop env dumps |
+| 2026-12-06 | 8e8021c | hw/duet: import DUET/CSM patches, scripts and the image build recipe |

@@ -1,30 +1,18 @@
-# WinPE, S3 and the virtio-gpu: viogpudo binding and the "Graphics" blocker (measured 2026-12-16, updated 2026-12-18)
+# WinPE, S3 and the virtio-gpu: viogpudo binding and the "Graphics" blocker (measured 2026-12-16, current 2026-12-21)
 
 **Question:** does a D3-capable virtio-gpu display clear the *"An internal system
 component has disabled this standby state. Graphics"* blocker that WinPE 10.0.26100.1
 reports (measured in [WINPE_S3.md](WINPE_S3.md))?
 
-**Result in one line (2026-12-18, run 50384596883 / `71a60e0`):** the
-subsystem-ID swap is fixed - the guest enumerates
-`PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01` and PnP matches `oem0.inf` /
-`viogpudo.inf` - but the device is left at **Problem 18 (`CM_PROB_REINSTALL`) /
-Problem Status `0xC0000493` (`STATUS_PNP_REBOOT_REQUIRED`)**, the known WinPE
-ADK 26100+ PnP regression (every injected driver, even Microsoft's
-`ROOT\KDNIC`), so `viogpudo.sys` is still not installed and the "Graphics"
-blocker is unchanged.  `powercfg /a` still refuses S3 for both *"Windows
-Preinstallation Environment"* and *"Graphics"*; `powercfg /requests` shows
-`DISPLAY: None` (so "Graphics" is not a power request); `SetSuspendState`
-returned **rc=0 without sleeping** (no `SLP_EN` write).  The Windows event log
-was queried and is unavailable in this WinPE (the Event Log service runs but
-`winevt\Logs` is empty).  The documented PnP workaround (remove the problem
-node, rescan) is added to the ladder for the next run; the WinPE power-policy
-reason (`powercfg /a` -> *"Windows Preinstallation Environment does not support
-this standby state"*) is the next S3 lever (§6).
-
-The earlier 2026-12-16 measurement (run 49842423562) is the counterfactual:
-the subsystem words were swapped (`SUBSYS_1AF41100`), PnP matched no INF and
-the device stayed at Problem 28; the driver never bound and the question was
-untested.  Its output is kept in §3.
+**Outcome (current, 2026-12-21, run 50714417951 / `fd88f7d`):** S3 works in
+WinPE on both back-ends, and every WinPE cell runs three suspend/resume cycles
+- the four required cells (ramdisk VT-x/AMD-V and flat `winpe off` VT-x/AMD-V)
+are green; the flat cells complete the full `SetSuspendState` -> `SLP_EN` ->
+platform reset -> hypervisor re-arm -> guest resume cycle three times (§0,
+§3.20-§3.22).  The "Graphics" blocker was cleared by the virtio-vga handoff;
+under a WIM boot the kernel's WinPE power policy alone refuses S3, which is why
+the flat cells are where the real cycle runs.  The run table below records every
+run first to last; §3 keeps the measured guest output per run.
 
 The verdict is classified **from the guest's own output** - the journal the
 guest writes to its disk and its screen echo - never from the Bochs log alone.
@@ -139,7 +127,7 @@ display over: `powercfg /a` now lists **Standby (S3) -> "Windows
 Preinstallation Environment does not support this standby state." only** -
 the "An internal system component has disabled this standby state.
 Graphics" reason is **gone** (S1/S2 too).  `ROOT\BasicDisplay\0000` still
-shows `Status: Started`, but it no longer counts as a blocking display path.
+shows `Status: Started`, but it is not a blocking display path.
 The sleep attempt still writes no `SLP_EN`: with "Graphics" cleared, the
 **WinPE power policy alone** refuses S3 under the WIM boot (the `winpe` BCD
 flag, `InitIsWinPEMode`; `winpe off` bugchecks the ramdisk boot, 50403529153).
@@ -1703,11 +1691,11 @@ Evidence (run 50508833570, `807aa67`):
 
 * `winpe.yml`: the FAT32 build step saves a pristine `winpe-amd.img` copy
   before the VT-x cell boots `winpe.img`; the AMD-V boot and assert steps use
-  the copy, so the raw window can no longer see the VT-x journal.  The stop
+  the copy, so the raw window cannot see the VT-x journal.  The stop
   conditions in all three cells match only THIS cell's expanded marker
   (`$markerPrefix-<n>-<n> VGPU-...`), and the early-snapshot trigger requires
   this cell's `VGPU-LADDER-START` followed by `[diag] console snapshot wait
-  start` - a stale line can no longer stop a cell early.
+  start` - a stale line cannot stop a cell early.
 * `assert-winpe.ps1`: stage 5 requires this cell's own expanded marker on the
   four `VGPU-*` lines; stage 5b additionally requires this cell's own
   `VGPU-POWERCFG-DONE` line (written after the PnP workaround and before the
@@ -2099,12 +2087,12 @@ legacy + PI, Linux VT-x PI, Linux AMD-V) and winpe **50714417951** success.
 
 **Not proved:**
 
-* **any S3 sleep or resume under WinPE** - no `SLP_EN` write, no reset, no FACS
-  waking vector; the WinPE power-policy reason and the "Graphics" reason are
-  both still present (§6);
-* **what clears "Graphics"** - binding the virtio-gpu driver did **not** clear
-  it, so the remaining candidate is the boot display stack (the Microsoft
-  Basic Display path on the Bochs VGA), not the virtio-gpu driver (§6);
+* **any S3 sleep or resume under WinPE on the ramdisk cells** - a WIM boot
+  cannot clear the kernel's WinPE sleep policy: their three cycles are ladder
+  calls with rc=0 and no `SLP_EN`.  The flat (`winpe off`) cells do complete
+  real S3 cycles on both back-ends (§3.20-§3.22);
+* **a full Windows installation** - every cell is WinPE;
+* **anything beyond three suspend/resume cycles per cell**;
 * **anything on real hardware** - the cell is Bochs 3.1 with a modelled
   virtio-gpu function and a modelled K8/Penryn CPU.
 
@@ -2115,20 +2103,9 @@ resets, the firmware/backend rebuilds and re-parks the AP, the guest resumes at
 its own waking vector and brings CPU1 back (`S3INIT: WAKE-OK`,
 `GUEST: S3-OK cpu1_online=1 online=[0-1]`, `GUEST: DONE`).  They are the
 `Linux` half of the four-cell matrix in `CI.md`; the WinPE cells prove the
-ladder, the bound virtio-gpu driver and the guest's refusal (the `WinPE` half).
+ladder, the bound virtio-gpu driver and (on the flat cells) the real WinPE S3
+cycle (the `WinPE` half).
 See `CI.md` "The four-cell S3 matrix (2026-12-16)".
-
-**Update (2026-12-20): the "Not proved: any S3 sleep or resume under WinPE"
-bullet above is superseded by the flat cells** (§3.20, §3.21): a real `SLP_EN`
-+ platform reset + hypervisor wake + guest S3 resume now completes in WinPE on
-both back-ends, gated by the required flat asserts.  **2026-12-21: each WinPE
-cell runs three suspend/resume cycles** (§3.22, run 50714417951): all four
-required cells pass, with the nine-marker journal (`BEFORE-SLEEP` /
-`AFTER-SLEEP rc=0` cycle 1..3, `LADDER-START`, `LADDER-DONE`, `powercfg /a`)
-and three real resumes on the flat cells.  What stays emulator-only: silicon, a
-full Windows installation, the ramdisk cells' limitation (a WIM boot cannot
-clear the kernel's WinPE sleep policy; their three cycles are ladder calls with
-rc=0 and no `SLP_EN`), and anything beyond three cycles.
 
 ## 5. The AMD-V WinPE S3 cell
 
@@ -2157,18 +2134,16 @@ green runs repeated since are 50361762297 (`8c1df88`), 50371677849 (`bf7baf8`)
 and 50384596883 (`71a60e0`, which carries the subsystem-ID fix of §1.1 and the
 event-log ladder).
 
-Even when it passes, the **ramdisk** AMD-V WinPE cell proves the same things as
-the VT-x one: an SVM-booted WinPE guest, 2 CPUs, the device-gated ladder and
-its journal - not a sleep and not a bound viogpudo.
-
-**Update (2026-12-20): the flat AMD-V cell (§3.21) now proves the full S3
-cycle on SVM**, with viogpudo bound and the guest's own journal; the ramdisk
-cell above stays required as the ladder/device cell.  The last defect was the
-AMD-V wake VMCB's zero `CS.selector` (`d24a76c`), plus the missing `-SvmMode`
-in the flat AMD-V assert.  **2026-12-21: both AMD-V WinPE cells and both VT-x
-cells pass three cycles each** (§3.22, run 50714417951): the wake page is
-rebuilt in place at every S3 entry (without touching the root stack) and the
-journal is read from a clean one-pass snapshot (`VGPU-FINAL-START`).
+The **ramdisk** AMD-V WinPE cell proves the same things as the VT-x one: an
+SVM-booted WinPE guest, 2 CPUs, the device-gated ladder and its journal.  The
+**flat AMD-V cell (§3.21) proves the full S3 cycle on SVM**, with viogpudo bound
+and the guest's own journal; the ramdisk cell above stays required as the
+ladder/device cell.  The last defect was the AMD-V wake VMCB's zero
+`CS.selector` (`d24a76c`), plus the missing `-SvmMode` in the flat AMD-V assert.
+Both AMD-V WinPE cells and both VT-x cells pass three cycles each (§3.22, run
+50714417951): the wake page is rebuilt in place at every S3 entry (without
+touching the root stack) and the journal is read from a clean one-pass snapshot
+(`VGPU-FINAL-START`).
 
 ## 6. Findings and follow-ups
 
@@ -2229,7 +2204,7 @@ journal is read from a clean one-pass snapshot (`VGPU-FINAL-START`).
      over: `powercfg /a` lists S3 with **only** "Windows Preinstallation
      Environment does not support this standby state" (no "Graphics"; S1/S2
      too; §3.8).  `ROOT\BasicDisplay\0000` still reports `Status:
-     Started`; it no longer counts as a blocking display path.  The sleep
+     Started`; it is not a blocking display path.  The sleep
      attempt still writes no `SLP_EN`, so the **remaining S3 blocker is the
      WinPE power policy under the WIM boot**: `InitIsWinPEMode` from the BCD
      `winpe` element, and `winpe off` bugchecks the ramdisk boot (50403529153).
@@ -2254,8 +2229,9 @@ journal is read from a clean one-pass snapshot (`VGPU-FINAL-START`).
    place to look for future PnP failures; it is not captured yet.
 5. **The AMD-V WinPE cell is green** (§5), and both cells pass stages 1-5 plus
    stage 5b.
-6. **The dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md) is
-   superseded** - the tools were injected later and the ladder now runs.
+6. **The 2026-12-15 dead end in [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md)
+   is overturned**: the media injects the tools (`powercfg`, `pnputil`,
+   `rundll32`) into `boot.wim` and the device-gated ladder runs.
 
 7. **The virtio-gpu emulation defects exposed by the black console frame (run
    50431021911) are fixed in this commit.**  (a) `queue_size` returned 0 to
@@ -2355,8 +2331,7 @@ journal is read from a clean one-pass snapshot (`VGPU-FINAL-START`).
    stub and zeroes X_FWV (`36bd96b`), so the WinPE firmware (private wake-chain
    PCD off) takes the 16-bit `AsmTransferControl` transfer; the OS's own wake
    code then runs and the full S3 cycle completes on both back-ends (§3.20,
-   §3.21).  The earlier expectation that Windows would use the 64-bit X vector
-   with PE=1 is superseded.
+   §3.21).
 
 9. **Open: the guest stalls after the display handoff (run 50439536429).**
    With the virtio-gpu working, the ladder stops right after
@@ -2577,5 +2552,41 @@ journal is read from a clean one-pass snapshot (`VGPU-FINAL-START`).
 * Captured run 49842423562: `tmp\winpe-artifacts\49842423562\extracted\run\`.
 * Design/verdict history: [WINPE_S3.md](WINPE_S3.md) (the guest refuses S3 and
   its FACS-vector analysis), [WINPE_VGPU_S3_DEADEND.md](WINPE_VGPU_S3_DEADEND.md)
-  (superseded), [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md) (the AMD-V
+  (the 2026-12-15 verdict, overturned), [SVM_IDENTITY_MAP_PDPT.md](SVM_IDENTITY_MAP_PDPT.md) (the AMD-V
   cell's defects), `CI.md` "The four-cell S3 matrix (2026-12-16)".
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | 91440b3 | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |
+| 2026-12-20 | 43c46a1 | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-19 | a763bb0 | winpe: flat WinPE S3 cycle PASSES (VT-x); add the flat AMD-V cell |
+| 2026-12-19 | 39eb04e | winpe: flat journal read-back via the mounted FAT32 ESP (S:), X: in the volume loops, NPROC marker scan |
+| 2026-12-19 | 900b65f | winpe: four-cell matrix green; AMD-V virtio-vga passes; flat boot reaches the ladder; flat journal read-back still open |
+| 2026-12-19 | c544186 | winpe: flat journal on the system volume (X:); record SystemStartOptions/SystemSetupInProgress |
+| 2026-12-19 | cd53c86 | winpe: flat MiniNT run results; fix the flat assert marker [int64] and the S3Journal wiring |
+| 2026-12-19 | 9bdd775 | winpe: flat winpe off BSOD is SCM dying on the WUDF probe; restore the runtime Control\MiniNT marker offline |
+| 2026-12-19 | d784673 | winpe: the AMD-V cell was killed by a stale VT-X journal; pristine winpe-amd.img, this-cell-only markers, flat journal isolation |
+| 2026-12-19 | f03b5f1 | winpe: flat run results (the flat kernel BSODs CRITICAL_PROCESS_DIED); assert [int64] |
+| 2026-12-19 | 1a0aa17 | winpe: flat (non-ramdisk) WinPE with winpe off - the S3 route as a CI experiment |
+| 2026-12-19 | 3bef126 | winpe: the command path works (GET_DISPLAY_INFO answered, ISR read); fix its response layout; add legacy-window/VBE logs |
+| 2026-12-19 | 8dd24a9 | winpe: fix the queue-address byte masks - the root cause of the used-push loop, the 1 GB log and the missing commands |
+| 2026-12-19 | 0a32b37 | winpe: dump the avail/desc/used ring state and the first pops; bound the ctrl drain |
+| 2026-12-19 | 2f8476f | winpe: fix the vring_desc flags/next offsets - the root cause of the stall, the flood and the missing scanout |
+| 2026-12-19 | bed0483 | winpe: the VT-x cell is green; skip the alt-frame self-copy that failed the AMD-V step |
+| 2026-12-19 | a7baabf | winpe: the virtio-gpu works (queues, DRIVER_OK, handoff, scanout); log the command/ISR path to find the stall after the display handoff |
+| 2026-12-19 | e320212 | winpe: store the virtio config vector and rebuild the device config on reset so viogpudo's init proceeds |
+| 2026-12-19 | 2960fe9 | winpe: set the PCI Capabilities List status bit so viogpudo's modern virtio layer finds the device |
+| 2026-12-19 | 31fb78d | winpe: fix the virtio-gpu emulation (queue size, backing, transfer, capture) and make the virtio-vga display evidence journal-driven |
+| 2026-12-18 | dc9449b | winpe: make the patch-0018 device a virtio-vga so viogpudo (VGA class) can take the boot display over from MSBDD |
+| 2026-12-18 | 00538b9 | winpe: disable the Microsoft Basic Display driver for the S3 attempt (is MSBDD the "Graphics" blocker?) |
+| 2026-12-18 | eeb8dca | docs: record run 50409122606 (stage 5b green, MSBDD/MiniNT/Winlogon probes) and the rundll32 rc caveat |
+| 2026-12-18 | 52cb41c | winpe: revert the BCD winpe-off step (STOP 0xF8 on the ramdisk boot); journal the display stack and WinPE markers |
+| 2026-12-18 | 656e5b6 | winpe: bind viogpudo with the PnP workaround; clear the BCD winpe flag for the S3 policy experiment |
+| 2026-12-18 | 9577636 | winpe: apply the WinPE PnP reboot-required workaround so viogpudo can bind; require the binding in stage 5b |
+| 2026-12-16 | 06430c3 | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
+| 2026-12-16 | dc623d3 | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |
+| 2026-12-15 | 6b122df | virtio-gpu S3 arm: patch 0018 subsystem ID + experimental WinPE cell |

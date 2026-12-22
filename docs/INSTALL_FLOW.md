@@ -202,7 +202,7 @@ and the distinction matters:
   contained.
 * **a new device** (a stick plugged into a port that was empty at boot): this
   needs the firmware's USB stack to bind the port after the connect.  The
-  re-enumeration asks every driver binding, so the menu is no longer the
+  re-enumeration asks every driver binding, so the menu is not the
   obstacle - but whether the board's firmware notices a freshly plugged port at
   all is **unmeasured on the board**, and no emulated arm can answer it
   (`usbswap` changes a backing file, not the USB topology).
@@ -539,7 +539,7 @@ What each breakage looks like and what the code does about it:
 
 | symptom | `V` says | what happens |
 |---|---|---|
-| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | **`HYPERVISOR BYPASSED`**, the white-on-red detail pane spelling out `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch) - this disk will boot without the hypervisor; [I] repairs it`, and `UEFI: yes (ESP loader present)` | the disk still boots - but `bootmgfw`, **without the hypervisor**, so Windows starts on a bare Core 2.  The menu shows the same warning and will not auto-boot the entry.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  This is the break that used to report `healthy` |
+| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | **`HYPERVISOR BYPASSED`**, the white-on-red detail pane spelling out `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch) - this disk will boot without the hypervisor; [I] repairs it`, and `UEFI: yes (ESP loader present)` | the disk still boots - but `bootmgfw`, **without the hypervisor**, so Windows starts on a bare Core 2.  The menu shows the same warning and will not auto-boot the entry.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  The size+digest compare is what catches this break (a presence-only check reported `healthy`) |
 | `\Sse42HvDxe.efi` or `\EFILDR20` replaced (same size or not) | **`ESP files differ`**, the reason naming the file | `I` from the stick rewrites the differing file(s); the disk would otherwise reach the menu but load a foreign hypervisor/loader |
 | `\EFIVAR.BIN` is not 16 KiB | **`ESP files differ`** with `\EFIVAR.BIN is <n> bytes, expected 16384` | `I` **refuses**: the live NV store is never rewritten.  Restore a 16 KiB store by hand, or let a fresh ESP install create one |
 | the ESP boot sector rewritten (partition tool) | `healthy` with `... the ESP boot sector is not this build's: run repair` | `I` rewrites the boot sector and reads it back |
@@ -657,16 +657,16 @@ PCI-VGA topology, the evidence in `hw/install/README.md` and `docs/CI.md`):
 
 For the first board session, in the order the flow reaches them:
 
-1. **does the stick reach the menu at all?**  The board previously stopped after
-   DUET's `WELCOME TO EFI WORLD!`; the current candidate for that black screen
-   is the PCI-VGA thunk fault fixed by DUET patch 0007, and the `slot1=pcivga`
-   rig now reaches the menu.  If the screen is black again, note whether the
+1. **does the stick reach the menu at all?**  The v60 board run reached the
+   menu and showed `hypervisor: NOT ACTIVE` with an empty list; the black screen
+   that once stopped the board after DUET's `WELCOME TO EFI WORLD!` was the
+   PCI-VGA thunk fault fixed by DUET patch 0007, and the `slot1=pcivga` rig
+   reaches the menu.  If the screen is black, note whether the
    POST screen reappears (a reset loop - thunk) or the banner stays and nothing
    happens (frozen - USB path).  The board has **no serial port**, so the screen
    is the evidence: photograph the menu, the install screen and the result
-   screen.  **v60**: the first board run *did* reach the menu and showed
-   `hypervisor: NOT ACTIVE` with an empty list.  Both are now diagnoses instead
-   of dead ends: the red band quotes the driver's own refusal record (stage
+   screen.  Both observations are now diagnoses instead of dead ends: the red
+   band quotes the driver's own refusal record (stage
    name + verbatim sentence) and `D` page 1 has the CPUID/MSR facts, so one
    photograph of that band pins the cause.  `D` page 2 answers "why is the list
    empty?" with `EFI_BLOCK_IO` versus `SimpleFileSystem` handle counts, each
@@ -847,3 +847,20 @@ rig does not accept the emulator's injected PS/2 scancodes after it switches the
 controller to scan-code set 2, so the interactive key loop is not driven
 headlessly; the state machine is the shipped code and the save/load paths are
 exercised).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-09 | 70d24a7 | diag(bootmenu): name the four volume failures, probe INT13 live, stop promising a rescan can hotplug |
+| 2026-12-08 | 7ec74b4 | feat(bootmenu): require an active hypervisor, with a deliberate override |
+| 2026-12-08 | 588b6d8 | fix(bootmenu): empty media is a state, and NOT ACTIVE now says why |
+| 2026-12-08 | b7eead9 | docs(screenshots): current menu and install-flow screens, captured through the fixed hook |
+| 2026-12-08 | 23318bd | feat(bootmenu): name the bypassed hypervisor, and keep settings on the media |
+| 2026-12-08 | d44d2a0 | docs: the rescan follows a swapped medium in the two stale places |
+| 2026-12-08 | 914ea23 | docs: record the deep-rescan measurement, both mechanisms and the honest scope |
+| 2026-12-08 | cef8a60 | feat(bochs): usbswap debugger command; measure the boot menu's rescan |
+| 2026-12-08 | 316a9c2 | fix(install): verify compares ESP file contents, not just presence |
+| 2026-12-07 | 25a77f5 | docs(install): the user-facing flow from no OS to booting without a stick |

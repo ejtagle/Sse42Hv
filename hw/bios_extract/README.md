@@ -361,3 +361,10 @@ warranty of merchantability or fitness for a particular purpose.
 * The 22-file byte-identity claim was measured with the Windows build; the CI
   job builds the same sources on Linux and runs the fixture self-test, but the
   ROM comparison itself is a one-off (section 7).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-08 | f3451fd | feat(bios_extract): fork the AMI95 extractor and bound the part chain |
