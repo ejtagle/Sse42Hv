@@ -285,17 +285,14 @@ What the region really is (details in §14.1–§14.3):
   all 19 modules** (§14.4). The one chain entry that does not decode (`0xB9308`, `ExpSize`
   51 753 006) is a bogus header, and `bios_extract` fails on exactly the same bytes.
 
-The first-pass entropy measurements, kept for the record: `0x000C0–0x20000` **7.8180**,
-`0x20000–0x7F000` **7.9950**, `0xB8000–0xC000` **7.9483**, `0xF7000–0xFC000` **7.9910**;
-`zlib` (wbits 15/−15/31/47), `lzma` (ALONE/XZ/RAW-LZMA1) and `bz2` at `0x000C0`, `0x20000`,
-`0xB8000` and `0xF7000` produced nothing. Those negative results are what sent the first pass
-looking for a proprietary codec — the actual explanation is that the bytes at those offsets
-are microcode, not a stream, and that the modules' start offsets (`0x20854`, `0x515C4`, …) are
-dictated by the part chain, not by an entropy boundary.
-
-The old "why this matters" argument ("the compressed container can only hold late code") is
-also retracted: the gate is in the compressed SLAB part, and decoding it refutes the
-first-pass negative (§5.5, §14.5).
+The entropy measurements: `0x000C0–0x20000` **7.8180**, `0x20000–0x7F000` **7.9950**,
+`0xB8000–0xC000` **7.9483**, `0xF7000–0xFC000` **7.9910**; `zlib` (wbits 15/−15/31/47),
+`lzma` (ALONE/XZ/RAW-LZMA1) and `bz2` at `0x000C0`, `0x20000`, `0xB8000` and `0xF7000`
+produced nothing.  The explanation is that the bytes at those offsets are microcode,
+not a stream, and that the modules' start offsets (`0x20854`, `0x515C4`, …) are dictated
+by the part chain, not by an entropy boundary.  The "why this matters" argument that
+"the compressed container can only hold late code" does not hold: the gate is in the
+compressed SLAB part (§5.5, §14.5).
 
 ---
 
@@ -408,18 +405,18 @@ plus the MTRR ROM-window programming of §3.3. Exhaustive immediate search over
 > **[proved]** for `0x0B0000`–`0x0B7FFF`, `0x0C1000`–`0x0C9900`, `0x0E002C`–`0x0E892C`,
 > `0x0F0000`–`0x0FC5CC` — that is 100 % of the code in the image that is not compressed.
 >
-> *Re-run 2026-12-08 over the whole 1 MiB with a third, independent implementation of all
+> *A re-run over the whole 1 MiB with a third, independent implementation of all
 > three methods (§13.6): still **0** sites. The only `3A`-bearing byte pattern anywhere in
 > the image is `B1 3A` (`mov cl,0x3A`) — 8 occurrences, **all inside the compressed
 > container**, i.e. not instructions. The MSR census (122 `wrmsr` / 123 `rdmsr`) and the
 > three MSR tables are unchanged.*
 
-### 5.6 **Correction (2026-12-08, later pass): the gate is in the compressed SLAB**
+### 5.6 **The gate is in the compressed SLAB**
 
-§5.5 was scoped correctly — it only ever claimed the *uncompressed* code — but the inference
-drawn from it ("therefore the BIOS never programs 0x3A") was **wrong**. The container was
-decoded (§14) and the SLAB (POST) part contains four `mov ecx,0x3A` sites, two of which are
-followed by `wrmsr`. Complete list, with the containing SLAB block:
+§5.5 covers only the *uncompressed* code and does not establish that the BIOS never
+programs 0x3A.  The container is decoded (§14) and the SLAB (POST) part contains four
+`mov ecx,0x3A` sites, two of which are followed by `wrmsr`. Complete list, with the
+containing SLAB block:
 
 | SLAB offset | load address | block | code | kind |
 |---|---|---|---|---|
@@ -428,7 +425,7 @@ followed by `wrmsr`. Complete list, with the containing SLAB block:
 | `0x12DDD` | `4000:209F` | `POST_CSEG` | read, test `LOCK`, clear bits 1–2, `mov ax,0x1557`, `or al,2` or `or al,4`, `or al,1`, **`wrmsr` at `0x12E07`** | **write** |
 | `0x35FCF` | `4E73:0x…` | `SETSVR_CSEG` (dest `0x4E730`) | read, test `LOCK`, compare `AL & 6` with question `0x1557`, report "reset required" | **read** |
 
-And the corroborating negative of §5.5 is refuted as well:
+The corresponding negative in §5.5 does not hold either:
 
 > **The ROM *does* test `CPUID.1:ECX[5]`.** SLAB `0x65B7`, inside a routine that first tests
 > `IA32_MTRRCAP` bit 11: `xor eax,eax` / `inc ax` / **`cpuid`** / **`bt cx,5`** /
@@ -457,14 +454,14 @@ at `0x12A9D` / `0x12DDD` that:
 So the MSR ends up at **`0x00000001`** (locked, VT-x off) when the setup item is disabled, or
 **`0x00000005`** (locked, `VMXON outside SMX` on) when it is enabled. A ring-0 driver that
 arrives after POST finds the MSR locked, and on the disabled path there is *nothing* it can
-do — which is the opposite of what §6.1 said in the first pass. **[proved by decode; the
+do. **[proved by decode; the
 "which value you will actually see" part is a static prediction, one `rdmsr(0x3A)` settles it]**
 
 ### 6.2 The limits: CPU SKU *and* the setup item
 
 On LGA775, VT-x is also a **SKU property** surfaced as `CPUID.1:ECX[5]`; many Core 2 SKUs
 (E4xxx, non-VT E7xxx, most Pentium/Celeron of the era) have it fused off, and no BIOS setting
-helps then. But unlike the first-pass claim, this ROM *does* consult that bit: at SLAB
+helps then. This ROM *does* consult that bit: at SLAB
 `0x65B7` it executes `cpuid` (leaf 1) and `bt cx,5` — and `bt cx,6` (SMX) — so a CPU without
 VT-x takes a different path through the same code. **[proved for the ROM; the CPUID/SKU
 statement itself is standard platform behaviour]**
@@ -481,8 +478,8 @@ Read MSR `0x3A` from ring 0 and branch on it. This is one instruction and comple
 | `0x5` | locked, VT-x on | **what this board does when `0x1557` is enabled.** Already usable |
 | `0x3` | locked, `VMXON` only inside SMX | the SMX variant at SLAB `0x12DDD`; usable only from SMX code |
 
-On this board, expect **`0x1`** with the item hidden/disabled and **`0x5`** with it enabled —
-not the `0x0` the first pass predicted. The way in is therefore the setup item itself
+On this board, expect **`0x1`** with the item hidden/disabled and **`0x5`** with it enabled.
+The way in is therefore the setup item itself
 (question `0x1557`, menu text "Intel(R) Virtualization Tech", §14.5), which on a stock AMI
 setup may need AMIBCP or a small patch to expose; a ring-0 driver cannot undo a `LOCK` set by
 POST. **[The `0x1`/`0x5` prediction follows from §14.5; one `rdmsr(0x3A)` on real hardware
@@ -552,10 +549,10 @@ The RTC status registers `0x0B`/`0x0E` *are* touched (normal time-keeping), and
 `0x8D`/`0x8E`/`0x56`/`0x57`/`0x63`/`0x65`/`0x75`/`0x79`/`0xB5`/`0xB6`/`0xE5`/`0xF5`
 are AMI/ASUS extended-CMOS scratch. **[proved]**
 
-### 7.3 The warm-boot question, answered under the real gate (rewritten 2026-12-08)
+### 7.3 The warm-boot question, answered under the real gate
 
-The general architectural argument below is unchanged and remains correct. On top of it,
-the ROM-specific reason is now stronger, because the real gate is known (§14.5).
+The architectural argument below applies generally; the ROM-specific gate makes the
+answer on this board concrete (§14.5).
 
 `IA32_FEATURE_CONTROL` is a **volatile** MSR. A "warm boot" is by definition a reset (or at
 least an `INIT`) that does **not** power-cycle the DRAM but **does** return the CPU's MSRs
@@ -639,11 +636,6 @@ behaviour, not specific to this ROM]**
 * That selector `0x28` is the flat/ROM code selector used to call the PE module, and that
   the PE module is relocatable and patched at load.
 * The "what a warm-boot flag may legitimately skip" list.
-
-**Retracted from the first pass:** "MSR `0x3A` is absent from the compressed container"
-(§14.5 shows two writes), "the ROM never tests `CPUID.1:ECX[5]`" (§14.5), "there is no gate
-on this board" (§6.1), "the container is a 4 KiB block codec / the codec is AMI-proprietary"
-(§14.1), and "the ROM resets with `IA32_FEATURE_CONTROL = 0`" — POST leaves `0x1` or `0x5`.
 
 ---
 
@@ -778,14 +770,13 @@ on it.
 
 ## 10. What remains unresolved
 
-1. **The decompressor / container format — CLOSED 2026-12-08 (§14).** The region is not a
+1. **The decompressor / container format — CLOSED (§14).** The region is not a
    codec at all for its first 133 KiB (Intel microcode), and the module set is an AMIBIOS8
    part chain compressed with LH5; both are decoded and the decoded modules are byte-verified
-   against an independent implementation. The consequence the first pass feared is the one
-   that happened: the gate *was* in there (§14.5).
+   against an independent implementation. The gate is in there (§14.5).
    → **Still not decoded:** the boot block's own compressed body at `0x0F7000`–`0x0FBFFF`
    (20 KiB, entropy 7.9910). It is not part of the AMI part chain and no immediate reference
-   to it exists (§4, first pass). The services the SLAB calls at `F000:8xxx` live there, so
+   to it exists (§4). The services the SLAB calls at `F000:8xxx` live there, so
    the boot block is self-decompressing; recovering its codec is the next useful step, and it
    is *not* needed for the 0x3A verdict.
 2. **Selector `0x28`'s base** when the boot block far-jumps into the PE module at
@@ -814,8 +805,8 @@ on it.
 
 ## 11. Scripts and artefacts
 
-All under **`tools/bios/`** (moved there from `tmp/bios/` on 2026-12-08; every
-`tmp/bios/…` path mentioned elsewhere in this document maps to
+All under **`tools/bios/`** (every `tmp/bios/…` path mentioned elsewhere in this
+document maps to
 `tools/bios/…`). Each script prints the addresses it relied on, so any claim
 above can be re-derived. Set `BIOS_ROM` to your own copy of the image first —
 see §1 for the SHA-256; `tools/bios/README.md` has the one-line recipe.
@@ -882,11 +873,12 @@ there should be treated as a last resort with an external programmer on hand.
 
 ---
 
-## 13. The MMTool 3.26 attempt (2026-12-08) — a dead end, bypassed by §14
+## 13. The MMTool 3.26 attempt — a dead end, bypassed by §14
 
 Goal: use AMI's own module tool to decompress the container of §4. Outcome: **the tool
-cannot run on this machine**, so the container is still unopened. Everything in §5–§7
-stands unchanged; §13.6 is an independent re-run of the §5 audit over the whole image.
+cannot run on this machine**. Everything in §5–§7 stands unchanged; §13.6 is an
+independent re-run of the §5 audit over the whole image, and §14 decodes the container
+without MMTool.
 
 Working copy: `tmp/bios/mm/work.ROM`, byte-identical to the original
 (SHA-256 `371F4F49…8DE97403` before **and** after every invocation; the original in
@@ -1075,9 +1067,9 @@ times; there is no "extract all".
 
 ### 13.5 Consequence for the assignment
 
-> *(Superseded 2026-12-08: §14 obtains the module table, the modules and the answer without
-> MMTool. What follows is kept as the record of why the tool was abandoned, and as the
-> click-path a human would use on a machine where it does run.)*
+> *(§14 obtains the module table, the modules and the answer without MMTool.
+> What follows is the record of why the tool was abandoned, and the click-path a
+> human would use on a machine where it does run.)*
 
 * **Module table: not obtained.** MMTool has no listing command even in principle, and it
   cannot open the ROM here. The module table lives inside the container, so it is
@@ -1156,7 +1148,7 @@ MSRs). The three that did not resolve:
 | `0x0B56A7` | "`rdmsr`" | **not an instruction**: `80 E1 0F` (`and cl,0x0F`) followed by `32 ED` (`xor ch,ch`); the `0F 32` is two operand bytes |
 
 **Method 2 — table-driven.** The `[cs:…]`-relative ECX loads resolve to **three** tables
-(the earlier audit had two; the eight-entry one is new here):
+(the earlier audit had two; this audit has eight):
 
 | table | entries | contents | `0x3A`? |
 |---|---|---|---|
@@ -1178,38 +1170,18 @@ The fix-up loop is 8 iterations, not 16: `inc cx` appears twice per iteration
 > a compressed instruction stream does not contain its own opcodes — so it stays
 > **[inferred]**, and §4's codec is still the only way to close it.
 
-### 13.7 New observation: the container is segmented, not one monolithic stream
+### 13.7 The container is segmented, not one monolithic stream
 
-> **Retracted 2026-12-08 (§14).** The observations below are accurate, the model built on
-> them is not. The "4 KiB record" grid is the *microcode update* grid: every Intel update
-> header sits at `0x30 + 0x400·k`, so the zero tails of the `0x1000`-sized updates end on
-> `0x30 + 0x1000·k + 0x90 = 0xC0 + 0x1000·k`, and the "repeated 12-byte prefixes" are the
-> duplicate payloads of the same CPUID with `ProcessorFlags` `0x10` vs `0x01`
-> (`0x10676/0x60F` at `0x3030`+`0x4030`, `0x10674/0x404` at `0x5030`+`0x6030`,
-> `0x10671/0x106` at `0x7030`+`0x8030`). The 1 024-byte zero runs are the padding of the
-> `0xC00`-sized `0x0Fxx` updates to that 1 KiB grid. The modules are not 4 KiB records at
-> all: they are AMIBIOS8 parts with an LH5 payload, chained from `0x0CFFEA` (§14).
-
-While re-examining the container for this attempt (`logs/83`, `84`, `85`):
-
-* The container holds **one 1 024-byte run of `0x00`** at `0x0C430`, and the same 1 024-byte
-  zero run repeats at `0x0D430`, `0x0F430`, `0x10430`, `0x12430`, `0x14430`.
-* It also holds ~57–58-byte zero runs at `0x002087`, `0x003087`, `0x004087` … `0x008087`
-  and `0x015886`, `0x016886`, `0x017886` — each one **ending exactly on a `0x1000`
-  boundary + `0xC0`**, i.e. on the boundary of a 4 KiB block that starts at
-  `0xC0 + 0x1000·k`.
-* Several 12-byte block prefixes repeat exactly between adjacent blocks
-  (`0x30C0`=`0x40C0`, `0x50C0`=`0x60C0`, `0x70C0`=`0x80C0`, `0x160C0`=`0x170C0`).
-
-A single LZ/entropy stream does not contain kilobyte runs of zeros or page-aligned
-padding, so **the container is a sequence of fixed-size records, each independently
-compressed and zero-padded** — a blocked/segmented codec rather than one stream.
-**[proved: the runs and the 0x1000 periodicity; [inferred]: that each 4 KiB block is an
-independently compressed unit]** That is a useful constraint for whoever attacks §4 next:
-the unit of compression is ~4 KiB, and a candidate codec should be tested per block, not
-against the whole 517 777 bytes at once. This also explains why the earlier zlib/lzma/bz2
-probes at `0x000C0` failed: they were looking for a stream header where the format has
-block padding.
+The container is an **AMIBIOS8 part chain with LH5 payloads** chained from `0x0CFFEA`,
+not a sequence of 4 KiB compressed records (§14.1–§14.4).  The "4 KiB record" grid is
+the *Intel microcode update* grid: every update header sits at `0x30 + 0x400·k`, so the
+zero tails of the `0x1000`-sized updates end on
+`0x30 + 0x1000·k + 0x90 = 0xC0 + 0x1000·k`, and the "repeated 12-byte prefixes" are the
+duplicate payloads of the same CPUID with `ProcessorFlags` `0x10` vs `0x01`
+(`0x10676/0x60F` at `0x3030`+`0x4030`, `0x10674/0x404` at `0x5030`+`0x6030`,
+`0x10671/0x106` at `0x7030`+`0x8030`).  The 1 024-byte zero runs are the padding of
+the `0xC00`-sized `0x0Fxx` updates to that 1 KiB grid.  The modules are AMIBIOS8 parts
+with an LH5 payload, not 4 KiB records at all.
 
 ### 13.8 Verdict
 
@@ -1220,7 +1192,7 @@ block padding.
 | Module table | **not obtained** |
 | Extracted modules | **0** |
 | 0x3A over uncompressed code | **0 sites** — re-proved, three methods (§13.6) |
-| 0x3A over the compressed container | **RESOLVED 2026-12-08 (§14.5): four sites in the decoded SLAB, two of them writes** |
+| 0x3A over the compressed container | **RESOLVED (§14.5): four sites in the decoded SLAB, two of them writes** |
 | Original ROM integrity | **unchanged**, SHA-256 `371F4F4917EB40B3D761F2CABB306F8F7C570934596967A6EB4C93AE8DE97403` |
 
 **The gap is closed** — not by MMTool, but by decoding the container directly (§14). MMTool's
@@ -1229,7 +1201,7 @@ longer needed for this question.
 
 ---
 
-## 14. The container decoded — Intel microcode + AMIBIOS8 parts (2026-12-08, later pass)
+## 14. The container decoded — Intel microcode + AMIBIOS8 parts
 
 Everything in this section is reproducible from the ROM with `tools/bios/`:
 
@@ -1537,11 +1509,10 @@ data at `0x319D8`. The menu text is in the decoded **Multilanguage** part:
 So the option is real, it is question `0x1557`, and POST reads it before deciding the MSR —
 the item is neither decorative nor absent.
 
-**G. Where the value is stored — the question number *is* the address (2026-12-08, later
-still)**
+**G. Where the value is stored — the question number *is* the address**
 
 > **The `F000:8F08` callee is in `RUN_CSEG` (load `0xF0000`), which is decoded
-> and was already in the part map.** The call convention is therefore read out of the callee,
+> and is in the part map.** The call convention is therefore read out of the callee,
 > not inferred.
 
 AMIBIOS8 does **not** keep a question→offset table: the question number is itself the
@@ -1802,7 +1773,7 @@ without bounding `ExpSize` or guarding the `mmap`.
 
 ---
 
-## 17. All ten BIOS versions: one token, one CMOS bit (2026-12-08)
+## 17. All ten BIOS versions: one token, one CMOS bit
 
 This section is the ten-version follow-up to §14.  It asks the same question of every
 public ASUS P5G41T-M LX BIOS image from 0304 to 1001, using the method and tooling of
@@ -2033,8 +2004,8 @@ Multilanguage part; there is no UTF-16 duplicate.
 * **What this particular machine's CMOS contains.**  The analysis proves what the ROM
   would read and write.  One `rdmsr(0x3A)` (and, before that, a read of extended CMOS
   `0x2A`) on the real board settles the current state.
-* ~~**That a CMOS edit survives POST.**~~ **RESOLVED (2026-12-08, later pass).** §14.7's
-  open item is answered for all ten images: `0xAA` is inside the `0x3E/0x3F` sum (the
+* **A CMOS edit survives POST when the checksum is recomputed.** §14.7's open item is
+  answered for all ten images: `0xAA` is inside the `0x3E/0x3F` sum (the
   exclusion table is identical in all ten and never lists `0xAA`). A bare flip is
   therefore detected and takes the defaults path; a flip that also updates `0x3E/0x3F`
   with the recomputed sum is accepted by the same algorithm the BIOS itself uses. The
@@ -2061,9 +2032,80 @@ Multilanguage part; there is no UTF-16 duplicate.
 * This section — the human-readable table and the evidence.  The ROMs and decoded
   modules are **not** committed; only hashes, offsets and the derived table are.
 
+## History notes
+
+### Provenance moved out of the body
+
+The dated facts, revision notes and retracted models below are the record behind
+the current-state body; they were moved here by the strict current-state sweep.
+
+* **First-pass entropy work (moved from §4 / §4 intro).**  The first-pass entropy
+  measurements were kept for the record; the negative `zlib`/`lzma`/`bz2` results
+  at `0x000C0`, `0x20000`, `0xB8000` and `0xF7000` (wbits 15/−15/31/47;
+  ALONE/XZ/RAW-LZMA1) are what sent the first pass looking for a proprietary
+  codec.  The old "why this matters" argument ("the compressed container can
+  only hold late code") was retracted: the gate is in the compressed SLAB part,
+  and decoding it refutes the first-pass negative (§5.5, §14.5).
+* **Re-run date (moved from §5.5).**  The third, independent implementation of
+  all three methods over the whole 1 MiB was a re-run dated 2026-12-08 (§13.6).
+* **§5.6 was originally headed "Correction (2026-12-08, later pass): the gate is
+  in the compressed SLAB".**  Its old wording: "§5.5 was scoped correctly — it
+  only ever claimed the *uncompressed* code — but the inference drawn from it
+  ('therefore the BIOS never programs 0x3A') was **wrong**"; "And the
+  corroborating negative of §5.5 is refuted as well".  The container was
+  decoded and the SLAB (POST) part contains the four `mov ecx,0x3A` sites.
+* **First-pass predictions (moved from §6.1–§6.3).**  The first pass predicted
+  `0x0` for this board; the current prediction is `0x1`/`0x5`.  §6.1's old
+  sentence said the disabled path is "the opposite of what §6.1 said in the
+  first pass"; §6.2 said "unlike the first-pass claim".
+* **§7.3 was originally headed "The warm-boot question, answered under the real
+  gate (rewritten 2026-12-08)".**  Its old opening: "The general architectural
+  argument below is unchanged and remains correct. On top of it, the
+  ROM-specific reason is now stronger, because the real gate is known (§14.5)."
+* **Retracted from the first pass (moved from §8).**  "MSR `0x3A` is absent from
+  the compressed container" (§14.5 shows two writes), "the ROM never tests
+  `CPUID.1:ECX[5]`" (§14.5), "there is no gate on this board" (§6.1), "the
+  container is a 4 KiB block codec / the codec is AMI-proprietary" (§14.1), and
+  "the ROM resets with `IA32_FEATURE_CONTROL = 0`" — POST leaves `0x1` or `0x5`.
+* **§10 (moved from item 1).**  "The consequence the first pass feared is the
+  one that happened: the gate *was* in there (§14.5)"; and the boot block's
+  compressed body has "no immediate reference to it exists (§4, first pass)".
+* **Scripts location (moved from §11).**  They were moved to `tools/bios/` from
+  `tmp/bios/` on 2026-12-08.
+* **§13 heading and opening.**  Originally "The MMTool 3.26 attempt (2026-12-08)
+  — a dead end, bypassed by §14" and "so the container is still unopened";
+  §14 later decoded it.  §13.5's note was originally "*(Superseded 2026-12-08:
+  §14 obtains ...)*".
+* **§13.7 was originally "New observation: the container is segmented, not one
+  monolithic stream" and carried a "Retracted 2026-12-08 (§14)" blockquote.**
+  The retracted model and its observations, kept for the record: "The '4 KiB
+  record' grid is the *microcode update* grid ... the modules are not 4 KiB
+  records at all: they are AMIBIOS8 parts with an LH5 payload, chained from
+  `0x0CFFEA` (§14)."  While re-examining the container for the MMTool attempt
+  (`logs/83`, `84`, `85`): the container holds one 1 024-byte run of `0x00` at
+  `0x0C430`, repeating at `0x0D430`, `0x0F430`, `0x10430`, `0x12430`, `0x14430`;
+  ~57–58-byte zero runs at `0x002087`, `0x003087`, `0x004087` … `0x008087` and
+  `0x015886`, `0x016886`, `0x017886`, each ending exactly on a `0x1000`
+  boundary + `0xC0`; and repeated 12-byte block prefixes (`0x30C0`=`0x40C0`,
+  `0x50C0`=`0x60C0`, `0x70C0`=`0x80C0`, `0x160C0`=`0x170C0`).  From those the
+  blocked/segmented-codec model was inferred ("the container is a sequence of
+  fixed-size records, each independently compressed and zero-padded"; "the unit
+  of compression is ~4 KiB") — the observations are accurate, the model built
+  on them is not.  The earlier `zlib`/`lzma`/`bz2` probes at `0x000C0` failed
+  because they were looking for a stream header where the format has block
+  padding.
+* **§13.8 and §14 heading dates.**  The verdict row read "RESOLVED 2026-12-08
+  (§14.5)"; §14 was headed "(2026-12-08, later pass)".
+* **§14.5.G heading.**  Originally "Where the value is stored — the question
+  number *is* the address (2026-12-08, later still)", and "was already in the
+  part map".
+* **§17 heading and §17.5.**  §17 was headed "(2026-12-08)"; the CMOS-edit item
+  read "~~That a CMOS edit survives POST.~~ RESOLVED (2026-12-08, later pass)".
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-08 | 2d387f4 | docs(bios): resolve the CMOS checksums that cover the VT-x toggle |
 | 2026-12-08 | 6c76388 | docs(bios): correct two details in the ten-version section |
 | 2026-12-08 | ced7ba3 | feat(bios): derive the VT-x CMOS bit for all ten P5G41T-M LX BIOS versions |

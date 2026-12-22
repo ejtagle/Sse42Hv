@@ -47,7 +47,7 @@ text-mode screen the operator sees.
 
 ![Step 1: the boot menu at 1024x768 - the logo, the hypervisor status block, the volume/entry table, the key line and the centred countdown](screenshots/bootmenu-1024x768x32.png)
 
-*Step 1.*  The current menu at `23318bd` (graphics capture through Bochs patch
+*Step 1.*  The current menu (graphics capture through Bochs patch
 `0008`; the red `HYPERVISOR BYPASSED` banner is below and in
 [`docs/screenshots/README.md`](screenshots/README.md)).  What to look at: the
 `hypervisor: ACTIVE` line, the table row you are about to boot, and the key
@@ -93,12 +93,12 @@ the second phase therefore runs with the hypervisor already active - the point
 of the whole exercise.
 
 A note on step 2: the **menu** does not need the installer at first paint, but
-it can only list the volumes the firmware has enumerated.  `R`/`Esc` now does a
+it can only list the volumes the firmware has enumerated.  `R`/`Esc` does a
 **connect-all** and then **re-mounts every volume**: `DisconnectController()` +
 `ConnectController()` frees the FAT driver's cached volume and root directory
 and re-reads the medium, so a same-device **contents** change is picked up
-(label and entry list) and the stale-entry case is gone - measured `deep-rescan`
-at commit `914ea23` (hosted `rig` run `47987774896`).  It is still not a device
+(label and entry list) and the stale-entry case is gone - measured by
+`deep-rescan`.  It is still not a device
 hot-plug - a forced remount is not a USB disconnect/connect - and a **newly
 attached** device still depends on the firmware's USB stack, which is unmeasured
 on the board; that is why **attach both media at power-on** stays the reliable
@@ -163,7 +163,7 @@ all and reports `stage 1 unchanged, ESP boot sector unchanged, 0 written,
 
 ## 2. The stick swap: what `R`/`Esc` really does
 
-The menu is a **volume browser** with a rescan that now does two different
+The menu is a **volume browser** with a rescan that does two different
 things, in this order:
 
 1. **re-enumeration**: `ConnectAllDrivers()` calls
@@ -185,7 +185,7 @@ and the distinction matters:
 
 * **same device, new contents** (the emulated experiment): the stick stays in
   the port and its contents change.  The **remount** fixes this.  Measured
-  2026-12-08 with the harness's `usbswap` debugger command
+  with the harness's `usbswap` debugger command
   (`hw/bochs/README.md` section 3, patch 0007; `hw/bochs/probe_usbswap.py`):
   the menu was booted as an OHCI USB disk, its backing file was replaced while
   the guest was stopped, and `R` was pressed.  Forward (`SSE42HV`, no entry ->
@@ -194,12 +194,8 @@ and the distinction matters:
   disconnect=Success connect=Success` and `rescan done volumes=1 remounted=1
   refused=0 failed=0`, and `Enter` boots that entry through the volume the
   rescan just re-mounted.  Reverse (`INSTALL` -> `SSE42HV`): the
-  `\shellx64.efi` entry **disappears** - the stale entry the old rescan kept is
-  gone.  The probe's old `--expect label-only` now fails, which is the
-  regression proof in the other direction.  Before the deep rescan the same
-  arms measured the opposite: the label followed the new image, the entry list
-  did not, and the reverse direction offered a file the new medium no longer
-  contained.
+  `\shellx64.efi` entry **disappears**.  The probe's `--expect label-only`
+  fails, which is the regression proof in the other direction.
 * **a new device** (a stick plugged into a port that was empty at boot): this
   needs the firmware's USB stack to bind the port after the connect.  The
   re-enumeration asks every driver binding, so the menu is not the
@@ -213,7 +209,7 @@ BIOS legacy-USB support owns the USB controller before DXE starts, so DUET's own
 UHCI/EHCI stack never sees the stick and what the menu can see is the **BIOS
 boot disk**, surfaced through a CSM `INT 13h` block-I/O driver.  `README.md` §8
 records that attribution as **never proven** (the black screen after DUET's
-console now has a better candidate, the PCI-VGA thunk fault fixed by patch
+console has a better candidate, the PCI-VGA thunk fault addressed by patch
 0007).  Which volumes the board's menu actually lists is therefore one of the
 first things a board session has to write down - and it decides which of the two
 media strategies below is available:
@@ -222,7 +218,7 @@ media strategies below is available:
   boot disk, a second disk or a USB disk with the payload).  This is the
   supported case;
 * **second stick plugged in after the menu appears**: **unmeasured on the
-  board**.  The menu now asks every driver binding to re-bind
+  board**.  The menu asks every driver binding to re-bind
   (`ConnectAllDrivers()`), so if the firmware's USB stack enumerates the new
   port the volume can appear; if it does not, no key press can invent it.
   Nothing in this project can answer that question without the board.
@@ -665,7 +661,7 @@ For the first board session, in the order the flow reaches them:
    POST screen reappears (a reset loop - thunk) or the banner stays and nothing
    happens (frozen - USB path).  The board has **no serial port**, so the screen
    is the evidence: photograph the menu, the install screen and the result
-   screen.  Both observations are now diagnoses instead of dead ends: the red
+   screen.  Both observations are diagnoses instead of dead ends: the red
    band quotes the driver's own refusal record (stage
    name + verbatim sentence) and `D` page 1 has the CPUID/MSR facts, so one
    photograph of that band pins the cause.  `D` page 2 answers "why is the list
@@ -673,7 +669,7 @@ For the first board session, in the order the flow reaches them:
    block device's table/partition/FAT status, and whether a FAT32 volume was
    found that carries `\EFI\BOOT\BOOTX64.EFI` but no file system binding.  Take
    that photograph **before** touching anything else; and note that an empty
-   list is now a state, not a halt - plugging the medium in and pressing `R`
+   list is a state, not a halt - plugging the medium in and pressing `R`
    is the intended action;
 2. **which volumes does the menu list?**  One stick, the stick twice (the CSM
    block driver can expose the same disk twice), an internal ATA disk, or
@@ -797,7 +793,7 @@ It never fails the boot, never reports "saved", and the log records the status.
 
 ![The settings screen in the 80x25 build: Timeout 10 before the default entry boots, Default entry (1) 1, status line and keys](screenshots/settings-80x25.png)
 
-*The `[C]` page, captured at `23318bd` from a test-only proof build that paints
+*The `[C]` page, captured from a test-only proof build that paints
 it without a keyboard (`-DSSE42HV_BOOTMENU_SETTINGS_PROOF=1`); the screen,
 strings and save path are the shipped code.  The values shown are the defaults
 (10 s / entry 1).  The full row model and what survives what are below.*
@@ -848,10 +844,23 @@ controller to scan-code set 2, so the interactive key loop is not driven
 headlessly; the state machine is the shipped code and the save/load paths are
 exercised).
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-08: the menu and settings captures were taken from `23318bd`; the
+  deep rescan was measured at commit `914ea23` (hosted `rig` run
+  `47987774896`); the same-device swap experiment was measured with the
+  harness's `usbswap` debugger command.
+* Before the deep rescan, the same swap arms measured the opposite: the label
+  followed the new image, the entry list did not, and the reverse direction
+  offered a file the new medium no longer contained.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
 | 2026-12-09 | 70d24a7 | diag(bootmenu): name the four volume failures, probe INT13 live, stop promising a rescan can hotplug |

@@ -5,8 +5,8 @@
 > live triggers are the NMI doorbell and the one-CPU pin; the full VV cascade
 > is in [`docs/SVM_AP_CASCADE.md`](SVM_AP_CASCADE.md).
 
-Rig: worktree `tmp/dr7-icr/repo` (branch `task/dr7-icr`, from
-`task/icr-capture` `48084e0`), scratch `G:\dr7-icr`.  Everything below is a
+Rig: worktree `tmp/dr7-icr/repo` (branch `task/dr7-icr`, from the
+`task/icr-capture` tree), scratch `G:\dr7-icr`.  Everything below is a
 local patched Bochs 3.1.devel (`BX_SUPPORT_SVM=1`, `BX_X86_DEBUGGER=1`),
 `turion64_tyler`, 2 CPUs, `ips=1e9`; no K8/K10 board was used.
 
@@ -275,7 +275,7 @@ AP's status page, `VM_CR.R_INIT=1`, clear the INIT intercept,
 lands at `VV<<12`, and the OS's real startup code runs.  That path is not
 duplicated here.
 
-**What this round changes for the cascade:** the `Dr7` rung is not merely
+**What this means for the cascade:** the `Dr7` rung is not merely
 "unverified"; it is **architecturally unable to fire for a paged OS** (§2.3).
 On this target (G41, no IOMMU, x2APIC ruled out), the cascade therefore
 degenerates to the `Nmi` rung and then the pin.  The `Dr7` rung can only be
@@ -341,8 +341,8 @@ outside the hypervisor.  The product's `SvmApVerifyLaunchInvariant()` and
 `SvmApFailClosed()` are unchanged on this branch; the same tree's product
 run is [`docs/logs/icr-capture-bochs.txt`](logs/icr-capture-bochs.txt)
 (`[AP-EBS] HP[AP-OK][AP-INIT-INTERCEPT-ARMED][AP-PARKED][AP-RET]`, launcher
-"AP proof PASS", "AP-start PASS").  **This round did not re-run the product
-OVMF rig**; the standalone rig uses the same VMCB1 shape but not the
+"AP proof PASS", "AP-start PASS").  **The product OVMF rig was not re-run for
+this evidence**; the standalone rig uses the same VMCB1 shape but not the
 product's park/invariant code.  A product run of the DR7 leg would pass only
 because the UEFI launcher's page tables identity-map the LAPIC, i.e. it
 would validate the test artifact, not a production OS.
@@ -413,8 +413,8 @@ alive; it does not rescue this target.
 # harness series is applied by tools/bochs/build_local.ps1; the only change
 # is the build configuration (BX_SUPPORT_SVM=1, BX_X86_DEBUGGER=1), not a
 # patch.  The product profile is untouched.
-# (In this round the tree was built from the pinned 8012eb4 upstream with
-# the 16 patches; BX_SUPPORT_SVM=1 and BX_X86_DEBUGGER=1.)
+# (The tree was built from the pinned upstream Bochs with the 16 patches;
+# BX_SUPPORT_SVM=1 and BX_X86_DEBUGGER=1.)
 
 # NASM 3.02 from a copy
 & G:\dr7-icr\nasm\nasm.exe -f bin -o G:\dr7-icr\img\boot.bin    tools\dr7-icr\boot.asm
@@ -428,10 +428,18 @@ The evidence files are `docs/logs/svm-dr7-icr-chain.txt` (stdout) and
 `docs/logs/svm-dr7-icr-bochs.log` (full model log), with the SIPI/INIT
 timeline extracted to `docs/logs/svm-dr7-icr-bochs-timeline.txt`.
 
+## History notes
+
+* The DR7 work ran on branch `task/dr7-icr`, based on `task/icr-capture`
+  `48084e0` (2026-12-10).
+* The Bochs tree was built from the pinned upstream `8012eb4` (full commit
+  `8012eb41ac32fbab381307a0f2debe75a59902d9`) with the 16-patch harness series.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
 | 2026-12-10 | 77a867f | svm: the DR7 ICR breakpoint fires at the write, but only at the guest linear address |

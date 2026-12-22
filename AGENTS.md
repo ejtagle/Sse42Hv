@@ -154,7 +154,7 @@ though they appear in current AMD documents:
 
 ## 6. Where things are
 
-**The repository root holds no source files any more (2026-12-12).**  Every
+**The repository root holds no source files any more.**  Every
 driver source lives in a module tree under `hw/` (`vmx/`, `emu/`, `cpuid/`,
 `s3/`, `guest/`, `platform/`, `gfx/`, plus the AMD-V `svm/`), and the root keeps
 only `Sse42HvDxe.inf`/`.dsc`/`.dec`, the licences, the manifest and the
@@ -297,7 +297,7 @@ Each design doc names its own model limits; this list is the common ones.
   the same commit), open the PR and merge it; then delete the branch (local
   and remote). A green branch left unmerged is not finished work.
 
-## 11. Documentation policy — current state up front (2026-12-21)
+## 11. Documentation policy — current state up front
 
 The reader must be able to read the top of a document and know the current
 state.  A document that states a fact and then corrects it further down forces
@@ -306,6 +306,14 @@ the reader to reconstruct the state themselves; that is unacceptable.  Rules:
 - **The body states only the current state.**  When a fact changes, edit the
   statement in place to the new fact.  Do not leave the old fact standing with
   a "was / no longer / superseded / corrected" note attached to it in the body.
+- **No project dates, commit hashes, run IDs or "first/since" milestone prose in
+  the body.**  A project date (a `YYYY-MM-DD` stamp), a commit sha, a CI
+  run/job id, and "since <date>" / "the first green" / "was fixed in" are
+  history, not current state: they belong only in the document's history
+  section (or a milestone record).  State the current fact without them; cite
+  the evidence page, not the run that measured it.  A pinned artifact's SHA-256
+  digest and hardware facts that carry a year (45 nm Core 2, 2008-era) are not
+  project history and stay in the body.
 - **History moves to the end.**  Dated narrative ("what was true, then what
   changed") belongs in a **Document history** table at the end of the document:
   `| Date | Revision | What changed |`, generated from `git log --follow`.  A
@@ -326,6 +334,7 @@ the reader to reconstruct the state themselves; that is unacceptable.  Rules:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Stricter body rule: no project dates, commit hashes, run IDs or "first/since" milestone prose in the body — they belong only in the history section (or a milestone record). Policy examples made generic; the "(2026-12-12)" stamp removed from the body. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Added the documentation policy (§11); history table added. |
 | 2026-12-21 | `8fc59c5` | AGENTS.md: documentation policy - current state up front, history at the end |

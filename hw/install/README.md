@@ -181,7 +181,7 @@ concrete**, not a guess:
 So the installer **detects FAT16 (`FATSz16 != 0`) and refuses it with that
 reason**, and `mkgptdisk.py --fat16` exists so the claim can be *measured*
 rather than asserted (see "FAT16 measurement" below).  A FAT32 ESP is what
-Windows setup and `MBR2GPT` create, which is the user story this round serves.
+Windows setup and `MBR2GPT` create, which is the user story this feature serves.
 
 **This refusal is the final answer, not a gap.**  FAT16 on a Windows GPT ESP is
 not a realistic case: Windows creates **FAT32** ESPs (`MBR2GPT` and Windows
@@ -245,14 +245,14 @@ That is why both arms are kept: the ATA arm proves the image, the USB arm
 proves the transport the target board actually boots from, and a divergence
 between them is a real signal.
 
-**The CI Bochs has the models now.**  The `bochs` job builds UHCI, OHCI and
+**The CI Bochs has the models.**  The `bochs` job builds UHCI, OHCI and
 EHCI (`--enable-usb`, `--enable-usb-ohci`, `--enable-usb-ehci`) and a startup
 step greps the emulator's own `USB support: UHCI OHCI EHCI` line, so the binary
 is measured to contain the controllers before any arm runs.  `rig.yml`'s
 `bootmenu-gpt` job runs this arm **without `--allow-skip`**: if the image cannot
 boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs
 exit code and the USB/log lines it did see - never a pass and never a silent
-skip.  The CI measurement is in run **47966385377** (see `docs/CI.md`).
+skip.  The CI measurement is recorded in `docs/CI.md`.
 
 ### FAT16: the measurement behind the refusal
 
@@ -284,10 +284,10 @@ would not boot.
 | tag | configuration | result | wall |
 |---|---|---|---|
 | `gpt-ata` | GPT + FAT32 ESP, ATA disk | PASS: menu + driver active | 29.3 s |
-| `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); 32.3 s (CI run 47966385377) |
+| `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); 32.3 s (CI Linux rig) |
 | `install` | install stick + GPT disk with a zeroed code area | PASS: `verified=1 stage1=1 vbr=0 files=1`, verdict healthy | 38.7 s |
-| `verify-content` | **before this fix**: verify-only stick + installed disk whose `\EFI\BOOT\BOOTX64.EFI` was a different test build | the defect: `verdict=healthy` although the file differed (presence-only) | 23.7 s |
-| `verify-content` | after the fix, same configuration | PASS: `verdict=HYPERVISOR BYPASSED`, detail names `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch)`, 1,216,768 B / 26.1 M TSC ticks = 130 ms | 33.5 s |
+| `verify-content` | presence-only verify: verify-only stick + installed disk whose `\EFI\BOOT\BOOTX64.EFI` was a different test build | the defect: `verdict=healthy` although the file differed (presence-only) | 23.7 s |
+| `verify-content` | content verify, same configuration | PASS: `verdict=HYPERVISOR BYPASSED`, detail names `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch)`, 1,216,768 B / 26.1 M TSC ticks = 130 ms | 33.5 s |
 | `repair-content` | the installed disk's `\EFI\BOOT\BOOTX64.EFI` rewritten with the **same size**, one byte different; mode-4 stick | PASS: pre-verify `HYPERVISOR BYPASSED`, `I` rewrites 1 file (`verified=1 files=1`), post-verify `healthy` | 29.0 s (second run; 35.5 s including menu alignment) |
 | `menu-bypassed` | shipped menu stick + the same patched target | PASS: the menu's own red banner, `bypass check: 1 bypassed chain(s) ... the timeout will not boot one`, `timeout - every entry is bypassed`; `timeout - booting entry` forbidden | 19.5 s |
 | `config-write` / `config-read` | the same config-autotest stick image, booted twice | PASS: first boot plants a broken file (fallbacks logged, defaults kept), writes `timeout=4 default=2`, reads it back; second boot logs `config: loaded timeout=4 default=2` and `DefaultEntry=2 -> entry 2` | 36.2 s / 27.9 s |
@@ -299,17 +299,17 @@ would not boot.
 | `fat16boot` | booting the FAT16 ESP | PASS (negative): `BError!`, never reaches the menu | 26.1 s |
 
 The walls above are the development host's (Windows Bochs, 200 MIPS) unless a
-run is named; the CI Linux rig is slower (the ATA arm measured 23 s there in run
-47955336341 and the USB arm 32.3 s in run 47966385377).  The CI `bochs` job and
-the committed MSVC build now carry the same USB controller feature set (UHCI,
+run is named; the CI Linux rig is slower (the ATA arm measures 23 s there and
+the USB arm 32.3 s).  The CI `bochs` job and
+the committed MSVC build carry the same USB controller feature set (UHCI,
 OHCI, EHCI), so the USB arm is measured on both hosts instead of being skipped
 in CI.
 
-The firmware builds used for the content-comparison round: boot manager
+The firmware builds used for the content comparison: boot manager
 126,880 B (shipped), 127,648 B (install autotest), 128,160 B (verify/repair
 autotest) - all warning-free, all inside the ISA baseline
 (`tools/isa_guard.py`: 16,711 instructions, 0 disallowed).  The bypass-verdict
-round rebuilds them larger (`HYPERVISOR BYPASSED` plus the persistent-config
+build is larger (`HYPERVISOR BYPASSED` plus the persistent-config
 code); every build variant again reports `warnings=0` and the ISA guard is run
 over the shipped menu image.
 
@@ -498,7 +498,7 @@ floor) still applies to the *stick*, where this feature preallocates the chain.
 
 ## Phase 2 is not implemented (by design)
 
-**Blank-disk partitioning is out of scope for this round.**  A disk with no
+**Blank-disk partitioning is out of scope.**  A disk with no
 partitions is reported as `not installable` ("no ESP"), not partitioned.  The
 reason is not effort, it is risk: Phase 2 creates a partition table, a
 protective MBR that must be *correct* for a BIOS that has never seen this disk,
@@ -507,7 +507,7 @@ and it must decide what to do with the rest of the disk.  Every one of those is
 a write whose worst failure is **data loss on a disk that had data**, and it
 needs its own safety review before a line of it is written.
 
-A design note, so the next round starts from a decision rather than a blank
+A design note, so a future implementation starts from a decision rather than a blank
 page:
 
 1. the layout a GPT-aware MBR bootloader needs is: protective MBR (one `0xEE`
@@ -539,7 +539,7 @@ Until then the supported path is: create the ESP with Windows (`MBR2GPT
 
 * a GPT disk with a FAT32 ESP boots the whole chain with no stick (Phase 0,
   ATA and USB transport - the USB arm runs in CI too, on a Bochs whose
-  `USB support: UHCI OHCI EHCI` line is checked at startup, run 47966385377);
+  `USB support: UHCI OHCI EHCI` line is checked at startup);
 * the installer's scan, install, read-back, re-scan and uninstall through the
   no-keyboard test build (`-Defines SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2`), and
   the structural verifier confirms the bytes it wrote are the committed ones;
@@ -638,10 +638,24 @@ powershell -File .github/scripts/build-bootmenu.ps1 -EdkRoot C:\edk2 -RepoRoot .
 `hw/install/README.md` (this file) is the design record;
 `docs/CI.md` records the CI job and what a green check does and does not prove.
 
+## History notes
+
+* The CI measurements behind the matrix are CI run `47966385377` (the
+  `bootmenu-gpt`/USB arm, 32.3 s) and CI run `47955336341` (the ATA arm, 23 s).
+* The `verify-content` arm is the before/after measurement of the
+  content-comparison fix: presence-only verify reported `healthy` for a
+  replaced `\EFI\BOOT\BOOTX64.EFI`, and the content verify reports
+  `HYPERVISOR BYPASSED` (the "before this fix" / "after the fix" labels in the
+  old table).
+* The content-comparison round, the bypass-verdict round and the round that
+  scoped blank-disk partitioning out are recorded in the Document history rows
+  below.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 57be7e1 | install: back up the TARGET's files, not the stick's; [D] is three pages - the stick's \EFI\BOOT\BOOTX64.EFI is this project's menu, not the Windows Boot Manager an install on an existing disk displaces |
 | 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |

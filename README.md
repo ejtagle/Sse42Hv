@@ -13,8 +13,8 @@ verification result.*
 
 *What the boot manager looks like on a legacy-BIOS machine: one screen, the
 two Helvetica faces, the volume/entry table, the countdown and the two-line
-footer, with the `[A] Install` / `[C] Config` key runs of the current build
-(`23318bd`).  Captured through Bochs patch `0008`; provenance and the
+footer, with the `[A] Install` / `[C] Config` key runs of the current build.
+Captured through Bochs patch `0008`; provenance and the
 `HYPERVISOR BYPASSED` banner are in
 [`docs/screenshots/README.md`](docs/screenshots/README.md), and the install,
 verify and settings screens are embedded in
@@ -47,7 +47,7 @@ the capability page and the evidence it links win.
 > **The board has run the driver and the VT-x path; it has not booted an OS.**
 > The recorded board results are the KAT gate refusal and its fix
 > ([`docs/V60_KAT_XSAVE_LEGACY_FDP.md`](docs/V60_KAT_XSAVE_LEGACY_FDP.md)), the
-> native-USB `[U]` block devices and the `BlockSize=0` fix (commit `2a56b09`),
+> native-USB `[U]` block devices and the `BlockSize=0` fix,
 > the INT13 volume ([`docs/INT13_BOARD_PROBE.md`](docs/INT13_BOARD_PROBE.md))
 > and the PCI/USB enumeration
 > ([`docs/PCI_USB_ENUMERATION.md`](docs/PCI_USB_ENUMERATION.md)).  There is
@@ -256,7 +256,7 @@ derive a wide coverage of the corpus.  TrustedCore is implemented, but it
 **refuses with evidence rather than deriving a bit**: on the three HP `sp48125`
 images the real `Virtualization Technology` item's token `0x0120` is consumed by
 code that writes MSR `0xC0011000` bit 12, and no `VM_CR` (`0xC0010114`) access
-exists in the 34 decoded modules or in the raw 1 MiB — so the earlier "HP locks
+exists in the 34 decoded modules or in the raw 1 MiB — so the "HP locks
 AMD-V with `SVMDIS|LOCK`" claim is not supported by these images, and the
 analyser returns `REFUSED_TC_GATE_NOT_VM_CR` instead of a guessed bit.  The
 TrustedCore token→CMOS map is not decoded, so a TrustedCore image that *did*
@@ -370,7 +370,7 @@ Read as a contract, it has **three tiers**, and each tier has a check:
 |---|---|---|
 | **1. Add** | What the OS requires and the hardware lacks: SSE4.2, POPCNT and XSAVE/OSXSAVE everywhere, SSE4.1 on 65 nm parts. | The boot KAT replays oracle-pinned vectors for every emulated instruction (the SSE4.1 and PCMPxSTRx tables come from a separate model and are audited against hardware), the guest self-test runs in VMX non-root, and an OS accepts the CPUID bits and boots.  A bit is advertised only when the mechanism behind it exists - the "withdrawn" list in `hw/cpuid/Cpuid.c` is the other half of this rule. |
 | **2. Preserve** | Everything the machine already had: **S3, every CPU, USB, the BIOS's INT13 path, the ACPI tables** (MADT/DSDT/SSDT/FACS), **SMBIOS**, the **ACPI MCFG/IOMMU surface** (none on this platform) and **device enumeration**. | The feature still works **with the hypervisor active** - the same marker, log line or screen the bare machine produces, with the backend named.  The `[D]` page, `docs/CAPABILITIES.md` §2 and its two-track table name the observable for each one. |
-| **3. Hide** | The machine's own features that collide with booting or reliability, plus the emulated extras deliberately not published for performance (the four-state taxonomy below separates the two); each with its reason written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy - which is why PCID and TSC_DEADLINE were masked on 2026-12-11 instead of left advertised-but-unhonoured. |
+| **3. Hide** | The machine's own features that collide with booting or reliability, plus the emulated extras deliberately not published for performance (the four-state taxonomy below separates the two); each with its reason written down next to it. | The test is "does the OS **and** the machine still work", not "is the bit clear".  Hiding a feature the OS would otherwise use and then fault on is a **bug**, not a policy - which is why PCID and TSC_DEADLINE are masked instead of left advertised-but-unhonoured. |
 
 The three tiers are what the project owes the machine.  The state of one
 **CPUID bit** is a separate question with four answers, and the answer fixes the
@@ -400,7 +400,7 @@ measurement would quantify the gap, not decide it.
 
 One consequence is stated in full in
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md): with the tier-2 instruction sets
-hidden, a byte sequence that raised `#UD` on a real Penryn can now execute.
+hidden, a byte sequence that raised `#UD` on a real Penryn can execute.
 That is architecturally acceptable, because `#UD` on an unimplemented opcode is
 **not a contract**: CPUs evolve by adding instructions, so no OS may rely on a
 specific encoding staying invalid, and software must test the CPUID bit.  What
@@ -516,10 +516,9 @@ no IOMMU; the measured result is a `0x5C` bugcheck (`Sse42HvDxe.dec`).
 
 The FADT is parsed at driver entry and the PM1a_CNT port is placed in the I/O
 bitmap, so a sleep write traps.  **S3 is armed whenever the platform can
-service it.**  There is no S3 build switch: `PcdSse42HvS3Enable` and
-`PcdSse42HvS3TestArm` were deleted on 2026-12-12 because `hw/s3/S3Resume.c` had come
-to read them only to print them, so a build with either FALSE behaved exactly
-like one with it TRUE.  When the platform cannot service S3 (no FACS, no park
+service it.**  There is no S3 build switch: the legacy `PcdSse42HvS3Enable` and
+`PcdSse42HvS3TestArm` PCDs do not exist, and `hw/s3/S3Resume.c` reads no such
+switch.  When the platform cannot service S3 (no FACS, no park
 slot, no resume hook) the driver removes `\_S3`
 from the DSDT/SSDTs and drops the SLP_EN write; when it can, it registers a PI
 S3 boot-script dispatch entry that points at `S3VmxReArm` in the relocated
@@ -690,7 +689,7 @@ The per-CPU VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks) and
 the identity page tables are allocated separately below 4 GiB in
 `EfiReservedMemoryType` by `VmxHostPrepare()`; the AMD-V backend builds its own
 identity map and adopts the shared copy through `SvmHostAdoptImageCopy()`.  The
-late-copy fallback is gone (commit `adcf029`): the entry point returns before
+late-copy fallback does not exist: the entry point returns before
 the body when the early copy fails, so the two-image design has no remnant.
 
 **Layout sensitivity (measured).**  The WinPE-arm build is a DEBUG OVMF build of
@@ -777,7 +776,7 @@ stage 2 are the same bytes either way.
 ```
 VMX root (the driver; the firmware until EBS)             VMX non-root (the guest)
   relocated image copy (one image; the driver has          the APs, parked from driver entry
-    run from it since the first instruction of entry)      after EBS: bootmgfw -> winload ->
+    run from it from the first instruction of entry)      after EBS: bootmgfw -> winload ->
     EfiReservedMemoryType: code/data/BSS, exit             ntoskrnl and the guest itself
     trampoline, emulator, dispatcher                       run natively except...
     original image: never executed after the copy            #UD          (vector 6)
@@ -948,8 +947,8 @@ Bochs; no AMD board has run it.
 * **Emulator-coverage, `core2_duo_merom_t7700`** (`hw/bochs` patch 0006): a
   65 nm Core 2 model with no SSE4.1, no SSE4.2, no POPCNT and no XSAVE.  The
   `boot-merom` job runs the same launcher firmware and the shipped image here,
-  so every one of those features comes from the emulator.  Measured
-  2026-12-08: the KAT battery reports its full total with `0 failed`, the guest
+  so every one of those features comes from the emulator.  The KAT battery
+  reports its full total with `0 failed`, the guest
   self-test reports `15 passed, 0 failed`, the guest CPUID overlay is identical
   to the Penryn run (`ecx=0x84B8639D`), and the `ExitBootServices` exit summary
   has four more exception exits than Penryn (`r0=11` vs `7`) - the SSE4.1
@@ -963,7 +962,7 @@ boundary are exercised by the `CPU_GATE_CORE2`, `CPU_GATE_NETBURST` and
 `hw/docs/project/CPU_COMPATIBILITY.md`).
 
 **What is expected, not tested.**  Real 65 nm Core 2 silicon: the Merom model
-now proves the trap -> emulate -> resume path end to end **in Bochs**, but the
+proves the trap -> emulate -> resume path end to end **in Bochs**, but the
 model is a reconstruction (it omits SMX/TXT and is not cycle-accurate) and no
 65 nm part has run this driver.  NetBurst support is code-reviewed and
 capability-gated but has never run on any hardware or model.  Any real
@@ -982,7 +981,7 @@ installed.  Nehalem has SSE4.2 and is skipped even though its model is in range.
 | Component | Version / role |
 |---|---|
 | EDK II | the driver builds in an EDK II tree with `MdePkg`, `MdeModulePkg`, `UefiCpuPkg`; the tree used for the published builds is `edkenv/edk2` and its exact revision is **not pinned in this repository** |
-| EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the thirteen patches in `hw/duet/patches` (applied in `series` order) |
+| EDK II for DUET | `edk2-stable201808`, plus the thirteen patches in `hw/duet/patches` (applied in `series` order) |
 | Driver toolchain | **CLANGPDB** (clang + `lld-link` + `llvm-lib`) or the GCC family (`GCCNOLTO` in the pinned edk2; the System V assembly variant is selected automatically). MSVC cannot build the driver: the assembly is GNU-as syntax, 24 sites use GNU inline asm, and 11 use GCC attributes (`hw/docs/project/BUILD.md`) |
 | MSVC | only to build EDK II BaseTools/`GenFw` for the driver link step; for DUET, Visual Studio 2019 BuildTools with the v142 toolset (`vcvarsall.bat x86_amd64`) |
 | NASM | 3.02 (EDK II assembly and DUET) |
@@ -1030,8 +1029,8 @@ is the cheapest rule in the project:
 | **CPUID overlay** | **partially proved.**  The board's own `CPUID.1:ECX` host word (`0x0408E3BD`; VMX and PDCM set) is a recorded board result, and the driver publishes the *guest* word it will hand over through `CpuidLogGuestLeaf1()` (`hw/cpuid/Cpuid.c`), which the `[D]` page prints instead of re-deriving it.  That the **guest** word - the overlay's output, which is what this row is about - was observed on the board is board-observed (†), not captured. | **Bochs only.**  The guest word is measured through a real VM exit in Bochs, never on silicon. |
 | **an OS booted** | **reached the Windows logo, then hung - undiagnosed** (†).  No completed OS boot and no capture. | **Bochs only.**  Linux 6.10.14 boots to `/init` and user mode under SVM (`boot-linux-amd`, required; `GUEST: DONE`); the required WinPE S3 / AMD-V cell passes all five stages (2-CPU WinPE, console, marker, `NPROC=2`, the guest's own S3 ladder journal), as does the WinPE S3 / VT-x cell.  No AMD board has run it. |
 | **APs under the hypervisor** | **VT-x park path.**  The APs are parked in VMX non-root at driver entry and the OS's own INIT-SIPI bring-up runs through the SIPI emulation ([`docs/V40_CPU1_ONLINE.md`](docs/V40_CPU1_ONLINE.md)).  The one-CPU pin (`guest_visible_cpus <= virtualized_cpus`) is the **SVM** property, not VT-x. | **park + `VV` cascade + OS-started APs.**  Scan -> cache -> capture -> pin, all four tiers proved in Bochs, including a decoy the scan must reject ([`SVM_AP_CASCADE.md`](docs/SVM_AP_CASCADE.md) §4).  On AMD the OS's own INIT-SIPI-SIPI starts the parked AP as a `VMRUN` guest: the required `boot-linux-amd` arm measures 2 CPUs online and the S3 arm re-parks and restarts it ([`SVM_AP_START.md`](docs/SVM_AP_START.md)). |
-| **S3** | **policy implemented**: FACS waking-vector hook (stub in FACS+0x0C, X_FWV zeroed, both raw values stashed), unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  The real 2-CPU Linux S3 arm `boot-linux-s3` is required too, and the flat WinPE `winpe off` cell completes a real S3 sleep/resume in WinPE (`docs/WINPE_VGPU_S3.md` §3.20).  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`).  The required `boot-linux-amd-s3` arm runs it with a real 2-CPU Linux guest (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; [`SVM_AP_START.md`](docs/SVM_AP_START.md) §5).  The Windows-guest cells are required: the ramdisk cells gate the ladder, and the flat (`winpe off`) VT-x and AMD-V cells complete a real S3 sleep/resume in WinPE on both back-ends (`d24a76c` wake selector, `10b8e22` host NMI gate on resume; `docs/WINPE_VGPU_S3.md` §3.20-§3.21).  No real-hardware S3.  See `docs/CI.md`, "The four-cell S3 matrix (2026-12-16)". |
-| **native USB** | **produced block devices**: the board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind because a no-media LUN published `BlockSize=0` - fixed in commit `2a56b09`; **no file system yet** (`part` unchanged, no `SimpleFileSystem`). | **the same code.**  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
+| **S3** | **policy implemented**: FACS waking-vector hook (stub in FACS+0x0C, X_FWV zeroed, both raw values stashed), unconditional arm ([`S3_SVM_AP_RESUME.md`](docs/S3_SVM_AP_RESUME.md) §2-§3.5).  The VT-x cycle completes in Bochs on **both** resume mechanisms - the legacy FACS wake chain (the branch this board takes) and the PI boot-script dispatch - and `boot-ovmf-s3` is a **required** `rig` job ([`S3_VTX_AP_RESUME.md`](docs/S3_VTX_AP_RESUME.md); `docs/CI.md`, "The VT-x S3 cycle is a required gate").  The real 2-CPU Linux S3 arm `boot-linux-s3` is required too, and the flat WinPE `winpe off` cell completes a real S3 sleep/resume in WinPE (`docs/WINPE_VGPU_S3.md` §3.20).  No real-hardware S3. | **full cycle proved in Bochs**: suspend, reset, `VM_CR`/EFER rebuild, AP re-park, `VMRUN` at the guest's vector (§4 there; `docs/logs/s3-svm-ap-resume-*.txt`).  The required `boot-linux-amd-s3` arm runs it with a real 2-CPU Linux guest (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; [`SVM_AP_START.md`](docs/SVM_AP_START.md) §5).  The Windows-guest cells are required: the ramdisk cells gate the ladder, and the flat (`winpe off`) VT-x and AMD-V cells complete a real S3 sleep/resume in WinPE on both back-ends (wake selector and host NMI gate on resume; `docs/WINPE_VGPU_S3.md` §3.20-§3.21).  No real-hardware S3.  See `docs/CI.md`, "The four-cell S3 matrix". |
+| **native USB** | **produced block devices**: the board's `[U]` enumerated the stick (`blk 11 -> 13`), the partition did not bind because a no-media LUN published `BlockSize=0` - fixed; **no file system yet** (`part` unchanged, no `SimpleFileSystem`). | **the same code.**  The boot manager, DUET and the USB drivers are backend-agnostic; no AMD board has run them. |
 
 **† Board-observed, not yet captured.**  Seen on the P5G41T-M LX in a board
 session, with no committed photograph or log yet.  It is the weakest evidence
@@ -1042,9 +1041,9 @@ recorded follow, and a cell becomes board-verified when a capture lands.
 
 | result | where |
 |---|---|
-| the published legacy-BIOS image ran on the board; the CPU gate passed and the KAT refused 1 of 174 checks (`XSAVE_LEGACY_FDP`) because the vector was architecturally invalid; the vector was fixed and replayed on another Intel part | [`docs/V60_KAT_XSAVE_LEGACY_FDP.md`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) |
-| the board's `CPUID.1:ECX` is `0x0408E3BD` (the host word: `VMX`, `PDCM`, `SSE4.1`, `XSAVE` set; SSE4.2 and POPCNT clear) | commit `87c664b`, `hw/release/bootmenu/Sse42HvBootMenu.c` |
-| native USB `[U]`: block devices appear (`blk 11 -> 13`), partition unchanged, no `SimpleFileSystem`; the `BlockSize=0` no-media bug this exposed is fixed | commit `2a56b09`, [`docs/USB_NATIVE_HARVEST.md`](docs/USB_NATIVE_HARVEST.md) |
+| the published legacy-BIOS image ran on the board; the CPU gate passed and the KAT refused 1 of 174 checks (`XSAVE_LEGACY_FDP`) because the vector was architecturally invalid | [`docs/V60_KAT_XSAVE_LEGACY_FDP.md`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) |
+| the board's `CPUID.1:ECX` is `0x0408E3BD` (the host word: `VMX`, `PDCM`, `SSE4.1`, `XSAVE` set; SSE4.2 and POPCNT clear) | `hw/release/bootmenu/Sse42HvBootMenu.c` |
+| native USB `[U]`: block devices appear (`blk 11 -> 13`), partition unchanged, no `SimpleFileSystem`; the `BlockSize=0` no-media bug this exposed is fixed | [`docs/USB_NATIVE_HARVEST.md`](docs/USB_NATIVE_HARVEST.md) |
 | the board's INT13 driver published a drive (the reported board screen, analysed in [`docs/INT13_BOARD_PROBE.md`](docs/INT13_BOARD_PROBE.md) §1-§2; the quote itself is the evidence, so the drive number is inferred) | [`docs/INT13_BOARD_PROBE.md`](docs/INT13_BOARD_PROBE.md) |
 | all five ICH7 USB functions answer and are published as `PciIo` handles (`1d fn0-7=PPPP---P`, BARs assigned) | [`docs/PCI_USB_ENUMERATION.md`](docs/PCI_USB_ENUMERATION.md), "Board result" |
 
@@ -1064,8 +1063,8 @@ recorded follow, and a cell becomes board-verified when a capture lands.
 `cpu: model=core2_duo_merom_t7700` for the `boot-merom` coverage arm.  The
 right-hand column asks "has *this row* also been shown on the board?" - the
 per-track picture is the table above, and the two are not interchangeable: a
-row can be Bochs-green and board-red (the boot KAT is `269/0` in Bochs and was
-`173/174` on the board until the `XSAVE_LEGACY_FDP` vector was fixed, `V60`).
+row can be Bochs-green and board-red (the boot KAT is `269/0` in Bochs and
+`173/174` on the board in `V60`, where one vector was architecturally invalid).
 
 | What | Proven in emulation | Also on the board? |
 |---|---|---|
@@ -1073,7 +1072,7 @@ row can be Bochs-green and board-red (the boot KAT is `269/0` in Bochs and was
 | Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 269 passed / 0 failed, floor 265; guest self-test 15/0 in VMX non-root | **partly** - the KAT ran on the board and found the bad vector (`V60`) |
 | Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs and the required CI arms: Linux on both backends (`boot-linux-2cpu`, `boot-linux-amd`) and the 2-CPU Linux S3 arms (`boot-linux-s3`, `boot-linux-amd-s3`); the WinPE 25H2 2-CPU console + ladder passes all five stages on **both** WinPE cells.  The 2-CPU Linux arm is required | **no** |
 | GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** - no real ESP, and the installer has not run on the board |
-| VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
+| VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models | **no** - no CMOS write, no `rdmsr` |
 | BIOS analyser: derived bit on real ROM images | **yes** - four families: 1228/1287 Intel images and 33/34 AMD ROMs answer; TrustedCore is recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | **no** - the bit has never been compared with a live menu |
 | SPI reader: rungs 0-3 on a modelled controller | **yes** - ICH7, AMD SB, nVidia MCP dumps byte-identical to the synthetic flash | **no** - no real flash read |
 | S3 resume, a full Windows installation, 65 nm silicon, NetBurst | S3 is a required Bochs gate on VT-x (`boot-ovmf-s3`) and a real 2-CPU Linux S3 cycle on both backends (`boot-linux-s3`, `boot-linux-amd-s3`); the two ramdisk WinPE S3 cells gate the guest's ladder journal; the two flat (`winpe off`) WinPE cells complete a real S3 sleep/resume in WinPE on both back-ends (`docs/WINPE_VGPU_S3.md` §3.20, §3.21); local rigs cover the Merom model; **no full Windows install** | **no** |
@@ -1088,7 +1087,7 @@ models (`boot`/`bootmenu-*` on Penryn, `boot-merom` on Merom, the `boot-amd`
 two-model arm, the Linux arms and the synthetic S3 arms), and the Windows
 `winpe` arm.  Those are *emulated* results of the same kind as the table above,
 not board validation.  The release gate requires all four green for the same
-commit; the current run IDs are in [`docs/CI.md`](docs/CI.md).
+commit; the current run evidence is in [`docs/CI.md`](docs/CI.md).
 
 The `winpe` arm runs on `windows-2025`, installs the Windows ADK at run time,
 builds a WinPE image with `copype`, boots it in Bochs, and deletes the image
@@ -1155,9 +1154,9 @@ required `boot-linux-2cpu` job boots a real Linux 6.10.14 guest on 2 vCPUs.
 | Clover/SeaBIOS 1-vCPU S3 rig (`fin_s3c1`, `v57d_s3c1c`) | `S3 ARMED`; `S3INIT: WAKE-OK (0x3)`; KAT `171/0` |
 | Clover/SeaBIOS 2-vCPU S3 rig, test-arm build (`fin_s3c2`, `v57d_s3c2c`) | `S3INIT: WAKE-OK`; `CPU1 is up`; KAT `171/0` |
 | OVMF 2-vCPU x2APIC-profile rig, Linux (`fin_x2`, `v57d_x2b`) | reaches `/init`; the x2APIC-only platform profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) is active, with the MSR-path APIC and the type-9 MADT rewrite |
-| OVMF 2-vCPU **CI** rig, Linux 6.10 guest (CI run `48081617616`, commit `fd871d9`) | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The arm is **gating** |
-| **VT-enable flow**, Bochs (CI run `48290850820`, job `148278215299`, commit `240d005`) | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
-| **BIOS analyser corpus**, local acceptance (`15c523a`, analysis version 5) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  Every common field is byte-identical to the version-4 baseline and the 19 new `tc_*` fields are zero on all 1288 Intel cores.  Version 5 adds Phoenix/TrustedCore: the three HP `sp48125` images decode to 34 modules (21 LZINT) each and are refused `REFUSED_TC_GATE_NOT_VM_CR` — the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §15.1, `docs/TRUSTEDCORE_VTX_ANALYSIS.md` §9) |
+| OVMF 2-vCPU **CI** rig, Linux 6.10 guest | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The arm is **gating** |
+| **VT-enable flow**, Bochs | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
+| **BIOS analyser corpus**, local acceptance (analysis version 5) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  Every common field is byte-identical to the version-4 baseline and the 19 `tc_*` fields are zero on all 1288 Intel cores.  Version 5 adds Phoenix/TrustedCore: the three HP `sp48125` images decode to 34 modules (21 LZINT) each and are refused `REFUSED_TC_GATE_NOT_VM_CR` — the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §15.1, `docs/TRUSTEDCORE_VTX_ANALYSIS.md` §9) |
 | **SPI reader**, Bochs `boot-spi` (`patch 0009`/`0010`) | the unmodified `VtxReadRom()` reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP); each 1 MiB dump is byte-identical to the synthetic flash (`sha256 41fc069c...fdddf`); a deliberate program opcode is refused (`docs/SPI_ROM_BACKENDS.md` §5) |
 | **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, the OS-AP CPU-set pin, and the deferred launch/M3 marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)`); the launch VMCB intercepts `#UD`, so the launched guest's `POPCNT`/`CRC32` are emulated (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`) while the guest-visible MADT/CPUID advertise the CPUs the launch pre-staged; VT-x 2 CPUs also completes (`why=ebs total=155`, marker); the backend is **Bochs-only and runtime-selected** (one image, gate chooses SVM on an AuthenticAMD part); the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle in Bochs; no board ran it |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
@@ -1196,40 +1195,30 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   and reached Windows' boot logo and then hung - undiagnosed, and
   board-observed (†) rather than captured; that is the current high-water mark.
   No completed OS boot, no photo of the driver-entry banner, the milestone
-  block or the panic screen from the board is recorded.  Before the driver ran,
-  **Clover r5176** (the current prebuilt release) cleared the screen, printed its
-  `7` stage marker and reset in under a second; an instrumented loader printed
-  `Clover revision: 5176` but never reached `LoadDrivers`, and no
-  `\EFI\CLOVER\misc` log was produced.  **Plain DUET**, before the CSM work,
-  reached `WELCOME TO EFI WORLD!` in text mode and then went black - that was
-  the high-water mark of the *pre-driver* boot chain: it reaches DUET's DXE
-  console, not an OS.  The black screen was attributed to DUET's own EHCI stack
-  not seeing the USB stick, but that attribution was **never proven**.  It now
-  has a better candidate, and that candidate is **fixed**: on this board the
-  graphics device is a **PCI** VGA (Intel G41 IGD), and a PCI VGA makes DUET's
-  `BiosVideoThunkDxe` bind and call `INT 10h` through its 16-bit thunk at BDS,
-  where the thunk's return path popped an uninitialised `EFLAGS` with `TF=1`
-  and triple-faulted.  DUET patch 0007 initialises that word; the rebuilt loader
-  is in the shipped image and the `slot1=pcivga` rig now reaches the boot menu
-  (`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).  A triple fault at BDS happens
-  *after* `WELCOME TO EFI WORLD!` and looks exactly like this black screen.
-  **The next board session can tell the two hypotheses apart without a serial
-  port:** if the POST screen / `WELCOME TO EFI WORLD!` **reappears** (a reset
-  loop), it is this thunk fault; if the banner stays up and nothing more
-  happens (frozen), it is the USB path.  With a COM1 capture the same
-  distinction is the DUET stream restarting versus stopping.  No such capture
-  exists yet, and the board's own IGD VGA BIOS return has not been observed.  Also
-  run on the board: the `bigstub450k` image (printed `load=12345678 E820=0Be
-  A20=K`, proving the BIOS's USB-HDD INT 13h path works) and the boot7 trace
-  images (full trace plus Clover's banner).  The prebuilt **old-Clover r4428
-  and r4961 images were never run on hardware** - they are Bochs-proven
-  candidates only, not a validated fallback.  No completed OS boot on the board
-  is recorded, and the boot-logo observation above has no capture yet.
+  block or the panic screen from the board is recorded.  The *pre-driver* boot
+  chain reaches DUET's DXE console (`WELCOME TO EFI WORLD!` in text mode), not an
+  OS.  On this board the graphics device is a **PCI** VGA (Intel G41 IGD), and a
+  PCI VGA makes DUET's `BiosVideoThunkDxe` bind and call `INT 10h` through its
+  16-bit thunk at BDS, where, without the fix, the thunk's return path pops an
+  uninitialised `EFLAGS` with `TF=1` and triple-faults BDS; DUET patch 0007
+  initialises that word, the rebuilt loader is in the shipped image, and the
+  `slot1=pcivga` rig reaches the boot menu (`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).  A triple fault
+  at BDS happens *after* `WELCOME TO EFI WORLD!` and looks exactly like the black
+  screen the pre-driver chain showed.  The board's own IGD VGA BIOS return has
+  not been observed, so a board reset loop versus a freeze is still the way to
+  tell a thunk fault from a USB-path stop without a serial port; no such capture
+  exists yet.  Also run on the board: the `bigstub450k` image (printed
+  `load=12345678 E820=0Be A20=K`, proving the BIOS's USB-HDD INT 13h path works)
+  and the boot7 trace images (full trace plus Clover's banner).  The prebuilt
+  **old-Clover r4428 and r4961 images have never run on hardware** - they are
+  Bochs-proven candidates only, not a validated fallback.  No completed OS boot
+  on the board is recorded, and the boot-logo observation above has no capture
+  yet.
 * **S3 on real silicon.**  Every `WAKE-OK` result is from a Bochs rig.  No S3
   cycle on the board is recorded.
 * **A full Windows 11 25H2 installation.**  The furthest Windows result is the
   25H2 kernel in WinPE reaching its command prompt, on the OVMF rig.
-* **65 nm Core 2 silicon.**  The SSE4.1 `#UD` path now runs end to end in
+* **65 nm Core 2 silicon.**  The SSE4.1 `#UD` path runs end to end in
   Bochs on the reconstructed Merom model (`boot-merom`), but no 65 nm part
   has run this driver, and the model is not silicon.  **NetBurst** has had no
   execution at all; it is implemented and KAT-covered only.
@@ -1261,8 +1250,7 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   WinPE, console, marker, `NPROC=2`, the guest's own S3 ladder journal), and
   the **flat** `winpe off` AMD-V cell completes real S3 sleep/resume cycles in
   WinPE, as does the flat VT-x cell.  Every S3 test runs three suspend/resume
-  cycles; all four cells are green with three cycles each (rig run
-  **50714417895**, winpe run **50714417951**; `docs/WINPE_VGPU_S3.md` §3.22).
+  cycles; all four cells are green with three cycles each (`docs/WINPE_VGPU_S3.md` §3.22).
   All of that is Bochs evidence; the board remains open.
 
 ### Known limitations
@@ -1284,14 +1272,11 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   (the flat WinPE AMD-V cell completes it in Bochs: `docs/WINPE_VGPU_S3.md`
   §3.21), a fourth suspend/resume cycle, and NMI/SMI delivery beyond the
   measured timer path.  The ramdisk WinPE S3 / AMD-V cell is required and
-  **passes all five stages** in run **50361762297** (2026-12-18; after the
-  paging-provider `0bd941f` and NMI-doorbell `8c1df88` fixes; see
-  `docs/SVM_IDENTITY_MAP_PDPT.md` §5); the flat AMD-V cell is required too and
-  completes the S3 cycle (`d24a76c` wake selector, `10b8e22` host NMI gate on
-  resume; verified in required `winpe` run 50643103693).  The WinPE
-  S3 / VT-x cells pass as well.  Three cycles are now proved in Bochs for all
-  four cells (winpe run **50714417951**, rig run **50714417895**, both on
-  `fd88f7d`; `docs/WINPE_VGPU_S3.md` §3.22, `docs/S3_VTX_AP_RESUME.md` §8).
+  **passes all five stages** (see `docs/SVM_IDENTITY_MAP_PDPT.md` §5); the flat
+  AMD-V cell is required too and completes the S3 cycle (wake selector and host
+  NMI gate on resume).  The WinPE S3 / VT-x cells pass as well.  Three cycles
+  are proved in Bochs for all four cells (`docs/WINPE_VGPU_S3.md` §3.22,
+  `docs/S3_VTX_AP_RESUME.md` §8).
 * **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
   guest kernel can read or write the hypervisor.  This is a compatibility shim
   for a trusted single-tenant guest, not a security boundary
@@ -1331,17 +1316,16 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   the map (`hw/platform/Sse42HvPanic.c`); but there is no persistent storage that could make
   the same page be chosen after a cold boot, so a cold boot normally shows no
   previous record and a warm reset usually does.
-* **A wedged VM86 device wait now spins instead of parking.**  The HLT no-op
+* **A wedged VM86 device wait spins instead of parking.**  The HLT no-op
   policy (see §3) retires a thunk `HLT` with `IF=0`/`VIF=0` so the BIOS polling
   loop can make progress; if the device never responds, the guest spins at 100%
   CPU rather than sitting in a park.  The bounded POST 0xEA storm marker is the
-  only observability.  This is the deliberate trade for the DUET+CSM hang it
-  fixed; real hardware with the same `HLT` would also sit forever, but it would
-  not burn power doing so.
+  only observability.  This is the deliberate trade for the DUET+CSM hang; real
+  hardware with the same `HLT` would also sit forever, but it would not burn
+  power doing so.
 * **Multi-vCPU S3 is armed, but its real-hardware resume is unvalidated.**  S3
   has no build switch - the legacy `PcdSse42HvS3Enable`/`PcdSse42HvS3TestArm`
-  PCDs were deleted on 2026-12-12, and every build arms S3 when the platform
-  can service it.  A multi-vCPU resume re-parks every AP.  The 2-CPU cycle is
+  PCDs do not exist - and every build arms S3 when the platform can service it.  A multi-vCPU resume re-parks every AP.  The 2-CPU cycle is
   proved in Bochs on both resume mechanisms (`docs/S3_VTX_AP_RESUME.md`,
   `docs/S3_SVM_AP_RESUME.md`); real-hardware resume is unvalidated on either
   backend.
@@ -1542,10 +1526,29 @@ If this project saved your old machine from becoming e-waste or helped you in yo
 
 Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
+## History notes
+
+### Provenance moved out of the body
+
+* The boot-menu capture is the image at commit `23318bd`; the `BlockSize=0` no-media bug is commit `2a56b09` (its `[U]` board result is in `docs/USB_NATIVE_HARVEST.md`).
+* PCID and TSC_DEADLINE were masked on 2026-12-11 rather than left advertised-but-unhonoured.
+* `PcdSse42HvS3Enable` and `PcdSse42HvS3TestArm` were deleted on 2026-12-12; `hw/s3/S3Resume.c` had come to read them only to print them, so a build with either FALSE behaved exactly like one with it TRUE.
+* The late-copy fallback was removed in commit `adcf029`; the entry point returns before the body when the early copy fails.
+* The Merom measurement was taken on 2026-12-08: the KAT battery reported its full total with `0 failed`, the guest self-test `15 passed, 0 failed`, the guest CPUID overlay was identical to the Penryn run (`ecx=0x84B8639D`), and the `ExitBootServices` exit summary had four more exception exits than Penryn (`r0=11` vs `7`).
+* The DUET baseline is `edk2-stable201808` at commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the thirteen patches in `hw/duet/patches`.
+* The flat WinPE cells were measured with wake selector `d24a76c` and host NMI gate on resume `10b8e22` (`docs/WINPE_VGPU_S3.md` §3.20-§3.21).  The board's `CPUID.1:ECX` word was recorded at commit `87c664b` (`hw/release/bootmenu/Sse42HvBootMenu.c`).
+* The VT-enable flow was measured in Bochs in run `48290850820`; the OVMF 2-vCPU CI Linux run was `48081617616` at commit `fd871d9`, and the VT-enable flow CI job was run `48290850820` (job `148278215299`, commit `240d005`).
+* The BIOS analyser corpus acceptance was at commit `15c523a`, analysis version 5.
+* The ramdisk WinPE S3 / AMD-V cell passed all five stages in run `50361762297` (2026-12-18), after the paging-provider `0bd941f` and NMI-doorbell `8c1df88` fixes (`docs/SVM_IDENTITY_MAP_PDPT.md` §5); the flat AMD-V cell was verified in required `winpe` run `50643103693`.  Three cycles per cell: `winpe` run `50714417951` and `rig` run `50714417895`, both on `fd88f7d` (`docs/WINPE_VGPU_S3.md` §3.22, `docs/S3_VTX_AP_RESUME.md` §8).
+* The invalid `XSAVE_LEGACY_FDP` vector was fixed and replayed on another Intel part; the board boot KAT was `173/174` (`V60`) until then.  The boot KAT is `269/0` in Bochs.
+* Pre-driver board chain: before the driver ran, Clover r5176 (the prebuilt release) cleared the screen, printed its `7` stage marker and reset in under a second; an instrumented loader printed `Clover revision: 5176` but never reached `LoadDrivers`, and no `\EFI\CLOVER\misc` log was produced.  Plain DUET, before the CSM work, reached `WELCOME TO EFI WORLD!` in text mode and then went black; the black screen was attributed to DUET's own EHCI stack not seeing the USB stick, but that attribution was never proven.  The PCI-VGA thunk fault (DUET patch 0007) is the better, fixed candidate; the next board session can tell the two hypotheses apart without a serial port (the POST screen / `WELCOME TO EFI WORLD!` reappearing means the thunk fault; a frozen banner means the USB path), and with a COM1 capture the distinction is the DUET stream restarting versus stopping.
+* An earlier "HP locks AMD-V with `SVMDIS|LOCK`" claim (carried from external research) is not supported by these images; see `docs/TRUSTEDCORE_VTX_ANALYSIS.md` and `docs/AMD_SVM_ROM_ANALYSIS.md`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-22 | docs/current-state-cleanup | Moved the flag-deletion, first-green and first-Windows-guest notes out of the current-state text into this table; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: in-body correction notes rewritten as current-state statements; history table added. |

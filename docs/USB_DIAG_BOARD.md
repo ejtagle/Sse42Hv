@@ -195,11 +195,11 @@ build).  Both runs: SeaBIOS, EHCI + a USB disk, same screen otherwise.
 
 | build | EHCI `leg=` | what it proves |
 |---|---|---|
-| `-LegacyPcdOff` (the pre-0009 tree) | `00000000` | the handoff code is compiled out; the OS-owned bit is never set |
-| normal (patch 0009) | `01000000:OS` | `EhcClearLegacySupport` ran and set the OS-owned semaphore |
+| `-LegacyPcdOff` (the pre-0009 tree) | `0x00000000` | the handoff code is compiled out; the OS-owned bit is never set |
+| normal (patch 0009) | `0x01000000:OS` | `EhcClearLegacySupport` ran and set the OS-owned semaphore |
 
 (The bit that is compared is 24, `OS`; the low byte is the USBLEGSUP
-capability id, which the A/B clear also erases, so `01000001` and `01000000`
+capability id, which the A/B clear also erases, so `0x01000001` and `0x01000000`
 both mean "OS-owned set".)
 
 ## Is UAS support feasible here?
@@ -222,7 +222,7 @@ Not in this pass, and it is not a build flag.
 
 ## What is proved, and what is inferred
 
-**Proved** (this tree, Bochs 3.1, 2026-12-09):
+**Proved** (this tree, Bochs 3.1):
 
 * the diagnostic volume builds and boots; `UsbDiagDxe` runs from the FV, paints
   the frozen screen and mirrors it to COM1;
@@ -240,13 +240,11 @@ Not in this pass, and it is not a build flag.
   `CF8B726B...2E607174`, 1,114,112 B, 50,856 B free) with its own loader
   envelope (`0x78000`, table `0x98000..0x9E000`) and boots in Bochs to all
   three pages (`t=25.0s`, `PCI MAP 2/3` and `3/3`, three COM1 screen dumps,
-  zero APIC panics).  The earlier 17-block artifact's APIC panic was a
-  truncated loader, not the volume size; `hw/duet/diag/FINDINGS.md` §v3 has
-  the log lines.
+  zero APIC panics); the log lines are in `hw/duet/diag/FINDINGS.md` §v3.
 
 **Inferred / to be settled by the board photograph:** which world the user's
 machine is in, whether its stick is BOT or UAS, and which BIOS toggle moves
-it.  No board was available for this round.
+it.  No board result is available.
 
 ## Build it yourself
 
@@ -278,18 +276,18 @@ under the 0x78000 envelope.)  `build_usb_diag.ps1` therefore rewrites
 `EFI_PAGE_BASE_OFFSET_IN_LDR` and the three boot-stub immediates **in the
 scratch tree only** (`-PageTableOffset`, default `0x78000`) and passes the
 matching `-f`/`-b` pair to GenPage.  The diagnostic table sits at
-`0x98000..0x9E000` and `Efildr20` is 516,096 B.  The then-shipped volume
-(`C9AC7280...`, the 0013-era pin, since re-pinned to `7E12BCDE...`) and its
-`Efildr20` blob (`C27A16BF...`) are **not** rebuilt or changed; do not apply
+`0x98000..0x9E000` and `Efildr20` is 516,096 B.  The shipped volume
+(`7E12BCDE...`) and its `Efildr20` blob (`3E01A64B...`) are **not** rebuilt
+or changed; do not apply
 the diagnostic offset to the shipped platform.
 
-Measured from a clean patched tree on 2026-12-10: the **v2** build was FV
+A clean patched tree produces the **v2** build: FV
 `CF8B726B...2E607174` (1,114,112 B, 50,856 B free), `Efildr20`
 `7A2E3AA3...738A20E2` (516,096 B), assembled image
-`71A24A79...AB58213` (269,980,672 B).  The **v4** build (GOP painter) is FV
+`71A24A79...AB58213` (269,980,672 B).  The **v4** build (GOP painter) has FV
 `D82150D3...4159F938` (1,114,112 B, 48,008 B free), `Efildr20Pure` 478,103 B,
 `Efildr20` `8CE1EE8A...CFEA9AE` (516,096 B); a clean build and a
-GenFds/PostBuild rerun produced the same FV and loader.  The FV is the
+GenFds/PostBuild rerun produce the same FV and loader.  The FV is the
 reproducibility contract (as for the shipped volume); the 0x78000 envelope
 still fits the v4 payload.
 
@@ -298,10 +296,30 @@ measurement; `-SeedBootOrder` and `-PreFixedBds` are the older A/B fixtures.
 None of them is for an image handed to an operator.  `-NoBuild` re-runs only
 GenFds + PostBuild when the compiled modules have not changed.
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-09: Bochs 3.1 proved the diagnostic volume's build and boot, the
+  `leg=` A/B, the INT13 `BlockIo` fallback, the `WORLD 3` and `WORLD 5` cases,
+  and the 257.5 MiB raw image.
+* 2026-12-09: the earlier 17-block artifact's APIC panic was a truncated
+  loader, not the volume size; `hw/duet/diag/FINDINGS.md` §v3 has the log
+  lines.  No board was available for that round.
+* 2026-12-10: a clean patched tree measured the v2 FV
+  `CF8B726B...2E607174` (1,114,112 B, 50,856 B free), `Efildr20`
+  `7A2E3AA3...738A20E2` (516,096 B) and the assembled image
+  `71A24A79...AB58213` (269,980,672 B); the v4 GOP-painter build measured
+  FV `D82150D3...4159F938` (48,008 B free), `Efildr20Pure` 478,103 B and
+  `Efildr20` `8CE1EE8A...CFEA9AE`.
+* The then-shipped volume was `C9AC7280...` (the 0013-era pin), later re-pinned
+  to `7E12BCDE...`; its `Efildr20` blob was `C27A16BF...`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
 | 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |

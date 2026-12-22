@@ -2,7 +2,7 @@
 
 **Outcome: the board's INT13 enumeration did work.**  The `self-only` verdict on the 99f0f05 screen proves a drive was published, read and its FAT32 volume scanned; the empty table was a presentation defect (the generic timeout message overwriting the specific verdict, and the `INT13: disk ...` trace repainted away), now answered by the `[D]` page and the `VOLDIAG` handle counts.
 
-Round 2026-12-09.  This page answers the volume-enumeration report from the
+This page answers the volume-enumeration report from the
 ASUS P5G41T-M LX, records what is proved and what is still inferred, and
 describes the `[D]` page that ends the guessing.
 
@@ -82,8 +82,8 @@ VOLDIAG handles: BlockIo=N DiskIo=N SimpleFs=N Partition=N
 VOLDIAG volumes opened=N rejected=N
 ```
 
-The `[D]` media page now carries the same counts **plus** the two lines that
-make `blk=11` explain itself (2026-12-10, v4):
+The `[D]` media page carries the same counts **plus** the two lines that
+make `blk=11` explain itself (v4):
 
 ```
   VOLDIAG: blockio int13=N usb=N ata=N other=N  PciIo=N
@@ -170,7 +170,7 @@ shipped build leaves it out so a diagnostic cannot slow or disturb a
 production boot.  The screen is read-only and can be opened even when the
 hypervisor refused to start.
 
-## 4. The UI now tells the truth
+## 4. The UI tells the truth
 
 The rescan (`R`/`Esc`) tears down and re-mounts the file systems on the drives
 the firmware already exposes.  It can notice different **contents** on the same
@@ -227,8 +227,8 @@ the path that booted us.
   (`int13 d80 ...` and `int13 readable before=...`) are asserted there, so a
   probe that stops calling INT13 fails the arm.
 * A release image with no second loader is the reproduction of the board's
-  *screen*: before this change it printed `No media found`; with it, the
-  screen names the volume and says a reboot is needed for new media.
+   *screen*: the screen names the volume and says a reboot is needed for new
+   media instead of printing `No media found`.
 
 ## 7. What is proved, and what the board still has to answer
 
@@ -292,9 +292,21 @@ it.
 
 **What the volume list looks like:**
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-09: this page was opened as the round answer to the board's
+  volume-enumeration report.
+* 2026-12-10: the v4 `[D]` media page added the `VOLDIAG` blockio counts and
+  the `1d fn0-7` presence line so `blk=11` could explain itself.  Before that
+  change the screen printed `No media found`; it now names the volume and says
+  a reboot is needed for new media.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
 | 2026-12-11 | 2a56b09 | duet: publish a sane BlockSize for a no-media USB LUN |
 | 2026-12-10 | 3ba9799 | duet: publish no-media LUNs as empty, refuse short FAT BPB |

@@ -74,7 +74,7 @@ decide it; none of them is a hardware result.
 | Repository invariants: 18-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | AMD-V (SVM) | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`) and the CPU gate installs it on a usable AMD-V part (8 SVM instructions in the shipped image); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required; no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
-| VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs (CI run 48290850820); **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
+| VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs; **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
 | BIOS analyser: four firmware families; 1228/1287 Intel images and 33/34 AMD ROMs answer; Phoenix/TrustedCore recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | verified locally (corpus not committed); the bit has not been compared with a live menu; the TrustedCore token→CMOS map is not decoded | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §15.1, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md) |
 | SPI reader rungs 0-3 | verified in Bochs byte-for-byte; no real flash read | [`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5 |
 | S3 resume (`S3 ARMED`, `WAKE-OK`) | verified on Bochs S3 rigs only | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
@@ -83,7 +83,7 @@ decide it; none of them is a hardware result.
 | A full Windows 11 installation | **not verified anywhere**; the furthest point is the 25H2 WinPE console | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | 65 nm Core 2 SSE4.1 `#UD` path, and NetBurst execution | the Merom model runs the trap path end to end in Bochs; NetBurst has never run as a guest | [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) |
 | The experimental Linux x2APIC/S3 and boot-matrix cells | EXPERIMENTAL: red or unproven; none is part of the required gate | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| The release image | `usb-2026.12.09-a555ded` published with nine assets (release run 48332428067) from a green `master` | [`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md) |
+| The release image | `usb-2026.12.09-a555ded` published with nine assets from a green `master` | [`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md) |
 
 ## Pages
 
@@ -113,10 +113,18 @@ stated with the commit it was measured at; a statement the repository marks
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
 
+## History notes
+
+### Provenance moved out of the body
+
+* VT-enable flow: the Bochs verification was CI run `48290850820`.
+* The release image `usb-2026.12.09-a555ded` was published with nine assets by release run `48332428067` from a green `master`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |

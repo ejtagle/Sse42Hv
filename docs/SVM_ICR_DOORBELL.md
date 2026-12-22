@@ -7,8 +7,8 @@ the fixed-IPI/INTR doorbell is not deterministic on this target.
 One image carries both back-ends and the CPU gate selects one at runtime from
 the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Scope: worktree `tmp/icr-doorbell/repo` (branch base `task/icr-window-clock`,
-`29992ed`), scratch `G:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
+Scope: worktree `tmp/icr-doorbell/repo` (branch base `task/icr-window-clock`),
+scratch `G:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
 `BX_SUPPORT_SVM=1`, `bochs-svm.exe` sha256
 `352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61`,
 `turion64_tyler`, 2 CPUs, `ips=1e9`.  No K8/K10 board was used.
@@ -378,8 +378,8 @@ the 10 ms arm-at-launch PAUSE storm.  That is the doorbell's whole
 justification, and it is real.
 
 **Wall time.**  Bochs is not a silicon timing model.  The chain runs in
-**~10 us of emulated time** from the AP's INIT (log `00590092120`) to the
-shutdown (`00590191397`): `0x63` at 59.009 ms, the dropped STARTUP at
+**~10 us of emulated time** from the AP's INIT (log index 00590092120) to the
+shutdown (log index 00590191397): `0x63` at 59.009 ms, the dropped STARTUP at
 59.017 ms, the `#SX` launch at 59.0173 ms.  Host wall time for the collected
 runs is 34-76 s depending on how long the guest/AP spins and on Bochs host
 speed; it is not a cost measurement.  The portable numbers are the exit count
@@ -503,10 +503,18 @@ The variants are the `-D` defines on `doorbell.asm`:
   `HSAVE_PA` behaviour are the same model caveats recorded in
   `docs/SVM_ICR_CLOCK.md` §9.
 
+## History notes
+
+* The doorbell work ran on branch base `task/icr-window-clock` `29992ed`
+  (2026-12-10).
+* `00590092120` and `00590191397` in the wall-time paragraph are Bochs log
+  positions (line indexes), not commit hashes or CI run IDs.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |

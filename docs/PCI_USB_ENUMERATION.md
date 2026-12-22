@@ -1,8 +1,8 @@
 # Why DUET's PCI bus did not enumerate the ICH7 USB controllers
 
-**Outcome: the hidden-function-0 hypothesis does not apply to this board.**  All five `00:1d` functions answer the firmware's own config cycle and are published as `PciIo` handles with their BARs assigned (board photograph of the v2 early frame, 2026-12-10); patch 0013 removes a real in-tree bug (the function-0 break) but was **not** the reason the board reported `WORLD 1` — that was the v1 image — and the remaining USB question is below the PCI layer (world 2/3/5), not visibility.
+**Outcome: the hidden-function-0 hypothesis does not apply to this board.**  All five `00:1d` functions answer the firmware's own config cycle and are published as `PciIo` handles with their BARs assigned (board photograph of the v2 early frame); patch 0013 removes a real in-tree bug (the function-0 break), but it is **not** what settled the board's `WORLD 1` report.  The remaining USB question is below the PCI layer (world 2/3/5), not visibility.
 
-Round 2026-12-10.  The board (ASUS P5G41T-M LX, G41 + ICH7) reports
+The board (ASUS P5G41T-M LX, G41 + ICH7) reports
 `WORLD 1: NO PCI USB CONTROLLER` from the USB diagnostic while Linux and
 Windows on the same machine list five controllers:
 
@@ -115,10 +115,10 @@ It applies after 0012 (`git -c core.autocrlf=false apply --check` passes on a
 baseline + 0001-0008 worktree and in reverse in the built tree) and is the
 only change to the PCI drivers in the series.
 
-**Integration state (landed 2026-12-10).**  `hw/duet/patches/series` lists
-thirteen patches and `.github/workflows/build.yml` asserts thirteen.  The
-shipped volume was rebuilt with 0013 in the same push as the series change, so
-the `duet-fv` gate compares the rebuilt volume with the new committed blob:
+**Integration state.**  `hw/duet/patches/series` lists thirteen patches and
+`.github/workflows/build.yml` asserts thirteen.  The shipped volume is built
+with 0013, and the `duet-fv` gate compares the built volume with the committed
+blob:
 
 | artifact | SHA256 | bytes |
 |---|---|---|
@@ -128,15 +128,15 @@ the `duet-fv` gate compares the rebuilt volume with the new committed blob:
 
 The volume's used prefix is 1,033,888 B (54 FFS files, 1,033,606 B of file
 bytes; the last file ends at `0xFC69A`) with 14,688 B free.  On top of 0013's
-PCI fix, this round changes exactly two FV files, `UsbMassStorageDxe` and
+PCI fix, the shipped FV differs in exactly two files, `UsbMassStorageDxe` and
 `EnhancedFatDxe`; 0013's `PcatPciRootBridge` and `PciBusNoEnumerationDxe` are
 unchanged by it.  The pure loader is 469,290 B - 61 B smaller than the 0013
 build's 469,227 B - still 1,750 B under the `0x73000` page-table offset, so no
-loader-envelope move was needed.  The diagnostic volume built from the patched tree already contained
-the fix in this round; the board can still confirm the enumeration with
+loader-envelope move is needed.  The diagnostic volume built from the patched
+tree contains the fix; the board can confirm the enumeration with
 `Sse42Hv_UsbDiag.img`.
 
-## What the instrument now prints (and what settles the board)
+## What the instrument prints (and what settles the board)
 
 `hw/duet/diag/UsbDiagDxe` v2 has three pages, cycling every 6 s after the
 25 s sample:
@@ -191,7 +191,7 @@ On the board the decisive line is:
 * with the patch applied the same run is unchanged (no regression), and the
   raw table, the handle list and the verdict are identical.
 
-**Board result (2026-12-10, the board's own photograph of the v2 early
+**Board result (the board's own photograph of the v2 early
 frame): the hidden-function-0 hypothesis does NOT apply to this board.**
 
 ```
@@ -201,11 +201,10 @@ frame): the hidden-function-0 hypothesis does NOT apply to this board.**
 ```
 
 All five functions (0-3 and 7) answer the firmware's own config cycle and all
-five were published as `PciIo` handles, with their BARs assigned.  Patch 0013
-removes a real in-tree bug (the function-0 break) but it is **not** the reason
-this board reported `WORLD 1`; the earlier `WORLD 1` was the v1 image, and the
-v2/17-block image's early frame already shows the controllers.  The remaining
-USB question is below the PCI layer (world 2/3/5), not visibility.
+five are published as `PciIo` handles, with their BARs assigned.  Patch 0013
+removes a real in-tree bug (the function-0 break); it is **not** what produced
+the board's `WORLD 1` report.  The remaining USB question is below the PCI
+layer (world 2/3/5), not visibility.
 
 The menu image carries the same answer in a form that does not depend on the
 diagnostic image: `[D]` page 1 prints
@@ -240,9 +239,22 @@ diagnostic envelope (table `0x98000..0x9E000`).  It edits the scratch tree
 only - the shipped FV/loader are unchanged.  The measured build and boot are
 in [`../hw/duet/diag/FINDINGS.md`](../hw/duet/diag/FINDINGS.md) §v3.
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-10: the board (ASUS P5G41T-M LX, G41 + ICH7) reported `WORLD 1: NO PCI
+  USB CONTROLLER` from the USB diagnostic while Linux and Windows listed five
+  controllers.  The board photograph of the v2 early frame showed all five
+  `00:1d` functions answering the firmware's config cycle and published as
+  `PciIo` handles; the earlier `WORLD 1` was the v1 image.  Patch 0013 landed
+  with the shipped volume rebuilt, the series at thirteen patches, and the
+  `duet-fv` gate comparing the rebuilt volume with the new committed blob.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
 | 2026-12-11 | 2a56b09 | duet: publish a sane BlockSize for a no-media USB LUN |
 | 2026-12-11 | 6fbeb18 | docs: make the repin's own numbers add up, and describe the merged [D] page |

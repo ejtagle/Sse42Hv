@@ -1,6 +1,6 @@
 # CMOS toggle design — flipping one NVRAM bit and proving the checksum first
 
-**Status (2026-12-09):** the design is implemented in
+**Status:** the design is implemented in
 `hw/release/bootmenu/Sse42HvVtxEnable.c` and the boot menu's `[V]` flow, and
 exercised end to end in Bochs (`docs/VTX_ENABLE_FLOW.md` §4); **no hardware
 write has been performed**.  The Award/Phoenix item is derivable from the
@@ -628,9 +628,9 @@ So an edit to `0xAA` invalidates `0x3E/0x3F` — not `0xB5/0xB6`, and not `0x2E/
 
 ## 8. Two provenances for the bit: `derived`, and `inferred_from_revision`
 
-The offer has one input that is not a checksum: **the bit itself**.  Since round
-9 the analyser can produce it two ways, and the difference is a safety property,
-not a note.
+The offer has one input that is not a checksum: **the bit itself**.  The
+analyser can produce it two ways, and the difference is a safety property, not
+a note.
 
 ### 8.1 The two provenances
 
@@ -676,10 +676,9 @@ no bit at all: the bit, and its provenance, come from the analyser through the
   needs an additional confirmation — the user seeing the setup item change, or a
   cold-boot `rdmsr(0x3A)` comparison — recorded as such.
 * It **may not** be reported as the board's answer in any table, CSV or log
-  without the `inferred_from_revision` label and the source SHA-256.  Round 9's
-  artefacts do exactly that: `docs/VTX_REVISION_TRANSFERS_ROUND9.csv` is a
-  separate file from `docs/VTX_ROM_CORPUS_ROUND9.csv`, and its rows carry
-  `refused=1`, `target=0`.
+  without the `inferred_from_revision` label and the source SHA-256.
+  `docs/VTX_REVISION_TRANSFERS_ROUND9.csv` is a separate file from
+  `docs/VTX_ROM_CORPUS_ROUND9.csv`, and its rows carry `refused=1`, `target=0`.
 
 ### 8.4 Why the transfer exists at all
 
@@ -735,10 +734,24 @@ checksum story differs per board: M3A32's `0x4D` is inside the `0x3E/0x3F` sum,
 so a flip must rewrite `0x3E/0x3F`; the two Award boards' bytes are outside the
 `0x10–0x2D` loop, so their flip is checksum-free.  No flip has been performed.
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-09: the design was recorded as implemented in
+  `hw/release/bootmenu/Sse42HvVtxEnable.c` and the boot menu's `[V]` flow, and
+  exercised end to end in Bochs (`docs/VTX_ENABLE_FLOW.md` §4); no hardware
+  write had been performed as of that status.
+* Round 9: the analyser gained the two bit provenances (`derived`,
+  `inferred_from_revision`); that round's revision-transfer artefacts
+  (`docs/VTX_REVISION_TRANSFERS_ROUND9.csv`, `docs/VTX_ROM_CORPUS_ROUND9.csv`)
+  carry `refused=1`, `target=0`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |

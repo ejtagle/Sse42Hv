@@ -12,7 +12,7 @@ paraphrased.
 | `gfxdecode` | [`hw/fonts/gfxdecode/gfxdecode.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/fonts/gfxdecode/gfxdecode.c) | the one decoder, linked by the boot menu **and** by `gfxunpack-demo` | BSD-2-Clause-Patent |
 | Bochs patch series | [`hw/bochs/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bochs/patches) | the emulator the evidence comes from: remote debugger, screen/keyboard/memory injection, S3 wake vector, VMCS instrumentation, the Merom model, `usbswap`, the ICH7/AMD/nVidia SPI models, SVM fidelity, FEATURE_CONTROL and CMOS/NVRAM models | Bochs is LGPL-2.1-or-later; the patches are offered under the same terms |
 | DUET patch series | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/duet/patches) | turns `edk2-stable201808` into the firmware that boots the board | BSD-2-Clause-Patent |
-| `bios_extract` | [`hw/bios_extract/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios_extract) | the pinned fork of coreboot's extractor (upstream `0a7bc1d`) used to split AMI/Award firmware containers; three patches, POSIX and MSVC builds, corrupt-part self-test in CI | BSD-2-Clause-Patent |
+| `bios_extract` | [`hw/bios_extract/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios_extract) | the pinned fork of coreboot's extractor that splits AMI/Award firmware containers; three patches, POSIX and MSVC builds, corrupt-part self-test in CI | BSD-2-Clause-Patent |
 | analyser and corpus | [`hw/bios/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios), [`tools/bios/`](https://github.com/ejtagle/Sse42Hv/tree/master/tools/bios) | the VT-x/AMD-V ROM analyser, the read ladder, fixture generator and the corpus driver: 1287 Intel-legacy images and 33/34 AMD ROMs measured | BSD-2-Clause-Patent |
 | image builder | [`hw/release/mk_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/mk_bootusb.py) | builds the redistributable legacy-BIOS USB image | project code |
 | structural verifier | [`hw/release/verify_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/verify_bootusb.py) | re-parses the image independently and fails on anything unexpected | project code |
@@ -86,8 +86,7 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
 3.1.devel**.  The source edits are carried as an **eighteen-patch series** against
-a pinned upstream commit
-(`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
+a pinned upstream commit, so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
 **36 existing files change and 3 are added (39 files, 4111 insertions, 15
@@ -129,8 +128,7 @@ non-USB variant's are in `hw/bochs/README.md` §7.
 
 ## 3. The DUET patch series
 
-`\EFILDR20` is `edk2-stable201808` at
-`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus **thirteen** patches, applied in
+`\EFILDR20` is `edk2-stable201808` plus **thirteen** patches, applied in
 `series` order
 ([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
 Each one fixes a concrete failure:
@@ -212,8 +210,7 @@ and the flow they support is [Installing](Installing).
 ## 5. `bios_extract`
 
 [`hw/bios_extract/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios_extract)
-is a pinned fork of coreboot's `bios_extract` at
-`0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0` plus **three committed patches**, and
+is a pinned fork of coreboot's `bios_extract` plus **three committed patches**, and
 it is the tool that turns a vendor update package into the ROM images the
 analyser consumes.  The patch bytes are pinned by `SHA256SUMS`, the series is
 applied to the pinned upstream commit in `verify.yml`, the POSIX build is
@@ -308,8 +305,15 @@ Notes moved from the body:
 * Patch `0008` was reading the adapter correctly; the model was wrong, not the reader.
 * That is a correction of a published claim, not a quiet edit: the "HP locks AMD-V with `SVMDIS|LOCK`" statement was carried here from external research (no HP document ever named the item or the lock), and these bytes falsify it.  What was believed, what the bytes show and the full decoded evidence are in [`docs/VTX_COMMUNITY_RESEARCH.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_COMMUNITY_RESEARCH.md) §6, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md) §6 and [`docs/AMD_SVM_ROM_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_ROM_ANALYSIS.md) §8.
 
+### Provenance moved out of the body
+
+* `bios_extract` is pinned to upstream commit `0a7bc1d` (full: `0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0`) plus three committed patches.
+* The Bochs eighteen-patch series applies to upstream commit `8012eb41ac32fbab381307a0f2debe75a59902d9`.
+* The DUET thirteen-patch series applies to `edk2-stable201808` at upstream commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`.
+
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |

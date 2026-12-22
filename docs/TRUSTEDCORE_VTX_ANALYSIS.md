@@ -1,9 +1,9 @@
 # Phoenix / TrustedCore: the fourth core (HP dv6000/dv9000 class)
 
 **Status:** implemented as `VTX_CORE_PHOENIX_TRUSTEDCORE`, analysis version **5**.
-The three measured HP images stop being `REFUSED_UNKNOWN_CORE`; they now return
-**`REFUSED_TC_GATE_NOT_VM_CR`**, a named refusal that carries the structure it
-decoded and the MSR the firmware's virtualization item actually writes.
+The three measured HP images return **`REFUSED_TC_GATE_NOT_VM_CR`**, a named
+refusal that carries the structure it decoded and the MSR the firmware's
+virtualization item actually writes.
 
 The short version, before the evidence:
 
@@ -386,7 +386,7 @@ python tools/bios/corpus_vtx_analyse.py \
 ```
 
 The baseline is the same commit's analyser before this change
-(`243ddec`, version 4): `tmp/fc/results_v4.json`.  The version-5 run is
+(version 4): `tmp/fc/results_v4.json`.  The version-5 run is
 `tmp/fc/results_tc.json`.  Comparing all 1288 cores by row/core index:
 
 * **1287 images / 1288 cores / 1229 answers (95.4%) / 59 refusals** — the same
@@ -470,8 +470,17 @@ committed.
 
 ## 12. Artefacts and labels
 
+## History notes
+
+* Before the TrustedCore core existed the three measured HP images were
+  `REFUSED_UNKNOWN_CORE`; the TrustedCore core gives them the named
+  `REFUSED_TC_GATE_NOT_VM_CR`.
+* The version-4 baseline was run at commit `243ddec`
+  (`tmp/fc/results_v4.json`).
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-09 | 58e24b2 | feat(bios): Phoenix/TrustedCore core, LZINT and the TEMPLAT gate |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

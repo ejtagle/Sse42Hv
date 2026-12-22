@@ -15,7 +15,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 |---|---|
 | repository | <https://github.com/tianocore/edk2.git> |
 | tag | `edk2-stable201808` |
-| commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
+| commit | the `edk2-stable201808` tag commit (full hash in History notes) |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
 | local state captured | 37 modified files (three are boot-stub binaries) + 39 new files, as the thirteen patches below |
@@ -24,7 +24,8 @@ Apply the patches to a clean checkout, in `series` order:
 
 ```bat
 git clone https://github.com/tianocore/edk2.git edk2-201808
-git -C edk2-201808 checkout cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
+# full hash of the tag commit is recorded under History notes
+git -C edk2-201808 checkout <edk2-stable201808-commit>
 for %p in (hw\duet\patches\000*.patch) do git -C edk2-201808 apply "%p"
 ```
 
@@ -42,13 +43,13 @@ are CRLF as well. Two things follow:
 
 * rewriting a patch to LF - a "tidy" `-replace "\r\n", "\n"` - turns every
   context line into a mismatch and `git apply` reports `patch does not apply`
-  for every file. That is exactly how the first hosted `duet-fv` run
-  (47939482899) failed its fetch/patch step, before any build ran;
+  for every file. That is exactly how a hosted `duet-fv` run fails its
+  fetch/patch step, before any build runs;
 * `core.autocrlf=true` hides that mismatch by normalising the CRLF base file to
   LF before comparing, but it rewrites the whole applied tree, so every apply
   must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
-The patch series was checked against a clean `cb5f4f45` worktree: all thirteen
+The patch series was checked against a clean worktree at the tag commit: all thirteen
 apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (76 paths:
 37 modified, 39 added; three of the modifications are the one-immediate
 boot-stub binary patches in 0011), and the resulting paths were compared with
@@ -88,7 +89,7 @@ board's reset-loop-vs-frozen discriminator are in
 
 ## Two producers, one BlockIo per physical medium
 
-The rule this directory now enforces is: **DUET may contain two block
+The rule this directory enforces is: **DUET may contain two block
 producers, but every physical medium has exactly one
 `EFI_BLOCK_IO_PROTOCOL`.**  `DuetPkg/Int13BlockIoDxe` (patch 0008) is the
 BIOS's INT 13h path - the fallback, and the only path to a medium the native
@@ -191,7 +192,7 @@ Why read-write is mandatory: the first INT13 attempt shipped a read-only
 save `\SSE42HV\BOOTMENU.CFG`, the installer could not write MBR/VBR/ESP, and
 FSVariable stopped at `if (!MediaPresent || Media->ReadOnly) return`, so
 `NVF: flush ... raw=0` never became a flush.  That is the regression the
-`NVF` gating arm in `rig.yml` now measures.
+`NVF` gating arm in `rig.yml` measures.
 
 **Thunk and ordering.**  The real-mode call is the same mechanism as
 `DuetPkg/BiosVideoThunkDxe` and patch 0003's `BiosBlockIoDxe`:
@@ -263,7 +264,7 @@ volume appears - and because every non-DxeMain module links
 `BaseDebugLibNull`, it fails silently.
 
 The DSC carries a **DO NOT DELETE** comment explaining exactly that, and
-`build_usb_diag.ps1` now *requires* the PCD (it fails if the platform DSC has
+`build_usb_diag.ps1` *requires* the PCD (it fails if the platform DSC has
 lost it) instead of adding it itself; `-LegacyPcdOff` exists only for the A/B
 measurement.  The shipped FV still contains no USB drivers, so this patch does
 not change the shipped bytes.  The handoff is one global flag: "clear EHCI,
@@ -281,7 +282,7 @@ and calls `gDS->Dispatch()` (`[U]` in the menu).  A new
 
 `EhcClearLegacySupport()` is rewritten to the Clover `usbfix.cpp` sequence -
 disable the legacy SMI sources, clear a stale OS-owned semaphore, set
-OS-owned, poll, force-clear `BIOS_OWNED`, disable the SMIs again - and now
+OS-owned, poll, force-clear `BIOS_OWNED`, disable the SMIs again - and
 returns `EFI_STATUS`; `EhciDxe` fails the binding closed (no reset, no
 `CONFIGFLAG`) if the BIOS will not release the controller, so a refused native
 claim leaves INT 13h working instead of breaking it without gaining a volume.
@@ -317,11 +318,11 @@ shared buffer as `64 * BlockSize` (`DiskIo.c:185`) and
 same handle (`Partition.c:105`), so Partition cannot bind either, and neither
 can FAT.  That is the board's `[U]` result exactly: `blk` 11 -> 13 (the two
 empty reader slots publish `BlockIo`) while `part` stays 4 and no
-`SimpleFileSystem` appears.  Both places now use the class default while no
+`SimpleFileSystem` appears.  Both places use the class default while no
 capacity has been read - 512 for direct access, 2048 for the optical classes,
 the same values `UsbBootGetParams()` applies - so a failed READ CAPACITY(16)
 leaves `MediaPresent = FALSE`, `LastBlock = 0`, `MediaId = 0` **and a sane
-`BlockSize`**.  The state is now: DiskIo binds, Partition sees a removable
+`BlockSize`**.  The state is: DiskIo binds, Partition sees a removable
 device with no medium, probes (`Partition.c:304-307`), gets `EFI_NO_MEDIA`
 from the producer, and declines cleanly and visibly instead of the handle
 vanishing from every layer.
@@ -438,9 +439,9 @@ break; 0013 does the same in:
 The full reasoning, the Clover diff and the Bochs control are in
 [`../../docs/PCI_USB_ENUMERATION.md`](../../docs/PCI_USB_ENUMERATION.md).
 
-**Volume and loader measurement** (VS2019 14.29 / Python 2.7.18 / NASM 3.02,
-2026-12-10).  The six drivers plus the dedup object do not fit the old
-15-block envelope, and no driver was dropped:
+**Volume and loader measurement** (VS2019 14.29 / Python 2.7.18 / NASM 3.02).
+The six drivers plus the dedup object do not fit the old 15-block envelope,
+and no driver was dropped:
 
 | | nine-patch | + block drivers only | **unified 0001-0013** |
 |---|---:|---:|---:|
@@ -458,13 +459,13 @@ producers (110,984 B) and the INT 13h driver with its dedup object (18,004 B)
 are all in the volume.  GenFds emits the smallest whole number of blocks;
 14,688 B of the 1,048,576 are free.  The loader's page table sits at
 `0x73000` because OHCI pushed `Efildr20Pure` from 461,805 B to 469,136 B, past
-the `0x71000` offset the earlier build had chosen; patch 0011 carries
+the `0x71000` offset; patch 0011 carries
 `EFI_PAGE_BASE_OFFSET_IN_LDR = 0x73000` (`GenPage.c` plus the
 `0x93000`/`0x73000` immediate pair in each of `St16_64.com`, `St32_64.com` and
 `Start64.com`), so the table sits at `0x93000` and ends at `0x99000` - still
-`0x7000` below the `0xA0000` VGA/EBDA hole.  The 0013 round grew the pure loader
-to 469,227 B; this round rebuilds it at 469,290 B (61 B smaller), leaving 1,750 B
-of headroom under the offset.  `Efildr20` is not
+`0x7000` below the `0xA0000` VGA/EBDA hole.  The pure loader is 469,290 B
+(61 B smaller than the 0013 build's 469,227 B), leaving 1,750 B of headroom
+under the offset.  `Efildr20` is not
 byte-reproducible across build roots (its PE debug records carry the absolute
 edk2 source path); the **FV is**, and two clean builds at different paths
 produced the same FV and `DUETEFIMAINFV.z`.  The measurements and what the
@@ -487,18 +488,18 @@ same diagnostic FV (`CF8B726B...2E607174`) and the same loader
 (`7A2E3AA3...738A20E2`); the assembled USB image is 269,980,672 B
 (`71A24A79...AB58213`).
 
-The 2026-12-10 attempt at this image panicked in Bochs; it was **not** the
-17-block volume.  Its PostBuild log shows `LzmaCompress` failing to open
+The panicking attempt at this image was **not** the 17-block volume.  Its
+PostBuild log shows `LzmaCompress` failing to open
 `DxeCore.efi` and `EfiLdrImage` failing on `DxeMain.z`, so the artifact carried
 a 36,970-byte `Efildr20Pure` (instead of 476,821 B); the APIC write at 32 s was
-the truncated loader executing, not an envelope overflow.  The script now
-fails if `DxeCore.efi` is missing and checks `Efildr20Pure <= offset` and
+the truncated loader executing, not an envelope overflow.  The script fails if
+`DxeCore.efi` is missing and checks `Efildr20Pure <= offset` and
 `Efildr20 == offset + 0x6000` before it reports a bootable image.
 
 ### Reproducibility: the FV is the contract, the loader is path-dependent
 
 Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
-3.02) and recorded because each was learned the hard way:
+3.02):
 
 * **`DUETEFIMAINFV.Fv` is path-independent and reproducible.**  Two clean
   `edk2-stable201808` trees at different absolute paths, with the same
@@ -519,8 +520,7 @@ Three facts, measured on this host (VS2019 14.29.30133, Python 2.7.18, NASM
   `167C0E51812A0B9CE6F34DAA338B27C6425449F32EA938D2512CC74399F6FDD7`
   (`Efildr20Pure`
   `6CC5AA0C217D775FA1F39F4501A7B8D6C3174C25DA46B6F805900D9C21941648`,
-  469,232 B) from `edk2-b`.  Earlier rounds recorded `995343BC...` and
-  `7A2E3AA3...` for other scratch roots.  The shipped `3E01A64B...` blob is
+  469,232 B) from `edk2-b`.  The shipped `3E01A64B...` blob is
   the `edk2-a` build; that path is the only reason its loader hash is
   meaningful.
 * **The assembler is part of the FV contract too.**  The same `IoFifo.iii`
@@ -544,9 +544,9 @@ refuses a build unless:
 
 Those checks run before anything is copied to the output directory, so a
 failed build cannot leave a previous run's accepted pair behind.  The
-companion fix is in `hw/duet/patches/0005`: `DuetPkg/PostBuild.bat` now exits
+companion fix is in `hw/duet/patches/0005`: `DuetPkg/PostBuild.bat` exits
 non-zero at the first failed step instead of returning the status of its last
-command, and `build.py` now propagates that non-zero exit instead of returning
+command, and `build.py` propagates that non-zero exit instead of returning
 the pre-PostBuild status.  The controlled experiment (DxeCore.efi deleted) is
 in the build section below.
 
@@ -673,16 +673,16 @@ volume** (`USBTARGET`, `hd1p1`, 104,857,600 B, FAT32, with `\EFI\BOOT\BOOTX64.EF
 on it) where there was none.  `new_blocks=2` is the USB whole-disk handle plus
 its partition; `usbio=1` is the single enumerated device.
 
-This arm found and fixed a real bug: the first version of
-`Sse42HvUsbNativeClaim()` looked the DXE Services table up with
-`gBS->LocateProtocol(&gEfiDxeServicesTableGuid)`, but DxeCore publishes that
-table with `CoreInstallConfigurationTable()`.  The lookup always failed, the
-error was only a `DEBUG()` (compiled out in RELEASE), `Dispatch()` never ran,
-and `ConnectController()` returned `EFI_NOT_FOUND` for both controllers -
-`controllers=2 usbio=0 new_blocks=0`, no volume.  The fix walks
-`gST->ConfigurationTable`, and the numbers above are from the fixed build.
+`Sse42HvUsbNativeClaim()` looks the DXE Services table up through
+`gST->ConfigurationTable`, because DxeCore publishes that table with
+`CoreInstallConfigurationTable()` (a
+`gBS->LocateProtocol(&gEfiDxeServicesTableGuid)` lookup always fails, the
+error is only a `DEBUG()` compiled out in RELEASE, `Dispatch()` never runs,
+and `ConnectController()` returns `EFI_NOT_FOUND` for both controllers -
+`controllers=2 usbio=0 new_blocks=0`, no volume).  The numbers above are from
+this build.
 
-**The no-media and media-present arms (this round).**  The same rig, with a
+**The no-media and media-present arms.**  The same rig, with a
 menu build carrying `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` +
 `SSE42HV_BOOTMENU_USB_CLAIM_ONLY_AUTOTEST` (the claim and the bounded
 connect loop, without the post-claim deep rescan Bochs' BOT model stalls in)
@@ -846,7 +846,7 @@ MdePkg BaseLib thunk instead of instantiating `EFI_LEGACY_BIOS_PROTOCOL`.
   `GenPage` call is followed by `if errorlevel 1`, which prints the failing
   step and exits 1.  The stock script checked nothing, so a missing
   `DxeCore.efi` produced a truncated loader with exit 0 (see "Reproducibility"
-  above); a missing-argument invocation now exits 2 instead of falling through;
+  above); a missing-argument invocation exits 2 instead of falling through;
 * `build.py`: the PostBuild handler sets `ReturnCode = POSTBUILD_ERROR` before
   `Conclusion = "Failed"`.  The 201808 code logged `error F008: Postbuild
   process is not success!` and printed `- Failed -`, but returned the
@@ -912,8 +912,8 @@ Scripts, in order:
 4. `build_csm.cmd` - rebuilds only the patch-0003 `BiosBlockIoDxe` module
    (kept for provenance; it is not in the firmware volume).
 
-Rebuilt for the unified thirteen-patch series on 2026-12-10 with exactly this
-recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02): `build_duet_rel.cmd`
+The unified thirteen-patch series builds with exactly this recipe
+(VS2019 14.29.30133, Python 2.7.18, NASM 3.02): `build_duet_rel.cmd`
 compiled the modules and exited 1 at its own GenFds step as documented, then
 `build_fv.cmd`/`build_fv_ci.ps1` produced
 `Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
@@ -942,9 +942,8 @@ under modern MSVC), provides the `Trim`/`GenFds` Python 2.7 entry points the
 frozen BaseTools would have provided, and runs
 `BaseTools/Source/Python/build/build.py`.
 
-The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
-run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
-`edk2-stable201808` at `cb5f4f45`, applies the thirteen patches, runs the script
+The `build.yml` job `duet-fv` (windows-2022, gating) installs Python 2.7.18 and
+NASM 3.02, fetches `edk2-stable201808` at the tag commit, applies the thirteen patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
 `7E12BCDEAEDCAFDE28C03C6742977CEF4CEBD75F45D361656B8D2B7C9D6329EF`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
@@ -966,15 +965,15 @@ only after every check passes.  The `Efildr20` hash itself is deliberately not
 pinned: it is path-dependent, and a legitimate build from another root must
 still pass.
 
-The hole this closes was measured on 2026-12-10.  With `DxeCore.efi` deleted,
-the stock `DuetPkg/PostBuild.bat` printed `Error: Can not open input file` and
-`EfiLdrImage: ERROR 0001`, then **exited 0** because it had no `if errorlevel`
-between its steps and returned the status of its last command (`GenPage`).  It
-left `Efildr20Pure` = 36,970 B and an `Efildr20` padded to the shipped
-495,616 B; the old `build_fv_ci.ps1` accepted that pair (the FV was still the
-0013-era `C9AC7280...`) and the only symptom on hardware was the 768-line
-`>>PANIC<< APIC write at unaligned address` stream from the truncated loader.
-Patch 0005 now makes `PostBuild.bat` exit 1 at the first failed step and name
+The guard closes a measured hole.  With `DxeCore.efi` deleted, the stock
+`DuetPkg/PostBuild.bat` prints `Error: Can not open input file` and
+`EfiLdrImage: ERROR 0001`, then **exits 0** because it has no `if errorlevel`
+between its steps and returns the status of its last command (`GenPage`).  It
+leaves `Efildr20Pure` = 36,970 B and an `Efildr20` padded to the shipped
+495,616 B; without the guard `build_fv_ci.ps1` accepts that pair (the FV is
+still the 0013-era `C9AC7280...`) and the only symptom on hardware is the
+768-line `>>PANIC<< APIC write at unaligned address` stream from the truncated
+loader.  Patch 0005 makes `PostBuild.bat` exit 1 at the first failed step and name
 it (`LzmaCompress DxeMain.z (DxeCore.efi)` for this experiment); the guard
 above rejects the same state even if a future script regresses.  The same
 patch also fixes the second half of the hole: the 201808 `build.py` logs
@@ -1009,7 +1008,7 @@ verbatim so the provenance is unambiguous.
 | `run_boot.ps1`, `run_probe.ps1`, `run_csm_probe.ps1`, `run_ide_probe.ps1`, `run_usbdiag.ps1` | Bochs/rig probes for the DUET image, CSM block I/O, IDE and USB |
 | `verify_final.py`, `verify_img.py`, `fvcheck.py`, `fatls.py` | structural and FAT/FV checks |
 | `extract_winpe.py`, `extract_wim.py` | unpack the Microsoft WinPE inputs |
-| `nmake_proxy.c`, `nmake_proxy.exe` | tiny `nmake` shim used to get the old EDK2 build running |
+| `nmake_proxy.c`, `nmake_proxy.exe` | tiny `nmake` shim for the EDK2 build on this host |
 | `bs32.dis.txt` | annotated disassembly of the patched VBR |
 | `build.meta.txt`, `genfds*_cmd.txt`, `nmake_args.txt`, `bc_test.txt` | build provenance: exact commands and timing |
 
@@ -1038,7 +1037,7 @@ Their SHA256 values are in
 produce the same image bytes. The final image's SHA256 is recorded in
 `MANIFEST.sha256`; note that `out\Sse42Hv_DUET_csm_final.sha256.txt` is stale
 (the image was regenerated after a read-only probe let DUET write its NV store
-back through Bochs). Use the manifest hash, not the old `.sha256.txt`.
+back through Bochs). Use the manifest hash, not the `.sha256.txt`.
 
 The same determinism holds for the release image builder: two
 `hw\release\mk_bootusb.py` runs from the same inputs (the updated `Efildr20`,
@@ -1051,10 +1050,35 @@ inputs differ, so it records that image's hash in the release instead of
 pinning it here.  `hw/blobs/SHA256SUMS` pins the loader the builder verifies,
 so a stale `Efildr20` cannot silently be shipped after a DUET source change.
 
+## History notes
+
+* Upstream `edk2-stable201808` is commit
+  `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`
+  (`MdePkg Cper.h: Add generic error macros for ARM platform`).
+* The first hosted `duet-fv` run (`47939482899`) failed its fetch/patch step
+  because the patches had been rewritten to LF.  The `duet-fv` job has been
+  gating since its first hosted green run, `47943729662`.
+* Earlier builds used `0x71000` as the page-table offset; the 0013 round grew
+  the pure loader to 469,227 B.
+* The unified thirteen-patch volume and loader were measured on 2026-12-10;
+  the panicking attempt at the diagnostic image of that date is recorded above,
+  as is the same-day measurement of the missing-`DxeCore.efi` hole.
+* The unified thirteen-patch series was rebuilt with the documented recipe on
+  2026-12-10.
+* Earlier rounds recorded `995343BC...` and `7A2E3AA3...` for other scratch
+  roots.
+* This arm found and fixed a real bug: the first version of
+  `Sse42HvUsbNativeClaim()` looked the DXE Services table up with
+  `gBS->LocateProtocol(&gEfiDxeServicesTableGuid)`, which always failed; the
+  error was only a `DEBUG()` (compiled out in RELEASE), `Dispatch()` never
+  ran, and `ConnectController()` returned `EFI_NOT_FOUND` for both
+  controllers.  The fix walks `gST->ConfigurationTable`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | c5697b4 | docs: correct the DUET patch-series path counts (73/34 -> 76/37) |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |

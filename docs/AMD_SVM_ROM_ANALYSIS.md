@@ -37,7 +37,7 @@ writer, the value it writes, and the setup item that selects it.
 | Are the Intel answers unchanged? | **Yes, byte for byte.** 1229 answers in the round-9 corpus, all 1229 still answer, and every compared field (including evidence offsets and wording) is identical; only `version` moved 3 → 4 (and → 5 with the TrustedCore core, whose `tc_*` fields are zero on every Intel core).  Fixture matrix: **928 checks, 0 failures** (was 647 before the AMD work, 791 after it, 885 before TrustedCore); LH5 differential **123 parts** (75 before the AMD work, 111 after it). |
 | Is the collision check less blind on AMD? | **No.** It inherits the same blindness and is blinder on Award AMD: M3A32's map is built (119 claims, 165 call sites, free), but the two Award AMD images have no item-table map, so their collision verdict is `UNKNOWN`.  A correct-looking wrong bit would still be free. |
 
-**Batch follow-up (2026-12-09).**  A 33-package K8/K10 batch (34 ROMs: ASRock
+**Batch follow-up.**  A 33-package K8/K10 batch (34 ROMs: ASRock
 880GM-LE, ASRock ALiveNF6G-DVI, Gigabyte GA-MA790XT-UD4P, Gigabyte
 GA-MA78GM-S2H, Biostar P965) is reported in
 [`AMD_SVM_K8K10_BATCH_2026.md`](AMD_SVM_K8K10_BATCH_2026.md).  The seven
@@ -624,9 +624,15 @@ python tools/bios/corpus_vtx_analyse.py \
     --out tmp/fc9/results_amd.json --timeout 60
 ```
 
+## History notes
+
+* Batch follow-up (2026-12-09): the 33-package K8/K10 batch results in
+  [`AMD_SVM_K8K10_BATCH_2026.md`](AMD_SVM_K8K10_BATCH_2026.md) were added to §0.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
 | 2026-12-09 | 58e24b2 | feat(bios): Phoenix/TrustedCore core, LZINT and the TEMPLAT gate |
 | 2026-12-09 | c8df692 | fix(bios): close the two AMD gaps the K8/K10 batch named |

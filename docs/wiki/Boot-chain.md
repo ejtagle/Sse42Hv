@@ -118,8 +118,8 @@ refusal was proved, see
 
 ## 4. `\EFILDR20` and DUET
 
-`\EFILDR20` is the patched DUET firmware volume: `edk2-stable201808` at
-`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus thirteen patches
+`\EFILDR20` is the patched DUET firmware volume: `edk2-stable201808` plus
+thirteen patches
 ([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
 It is the UEFI environment that a legacy BIOS does not have: it brings up DXE,
 publishes the console, enumerates block devices and runs BDS, which starts
@@ -141,10 +141,10 @@ reaching the menu:
   menu can exist but the driver cannot be loaded;
 * **0007**, the `BiosVideoThunkDxe` `EFLAGS` fix.  On a machine whose graphics is
   a **PCI** VGA (the target board's G41 IGD), `BiosVideo` binds and calls
-  `INT 10h` through its 16-bit thunk; the fix stops the thunk's return path from
-  popping an uninitialised `EFLAGS` with `TF=1`, which triple-faulted BDS.  That
+  `INT 10h` through its 16-bit thunk; without the fix, the thunk's return path
+  pops an uninitialised `EFLAGS` with `TF=1`, which triple-faults BDS.  That
   is the current best candidate for the board's "printed `WELCOME TO EFI WORLD!`
-  then went black" symptom, and the mechanism is confirmed and fixed
+  then went black" symptom, and the mechanism is confirmed
   ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 
 The other four are about persistence and build shape rather than reaching the
@@ -285,8 +285,13 @@ Notes moved from the body:
 * The `BiosVideoThunkDxe` return path used to pop an uninitialised `EFLAGS` with `TF=1` and triple-fault BDS.
 * The first version of that driver was read-only and was reverted: a read-only block device made the menu's configuration save, the GPT/ESP installer and FSVariable's `\EFIVAR.BIN` discovery read-only too (`NVF: flush ... raw=0`).
 
+### Provenance moved out of the body
+
+* The `\EFILDR20` baseline is `edk2-stable201808` at upstream commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the thirteen patches.
+
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |

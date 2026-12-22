@@ -5,7 +5,7 @@ committed. The corpus is `tmp/bios_all/` (a junction to `E:`); nothing in it was
 written.
 
 **Inputs.** `docs/VTX_ROM_CORPUS_ROUND8.csv` (1288 rows, branch
-`bios/full-corpus`, tip `3bb117a`) and `docs/VTX_ROM_CORPUS_VALIDATION.md`
+`bios/full-corpus`) and `docs/VTX_ROM_CORPUS_VALIDATION.md`
 section 13 ("Round 8 - the whole archive: 1228 of 1287 answer, 59 refuse"). The
 per-board lists below were produced by grouping the CSV's own
 `reason`/`vendor`/`board`/`chipset` columns; no board was added from memory.
@@ -728,8 +728,8 @@ No ROM was opened by this research beyond the CSV rows; no file under
 
 ## 9. Round 9: what the ROMs answered back
 
-This section was added after the analyser could enumerate every setup item an
-image declares (`docs/VTX_ROM_CORPUS_VALIDATION.md` §14).  It tests three claims
+The analyser can enumerate every setup item an image declares
+(`docs/VTX_ROM_CORPUS_VALIDATION.md` §14).  This section tests three claims
 this document made, inside the images, and it corrects one of them.
 
 ### 9.1 The 11 MSI images are **hidden**, not absent — §4's nuance is the answer
@@ -749,9 +749,9 @@ the item is present in the firmware and simply not shown:
 | P45 Neo2 | A7512IMS.340 (v3.4) | ext `0x5D`/6 | none (126 items mapped) | **hidden** |
 | P6N SLI | A7350NMS.270 (v2.7) | ext `0x45`/4 | none | **hidden** |
 
-The refusal (`REFUSED_AMI_NO_ITEM_STRING`) is unchanged — there is still no title
-to point a user at — but "no item" was the wrong reading of it, and this
-document's §4 was right to resist it.
+The refusal (`REFUSED_AMI_NO_ITEM_STRING`) stands — there is still no title to
+point a user at — but the item is hidden, not absent: §4's build-qualified
+"true negative" is the right reading.
 
 ### 9.2 P3's experiment: `.351` unobtainable, the P45 Platinum pair answers it
 
@@ -780,9 +780,21 @@ hidden.  For the Neo2, `.340`'s `0x16EE` → ext `0x5D`/6 is the candidate a
 
 ### 9.3 Section 3's bit-stability warning stands, and it is why transfer is labelled
 
+## History notes
+
+* The corpus CSV was read at the `bios/full-corpus` branch tip `3bb117a`; the
+  board lists in §1 group that CSV's own rows.
+* Round 9 was added after the analyser could enumerate every setup item an
+  image declares.  It showed that the 11 MSI images this document had called
+  "no item" are hidden, not absent; §4's build-qualified "true negative" was
+  the right reading.
+* The dated source references in the body are publication dates of the external
+  forum posts and manuals cited as evidence, not project dates.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
 | 2026-12-09 | aa486a0 | feat(bios): item-CMOS bit map, collision check, hidden items, labelled transfer |
 | 2026-12-09 | 1b306d9 | docs(bios): community research on the five refusal families |

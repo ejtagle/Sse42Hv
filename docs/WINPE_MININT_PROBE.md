@@ -1,4 +1,4 @@
-# WinPE MiniNT probe: the swap is boot-fatal; the refusal is unchanged (2026-12-14)
+# WinPE MiniNT probe: the swap is boot-fatal; the refusal is unchanged
 
 **Result in one line: the `winlogon.exe` -> `winpeshl.exe` swap prevents the
 guest from booting at all (BSOD `0xc000021a`), so it never reaches the powercfg
@@ -25,13 +25,13 @@ The missing offline key does not make the marker unused: `ntoskrnl` creates
 `IsWinPE()`, winlogon's WinPE check and smss/wininit read it, and the
 `winpe off` flat boot's `CRITICAL_PROCESS_DIED` is SCM terminating itself
 because the key is absent there. A later run recorded the key present at
-runtime ([WINPE_S3.md](WINPE_S3.md), run 50409122606). The offline scan proves
+runtime ([WINPE_S3.md](WINPE_S3.md)). The offline scan proves
 only that the image ships no key; see [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md)
 §3.17.
 
 With the swap reverted (original `winlogon.exe`, hash-verified) and the probe
 `startnet.cmd` kept, the guest boots to the console and the ladder runs to its
-end. The guest's own `powercfg /a` is the same refusal as the 2026-12-13
+end. The guest's own `powercfg /a` is the same refusal as the
 baseline: S3 is not offered, "Windows Preinstallation Environment does not
 support this standby state / An internal system component has disabled this
 standby state / Graphics". `SetSuspendState` returns `rc=0` and the machine does
@@ -173,7 +173,7 @@ Hibernation is not available.
 Hibernation is not available.
 ```
 
-This is **byte-for-byte the 2026-12-13 baseline refusal** (compare
+This is **byte-for-byte the baseline refusal** (compare
 [logs/winpe-s3-2026-12-13-markers.txt](logs/winpe-s3-2026-12-13-markers.txt)).
 S3 is not offered; the named blockers are "Windows Preinstallation Environment
 does not support this standby state" and "An internal system component has
@@ -215,10 +215,20 @@ What this does **not** establish, and does not claim:
 * `screenshots/winpe-minint-2026-12-14-swap-bsod.png` - the swap-run console
   showing `Stop code: 0xc000021a`.
 
+## History notes
+
+### Provenance moved out of the body
+
+* 2026-12-14: the MiniNT swap probe ran; the swap was boot-fatal and the
+  refusal was unchanged from the 2026-12-13 baseline.  The baseline runtime
+  evidence is `WINPE_S3.md` run `50409122606`; the baseline refusal markers are
+  `logs/winpe-s3-2026-12-13-markers.txt`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-19 | 9bdd775 | winpe: flat winpe off BSOD is SCM dying on the WUDF probe; restore the runtime Control\MiniNT marker offline |
 | 2026-12-14 | 17917b1 | docs: winpe-minint probe - the winlogon->winpeshl swap is boot-fatal; the pristine image has no MiniNT key; verdict (c) no change |

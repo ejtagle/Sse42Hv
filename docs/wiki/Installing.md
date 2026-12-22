@@ -34,7 +34,7 @@ create a **FAT32 ESP**.
 
 ![Step 1: the boot menu at 1024x768 - logo, hypervisor status block, volume/entry table and key line](../screenshots/bootmenu-1024x768x32.png)
 
-*Step 1.*  The menu at `23318bd`, captured through Bochs patch `0008`
+*Step 1.*  The menu, captured through Bochs patch `0008`
 (the same `[A] Install` / `[C] Config` key line as the screens below).
 
 ![Step 1 bypass: the red HYPERVISOR BYPASSED band above the key line and the warning-red entry row](../screenshots/bypass-banner-1024x768x32.png)
@@ -95,7 +95,7 @@ screen) run two passes, in this order:
 
 The second pass is what lets a device that stays present while its **contents
 change** be picked up: after a swap the volume label **and** the entry list
-follow the new medium, and the stale-entry case is gone.  In both directions the
+follow the new medium, and the stale entry is dropped.  In both directions the
 label and the entries follow the swapped-in image - forward the new
 `\shellx64.efi` entry appears and `Enter` boots it through the re-mounted volume,
 reverse the old entry disappears.  The probe's verdict is `deep-rescan`.
@@ -180,7 +180,7 @@ They are stored in a plain-text file on **the medium the menu was loaded from**:
 
 ![The settings screen in the 80x25 build: Timeout (seconds) 10, Default entry (1) 1](../screenshots/settings-80x25.png)
 
-*The `[C]` page, captured at `23318bd` from a test-only proof build that paints
+*The `[C]` page, captured from a test-only proof build that paints
 it without a keyboard; the screen, strings and save path are the shipped code,
 and the values shown are the defaults.*
 
@@ -278,8 +278,14 @@ Notes moved from the body:
 * The probe's verdict moved from `label-only` to `deep-rescan`, and its old `--expect label-only` now fails.
 * The practical guidance is therefore unchanged, for a reason that is now different: the rescan mechanism is now in the image, but the firmware half of a real plug is unverified.
 
+### Provenance moved out of the body
+
+* The Step 1 menu capture is the image at commit `23318bd`, captured through Bochs patch `0008`.
+* The `[C]` page capture is at `23318bd`, from a test-only proof build that paints it without a keyboard.
+
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
 | 2026-12-08 | b7eead9 | docs(screenshots): current menu and install-flow screens, captured through the fixed hook |

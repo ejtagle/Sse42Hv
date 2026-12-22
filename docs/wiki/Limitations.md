@@ -20,10 +20,10 @@ G41 + ICH7, AMI legacy BIOS, no serial port), and neither reached an OS:
 
 The current better candidate is the **PCI-VGA thunk fault**: on this board the
 graphics device is a PCI VGA (the G41 IGD), so DUET's `BiosVideoThunkDxe` binds,
-calls `INT 10h` through its 16-bit thunk, and the thunk's return path popped an
-uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS.  The mechanism is
-confirmed and fixed (DUET patch 0007), the rebuilt loader is in the shipped image,
-and the `slot1=pcivga` rig reaches the menu
+calls `INT 10h` through its 16-bit thunk, and without the fix the thunk's return
+path would pop an uninitialised `EFLAGS` with `TF=1` and triple-fault BDS.  The
+mechanism is confirmed, DUET patch 0007 fixes it, the rebuilt loader is in the
+shipped image, and the `slot1=pcivga` rig reaches the menu
 ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 **It has not been observed on the board.**
 
@@ -222,9 +222,11 @@ Notes moved from the body:
 * The black screen was once attributed to DUET's EHCI stack not seeing the USB stick, but that attribution was **never proven**; plain DUET ran before the CSM work.
 * The x2APIC/S3 arms remained EXPERIMENTAL (`continue-on-error`) and red or unproven.
 * the pre-pin 810/1164 moved, I/O-only boot timing, design §16.5.1.
+* The PCI-VGA thunk fault: with `slot1=pcivga`, the `BiosVideoThunkDxe` return path popped an uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS; the mechanism was confirmed by instrumenting the word and a seeding A/B (`0x0102` faults, `0x0202` does not), and DUET patch 0007 fixes it.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |

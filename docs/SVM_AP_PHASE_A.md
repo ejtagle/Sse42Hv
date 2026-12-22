@@ -125,16 +125,16 @@ every other machine CPU is excluded from the guest's visible set (MADT pin)
 and was pre-staged into SVM (VMCB/HSAVE built, SVME verified)
 ```
 
-The invariant is unchanged in meaning from the notification version: it is a
-launch-time property, checked after the MADT pin and before VMRUN.  The park
+The invariant is a launch-time property, checked after the MADT pin and before
+VMRUN.  The park
 itself cannot be checked before VMRUN because the firmware handshake must run
 first.  If any AP fails to park, `SvmApParkAfterEbs()` calls
 `SvmApFailClosed()`, which writes `[AP-FAIL]` to COM2 and halts the guest:
 the OS never runs with a native AP beside a virtualized BSP.  The same
 function verifies the final state (`SvmApAllParked()` is evidence; the halt
 is the enforcement).  `SvmApVerifyLaunchInvariant()` and `SvmApFailClosed()`
-keep the same logic and meaning as before this revision; only comments and the
-caller of the park changed.
+keep the same logic and meaning as in the notification version; only comments
+and the caller of the park changed.
 
 ## 4. Evidence (Bochs/OVMF, turion64_tyler, 2 CPUs)
 
@@ -142,14 +142,14 @@ caller of the park changed.
 `425AF37362E742C0F90CBF895ACF44557D0BD6836B1EA047B0717F5CCD98AE97`, built from
 this branch tip (the tree that also carries the derived stub placement) with
 `prepare-ovmf.ps1 -Variant launcher -SvmLaunch` against edk2
-`556dcfb466e9f05affeaff881d738807f8156d3c`.  The
+at the pinned revision (recorded in History notes).  The
 build contains the AMD-V back-end (`SSE42HV_SVM_LAUNCH` is fixed at 1); the CI
 launcher was built
 with its test-only
 `CI_LAUNCHER_AP_PROOF=1` (committed default 0).  Bochs 3.1, local MSVC build,
-`BX_SUPPORT_SVM 1`, `cpu: count=2, model=turion64_tyler`.  The first validated
-post-fix run (`fd` `3E1120FE...834759`, branch tip `867a446`, stub still at
-`0x9D000`) is kept in
+`BX_SUPPORT_SVM 1`, `cpu: count=2, model=turion64_tyler`.  The committed logs
+record the validated run with the fixed stub at `0x9D000` (firmware fingerprint
+`fd` `3E1120FE...834759`) in
 [`docs/logs/svm-k8-phase-a-park-com1.txt`](logs/svm-k8-phase-a-park-com1.txt)
 and [`docs/logs/svm-k8-phase-a-park-com2.txt`](logs/svm-k8-phase-a-park-com2.txt);
 the excerpts below and the new log files are the run with the derived placement.
@@ -308,7 +308,7 @@ clear of both).
 **Inferred, not silicon.**  The APM says a pending INIT is taken at the next
 STGI and clears EFER, and Bochs models the intercept; no K8 has executed this
 path here.  The LIFO event-queue order is a property of the pinned EDK2 tree
-(`556dcfb`), not of every firmware.
+(revision recorded in History notes), not of every firmware.
 
 **What a K8/K10 board must confirm.**
 * The INIT intercept really fires on an AP halted in a VMCB, and the pending
@@ -336,10 +336,24 @@ real-mode launch at `VV << 12` so the guest can see and start N CPUs.  §17
 established that `VV` is not recoverable without that trap, and Phase A
 deliberately does not attempt it.
 
+## History notes
+
+* The OVMF environment was built against edk2
+  `556dcfb466e9f05affeaff881d738807f8156d3c`; the LIFO event-queue order is a
+  property of that pinned tree.
+* The park revision kept `SvmApVerifyLaunchInvariant()` and `SvmApFailClosed()`
+  unchanged in logic and meaning from the notification version; only comments
+  and the caller of the park changed.
+* The first validated post-fix run was on branch tip `867a446` with the fixed
+  stub at `0x9D000`, firmware `fd` `3E1120FE...834759`; it is kept in
+  `docs/logs/svm-k8-phase-a-park-com1.txt` and `-com2.txt`.  The run with the
+  derived stub placement (`0x9E000`) is the one excerpted in the body.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |

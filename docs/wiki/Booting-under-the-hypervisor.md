@@ -65,7 +65,7 @@ what lets Windows boot at all - there is no bare-metal fallback on that CPU).
 | **Firmware** | OVMF, project build (`OVMF_v56g_shell.fd` at `0xffc00000`).  No test launcher is part of this boot chain: the component that calls `ExitBootServices` under the driver, and the component that starts CPU1, are both Microsoft's own |
 | **Media** | a 538,804,224 B FAT32 MBR disk image (`winpe_m2_pristine.img`) on the emulated ATA disk, opened `volatile`; the master's SHA256 was identical before and after the run |
 | **Capture** | framebuffer dump `BX_VGA_RGB` / `BX_VGA_GEOM` (Bochs patch 0003, [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) §2), 1280x800x32; the raw dump converted with `tools/raw2png.py`.  1,305 framebuffer writes, 192 distinct frames |
-| **Run** | tag `v56g_shell`, 2026-12-04 18:43:27 to 19:23:27 (-03:00), 2400 s budget, stopped by budget, `crash_verdict=CLEAN`; media and container unchanged |
+| **Run** | tag `v56g_shell`, 2400 s budget, stopped by budget, `crash_verdict=CLEAN`; media and container unchanged |
 | **Probe run** | tag `v56g_kd`, same WinPE profile with the Kernel Debugger transport enabled, 2100 s, three samples at t = 1200.6 s, 1506.1 s and 1807.6 s; the run ended with a wrapper OOM (a known harness issue) after the third sample |
 
 The shell run's COM2 capture records the handoff and the AP launch:
@@ -218,7 +218,7 @@ why the VBE query could run.
 
 The run is tag `v59_gfxproof`, a Clover/SeaBIOS rig
 (`cpu: count=2, model=core2_penryn_t9600, ips=200000000`, 1024 MB, SeaBIOS,
-`vga: extension=vbe`, 130 s budget, 2026-12-06).  The test fires inside the
+`vga: extension=vbe`, 130 s budget).  The test fires inside the
 driver's `ExitBootServices` hook - the real failure position - and the serial
 record shows the mode path:
 
@@ -273,7 +273,7 @@ Nothing below is a Linux boot image, and nothing here should be read as one.
 
 The Linux arms of the CI rig boot a raw ELF64 `vmlinux` built from
 `linux-6.10.14.tar.xz`.  The gating 2-CPU arm boots the real 6.10.14 kernel: the
-arm is green at `a555ded`; its assertion checks the console text in the run's
+arm is green; its assertion checks the console text in the run's
 captured frame (a CI artifact, not committed here).  The x2APIC/S3 and
 boot-matrix Linux arms remain `continue-on-error` / EXPERIMENTAL and are not
 part of the required gate
@@ -429,8 +429,15 @@ The Linux `vmlinux` path failed before entering the real kernel:
 Run 48081617616 was the first green kernel-to-`/init` run, and the arm is green
 at `a555ded` after the emulated ACPI PCI-window fix.
 
+### Provenance moved out of the body
+
+* The `v56g_shell` run was taken on 2026-12-04, 18:43:27 to 19:23:27 (-03:00).
+* The `v59_gfxproof` capture was taken on 2026-12-06, on a Clover/SeaBIOS rig with `vga: extension=vbe` and a 130 s budget.
+* The gating 2-CPU Linux arm was green at `a555ded`, after the emulated ACPI PCI-window fix.
+
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |

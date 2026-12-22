@@ -1,5 +1,9 @@
 # Published boot evidence: what is here, where it came from, what it shows
 
+> **Milestone record.** This is the evidence index: every row records a dated run
+> or capture and keeps its date, commit and run identifiers. For the current state
+> see [`docs/CAPABILITIES.md`](../CAPABILITIES.md) and [`docs/CI.md`](../CI.md).
+
 This directory is the **text** half of the evidence the boot matrix publishes
 (`docs/CI.md`, "The boot matrix").  The bytes (full COM1/COM2 captures, the
 Bochs logs, the framebuffer PNGs) live in the workflow artifacts; this
@@ -71,20 +75,19 @@ target machine.
 
 The WinPE cell's framebuffer capture (`winpe-output/bootmenu-console.png`, 4,783 B) is **blank**: the boot ended before a graphics console existed, so it is published as evidence of that fact, not as a WinPE screenshot.
 
-There is **no committed Linux screenshot** here, but the 2-CPU arm now
-captures one, and the history matters: the guest's framebuffer console comes up
-(both `fb0: VESA VGA frame buffer device` and `Console: switching to colour
-frame buffer device` are in the COM1 log above), yet the old host-side hook
-(`BX_VGA_RGB`, Bochs patch `0003`) read the frame with
-`DEV_MEM_READ_PHYSICAL()` and answered `0xFF` for all 4,096,000 bytes after
-Linux moved the VGA BAR.  Patch `0008` fixed the hook (it reads the adapter's
-live window), and patch `0015` fixed the reason the guest moved the BAR: the
-emulated ACPI `_CRS` window contradicted the aperture OVMF had used.  The arm's
-artifact now carries `vga-before.png` (the firmware screen) and `vga.png` (the
-kernel's fbcon screen), and step 11 asserts the kernel's console text is in the
-latter and absent from the former.  The log excerpts in this directory remain
-the serial record; the screen is in the run artifact, not committed here.  See
-`docs/CI.md` and `docs/screenshots/README.md`.
+There is **no committed Linux screenshot** here; the 2-CPU arm captures one per
+run.  The guest's framebuffer console comes up (both `fb0: VESA VGA frame buffer
+device` and `Console: switching to colour frame buffer device` are in the COM1
+log above).  The host-side capture hook (`BX_VGA_RGB`, Bochs patch `0008`) reads
+the adapter's live window: a plain `DEV_MEM_READ_PHYSICAL()` read (patch `0003`)
+returns `0xFF` for all 4,096,000 bytes once Linux moves the VGA BAR.  Patch
+`0015` fixes the reason the guest moves the BAR: the emulated ACPI `_CRS` window
+otherwise contradicts the aperture OVMF used.  The arm's artifact carries
+`vga-before.png` (the firmware screen) and `vga.png` (the kernel's fbcon screen),
+and step 11 asserts the kernel's console text is in the latter and absent from
+the former.  The log excerpts in this directory remain the serial record; the
+screen is in the run artifact, not committed here.  See `docs/CI.md` and
+`docs/screenshots/README.md`.
 
 ## What the CI runs publish (artifact names to link)
 
@@ -135,6 +138,7 @@ not media.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Labelled a milestone record; history row added. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
 | 2026-12-13 | `4645055` | hardware-run: release identity on the text menu and [S]; ship the milestone log |
 | 2026-12-12 | `c1899dc` | docs: close the matrix contradictions; add the installer operator rig |

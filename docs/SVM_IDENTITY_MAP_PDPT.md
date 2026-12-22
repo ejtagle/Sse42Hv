@@ -1,14 +1,14 @@
-# The SVM identity-map PDPT fix: a 3-GiB block in the wrong 1-GiB window (2026-12-16)
+# The SVM identity-map PDPT fix: a 3-GiB block in the wrong 1-GiB window
 
-> **Historical record (fixed defect).**  This page records the 2026-12-16
-> diagnosis and fix; for the current state see
+> **Fixed-defect record.**  This page records the diagnosis and fix of the
+> identity-map PDPT defect; for the current state see
 > [`CAPABILITIES.md`](CAPABILITIES.md) and [`CI.md`](CI.md).
 
-**Result in one line:** the WinPE AMD-V cell died at driver entry because
+**Result in one line:** the WinPE AMD-V cell failed at driver entry because
 `SvmM3aBuildPageTables()` mapped only `PDPT[0]`, while the per-CPU block sat at
 `0xBFB48000` - 1-GiB window **2** of the 32-bit PAE guest's own page tables.
 With 1 GiB of RAM the same block fits below `0x40000000` (window 0) and the
-builder works.  The builder now maps the PDPTE for every 1-GiB window the block
+builder works.  The builder maps the PDPTE for every 1-GiB window the block
 touches, and `SvmRunIdentityMapTest()` walks the tables before `VMRUN` and
 refuses by name instead of letting the guest triple-fault.
 
@@ -20,10 +20,9 @@ in this project is the Intel P5G41T-M LX.  A pass below is a Bochs pass.
 
 The WinPE AMD-V boot cell (`winpe.yml`; `turion64_tyler`, 2 vCPUs, `megs: 3072`,
 the OVMF WinPE firmware with the driver embedded, the 513.8 MB WinPE disk)
-never reaches BDS, the console or the guest marker.  CI runs **49817971549** and
-**49842423562** reported the same failure; the artifacts of 49842423562
-(commit `3fcf210`) are in `tmp\winpe-artifacts\49842423562\extracted\run\`
-(`com2_amd2.out`, `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`).
+never reaches BDS, the console or the guest marker.  Two CI runs reported the
+same failure; their artifacts (`com2_amd2.out`, `bochs_amd2.log`,
+`assertion_amd2.txt`, `bochsrc_amd2.txt`) are indexed in History notes.
 
 The driver's COM2 log ends by naming the death:
 
@@ -112,16 +111,15 @@ is the **guest's** page table.
 The counterfactual is the block placement: the 1-GiB CI rigs put the block
 below `0x40000000` and pass; the 3-GiB WinPE AMD-V run puts it at `0xBFB48000`
 and dies with `v0=0x7F` - a real `#VMEXIT SHUTDOWN` after the guest ran
-(`rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011`).  The local 3-GiB
-validation of 2026-12-16 with the full-series Bochs (`bochs16.exe`) **passed**
-on the fixed tree - block at `0xBFB48000`, `SVM identity map: PASS`, Linux
-`GUEST: DONE` with `SMP-OK` (§5); the earlier `bochs.exe` attempts that day
-lacked harness patch 0011 and are invalid (§5).
+(`rip=0xBFB4F01C`, `cr3=0xBFB52000`, `cr0=0x80000011`).  A local 3-GiB
+validation with the full-series Bochs (`bochs16.exe`) **passes** on the fixed
+tree - block at `0xBFB48000`, `SVM identity map: PASS`, Linux `GUEST: DONE`
+with `SMP-OK` (§5); `bochs.exe` attempts lacking harness patch 0011 are
+invalid (§5).
 
 ## 3. Fix (`hw/svm/Svm.c`)
 
-The change is confined to `hw/svm/Svm.c` (worktree diff at the time of writing:
-103 insertions, 8 deletions).
+The change is confined to `hw/svm/Svm.c` (103 insertions, 8 deletions).
 
 1. **Map the PDPTE per 1-GiB window.**  Inside the per-region loop,
    `SvmM3aBuildPageTables()` now writes
@@ -185,6 +183,137 @@ refusal is not present (follow-up, §6).
 * `boot-amd` (3 vCPUs, `turion64_tyler`) also runs at the 1-GiB default.
 
 ## 5. Verification status
+
+**The fix is CI-verified for the identity-map defect.**  The required WinPE S3 /
+AMD-V cell shows `SVM identity map: PASS`, the deferred launch, the
+ExitBootServices handoff and the guest's first `#VMEXIT code=0x72`.  The
+Windows-on-SVM defects that followed are fixed, and the four-cell matrix is
+**4 green / 0 red**: both WinPE cells pass all five stages (console, marker
+`WINPE-CONSOLE-REACHED`, `NPROC=2`, `[AP-PARKED]` + `[AP-START]`, and the
+guest's own five-marker S3 journal), and both Linux S3 cells pass.  The
+verification rounds - including the intermediate red results - and their
+run/commit provenance are in History notes and `docs/CI.md`.
+
+**Local 3-GiB validation (Bochs, `turion64_tyler`, 2 vCPU, `megs=3072`,
+`guest-normal.bin`, fixed firmware, `bochs16.exe`) passes.**  The block lands at
+`0xBFB48000` - the same 1-GiB window 2 placement as the WinPE failure.  COM2:
+`SVM identity map: PASS - host CR3 0xBFC01000 -> 0xBFB60000 (identity PML4),
+guest installed CR3 0xBFB52000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5`,
+then `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest
+CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x72`.
+COM1: Linux 6.10.14 reaches `GUEST: DONE` with `processors=2` / `SMP-OK`.  A
+second run of the same tree with the dispatcher fix applied
+(`tmp\amd-real-os-parity\runs\amd-3gb-dispatcher-fix\`) reproduces the same PASS
++ `GUEST: DONE`.  This is a Bochs pass on the fixed tree, not CI and not
+silicon.
+
+**The dispatcher fix.**  `SvmExitDispatch()` handles the SHUTDOWN (0x7F) case
+only when `ExitCode == SVM_EXIT_SHUTDOWN`; every other unhandled exit reaches
+the named invalid-exit diagnostic and stops the run through the normal refusal
+path.  A `VMRUN` failure (`EXITCODE 0xFFFFFFFFFFFFFFFF`) is therefore no longer
+reported as "guest triple-faulted (#VMEXIT 0x7F)" and does not halt the vCPU
+through the SHUTDOWN block.
+
+**Current state of the related fixes.**  The driver relocates its image at the
+entry point and runs from that one copy, so `mPagingStateProvider[]` and
+`SvmPagingStateProviderOn(Vcpu)` refer to the same array the emulator reads;
+`SvmEmulateAtRip()` is not wrapped in a second provider publish.
+`SvmPagingStateProviderOff()` runs only in the HOST-mode branch (the guest
+never ran: prepare failed / VMRUN refused), so the provider stays published for
+the guest's whole life; S3 resume and the AP start path register/withdraw their
+own provider around their run loops (`AsmSvmRunLoop`, which returns to the
+host).  `SVM_INTERCEPT_NMI` stays armed for the guest's whole life (the KVM
+shape); `SvmApVvDoorbellSettle()` only reports the resolved mask
+(`[AP-VV-DB] keep`), and `SvmApHandleNmi()` classifies every NMI by the AP's
+`DoorbellSeq != DoorbellAck` flag: in-flight/later rings are consumed in the
+host and only a real NMI is forwarded once through `EVENTINJ`; the
+capture-miss path clears only the PAUSE/RDTSC part.  For the WinPE VT-x
+stage-4 boundary: images above `SizeOfImage` `0x126000` fail stage 4 at a
+fixed guest point (CPU0 XGETBV, then the guest's broadcast NMI; copy at
+`0xBEACE000`, original image at `0xBEBF5000..`), while `<= 0x126000` (copy at
+`>= 0xBEAD0000`) passes; the dead late-copy fallback is removed from
+`VmxHostPrepare()`/`SvmHostPrepare()`, bringing the WinPE-arm image back to
+`SizeOfImage` `0x126000`.
+
+**Open points from the crash rounds.**  The host-side `#GP` at `0x9D008` (the
+S3-SVM wake page run as 64-bit code, after `SvmHostRestoreNmiGate()`) is a
+consequence in the SHUTDOWN handler, not the cause of the guest exit.  The
+1-GiB Linux AMD arms exercise window 0 only and cannot detect a regression of
+the window-2 mapping; the M3a/M3b/identity-map selftests also run at 1 GiB and
+the guard's false path is untested.  The local Bochs binary used for early
+3-GiB attempts lacked harness patch 0011: run local AMD rigs only with a
+full-series build and check `bochs.log` for `VMRUN: VMRUN intercept bit is not
+set!` first.
+
+## 6. What remains emulator-only, and follow-ups
+
+* **Every result here is emulator-only.**  `turion64_tyler` is a Bochs model;
+  no K8/K10 board has run the driver and no AMD silicon has run this fix.  The
+  32-bit PAE PDPTE index (bits 31:30) is architecture, not a model behaviour,
+  so the fix is not a workaround for a Bochs gap - but the captured dead state
+  and any pass remain Bochs measurements.
+* **The Windows side is still not an S3 proof.**  The WinPE S3 cells gate the
+  guest's own ladder journal (the ladder ran and `SetSuspendState` returned
+  rc=0); the guest still reports S3 unavailable and no `SLP_EN` is written.
+  See `WINPE_VGPU_S3.md` and `CI.md` "The four-cell S3 matrix".
+* **`viogpudo` does not bind in the measured run** - the guest enumerated
+  `SUBSYS_1AF41100` while the INF requires `SUBSYS_11001AF4`; patch 0018's
+  `0x2C`/`0x2E` bytes appear vendor/device swapped.  Recorded in
+  `WINPE_VGPU_S3.md` as a finding; not fixed here (`hw/` untouched).
+* **No >1-GiB Linux AMD arm.**  A 3-GiB variant of `boot-linux-amd` (or a
+  `--megs 3072` arm) would pin the window-2 path in the required gate instead
+  of leaving it to the WinPE AMD-V cell.
+* **Run local AMD rigs only with a full-series build** (the `bochs16.exe` in
+  `tmp\amd-real-os-parity\rig\bochs\`, or a rebuilt 18-patch `bochs.exe`), and
+  check `bochs.log` for `VMRUN: VMRUN intercept bit is not set!` - its presence
+  means harness patch 0011 is missing and every VMRUN is rejected before the
+  guest enters.  This is the local-build trap `CI.md` already names ("A
+  local-build trap that cost a round"), in a new form.
+* **`SvmExitDispatch()` no longer misreports VMRUN failures as guest triple
+  faults.**  The unconditional SHUTDOWN handler made the
+  `OtherExits` / "unexpected #VMEXIT" path dead code, so a `VMRUN` failure
+  (`EXITCODE 0xFFFFFFFFFFFFFFFF`) was printed as "guest triple-faulted (#VMEXIT
+  0x7F)" and halted the vCPU.  The SHUTDOWN block is now gated on
+  `ExitCode == SVM_EXIT_SHUTDOWN`; any other unhandled exit reaches the named
+  invalid-exit diagnostic and stops the run through the normal refusal path.
+* **The guard's refusal path has no test.**  A deliberate corrupt-table case
+  would prove the new `SVM identity map: the guest's PAE tables do not cover
+  the block ...` message and the refusal; only the mapping fix is exercised by
+  the passing runs.
+* **The M3a/M3b selftests do not call the guard** (`-SvmSelftest` only); if
+  they are ever promoted, they should call it too.
+
+## 7. Evidence index
+
+* WinPE runs: artifacts in `tmp\winpe-artifacts\wp-13339be`, `wp-rerun`,
+  `wp-adcf029`, `wp-a3438fb`, `wp-0bd941f`.  The run IDs, the commit each ran
+  at, and the per-run outcome are in History notes.
+* Failing WinPE AMD-V run: the artifacts of both runs are under
+  `tmp\winpe-artifacts\` (the run directory is named in History notes);
+  `com2_amd2.out`, `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`
+  are the captured files.
+* Local 3-GiB validation (**PASS - local-only**, `bochs16.exe`, fixed
+  firmware): `tmp\amd-real-os-parity\runs\amd-3gb-fix-b16\` - block at
+  `0xBFB48000` (window 2), `SVM identity map: PASS`, Linux `GUEST: DONE` with
+  `SMP-OK`; the dispatcher-fix repetition is
+  `tmp\amd-real-os-parity\runs\amd-3gb-dispatcher-fix\`.
+* Earlier local 3-GiB attempts (**invalid** - see §5):
+  `tmp\amd-real-os-parity\runs\amd-3gb-prefix-b16\` (never reached the driver),
+  `...\amd-3gb-prefix\`, `...\amd-3gb-fix\`, `...\amd-3gb-fix-trace\`, and
+  `...\amd-2cpu\` (`bochs.exe` without patch 0011; VMRUN rejected before entry).
+  The full-series build is `tmp\amd-real-os-parity\rig\bochs\bochs16.exe`.
+* The fix: `hw/svm/Svm.c` (`SvmM3aBuildPageTables`, `SvmM3aGuestBlockMapped`,
+  `SvmRunIdentityMapTest`); the production gate: `hw/platform/DxeMain.c:1565`.
+* Design context: `SVM_DESIGN.md` §12.3 (M3a guest page tables) and §15.8
+  (identity-map test); `SVM_AP_START.md` (the AP/2-CPU work, not this defect).
+* S3 ladder and WinPE evidence: `WINPE_VGPU_S3.md`; the four-cell matrix:
+  `CI.md` "The four-cell S3 matrix".
+
+## History notes
+
+### Verification rounds of the identity-map fix (moved out of the body)
+
+### Verification status as recorded then
 
 **The fix is CI-verified for the identity-map defect (run 49913034330).**  The
 local 3-GiB re-run with the full-series Bochs (`bochs16.exe`) **passed** on
@@ -433,81 +562,30 @@ through the normal refusal path.  This does not change the WinPE diagnosis
    cells are green in the same commit's rig run **50361762326**, so the
    four-cell matrix is **4 green / 0 red**.
 
-## 6. What remains emulator-only, and follow-ups
 
-* **Every result here is emulator-only.**  `turion64_tyler` is a Bochs model;
-  no K8/K10 board has run the driver and no AMD silicon has run this fix.  The
-  32-bit PAE PDPTE index (bits 31:30) is architecture, not a model behaviour,
-  so the fix is not a workaround for a Bochs gap - but the captured dead state
-  and any pass remain Bochs measurements.
-* **The Windows side is still not an S3 proof.**  The WinPE S3 cells gate the
-  guest's own ladder journal (the ladder ran and `SetSuspendState` returned
-  rc=0); the guest still reports S3 unavailable and no `SLP_EN` is written.
-  See `WINPE_VGPU_S3.md` and `CI.md` "The four-cell S3 matrix".
-* **`viogpudo` does not bind in the measured run** - the guest enumerated
-  `SUBSYS_1AF41100` while the INF requires `SUBSYS_11001AF4`; patch 0018's
-  `0x2C`/`0x2E` bytes appear vendor/device swapped.  Recorded in
-  `WINPE_VGPU_S3.md` as a finding; not fixed here (`hw/` untouched).
-* **No >1-GiB Linux AMD arm.**  A 3-GiB variant of `boot-linux-amd` (or a
-  `--megs 3072` arm) would pin the window-2 path in the required gate instead
-  of leaving it to the WinPE AMD-V cell.
-* **The local Bochs binary used for the 3-GiB attempts was stale.**  Run local
-  AMD rigs only with a full-series build (the `bochs16.exe` in
-  `tmp\amd-real-os-parity\rig\bochs\`, or a rebuilt 18-patch `bochs.exe`), and
-  check `bochs.log` for `VMRUN: VMRUN intercept bit is not set!` - its presence
-  means harness patch 0011 is missing and every VMRUN is rejected before the
-  guest enters.  This is the local-build trap `CI.md` already names ("A
-  local-build trap that cost a round"), in a new form.
-* **`SvmExitDispatch()` misreported VMRUN failures as guest triple faults -
-  FIXED in this change.**  The unconditional SHUTDOWN handler made the
-  `OtherExits` / "unexpected #VMEXIT" path dead code, so a `VMRUN` failure
-  (`EXITCODE 0xFFFFFFFFFFFFFFFF`) was printed as "guest triple-faulted (#VMEXIT
-  0x7F)" and halted the vCPU.  The SHUTDOWN block is now gated on
-  `ExitCode == SVM_EXIT_SHUTDOWN`; any other unhandled exit reaches the named
-  invalid-exit diagnostic and stops the run through the normal refusal path.
-* **The guard's refusal path has no test.**  A deliberate corrupt-table case
-  would prove the new `SVM identity map: the guest's PAE tables do not cover
-  the block ...` message and the refusal; only the mapping fix is exercised by
-  the passing runs.
-* **The M3a/M3b selftests do not call the guard** (`-SvmSelftest` only); if
-  they are ever promoted, they should call it too.
+* The identity-map PDPT defect was diagnosed and fixed on **2026-12-16**; this
+  page originally carried the date `2026-12-16` in its title and an
+  "Historical record" banner.
+* The failing WinPE AMD-V runs were CI runs **49817971549** and
+  **49842423562**, both before BDS/console/guest marker.  The artifacts of
+  49842423562 are in `tmp\winpe-artifacts\49842423562\extracted\run\`
+  (`com2_amd2.out`, `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`);
+  that run was at commit `3fcf210`.
+* The **local 3-GiB validation of 2026-12-16** with the full-series Bochs
+  (`bochs16.exe`) passed on the fixed tree.  The earlier `bochs.exe` attempts
+  that day lacked harness patch 0011 and are invalid (§5).
+* The local pre-fix attempt (`amd-3gb-prefix-b16`, 2026-12-16, pre-fix firmware
+  + `bochs16.exe`) was inconclusive: COM2 was empty and the run ended at BDS
+  with `No bootable option or device was found`.
+* The four-cell matrix heading cited from `CI.md` was "The four-cell S3 matrix
+  (2026-12-16)" when this page was written.
 
-## 7. Evidence index
-
-* 2026-12-18 WinPE runs (artifacts in `tmp\winpe-artifacts\wp-13339be`,
-  `wp-rerun`, `wp-adcf029`, `wp-a3438fb`, `wp-0bd941f`): **50310364969**
-  (`13339be`; VT-x red in both attempts, `SizeOfImage` `0x127000`, copy
-  `0xBEACE000`, root NMI), **50324982783** (`adcf029`; VT-x green all five
-  stages, AMD-V red at the first post-launch POPCNT `#UD` with
-  `EFI_NO_MAPPING`), **50335905882** (`a3438fb`; the walker/VMCB diagnostics:
-  `provider=0`, VMCB state correct), **50348414996** (`0bd941f`; provider-lifetime
-  fix: VT-x green, AMD-V first `#UD` emulated, guest bugchecks
-  `NMI_HARDWARE_FAILURE`), **50361762297** (`8c1df88`; NMI intercept kept
-  armed: **both WinPE cells green, all five stages**; Linux S3 cells green in
-  the same commit's rig run **50361762326**; four-cell matrix 4/4).
-* Failing WinPE AMD-V run (both runs reported the same; captured artifacts for
-  49842423562): `tmp\winpe-artifacts\49842423562\extracted\run\com2_amd2.out`,
-  `bochs_amd2.log`, `assertion_amd2.txt`, `bochsrc_amd2.txt`.
-* Local 3-GiB validation (**PASS - local-only**, 2026-12-16, `bochs16.exe`,
-  fixed firmware): `tmp\amd-real-os-parity\runs\amd-3gb-fix-b16\` - block at
-  `0xBFB48000` (window 2), `SVM identity map: PASS`, Linux `GUEST: DONE` with
-  `SMP-OK`.
-* Earlier local 3-GiB attempts (2026-12-16, **invalid** - see §5):
-  `tmp\amd-real-os-parity\runs\amd-3gb-prefix-b16\` (never reached the driver),
-  `...\amd-3gb-prefix\`, `...\amd-3gb-fix\`, `...\amd-3gb-fix-trace\`, and
-  `...\amd-2cpu\` (`bochs.exe` without patch 0011; VMRUN rejected before entry).
-  The full-series build is `tmp\amd-real-os-parity\rig\bochs\bochs16.exe`.
-* The fix: `hw/svm/Svm.c` (`SvmM3aBuildPageTables`, `SvmM3aGuestBlockMapped`,
-  `SvmRunIdentityMapTest`); the production gate: `hw/platform/DxeMain.c:1565`.
-* Design context: `SVM_DESIGN.md` §12.3 (M3a guest page tables) and §15.8
-  (identity-map test); `SVM_AP_START.md` (the AP/2-CPU work, not this defect).
-* S3 ladder and WinPE evidence: `WINPE_VGPU_S3.md`; the four-cell matrix:
-  `CI.md` "The four-cell S3 matrix (2026-12-16)".
 
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |

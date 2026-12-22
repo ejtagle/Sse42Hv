@@ -75,7 +75,7 @@ Then boot the 4 MiB rig OVMF at `0xffc00000` with an AMD model from
 | `turion64_tyler` | K8 rev G, family 0xF model 0x68 | SVM, NASID 64, **no NPT**, no NRIP/decode assist |
 | `phenom_8650_toliman` | K10, family 0x10 model 0x2 | SVM, NPT, SVMLock |
 
-Measured 2026-12-08 on both (COM2, driver serial):
+Measured on both (COM2, driver serial):
 
 ```
 [Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 at RIP=0x3EDF4005 (CPUID, guest RAX=0x80000001); VMRUN #2 EXITCODE=0x78 at RIP=0x3EDF4007 (HLT); 2 exits total
@@ -98,8 +98,8 @@ Phase 3 rerun (the log in `docs/logs/svm-k8-m3a-com2.txt`):
 
 The harness needs GNU make 3.81 (not 3.80/3.76: their `cmd.exe` quoting mangles
 `-DEFIAPI=__attribute__((ms_abi))`), NASM 3.02 and an `iasl` on `PATH`, and a
-writable `%TEMP%` (the make batch files live there).  Both facts cost a build
-cycle here; they are not special to the SVM code.
+writable `%TEMP%` (the make batch files live there).  Both requirements are host
+build facts, not special to the SVM code.
 
 ## What this is not
 
@@ -111,9 +111,9 @@ is not a hardware-support claim, and the Intel release path is unaffected: the
 gate never selects it on a GenuineIntel CPU and `SvmEnable()` refuses by name
 if it is ever entered without the selection.
 
-Phase 3 added the pieces the emulator needed for guest memory: a
+Phase 3 provides the pieces the emulator needs for guest memory: a
 backend-supplied paging state, `EVENTINJ` and the instruction-length decoder.
-Phase 4 gave the guest its own paging: `CR0`/`CR3`/`CR4` read and write
+Phase 4 gives the guest its own paging: `CR0`/`CR3`/`CR4` read and write
 intercepts, the CR policy table with its boot KAT, the `CR0.PG` illusion
 delivered literally (SVM runs an unpaged guest natively, so no identity map is
 needed), M3b (the guest loads its own `CR3`, enables `CR0.PG` itself and reads a
@@ -122,7 +122,7 @@ of the mechanism), and the measured list of what an OS boot still needs.  See
 `docs/SVM_DESIGN.md` §11 (phase 2), §12 (phase 3), §13 (phase 4) and §13.7
 (the ordered parity plan).
 
-Phase 5 added the OS-facing maps and the launch: the MSRPM (two bits per MSR,
+Phase 5 provides the OS-facing maps and the launch: the MSRPM (two bits per MSR,
 from a policy table whose rows are hw/guest/Msr.c's decisions), the 12 KiB IOPM (the UART
 blocks intercepted and emulated, every other port native), the MSR and I/O
 handlers with their guest test M3c, and the deferred launch - an
@@ -131,9 +131,9 @@ relocations applied, this backend's own identity page tables installed as the
 host CR3 (the piece VT-x does not need), and a capture-and-launch of the
 caller's context at ExitBootServices.  See docs/SVM_DESIGN.md section 14.
 
-Phase 5b closed the harness question that blocked the I/O half of M3c: Bochs
-consulted the SVM IOPM from inside `allow_io()`, i.e. after the legacy TSS/IOPL
-permission path, where silicon consults it for every I/O instruction at every
+Phase 5b resolves the harness question that blocked the I/O half of M3c: Bochs
+consults the SVM IOPM from inside `allow_io()`, i.e. after the legacy TSS/IOPL
+permission path, whereas silicon consults it for every I/O instruction at every
 CPL and before the protection checks.  Harness patch `0016-svm-iopm-all-cpl`
 moves the check to the instruction path behind `BX_SUPPORT_SVM`, opt-in with
 `BX_SVM_IOPM_ALL_CPL=1`, so no existing arm changes behaviour by default.  The
@@ -151,10 +151,16 @@ launcher reaches ExitBootServices as the payload.  Section 15 has the evidence
 and the one open harness question (the first I/O instruction of a guest run is
 not attributed); section 15.7 is the updated parity list.
 
+## History notes
+
+* The two-model SVM launch capture above was measured on 2026-12-08 (COM2,
+  driver serial).
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |

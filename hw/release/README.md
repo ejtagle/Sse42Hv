@@ -237,14 +237,14 @@ plus the 65,525-cluster minimum, FAT and reserved sectors included):
 clusters, the chain walk in
 `hw/duet/patches/0001-duetpkg-fsvariable-runtime-nv-flush.patch` stops at
 `NV_MAX_CHAIN` and the only length test is `ChainLen != ExpectedClusters`, so
-the walker can never see more than 8.  It was built and measured here: the
+the walker can never see more than 8.  It is built and measured here: the
 2 KiB rebuild passes `verify_bootusb.py`, boots to the menu in the pinned
 Bochs/SeaBIOS probe (`driver ACTIVE - KAT passed`, `entries=0`), and its
 runtime NV flush writes the store across the 8-cluster chain.  The builder
 refuses 1 KiB and 512 B today for exactly the chain-limit reason.
 
 **It is deliberately not adopted.**  Compression already takes the download
-from 257 MiB to under 1 MiB (a 335x reduction, so the download is no longer a
+from 257 MiB to under 1 MiB (a 335x reduction, so the download is not a
 size problem), 256 MiB sticks are ordinary hardware, and 4 KiB is the geometry
 the target board has actually booted.  Halving the image would trade a
 board-proven property for a size nothing needs; the numbers are recorded here
@@ -299,7 +299,7 @@ option string is the syntax this tree's own `hw/duet/scripts/run_csm_probe.ps1`
 uses.)  With `--mode usb` the probe also disables both ATA channels, so a
 passing run cannot be the ATA path in disguise.
 
-The CI `rig.yml` `bochs` job now builds the same models - UHCI, OHCI and EHCI -
+The CI `rig.yml` `bochs` job builds the same models - UHCI, OHCI and EHCI -
 and a startup step requires its `USB support: UHCI OHCI EHCI` line, so the
 GPT/ESP arm's `usb_ohci` attachment is measured against a binary that is proven
 to have the controller (see `docs/CI.md`, "The GPT/ESP install arm").
@@ -334,20 +334,20 @@ The staging is not cosmetic: `actions/upload-artifact` sets the artifact root
 to the least common ancestor of its `path:` entries, so listing
 `art/Sse42Hv_BootUSB.img` next to `probe/` put the image under `art/` inside
 the artifact, and `publish` failed on its first `test -f
-Sse42Hv_BootUSB.img` (measured, run 47986416833 on commit `6adead6`, after the
-artifact download had succeeded).  The publish step still accepts either a
+Sse42Hv_BootUSB.img` (measured after the artifact download had succeeded).
+The publish step still accepts either a
 flat payload or one nested under `art/`, so an artifact from either layout is
 published or refused explicitly - never silently skipped.
 
-The same step had a second, independent failure waiting behind the first: the
-probe used to boot `art/Sse42Hv_BootUSB.img` in place, and Bochs opens a flat
+There is a second, independent failure mode.  The probe must not boot
+`art/Sse42Hv_BootUSB.img` in place, because Bochs opens a flat
 image read-write while DUET writes its NV variables (`\EFIVAR.BIN`) back into
-the FAT volume during boot.  On the artifact of run 47986416833 the image that
+the FAT volume during boot.  On that artifact the image that
 had been confirmed as `91f4f35d...` hashed `6a3af264...` after the three arms:
 2,213 bytes rewritten inside the partition (`0x184052..0x1858C8`).  A
 `sha256sum -c` on that artifact can never pass, and the bytes a naive upload
 would have attached would not have been the bytes the probe validated.  Every
-arm now boots a byte-identical copy under `boot/`, so `art/` stays pristine;
+arm boots a byte-identical copy under `boot/`, so `art/` stays pristine;
 the staging step re-runs `sha256sum -c` after the arms as the guard that this
 cannot regress.
 
@@ -385,7 +385,7 @@ it, to match the staged file: a publish that attached nothing, or attached a
 stale archive, is red, not green.
 
 The three `workflow_run` triggers of one push all reach `publish` within ~15 s
-of each other (measured on `6adead6`: 04:28:49, 04:29:00, 04:29:15), so the
+of each other (measured: 04:28:49, 04:29:00, 04:29:15), so the
 job itself is serialised by a job-level `concurrency` group with
 `cancel-in-progress: false`: two overlapping `gh release create`/`--clobber`
 calls are not idempotent even when they publish byte-identical images, and a
@@ -421,7 +421,7 @@ emulator's `BX_LOADFILE` hook) or the WinPE boot manager that the `winpe`
 workflow assembles on its own runner and deletes there (WinPE cell).
 
 Two measured facts are encoded in `mk_payload_disk.py` because both fail
-silently and cost a debugging round each:
+silently:
 
 * the MBR partition must end **at** the end of the image.  `mkfat32.py` sizes
   the FAT volume from `--size-mb` and then writes a partition starting at LBA
@@ -520,10 +520,10 @@ silently resolved.
 linear framebuffer from the **shipped** boot menu, on a PCI-enabled rig
 (`pci: enabled=1, chipset=i440fx`, ISA VGA): with PCI present the LFB at
 `0xE0000000` is a mapped region the patched Bochs hook can read.  The
-`slot1=pcivga` configuration, not PCI itself, is the one that used to hang DUET
-before DUET patch 0007 (it now reaches the menu; see
+`slot1=pcivga` configuration, not PCI itself, is the one that hangs DUET
+without patch 0007; with the patch it reaches the menu (see
 `hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).  The
-older `banner-*` captures are from the previous fixed-cell renderer and came
+`banner-*` captures are from the fixed-cell renderer and came
 from a **test-only build** (`-DSSE42HV_BOOTMENU_SCREENSHOT=1`) that copied the
 finished framebuffer to RAM at `0x20000000`; the shipped image does not contain
 that copy.  The COM1 markers from the capture runs are the machine-readable
@@ -573,10 +573,27 @@ script's pinned `ExpectedFvSha256` (`hw/duet/README.md`,
 firmware built from this repository's patch series rather than an arbitrary
 blob; `docs/CI.md` records what the job does and does not prove.
 
+## History notes
+
+* The `publish` layout failure was measured in run `47986416833` on commit
+  `6adead6`: the artifact root was the least common ancestor, the image sat
+  under `art/`, and `publish` failed its first `test -f Sse42Hv_BootUSB.img`
+  after the artifact download had succeeded.
+* The same run `47986416833` showed the in-place boot problem: the image that
+  had been confirmed as `91f4f35d...` hashed `6a3af264...` after the three arms
+  (2,213 bytes rewritten).  The probe previously booted
+  `art/Sse42Hv_BootUSB.img` in place.
+* The three `workflow_run` triggers of one push all reached `publish` within
+  ~15 s on commit `6adead6` (04:28:49, 04:29:00, 04:29:15).
+* The `slot1=pcivga` configuration used to hang DUET before patch 0007; the
+  `banner-*` captures came from the previous fixed-cell renderer; and the two
+  `mk_payload_disk.py` facts each cost a debugging round when found.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-13 | 4645055 | hardware-run: release identity on the text menu and [S]; ship the milestone log |
 | 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |

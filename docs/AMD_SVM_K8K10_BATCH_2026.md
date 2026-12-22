@@ -2,13 +2,10 @@
 
 **Outcome: 16 of the 34 ROMs answer after the two gap fixes (§0.1).**  The first run's 9 answers and 25 refusals are the counterfactual that motivated the fixes; the "operand drift" of §4.2-4.3 is record-offset drift (the item-table is re-laid-out between releases), not a changing bit (§9.1).
 
-**Status:** first run on branch **`bios/amd-v-enable`** at `2988469` (feature
-commit `4f62ecc`); **re-run after the two gap fixes** on the same branch (the
-commit that carries this file, parent `2487d1c`), analyser result version 4,
-2026-12-09.  Every input was copied to `tmp/amd_batch/inputs/` and read only;
-every extracted ROM was hashed before and after its analysis, in both runs.  No
-ROM, archive or decoded image is committed: this file carries sizes and SHA-256
-only.
+**Status:** branch **`bios/amd-v-enable`**, analyser result version 4.  Every
+input was copied to `tmp/amd_batch/inputs/` and read only; every extracted ROM
+was hashed before and after its analysis, in both runs.  No ROM, archive or
+decoded image is committed: this file carries sizes and SHA-256 only.
 
 **Labels:** **[proved]** — the committed analyser's output on the named, hashed
 image.  **[derived]** — a field the analyser prints.  **[inferred]** — the best
@@ -21,7 +18,7 @@ fix next to what the analyser now does with it.
 
 ## 0. Answers first
 
-| question | answer (first run, `2988469`) |
+| question | answer (first run) |
 |---|---|
 | How many inputs? | **33**, not 35: the brief lists 9 ALiveNF6G and 11 MA78GM revisions, but `C:\Users\ejtagle\Downloads` holds **8** and **10**.  No file matching the missing names exists (case-insensitive scan of the whole directory). |
 | How many ROMs? | **34**: the P965 package carries a Biostar `ORIG`/`771` pair, so one zip yields two ROMs.  All 34 extracted; 0 extraction failures. |
@@ -37,7 +34,7 @@ fix next to what the analyser now does with it.
 The same 34 ROMs, the same instructions (`analyse`, no F-segment), the same
 SHA-256 before and after; **no ROM changed** (all 34 hashed in both runs).
 
-| | first run (`2988469`) | re-run (gap fixes) |
+| | first run | re-run (gap fixes) |
 |---|---:|---:|
 | rows | 34 | 34 |
 | **answers** | **9** | **16** |
@@ -234,7 +231,7 @@ M3A32's `mov ax` call gate.
 
 ## 4. Revision consistency, board by board
 
-§4.1-4.5 are the first-run measurements (`2988469`), kept as the byte evidence
+§4.1-4.5 are the first-run measurements, kept as the byte evidence
 the two fixes were derived from.  §4.6 is the re-run after those fixes, and the
 only places where the verdicts below changed.
 
@@ -551,7 +548,7 @@ is already conditional on a proved `VM_CR` writer or a proved CPUID test.
 ## 6. Intel control: 1287 images, 1288 cores, byte-identical answers
 
 The round-9 corpus manifest (`tmp/fc/manifest_all.json`, 1287 rows) was re-run
-with the same analyser source at `2988469`:
+with the same analyser source:
 
 ```
 1287 rows in, 1287 rows out; 1288 cores in, 1288 cores out
@@ -1007,9 +1004,17 @@ decompression; the UCP module table (offsets, declared sizes, checksums) is in
 `tmp/amd_batch/extract_report.json`.  No archive, ROM, decoded module or
 F-segment dump is committed.
 
+## History notes
+
+* The first run was on branch **`bios/amd-v-enable`** at `2988469` (feature
+  commit `4f62ecc`); the re-run after the two gap fixes was on the same branch at
+  the commit that carries this file (parent `2487d1c`), analyser result version 4,
+  2026-12-09.
+
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-09 | 22419b6 | fix(bios): decode the fourth AMD gate shape (Award item record) |
 | 2026-12-09 | c8df692 | fix(bios): close the two AMD gaps the K8/K10 batch named |
 | 2026-12-09 | 2487d1c | docs(bios): K8/K10 batch - 34 ROMs, 9 answers, two named AMD gaps |

@@ -6,12 +6,11 @@
 > back-ends and the CPU gate selects one at runtime from the CPUID vendor string;
 > current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Rig for the runs below: branch `task/ap-vv-cascade`, base `origin/master`
-`4667135`, rebased onto `00caa39` (the boot-menu/USB merge window) with the
-`hw/svm` sources byte-identical; the decoy+capture+cache proof (mode 2) was
-re-run on the rebased tree: firmware sha256
-`F5A57F82BC7665341E32B12B42F0CEE0E1CC668F13206E65E6D1F5BB382B5607`, same PASS
-lines and the same `[AP-VV]` sequence.
+Rig for the runs below: the `hw/svm` sources are byte-identical to the cascade
+branch tree; the decoy+capture+cache proof (mode 2) runs on the current rig
+firmware, sha256
+`F5A57F82BC7665341E32B12B42F0CEE0E1CC668F13206E65E6D1F5BB382B5607`, with the
+same PASS lines and the same `[AP-VV]` sequence.
 Product change: `hw/svm/Svm.c`, `hw/svm/Svm.h`, `hw/svm/SvmAp.c`.  Rig-only:
 `hw/ci/launcher/CiLauncher.c` (the `CI_LAUNCHER_VV_CASCADE` block, default 0 -
 a stock image is byte-identical).  Docs: this file.  `hw/blobs` is untouched
@@ -109,21 +108,20 @@ guest NMI.
 
 ### The doorbell's lifetime
 
-Before this change the NMI intercept was dropped together with the capture
-window.  That is wrong once a second AP must be answered from the cache: the
-doorbell is the deterministic exit at *each* AP's INIT.  `SvmApIcrDisarm()` now
-drops only PAUSE+RDTSC.  The NMI intercept is **never** dropped: it stays armed
-for the guest's whole life.  The earlier design cleared it in
-`SvmApVvDoorbellDisarm()` once every parked AP carried a `VV`
-(`[AP-VV-DB] drop resolved=...`) or on a capture miss; WinPE AMD-V run
-**50348414996** (2026-12-18) showed why that races: the capture resolved on the
-first ring while the AP was still ringing during the BSP's scan, the pending
-NMI was latched, and clearing the guard delivered it to the Windows guest as a
-hardware NMI (`NMI_HARDWARE_FAILURE`, 0x80).  `SvmApVvDoorbellSettle()` now only
-reports the mask (`[AP-VV-DB] keep resolved=...`); `SvmApHandleNmi()` consumes
+Dropping the NMI intercept together with the capture window is wrong once a
+second AP must be answered from the cache: the doorbell is the deterministic
+exit at *each* AP's INIT.  `SvmApIcrDisarm()` drops only PAUSE+RDTSC.  The NMI
+intercept is **never** dropped: it stays armed for the guest's whole life.
+Clearing it in `SvmApVvDoorbellDisarm()` once every parked AP carried a `VV` or
+on a capture miss races - the capture can resolve on the first ring while the
+AP is still ringing during the BSP's scan, the pending NMI is latched, and
+clearing the guard delivers it to the Windows guest as a hardware NMI
+(`NMI_HARDWARE_FAILURE`, 0x80).  `SvmApVvDoorbellSettle()` only reports the
+mask (`[AP-VV-DB] keep resolved=...`); `SvmApHandleNmi()` consumes
 in-flight/later rings by the `DoorbellSeq != DoorbellAck` flag and forwards only
 a real NMI (Seq == Ack) once through the host-take + EVENTINJ path.  The
-`[AP-VV-DB] drop` lines in the captures below are the pre-change logs.
+`[AP-VV-DB] drop` form is not emitted by current code; the `drop` lines in the
+captures below are records of the earlier design (see History notes).
 
 ### Invalidation at the boot/resume boundary
 
@@ -460,8 +458,9 @@ exits:
   no `STGI` was added to the AP park path; GIF/EFER.SVME semantics unchanged.
 * `hw/blobs` is untouched (the DUET volume is unaffected; the cascade is
   `hw/svm` C code and a rig-only launcher block).
-* The Bochs series was then the 16 patches (it is 17 since patch 0017, 2026-12-12) (`G:\ap-bringup\bochs-svm` is the
-  tree used; no Bochs patch was added).
+* The Bochs series is the 17 patches including patch 0017
+  (`G:\ap-bringup\bochs-svm` is the tree used; no Bochs patch was added for
+  this work).
 
 ---
 
@@ -532,10 +531,30 @@ The four evidence logs in `docs/logs/svm-ap-cascade-*.txt` are excerpts of
 those runs (the launcher's COM1 lines and the driver's AP lines only; the full
 COM2 stream is ~17 KB per run and is not committed).
 
+## History notes
+
+* The cascade work started on branch `task/ap-vv-cascade`, based on
+  `origin/master` `4667135` and rebased onto `00caa39` (the boot-menu/USB merge
+  window) with the `hw/svm` sources byte-identical.  On that rebased tree the
+  decoy+capture+cache proof (mode 2) was re-run with firmware sha256
+  `F5A57F82BC7665341E32B12B42F0CEE0E1CC668F13206E65E6D1F5BB382B5607`, producing
+  the same PASS lines and the same `[AP-VV]` sequence.
+* The earlier design dropped the NMI intercept in `SvmApVvDoorbellDisarm()`
+  once every parked AP carried a `VV` (`[AP-VV-DB] drop resolved=...`) or on a
+  capture miss.  WinPE AMD-V run **50348414996** (2026-12-18) showed why that
+  races: the capture resolved on the first ring while the AP was still ringing
+  during the BSP's scan, the pending NMI was latched, and clearing the guard
+  delivered it to the Windows guest as a hardware NMI (`NMI_HARDWARE_FAILURE`,
+  0x80).  The `[AP-VV-DB] drop` lines in the captures below are pre-change
+  logs.
+* At the time of this work the Bochs series was the 16 patches; patch 0017
+  (2026-12-12) made it 17.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |

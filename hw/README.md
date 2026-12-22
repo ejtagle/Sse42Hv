@@ -18,8 +18,8 @@ Start with:
 
 * [`duet/README.md`](duet/README.md) - exact upstream tag, the thirteen patches and
   what each one fixes, the bs32 VBR patch, and the full build recipe.
-* [`bochs/README.md`](bochs/README.md) - the pinned Bochs 3.1.devel baseline
-  (upstream commit `8012eb41a`), the **eighteen-patch series** in `bochs/patches/`
+* [`bochs/README.md`](bochs/README.md) - the pinned Bochs 3.1.devel baseline,
+  the **eighteen-patch series** in `bochs/patches/`
   that adds the remote debugger pipe, the VGA/keyboard/log-ring remote control,
   the ACPI S3 waking vector, the Merom CPU model, the USB backing-image swap,
   the adapter-side framebuffer capture and the read-only ICH7 SPI flash
@@ -29,7 +29,7 @@ Start with:
   hash and whether we patch it. Only ACPICA is patched; the patch is in
   `toolchain/patches/`.
 * [`clover/README.md`](clover/README.md) - the pinned Clover post-r5176 trunk
-  (`f9e97c85b`) and OpenCorePkg fork (`c13ae0ff`, 1.0.9): supplied-archive
+  and OpenCorePkg fork (1.0.9): supplied-archive
   hashes, the **six-patch** Clover series in `clover/patches/`, the verified
   `boot7` start-block recipe, and which bytes of the old release binaries are
   actually rebuildable.
@@ -56,8 +56,8 @@ because they were preserved as used. Either recreate that layout or edit the
 
 ## Provenance in one paragraph
 
-The DUET work is a set of edits on `tianocore/edk2` tag `edk2-stable201808`
-(commit `cb5f4f45`), captured as six `git apply` patches. The CSM block driver
+The DUET work is a set of edits on `tianocore/edk2` tag `edk2-stable201808`,
+captured as six `git apply` patches. The CSM block driver
 is a self-contained subset of Intel's CSM `BlockIoDxe`; the launcher and the
 NV runtime-flush hooks are ours. The Bochs executable is a local MSVC 2019
 build of a 3.1.devel tree with USB host controllers and the debugger enabled;
@@ -69,10 +69,18 @@ pinned Clover tree (recipe in `clover/README.md`). The documentation is the
 `out/*.md` evidence set plus the previously unversioned workspace `docs\`
 archive.
 
+## History notes
+
+* The pinned Bochs 3.1.devel baseline is upstream commit `8012eb41a`; the pinned
+  Clover trunk is `f9e97c85b` and the OpenCorePkg fork is `c13ae0ff` (1.0.9);
+  the DUET work is edits on `tianocore/edk2` tag `edk2-stable201808` at commit
+  `cb5f4f45`.
+
 ## Document history
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
 | 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
