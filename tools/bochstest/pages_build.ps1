@@ -1,4 +1,4 @@
-# PRIVATE build helper for the Sipi cross-page fix + interpreter gating.
+# PRIVATE build helper for the Sipi cross-page fix.
 #
 # Builds from the linked worktree work\Sse42HvDxe-pages in a PRIVATE package
 # copy (edkenv\edk2\Sse42HvP) so a parallel agent building the shared
@@ -21,7 +21,6 @@ param(
   [string]$Target = "RELEASE",
   [ValidateSet("on", "off")][string]$S3Trigger = "off",
   [ValidateSet("on", "off")][string]$LinuxDropIoApic = "on",
-  [ValidateSet("on", "off")][string]$Vm86 = "on",
   [string]$Repo = "C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\Sse42HvDxe-pages",
   [switch]$S3,
   [switch]$SkipBuild,
@@ -90,15 +89,6 @@ if (-not $SkipBuild) {
   $txt = [regex]::Replace($txt, "(PcdSse42HvLinuxDropIoApic\|)(TRUE|FALSE)", "`${1}$linuxVal")
   [System.IO.File]::WriteAllText($dsc, $txt)
   Write-Output ("private DSC: PcdSse42HvTestTriggerS3={0} PcdSse42HvLinuxDropIoApic={1}" -f $val, $linuxVal)
-
-  # 4b) the VM86 switch is a compile-time #define in Internal.h, not a PCD.
-  $internal = Join-Path $pkg "Sse42HvDxe\Internal.h"
-  $it = [System.IO.File]::ReadAllText($internal)
-  $vm86Val = $(if ($Vm86 -eq "on") { "1" } else { "0" })
-  $it2 = [regex]::Replace($it, "(#define SSE42HV_SIPI_VM86\s+)\d+", "`${1}$vm86Val")
-  if ($it2 -eq $it -and $Vm86 -eq "off") { throw "could not patch SSE42HV_SIPI_VM86 in $internal" }
-  [System.IO.File]::WriteAllText($internal, $it2)
-  Write-Output ("private Internal.h: SSE42HV_SIPI_VM86={0}" -f $vm86Val)
 
   # 5) environment (same as tools\build_efi.ps1)
   $env:WORKSPACE       = $edk

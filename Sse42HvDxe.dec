@@ -214,13 +214,10 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole|FALSE|BOOLEAN|0x00000025
 
   #
-  # HARDWARE-PROFILE PANIC SCREEN (2026-12-05).  TRUE (default): every fatal
-  # route paints the 80x25 VGA-text panic screen before halting.  FALSE: the
-  # fatal path only latches the POST code and halts (the pre-v57d behaviour, kept
-  # so a future profile can disable the screen deliberately).  The screen is
-  # always compiled in; this PCD only gates the paint.
+  # The 80x25 VGA-text panic screen is always compiled in and painted: every
+  # fatal route shows it before halting.  PcdSse42HvPanicScreen was removed -
+  # there is no build switch, and token 0x00000027 is retired.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen|TRUE|BOOLEAN|0x00000027
 
   #
   # PANIC PLATFORM RESET (2026-12-05).  FALSE (default): a fatal fault FREEZES
@@ -251,18 +248,16 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE|BOOLEAN|0x0000002A
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE|BOOLEAN|0x0000002B
   #
-  # Graphics-mode panic screen (audit N-2).  PcdSse42HvPanicGfx compiles the
-  # VBE/GOP framebuffer blitter into the panic path.
+  # Graphics-mode panic screen (audit N-2): the VBE/GOP framebuffer blitter in
+  # the panic path is always compiled in and enabled.  PcdSse42HvPanicGfx (token
+  # 0x0000002C) was removed - there is no build switch.
   #
-  # PcdSse42HvPanicGfxProbe (token 0x0000002D) was DELETED on 2026-12-12.  This
-  # comment used to describe it as "the bounded write/read/restore probe of the
-  # cached framebuffer base", but no translation unit ever read the switch: git
-  # grep found it only in the DEC, the DSC, the INF, README.md and two header
-  # comments.  The probe was never implemented, so a stale cached base is never
-  # written to - the panic path uses the VBE query and the GOP mode cached at
-  # entry/ReadyToBoot, and falls through to the VGA text screen.
+  # PcdSse42HvPanicGfxProbe (token 0x0000002D) was DELETED earlier: the
+  # write/read/restore probe it named was never implemented, so no cached
+  # framebuffer base is ever written to - the panic path uses the VBE query and
+  # the GOP mode cached at entry/ReadyToBoot, and falls through to the VGA text
+  # screen.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx|TRUE|BOOLEAN|0x0000002C
 
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
   #
@@ -283,11 +278,10 @@ gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse|FALSE|BOOLEAN|0x00000023
   # hypervisor, so the driver takes ownership of the platform's FACS wake vector
   # instead - it records the OS's vector in a reserved wake block, publishes its
   # own < 1 MiB stub, and the stub VMXONs + VMLAUNCHes into the OS vector as a
-  # VM86 guest after the reset.  TRUE (default): that mode is armed whenever the
-  # PI protocol is absent and the FACS is usable.  FALSE: the pre-wake-chain
-  # behaviour - S3 is refused and \_S3 is removed from the ACPI namespace.
+  # VM86 guest after the reset.  That mode is always armed whenever the PI
+  # protocol is absent and the FACS is usable; PcdSse42HvS3WakeChain (token
+  # 0x00000009) was removed - there is no build switch.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain|TRUE|BOOLEAN|0x00000009
 
   #
   # RIG SCAFFOLDING: publish the wake stub's address to the private port block

@@ -2,7 +2,7 @@
 # Own package Sse42HvB5, so the stale shared
 # edkenv\edk2\Sse42Hv package and any other agent's build are untouched.
 #
-#   powershell -ExecutionPolicy Bypass -File bochstest\wpe_build_b4.ps1 -Tag b6 -DiagPostEbs 1 -DiagSipi 0
+#   powershell -ExecutionPolicy Bypass -File bochstest\wpe_build_b4.ps1 -Tag b6 -DiagPostEbs 1
 #   powershell -ExecutionPolicy Bypass -File bochstest\wpe_build_b5.ps1 -Tag b6
 #   ... -LinuxDropIoApic on ...   (only the Linux rigs need that)
 #
@@ -22,8 +22,6 @@ param(
   [ValidateSet("0", "1")][string]$DiagGp = "0",
   # SSE42HV_POST_EBS_TRACE: bounded post-ExitBootServices handoff trace.
   [ValidateSet("0", "1")][string]$DiagPostEbs = "0",
-  # SSE42HV_SIPI_SENDER_LAUNCH: 0 = forward SIPIs instead of the sender-side launch.
-  [ValidateSet("0", "1")][string]$DiagSipi = "1",
   [string]$BaseContainer = "",
   [switch]$SkipBuild
 )
@@ -95,9 +93,8 @@ if (-not $SkipBuild) {
   $it = [regex]::Replace($it, "(#define\s+SSE42HV_WINPE_THUNK_SRC\s+)(\d)", "`${1}$DiagSrc")
   $it = [regex]::Replace($it, "(#define\s+SSE42HV_ILLUSION_GP_TRACE\s+)(\d)", "`${1}$DiagGp")
   $it = [regex]::Replace($it, "(#define\s+SSE42HV_POST_EBS_TRACE\s+)(\d)", "`${1}$DiagPostEbs")
-  $it = [regex]::Replace($it, "(#define\s+SSE42HV_SIPI_SENDER_LAUNCH\s+)(\d)", "`${1}$DiagSipi")
   [System.IO.File]::WriteAllText($int, $it)
-  Write-Output ("private Internal.h: SSE42HV_WINPE_THUNK_SRC={0} SSE42HV_ILLUSION_GP_TRACE={1} SSE42HV_POST_EBS_TRACE={2} SSE42HV_SIPI_SENDER_LAUNCH={3}" -f $DiagSrc, $DiagGp, $DiagPostEbs, $DiagSipi)
+  Write-Output ("private Internal.h: SSE42HV_WINPE_THUNK_SRC={0} SSE42HV_ILLUSION_GP_TRACE={1} SSE42HV_POST_EBS_TRACE={2}" -f $DiagSrc, $DiagGp, $DiagPostEbs)
 
   $env:WORKSPACE = $edk
   $env:EDK_TOOLS_PATH = Join-Path $edk "BaseTools"

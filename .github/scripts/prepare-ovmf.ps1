@@ -178,9 +178,8 @@ switch ($Variant) {
         # AMD backend has no PI boot-script re-arm - SvmS3.c rebuilds SVM from
         # the reset state at the FACS wake chain - so this is the only firmware
         # on which the SVM S3 cycle can run.  On a Penryn the same firmware is
-        # the Intel control: one firmware, two back-ends.  PcdSse42HvS3WakeChain
-        # is TRUE by default in the driver's DEC (there is no S3 build switch),
-        # so no variant sets it.
+        # the Intel control: one firmware, two back-ends.  The FACS wake chain
+        # has no build switch any more, so no variant sets it.
         $ForceX2Apic        = $false
         $LinuxDropIoApic    = $true
         $S3WakeChainPorts   = $true

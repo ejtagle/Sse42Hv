@@ -17,9 +17,6 @@
   Initialise the graphics discovery layer.  Call once per image, with boot
   services live.
 
-  @param[in] Enable          FALSE disables the layer entirely (the driver
-                             passes FeaturePcdGet (PcdSse42HvPanicGfx), which is
-                             its historical gate).
   @param[in] MaxLowAddress   Ceiling for the three reserved pages the real-mode
                              INT 10h thunk needs below 1 MiB.  The driver keeps
                              its historical 0x80000; the boot manager asks for
@@ -28,7 +25,6 @@
 **/
 VOID
 Sse42HvGfxVideoInit (
-  IN BOOLEAN                Enable,
   IN EFI_PHYSICAL_ADDRESS   MaxLowAddress
   );
 

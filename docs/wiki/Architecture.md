@@ -287,7 +287,7 @@ points at `S3VmxReArm` **in the relocated image**, re-enables VMX and
 re-launches the boot-script executor before the wake vector, and parks the APs in
 the stub described in §7.  On
 firmware without the PI S3 stack it takes over the FACS wake vector instead
-(`PcdSse42HvS3WakeChain`) ([`hw/s3/AcpiSleep.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/AcpiSleep.c),
+([`hw/s3/AcpiSleep.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/AcpiSleep.c),
 [`hw/s3/S3Resume.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/s3/S3Resume.c)).  The
 reason is simple: an OS that resumes on bare metal executes emulated instructions
 on hardware that raises `#UD` for them, so resume has to happen under VMX or not
@@ -385,8 +385,8 @@ of the design document.
 Every fatal route paints an 80x25 text screen into the VGA text buffer at
 `0xB8000` with the failing path, POST code, CPU, VMCS/shadow RIP,
 CR0/CR3/CR4/EFER, the last exit reasons and the last boot milestone, then
-freezes; the paint is gated by `PcdSse42HvPanicScreen` (TRUE) and the platform
-reset by `PcdSse42HvPanicReset` (FALSE), so a fault leaves the evidence on
+freezes; the paint is always compiled in and enabled, and the platform reset is
+gated by `PcdSse42HvPanicReset` (FALSE), so a fault leaves the evidence on
 screen.  After `ExitBootServices` the guest has usually selected a graphics
 mode, so the same screen is blitted into the linear framebuffer with the
 embedded 8x16 font ([`hw/gfx/Sse42HvGfxPanic.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/gfx/Sse42HvGfxPanic.c)).
@@ -425,6 +425,7 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |

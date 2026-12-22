@@ -169,8 +169,6 @@ Sse42HvPanicStage (
   overwritten by the generic halt sink.  Also records the panic in the
   previous-run page.
 
-  Gated by PcdSse42HvPanicScreen (default TRUE).
-
   @param[in] Info  Filled fatal state; never NULL.
 **/
 VOID

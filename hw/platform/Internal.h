@@ -94,7 +94,6 @@
 // that insist on paging off: legacy boot protocols, the S3 wake AP, and the
 // Windows 11 25H2 boot manager's 64->32-bit thunk (WINPE_BLOCKER2_FIX.md).
 //
-#define SSE42HV_SHADOW_PAGING  1   // real PG/PAE stay set; the read shadows carry the guest view
 
 //
 // DIAGNOSTIC (bounded): while the PG=0 illusion is armed, intercept #GP as well
@@ -269,7 +268,6 @@
 // stub's 16-bit instructions natively and only the privileged transitions
 // (lgdt/lidt/mov cr0/int) come back to us as exceptions.
 //
-#define SSE42HV_SIPI_VM86      1   // VM86 launch path (re-enabled for verification)
 
 //
 // Drive an AP's SIPI from the sender side: on a SIPI ICR write the hypervisor
@@ -289,7 +287,6 @@
 // stays green.  A failed AP launch is contained: SipiEmulateAndLaunch halts
 // that AP and HandleTripleFault parks an AP instead of resetting the platform.
 //
-#define SSE42HV_SIPI_SENDER_LAUNCH  1
 
 //
 // BSP real-mode thunk emulation.  CloverEFI's BiosVideo/BiosBlockIO still drop
@@ -303,7 +300,6 @@
 // See docs/PLAN_BSP_VM86_REAL_MODE_THUNKS.md and VmxExit.c's
 // VmxEnterVm86RealMode / VmxLeaveVm86RealMode.
 //
-#define SSE42HV_VM86_REALMODE_THUNKS  1
 
 //
 // The shipped image's ONE-SHOT boot milestones (see Sse42HvDxe.dsc,

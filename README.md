@@ -524,7 +524,7 @@ from the DSDT/SSDTs and drops the SLP_EN write; when it can, it registers a PI
 S3 boot-script dispatch entry that points at `S3VmxReArm` in the relocated
 image, re-enables VMX and re-launches the boot-script executor before the wake
 vector, and parks the APs in a stub below 1 MiB.  On firmware without the PI S3
-stack it takes over the FACS wake vector instead (`PcdSse42HvS3WakeChain`)
+stack it takes over the FACS wake vector instead
 (`hw/s3/AcpiSleep.c`, `hw/s3/S3Resume.c`).  *Why:* an OS that resumes on bare metal will
 execute emulated instructions on hardware that raises `#UD` for them; resume
 has to happen under VMX or not at all.
@@ -583,7 +583,7 @@ than booting a guest on an emulator whose answers stopped matching the oracle.
 Every fatal route paints an 80x25 text screen directly into the VGA text buffer
 at `0xB8000`, with the failing path, POST code, CPU, VMCS/shadow RIP, CR0/CR3/
 CR4/EFER, the last exit reasons and the last boot milestone, then freezes; the
-paint is gated by `PcdSse42HvPanicScreen` (TRUE) and the platform reset by
+paint is always compiled in and enabled, and the platform reset is gated by
 `PcdSse42HvPanicReset` (FALSE), so a fault leaves the evidence on screen.
 
 The text buffer is only visible while the display is in a VGA text mode.  After
@@ -1548,6 +1548,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |

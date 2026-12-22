@@ -1144,10 +1144,10 @@ SELECTED=SVM, identity map, deferred launch, VMRUN, and the guest's execution)
 and reports the KAT as `n/a` instead of a total.  The instruction-level KAT
 remains the VT-x arms' evidence; this is stated, not papered over.
 
-**The VT-x S3 legacy leg's wake chain.**  `prepare-ovmf.ps1` sets
-`PcdSse42HvS3WakeChain` for `s3legacy` (the global default is FALSE);
-`s3launcher` keeps it FALSE because the PI boot-script path does not use the
-wake chain.  This is independent of the AMD back-end: both VT-x S3 legs pass
+**The VT-x S3 legacy leg's wake chain.**  The FACS wake chain is always compiled
+in and armed whenever the PI protocol is absent and the FACS is usable; there is
+no build switch.  `s3launcher` takes the PI boot-script path, which does not use
+the wake chain.  This is independent of the AMD back-end: both VT-x S3 legs pass
 (`armed=1`, 1/1 AP parked and re-parked, the real OUT, the guest entered at its
 vector).
 **Not proven.**  Any AMD silicon (no AMD board has ever run this driver), a
@@ -5019,6 +5019,7 @@ cover the tokens that were removed in place (not carried by a moved paragraph).
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |

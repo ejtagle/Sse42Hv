@@ -3904,12 +3904,6 @@ S3ResumePrepare (
               "has no PI S3 boot-script stack, so the PI resume path cannot re-arm "
               "the hypervisor; trying the FACS wake chain instead\n", Status));
     }
-    if (!FeaturePcdGet (PcdSse42HvS3WakeChain)) {
-      DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] S3: wake chain DISABLED by PcdSse42HvS3WakeChain - "
-              "S3 stays REFUSED and \\_S3 is removed\n"));
-      return Status;
-    }
     Status = S3WakeChainAllocate ();
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR,

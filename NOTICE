@@ -88,8 +88,8 @@ machine does and are part of the same honesty requirement.
 * **ACPI.**  `Sse42HvAcpiApplyS3Policy` removes `\_S3` from the ACPI namespace
   when S3 is not armed, and writes to the PM1a_CNT sleep port are trapped so
   the driver can tear VMX down before the platform loses power
-  (`AcpiSleep.c`, `S3Resume.c`, `VmxExit.c`).  With `PcdSse42HvS3WakeChain`
-  the driver takes ownership of the FACS wake vector and publishes its own
+  (`AcpiSleep.c`, `S3Resume.c`, `VmxExit.c`).  When the firmware has no PI S3
+  stack the driver takes ownership of the FACS wake vector and publishes its own
   wake stub (`S3Resume.c`).
 * **MADT rewrite.**  The processor list is truncated to the CPUs actually
   virtualized, and in the x2APIC profile type-0 entries become type-9
