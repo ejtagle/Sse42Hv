@@ -1828,7 +1828,8 @@ Sse42HvAcpiScanAccountingSelfTest (
 //      ACPI specification fixes and whose port this file already parses for
 //      the sleep-state policy;
 //   2. CPUID.15H (core crystal clock * EBX/EAX), then CPUID.16H (base MHz);
-//   3. the 3.2 GHz default, which over-waits on every slower part.
+//   3. the top of the band (5 GHz) as the default: over-waits for every part
+//      inside the band (the old 3.2 GHz constant did so only below 3.2 GHz).
 //
 // A measured rate outside 0.5..5 GHz is treated as a broken reference, not as
 // a CPU: the emulator's virtual TSC advances at its instruction rate (~MHz),
@@ -1862,7 +1863,7 @@ TscCalibSourceName (
     case SSE42HV_TSC_SRC_PM_TIMER: return "ACPI PM timer";
     case SSE42HV_TSC_SRC_CPUID15:  return "CPUID.15H crystal";
     case SSE42HV_TSC_SRC_CPUID16:  return "CPUID.16H base MHz";
-    default:                       return "conservative 3.2 GHz default";
+    default:                       return "conservative 5 GHz default";
   }
 }
 
@@ -1951,6 +1952,21 @@ Sse42HvTscPublish (
 {
   VmxHostSyncScalar (&mTscTicksPerMs, sizeof (mTscTicksPerMs));
   VmxHostSyncScalar (&mTscCalibSource, sizeof (mTscCalibSource));
+}
+
+/**
+  TRUE when mTscTicksPerMs came from a real reference (ACPI PM timer, CPUID.15H
+  or CPUID.16H), not from the conservative band-top default.  Callers that
+  need a real wall-clock wait (the SVM AP park) use the TSC only when this is
+  TRUE: the emulator's virtual TSC is rejected by the band and keeps its fixed
+  pause budget.
+**/
+BOOLEAN
+Sse42HvTscIsCalibrated (
+  VOID
+  )
+{
+  return (BOOLEAN)(mTscCalibSource != SSE42HV_TSC_SRC_CONSTANT);
 }
 
 //
@@ -2199,9 +2215,10 @@ Sse42HvTscCalibrate (
   if (Source == SSE42HV_TSC_SRC_CONSTANT) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] TSC: no usable reference (no ACPI PM timer, no "
-            "CPUID.15H/16H) - keeping the conservative 3.2 GHz default "
-            "(%lu ticks/ms): every teardown wait over-runs on a slower part, "
-            "which is the safe direction\n", TicksPerMs));
+            "CPUID.15H/16H) - keeping the conservative 5 GHz default "
+            "(top of the band, %lu ticks/ms): every teardown wait over-runs "
+            "for any part inside the band, which is the safe direction\n",
+            TicksPerMs));
   } else {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] TSC calibrated: %lu Hz = %lu ticks/ms via %a\n",

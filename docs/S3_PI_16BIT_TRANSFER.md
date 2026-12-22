@@ -145,20 +145,21 @@ unchanged, and its `PE=0` re-entries still take `VmxEnterWakeVm86`.
 
 The VM86 unhandled-`#GP` skip policy is still the fallback for firmware thunks.
 It now counts **consecutive** skips per CPU - any exit that is not itself a skip
-resets the streak - and at **4096** consecutive skips it halts with a marker of
+resets the streak - and at **65536** consecutive skips it halts with a marker of
 its own:
 
 ```
-[Sse42Hv] VM86: *** RUNAWAY SKIP LOOP - 4097 CONSECUTIVE unemulated #GP skips
+[Sse42Hv] VM86: *** RUNAWAY SKIP LOOP - 65537 CONSECUTIVE unemulated #GP skips
 (last rip=..., rflags=..., cr0=..., efer=..., vm86=.../.../...) - halting: a
 skip loop is not progress ***
 ```
 
-The threshold is far above the largest *measured legitimate* run (800 skips of
-one BIOS instruction, before that instruction was emulated), so it can only fire
-on a loop that is not progressing, and the log distinguishes it from the
-per-site `skipping N byte(s)` lines and from the periodic `still skipping`
-summary.
+The threshold is 80x the largest *measured legitimate* run (800 skips of one
+BIOS instruction, before that instruction was emulated) so another board
+firmware's longer legitimate sequence passes, and well below the 721,800
+one-byte skips of the S3 defect it exists to stop.  The log distinguishes it
+from the per-site `skipping N byte(s)` lines and from the periodic `still
+skipping` summary.
 
 ## 5. The PI path, complete
 

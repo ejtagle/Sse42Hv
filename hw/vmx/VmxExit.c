@@ -4439,11 +4439,15 @@ STATIC UINT32             mVm86SkipDetails;
 // skips - the streak is reset by any exit that is not itself a skip - and halt
 // once it is longer than any legitimate thunk's.  The log then says "RUNAWAY",
 // not "still skipping", and the machine stops instead of pretending to advance.
-// The threshold is far above the largest measured legitimate run (800 skips of
-// a single BIOS instruction, before that instruction was emulated) so it can
-// only fire on a loop that is not progressing.
+// The threshold is 65536: 80x the largest measured legitimate run (800 skips
+// of a single BIOS instruction, before that instruction was emulated) so a
+// different board firmware with a longer legitimate sequence still passes, and
+// well below the 721,800 one-byte skips in 550 s of the S3 defect it exists to
+// stop.  (v64 used 4096, only 5x the measured run - a margin for that one
+// firmware, not for hardware in general.)  It still HALTS rather than only
+// logging: a skip loop is not progress and would otherwise hang silently.
 //
-#define SSE42HV_VM86_SKIP_RUNAWAY  4096
+#define SSE42HV_VM86_SKIP_RUNAWAY  65536
 STATIC UINT32             mVm86SkipStreak[SSE42HV_MAX_VCPU];
 STATIC UINT8              mVm86SkipPending[SSE42HV_MAX_VCPU];
 // One-shot log for the S3 wake guest's VM86 HLT idle (the `hlt; jmp $` loop
@@ -14656,7 +14660,47 @@ STATIC UINT32 mCr3Reasserts[SSE42HV_MAX_VCPU];
 //
 #define PDPT_RESERVED_MASK   0x1E6ULL                       // bits 1,2,5,6,7,8
 #define PDPT_ADDR_MASK       0x000FFFFFFFFFF000ULL          // bits 51:12
-#define PDPT_MAX_RAM         0xE0000000ULL                  // below the PCI/LAPIC MMIO hole
+//
+// v61: the exclusive upper bound of guest RAM below 4 GiB.  This used to be
+// the fixed 0xE0000000 "below the PCI/LAPIC MMIO hole" - a property of one
+// board's memory map, not of x86.  A real 4 GiB G41 board places TOLUD at
+// 0xC0000000-0xE0000000, so a 32-bit PAE CR3 in the PCI window *below* the old
+// bound would have been treated as a PDPT page and rewritten (and a valid
+// PDPT above the old bound rejected).  The bound is now the top of RAM the
+// firmware memory map reports, captured at boot by Sse42HvCapturePdptRamMax()
+// in DxeMain.c.  The fallback is the historical value, and the LAPIC's MMIO
+// page is never RAM, so the bound is capped below it.
+//
+#define PDPT_RAM_MAX_FALLBACK  0xE0000000ULL
+#define PDPT_RAM_MAX_HARD_CAP  0xFEE00000ULL
+
+STATIC UINT64 mPdptRamMax = PDPT_RAM_MAX_FALLBACK;
+
+/**
+  Set the exclusive upper bound of guest RAM below 4 GiB.
+
+  Called once at driver entry from the UEFI memory map (see
+  Sse42HvCapturePdptRamMax in DxeMain.c).  Values below 1 MiB are ignored (the
+  fallback stays); values above the LAPIC page are capped to it.
+
+  @param[in] RamMax  Exclusive upper bound of RAM, from the firmware map.
+**/
+VOID
+VmxSetPdptRamMax (
+  IN UINT64  RamMax
+  )
+{
+  if (RamMax < 0x100000ULL) {
+    return;
+  }
+  if (RamMax > PDPT_RAM_MAX_HARD_CAP) {
+    RamMax = PDPT_RAM_MAX_HARD_CAP;
+  }
+  mPdptRamMax = RamMax;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] PDPT RAM bound: 0x%lx exclusive (firmware memory map, "
+          "top of RAM below 4 GiB)\n", mPdptRamMax));
+}
 
 STATIC UINT32 mPdptSanitized[SSE42HV_MAX_VCPU];
 //
@@ -14733,7 +14777,7 @@ VmxLegacyPdpteIsDecoded (
   // pages live; a page directory is only inspected, never written, by this
   // function.
   //
-  if (Base == 0 || (Base >= PDPT_MAX_RAM)) {
+  if (Base == 0 || (Base >= mPdptRamMax)) {
     return FALSE;                 // a page directory must be in guest RAM
   }
   return TRUE;
@@ -14850,7 +14894,7 @@ VmxSanitizeLegacyPdpt (
   // such an address could reprogram a device instead of clearing PDPTE
   // reserved bits.  Skip it and let the entry check fail normally.
   //
-  if ((UINTN)Pdpt >= PDPT_MAX_RAM) {
+  if ((UINTN)Pdpt >= mPdptRamMax) {
     return;
   }
   if ((UINTN)Pdpt < 0x100000) {

@@ -241,6 +241,17 @@ Sse42HvTscMsToTicks (
   IN UINT64  Milliseconds
   );
 
+//
+// TRUE when AcpiSleep.c measured the TSC against a real reference (ACPI PM
+// timer or CPUID.15H/16H); FALSE on the Bochs rig, whose virtual TSC is
+// rejected by the plausibility band.  The AP waits below use the TSC only when
+// it is TRUE.
+//
+BOOLEAN
+Sse42HvTscIsCalibrated (
+  VOID
+  );
+
 extern UINTN
 VmxInitApicIdMap (
   IN EFI_MP_SERVICES_PROTOCOL  *MpServices
@@ -1131,13 +1142,18 @@ SvmApPrepareLaunch (
 }
 
 /**
-  Busy-wait for a number of milliseconds with a fixed pause count.
+  Busy-wait for a number of milliseconds.
 
-  Not the TSC: under the Bochs rig the driver's TSC-millisecond calibration is
-  wildly slower than real time (a 10 ms wait stretched to tens of seconds), and
-  this path must not depend on a calibration made for a different clock.  The
-  counts are generous for silicon and cheap in the emulator; they only space
-  the architectural INIT-SIPI-SIPI sequence.
+  On hardware this uses the calibrated TSC - a real wall-clock reference
+  measured at boot against the ACPI PM timer or CPUID.15H/16H.  Under the
+  Bochs rig the calibration is rejected (the virtual TSC advances at the
+  instruction rate, not at a CPU frequency), so a TSC wait there is wildly
+  slower than real time (a 10 ms wait stretched to tens of seconds).  The
+  fixed pause count is the RIG FALLBACK only: it is not a hardware time base
+  (PAUSE latency is implementation-defined), so it must not be what the
+  silicon path depends on.
+
+  The wait only spaces the architectural INIT-SIPI-SIPI sequence.
 **/
 STATIC
 VOID
@@ -1145,7 +1161,16 @@ SvmApWaitMs (
   IN UINT32  Milliseconds
   )
 {
-  UINTN  Spin;
+  UINTN   Spin;
+  UINT64  Deadline;
+
+  if (Sse42HvTscIsCalibrated ()) {
+    Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (Milliseconds);
+    while ((INT64)(AsmReadTsc () - Deadline) < 0) {
+      CpuPause ();
+    }
+    return;
+  }
 
   for (Spin = 0; Spin < (UINTN)Milliseconds * 200000u; Spin++) {
     CpuPause ();
@@ -1163,14 +1188,29 @@ SvmApWaitForValue (
   IN UINT32            TimeoutMs
   )
 {
-  UINTN  Spin;
+  UINTN   Spin;
+  UINT64  Deadline;
 
   //
-  // A fixed pause budget, for the same reason SvmApWaitMs does not use the
-  // TSC.  The loop returns as soon as the field reaches the value; the bound
-  // only decides how long a failed park is given before it is called a
-  // failure.
+  // A real TSC when the boot calibration found one; otherwise the rig's fixed
+  // pause budget (see SvmApWaitMs).  The loop returns as soon as the field
+  // reaches the value; the bound only decides how long a failed park is given
+  // before it is called a failure.
   //
+  if (Sse42HvTscIsCalibrated ()) {
+    Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (TimeoutMs);
+    for (;;) {
+      if (*Field == Expected) {
+        return TRUE;
+      }
+      if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
+        break;
+      }
+      CpuPause ();
+    }
+    return (BOOLEAN)(*Field == Expected);
+  }
+
   for (Spin = 0; Spin < (UINTN)TimeoutMs * 200000u; Spin++) {
     if (*Field == Expected) {
       return TRUE;

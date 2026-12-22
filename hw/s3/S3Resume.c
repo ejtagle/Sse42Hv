@@ -851,8 +851,9 @@ LapicSendIpi (
   //
   // v48 (audit F-11): the bound is TIME, not a loop count.  The old
   // 20,000,000-iteration loop was ~70-100 ms of VMX root with IF=0 on a
-  // wedged LAPIC, and scaled with the host clock.  ~1 ms at the conservative
-  // 3.2 GHz tick rate is enough for an architectural ICR handshake and never
+  // wedged LAPIC, and scaled with the host clock.  Sse42HvTscMsToTicks (1)
+  // uses the calibrated ticks-per-ms (the band-top default without a
+  // reference), which is enough for an architectural ICR handshake and never
   // holds root for a SIPI window.
   //
   Start = AsmReadTsc ();
