@@ -298,3 +298,28 @@ Each design doc names its own model limits; this list is the common ones.
   branch.** Once a fix or improvement is proved by its gate (the marker, on
   the same commit), open the PR and merge it; then delete the branch (local
   and remote). A green branch left unmerged is not finished work.
+
+## 11. Documentation policy — current state up front (2026-12-21)
+
+The reader must be able to read the top of a document and know the current
+state.  A document that states a fact and then corrects it further down forces
+the reader to reconstruct the state themselves; that is unacceptable.  Rules:
+
+- **The body states only the current state.**  When a fact changes, edit the
+  statement in place to the new fact.  Do not leave the old fact standing with
+  a "was / no longer / superseded / corrected" note attached to it in the body.
+- **History moves to the end.**  Dated narrative ("what was true, then what
+  changed") belongs in a **Document history** table at the end of the document:
+  `| Date | Revision | What changed |`, generated from `git log --follow`.  A
+  correction that carries real information (a counterfactual, a measured cause)
+  is kept as one line in that history, not deleted — move, never destroy.
+- **No stacked status sections.**  A document has exactly one current-state
+  section.  "Current status (date A)" followed by "Current status (date B)" is
+  the defect this policy exists to remove.
+- **Historical records are exempt, not rewritten.**  `docs/V*.md`,
+  `hw/docs/project/*.md`, `SESSION_HANDOFF.md` and the audit/fix records are
+  records of a past state on purpose.  They get a one-line banner at the top
+  ("historical record — for the current state see …") and are never restated as
+  current.  Do not "fix" them into current-state documents.
+- **Truth hierarchy on conflict:** `README.md` §8, `docs/CAPABILITIES.md` and
+  `docs/CI.md` win over design docs; design docs describe the design as built.
