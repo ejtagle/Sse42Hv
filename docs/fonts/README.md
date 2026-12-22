@@ -374,3 +374,13 @@ Third-party asset: **not** covered by BSD-2-Clause-Patent, **not** covered by
 (`hw/fonts/gfxpack/ImportBDF.cpp`, `hw/fonts/gfxdecode`,
 `hw/release/bootmenu/`) remains first-party under its own licence; only the
 glyph data carries the Adobe/DEC terms.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
+| 2026-12-07 | `1db7019` | feat(bootmenu): unlink the four legacy font faces from the binary |
+| 2026-12-07 | `eed00aa` | feat(bootmenu): Helvetica BDF faces, styled key hints, measured table columns |
+| 2026-12-07 | `f625d6f` | fix(bootmenu): circular logo crop and a proportional body face |
+| 2026-12-07 | `97a81fc` | feat(bootmenu): proportional antialiased text, GfxPack fonts, JPEG logo |

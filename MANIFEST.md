@@ -354,3 +354,25 @@ is running, stop it before re-verifying (the images are writable by Bochs).
 
 Nothing under `bochstest\`, `out\`, `clover_*\`, `edkenv\` or `tmp\` was moved
 or deleted; every import was a copy into `work\Sse42HvDxe`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
+| 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | `2b1746e` | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-10 | `1771405` | duet: fail the build when PostBuild cannot assemble the loader |
+| 2026-12-10 | `0072853` | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-09 | `caa1d41` | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | `5abb4dc` | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | `99f0f05` | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-08 | `f5eec94` | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | `a8cee0f` | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-07 | `bec5098` | feat(install): GPT/ESP boot chain - stage 1, and install/verify/repair on the menu |
+| 2026-12-07 | `c3d198d` | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-06 | `d3a4473` | hw/clover: pin the Clover and OpenCorePkg baselines, recover the Clover patch series |
+| 2026-12-06 | `002d44e` | MANIFEST: add reproducible tree digests for EDK2, Bochs and Clover |
+| 2026-12-06 | `5064db0` | MANIFEST: correct DUET script count and committed payload size |
+| 2026-12-06 | `906766c` | hw/blobs: add small irreplaceable binaries and the large-artifact manifest |

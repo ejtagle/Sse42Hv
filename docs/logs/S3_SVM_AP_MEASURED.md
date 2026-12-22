@@ -55,3 +55,10 @@ Defects found on the way (all in the AMD-V/S3 path, all fixed here):
   field zero.  The re-park now restores VMMCALL + RIP=0 before the SIPI.
 * `SvmDisable()` wrote the saved EFER with LMA set, a #GP (LMA is read-only);
   reached when a launch guest stops and the host unwinds.  LMA is masked now.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
+| 2026-12-11 | `2326133` | s3: survive the package reset - FACS hook, AMD-V resume, AP re-park |

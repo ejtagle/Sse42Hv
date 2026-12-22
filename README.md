@@ -176,14 +176,10 @@ the host.  There are two containers:
   (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`), with
   `MpInitChangeApLoopCallback() done!`; the pre-pin tree reproduced 810/1164 on
   the same rig, and the move is I/O only, from the added pre-`VMRUN` work and
-  boot timing - not a changed guest path (§16.5.1).  **The launch VMCB now
-  intercepts `#UD`:** it used to carry `InterceptExceptions=0`, so a `POPCNT` in
-  the OS-facing guest took the firmware's X64 `#UD` dump instead of the
-  emulator.  Until that fix, M3 demonstrated the launch; it did not demonstrate
-  emulation on the launched CPU.  The guest now sees **one** CPU by design - the
-  MADT and CPUID topology are pinned to the one virtualized BSP and the launch
-  refuses if it cannot prove it (`guest_visible_cpus <= virtualized_cpus`) - and
-  the guest-side proof, run as the launched guest, reads `enabled=1 of 2`,
+  boot timing - not a changed guest path (§16.5.1).  **The launch VMCB
+  intercepts `#UD`** (`InterceptExceptions` bit 6), so a `POPCNT` in the
+  OS-facing guest takes the emulator, not the firmware's X64 `#UD` dump.  The
+  guest-side proof, run as the launched guest, reads `enabled=1 of 2`,
   sees `CPUID.1H:ECX[20]=0` and still gets `popcnt(0x12345678)=13` and
   `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4`, then prints `AP proof PASS`.  A
   production OS honouring `Enabled=0` is **inferred**, not measured.  No OS has
@@ -695,10 +691,8 @@ The per-CPU VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks) and
 the identity page tables are allocated separately below 4 GiB in
 `EfiReservedMemoryType` by `VmxHostPrepare()`; the AMD-V backend builds its own
 identity map and adopts the shared copy through `SvmHostAdoptImageCopy()`.  The
-late-copy fallback that `VmxHostPrepare()`/`SvmHostPrepare()` used to carry was
-removed in commit `adcf029`: the entry point returns before the body when the
-early copy fails, so it was dead code and the last remnant of the two-image
-design.
+late-copy fallback is gone (commit `adcf029`): the entry point returns before
+the body when the early copy fails, so the two-image design has no remnant.
 
 **Layout sensitivity (measured).**  The WinPE-arm build is a DEBUG OVMF build of
 the driver, and its loaded image size has a hard effect on the WinPE VT-x cell:
@@ -1119,8 +1113,8 @@ Bochs builds with `configure && make` and the firmware with EDK II's CLANGPDB
 toolchain.  The rig boot reports `[KAT] === Summary: 269 passed, 0 failed ===`
 on Penryn and the same total on Merom, where every SSE4.1/SSE4.2/POPCNT/XSAVE
 probe is emulated.  The verbose guest self-test runs in VMX non-root (its
-CPUID.0BH.1 expectation is now derived from the published vCPU set - one vCPU
-means shift 0 - instead of the hard-coded 4 that used to kill the boot), as do
+CPUID.0BH.1 expectation is derived from the published vCPU set - one vCPU
+means shift 0 - not hard-coded to 4), as do
 the deferred VMLAUNCH, the launcher's `Sse42HvDxe` CPUID vendor leaf and the
 no-crash check.
 
@@ -1376,11 +1370,10 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   fails (or a gate refuses) and any AP is already virtualized,
   `Sse42HvRefuseOrFailStop` tears the APs down and POST-halts (0xE3) rather than
   returning a split machine; only a machine with no AP launched continues
-  natively.  The duplicate final gate inside `Sse42HvDeferredLaunch` used to
-  return before that fail-stop (audit N-3).  It is fixed: that gate now calls
+  natively.  The final gate inside `Sse42HvDeferredLaunch` calls
   `Sse42HvRefuseOrFailStop` itself, so an AP-virtualized machine POST-halts on
-  either refusal point.  The test-only `PcdSse42HvTestForceRefuse` now injects
-  at the deferred gate (the entry-time gate used to shadow it) and the failtest
+  either refusal point.  The test-only `PcdSse42HvTestForceRefuse` injects
+  at the deferred gate (the entry-time gate does not shadow it) and the failtest
   image proves the AP teardown + POST 0xE3 there; the shipped PCD value stays
   FALSE.
 * **Graphics-mode panic is best effort.**  The VBE query describes the mode the
@@ -1604,3 +1597,75 @@ If this project saved your old machine from becoming e-waste or helped you in yo
 ---
 
 Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: in-body correction notes rewritten as current-state statements; history table added. |
+| 2026-12-21 | `c88ea48` | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | `91440b3` | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |
+| 2026-12-20 | `43c46a1` | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-18 | `bf7baf8` | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-16 | `06430c3` | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
+| 2026-12-16 | `dc623d3` | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |
+| 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | `81c8884` | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | `2b1746e` | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | `c1899dc` | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | `7dfb2b1` | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | `7b01247` | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-12 | `4d49bc6` | docs: correct the four claims the KAT and S3 branches superseded |
+| 2026-12-12 | `3f70745` | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-12 | `9d0e840` | ﻿kat: one vector per emulated form, and the #UD/#GP class XSAVE got wrong |
+| 2026-12-11 | `1448e04` | docs: the tier-2 rationale is arithmetic, and #UD is not a contract |
+| 2026-12-11 | `9ef195d` | docs: record why the four performance hides are hidden |
+| 2026-12-11 | `a23fadc` | docs: the goal as a three-tier contract, the two tracks, and the hides |
+| 2026-12-11 | `2c28355` | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-10 | `493c08e` | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | `0072853` | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | `1debd79` | docs(svm): record the post-merge 1164 fingerprint, its bisected cause and the SVM limits |
+| 2026-12-09 | `caa1d41` | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | `5abb4dc` | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | `894e2da` | fix(duet): restore the legacy-USB handoff PCD; ship the USB diagnostic |
+| 2026-12-09 | `99f0f05` | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-09 | `ffa4d29` | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | `a555ded` | fix(ci): the ACPI PCI window, so the Linux console reaches the capture |
+| 2026-12-09 | `243ddec` | docs: record the measured CI result and correct the Linux arm status |
+| 2026-12-09 | `071d015` | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-08 | `f5eec94` | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | `a8cee0f` | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-08 | `b7eead9` | docs(screenshots): current menu and install-flow screens, captured through the fixed hook |
+| 2026-12-08 | `7e53955` | fix(linux-guest): publish type_of_loader, and gate the 2-CPU arm on an observed boot |
+| 2026-12-08 | `fa06e77` | feat(release): ship the boot image compressed, byte-identically verified |
+| 2026-12-08 | `a68d72e` | test(bochs): add a Merom model and boot the driver on it |
+| 2026-12-07 | `cc4e53f` | docs(ci): count KAT rows from the code, and gate the GPT/ESP and PCI-VGA jobs |
+| 2026-12-07 | `a35e401` | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |
+| 2026-12-07 | `25a77f5` | docs(install): the user-facing flow from no OS to booting without a stick |
+| 2026-12-07 | `87cb281` | ci(bochs): build USB models into the Linux rig and un-skip the USB arm |
+| 2026-12-07 | `ec84569` | test(kat): pin every POPCNT encoding at boot |
+| 2026-12-07 | `bec5098` | feat(install): GPT/ESP boot chain - stage 1, and install/verify/repair on the menu |
+| 2026-12-07 | `c3d198d` | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-07 | `c7b69ce` | feat(bootmenu): bracketed key runs, centred status, two-line footer |
+| 2026-12-07 | `13fe4f7` | docs(pci-vga): the BDS triple fault is DUET's thunk return, not the VGA ROM |
+| 2026-12-07 | `2b190ff` | feat(banner): identity banner, graphical splash with the project logo, support page |
+| 2026-12-07 | `07b31e2` | docs(ci,readme): record run 47809771183 and the 0x90000000 blocker |
+| 2026-12-07 | `7c885ec` | fix(ci,loader,s3): boot the raw vmlinux and publish the AP park state |
+| 2026-12-07 | `effeb10` | docs(ci): record the Linux guest arms, their build evidence and their blockers |
+| 2026-12-07 | `5d737c3` | docs(readme): name the manual/nightly Windows guest arm in section 8 |
+| 2026-12-07 | `ec5ad00` | feat(release): boot manager, generic legacy-BIOS USB image and release pipeline |
+| 2026-12-07 | `a876aa3` | docs(ci): record the rebased tip's three green runs, the measured KAT 173 and the failtest proof |
+| 2026-12-07 | `3916ccb` | docs(ci): record the green Linux rig run and its numbers |
+| 2026-12-06 | `8f7e92d` | docs(ci): record the first real Linux rig run |
+| 2026-12-06 | `5df6974` | docs: do not claim a CI run that has not happened |
+| 2026-12-06 | `a1c6023` | asm: choose the x86-64 calling convention from the toolchain |
+| 2026-12-06 | `2024bb8` | docs(ci): record the real run status: verify+build green, rig blocked on GenFfs |
+| 2026-12-06 | `f26d66e` | ci: add verify/build/rig workflows, CI-only OVMF launcher, docs/CI.md |
+| 2026-12-06 | `4dc9806` | Fix Ko-fi badge link in README.md |
+| 2026-12-06 | `04427ee` | Fix Ko-fi badge link in README.md |
+| 2026-12-06 | `540dc63` | Donations 2 |
+| 2026-12-06 | `9907fa6` | Donations |
+| 2026-12-06 | `b9a355d` | docs: correct the Clover hardware record and what is rebuildable |
+| 2026-12-06 | `3c05ea4` | ﻿docs: README final revision (634 lines, sources-cited) |
+| 2026-12-06 | `ef992b2` | ﻿docs: add the project README |

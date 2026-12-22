@@ -726,3 +726,28 @@ writes `s` to the `BX_KEYINJECT` file as soon as `entries=` appears.  The raw
 menu runs in 80x25, logs `splash skipped - no GOP/VBE graphics mode`, and `S`
 shows the same support text as a paginated text page; the `BX_VGA_DUMP`
 marker is the evidence (see `banner-text-fallback.txt`).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
+| 2026-12-12 | `c1899dc` | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | `7b01247` | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-10 | `55f5618` | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | `91fbb8e` | tools(diag): derive the visibility geometry; build the 17-block diagnostic image |
+| 2026-12-10 | `4d1fb23` | fix(duet,bootmenu): enumerate a hidden PCI function 0; paint [D] on the menu's surface |
+| 2026-12-09 | `a555ded` | fix(ci): the ACPI PCI window, so the Linux console reaches the capture |
+| 2026-12-08 | `2719d22` | feat(bochs): ICH7 SPI flash controller, and the rung-1 readback arm that proves it |
+| 2026-12-08 | `b7eead9` | docs(screenshots): current menu and install-flow screens, captured through the fixed hook |
+| 2026-12-08 | `95a8778` | fix(bochs): the framebuffer capture reads the adapter, and a flat frame fails by name |
+| 2026-12-08 | `7e53955` | fix(linux-guest): publish type_of_loader, and gate the 2-CPU arm on an observed boot |
+| 2026-12-07 | `55ec662` | docs(screenshots): record the post-unlink re-capture and current sizes |
+| 2026-12-07 | `1db7019` | feat(bootmenu): unlink the four legacy font faces from the binary |
+| 2026-12-07 | `6695971` | docs(screenshots): this round's menu captures, measured layout and palette |
+| 2026-12-07 | `c3d198d` | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-07 | `f625d6f` | fix(bootmenu): circular logo crop and a proportional body face |
+| 2026-12-07 | `f20a1f4` | docs(screenshots): the missing boot-menu captures, from a real BX_VGA_RGB read |
+| 2026-12-07 | `4837231` | docs(screenshots): record the text-mode fallback marker |
+| 2026-12-07 | `2b190ff` | feat(banner): identity banner, graphical splash with the project logo, support page |
+| 2026-12-07 | `2f86a26` | docs(screenshots): version the boot captures and the wiki page with per-image claims |

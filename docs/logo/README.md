@@ -83,3 +83,11 @@ At run time the menu draws the logo at `min(width, height)/3`, capped at
 256 px: 256 px on 1024x768 and 200 px on 800x600.  Below 800x600 the logo is
 omitted and the text is kept, because the emblem's own fine print would be
 illegible; the 80x25 text fallback never draws it.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
+| 2026-12-07 | `f625d6f` | fix(bootmenu): circular logo crop and a proportional body face |
+| 2026-12-07 | `2b190ff` | feat(banner): identity banner, graphical splash with the project logo, support page |

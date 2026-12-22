@@ -130,3 +130,34 @@ not media.
   the job annotations/artifacts of the run.
 * **S3.**  The boot-menu cells are one-vCPU configurations; the project's S3
   rule requires two vCPUs, so S3 is not part of this matrix.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: history table added. |
+| 2026-12-13 | `4645055` | hardware-run: release identity on the text menu and [S]; ship the milestone log |
+| 2026-12-12 | `c1899dc` | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | `3f70745` | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-11 | `22876f4` | fix(svm): resume a guest HLT instead of ending the launch |
+| 2026-12-11 | `bb108b4` | wip(svm): guest HLT resumable - partial work recovered after sandbox restart |
+| 2026-12-10 | `493c08e` | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | `3e941c5` | fix(svm/vtx): re-arm GIF on every SVM exit; fix the VT-x AP's APIC identity |
+| 2026-12-09 | `43c4200` | fix(svm): re-arm GIF when the AP leaves SVM, so the firmware's EBS INIT can wake it |
+| 2026-12-09 | `b17abc9` | docs(svm): prove the 2-CPU gate is WaitApWakeup, not an inference |
+| 2026-12-09 | `e9756df` | fix(svm): quiesce the firmware timer before the capture launch; reach M3 |
+| 2026-12-09 | `261fdef` | feat(svm): give the launch a host stack, and name the next gate |
+| 2026-12-09 | `1462cc4` | fix(ci): hand off to ExitBootServices from ReadyToBoot, not a timer |
+| 2026-12-09 | `5d34a03` | docs(svm): commit the launcher COM1 evidence for the handoff-timer gate |
+| 2026-12-09 | `d8db01b` | docs(svm): phase 5c - 83/83, the armed launch, and the shipped-profile correction |
+| 2026-12-09 | `a555ded` | fix(ci): the ACPI PCI window, so the Linux console reaches the capture |
+| 2026-12-09 | `697926c` | docs(svm): phase 4 - CR intercepts and the CR0.PG illusion |
+| 2026-12-09 | `7eea7e9` | feat(svm): backend paging hook, M3a, EVENTINJ and the length decoder |
+| 2026-12-09 | `03df8e9` | feat(svm): per-CPU VMCB/HSAVE, exit trampoline, and M2 |
+| 2026-12-08 | `7e53955` | fix(linux-guest): publish type_of_loader, and gate the 2-CPU arm on an observed boot |
+| 2026-12-07 | `3465ad1` | docs(ci): record the BMI2 root cause, the handoff log and the trace evidence |
+| 2026-12-07 | `4961c7c` | fix(ci): build the guest for the emulated Penryn - BMI2 was killing the kernel |
+| 2026-12-07 | `e3ad39e` | docs(matrix): record the WinPE cell - bootmgr ran, the console did not |
+| 2026-12-07 | `2f5001c` | docs(matrix): record run 47861236365 - the RC chain passes, the kernel stops silent |
+| 2026-12-07 | `dead5ff` | ci(matrix): accept the choco NASM version string; record the local handoff run |
+| 2026-12-07 | `8bb05a5` | ci(matrix): boot the release-candidate image with Linux and WinPE payload disks |

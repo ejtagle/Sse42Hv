@@ -132,19 +132,19 @@ reaching the menu:
   controllers, USB mass storage, SATA/AHCI/ATA/SCSI and ISA floppy drivers are
   removed from the FV.  The standard `DiskIo -> Partition -> FAT` stack
   therefore mounts the volume the BIOS booted from through the only path the
-  board has ever proved, with no native stack to disagree about it; 0003's
-  single-drive `BiosBlockIoDxe` is retained in the series for provenance but is
-  no longer in the FV;
+board has ever proved, with no native stack to disagree about it; 0003's
+single-drive `BiosBlockIoDxe` is retained in the series for provenance and is
+not in the FV;
 * **0006**, the BDS EndOfDxe signal.  Without it `SecurityStubDxe`'s
   third-party-image deferral rejects every image outside the DUET firmware volume
   with `EFI_ACCESS_DENIED`, which includes `\Sse42HvDxe.efi` on the ESP - so the
   menu can exist but the driver cannot be loaded;
 * **0007**, the `BiosVideoThunkDxe` `EFLAGS` fix.  On a machine whose graphics is
   a **PCI** VGA (the target board's G41 IGD), `BiosVideo` binds and calls
-  `INT 10h` through its 16-bit thunk; the thunk's return path used to pop an
-  uninitialised `EFLAGS` with `TF=1` and triple-fault BDS.  That is the current
-  best candidate for the board's "printed `WELCOME TO EFI WORLD!` then went
-  black" symptom, and the mechanism is confirmed and fixed
+  `INT 10h` through its 16-bit thunk; the fix stops the thunk's return path from
+  popping an uninitialised `EFLAGS` with `TF=1`, which triple-faulted BDS.  That
+  is the current best candidate for the board's "printed `WELCOME TO EFI WORLD!`
+  then went black" symptom, and the mechanism is confirmed and fixed
   ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 
 The other four are about persistence and build shape rather than reaching the
@@ -170,13 +170,12 @@ path.  That is deliberate on this board: the AMI legacy-USB support owns the
 controller before DXE starts, so a native DUET USB stack would not see the
 stick anyway.
 
-The first version of that driver was read-only and was reverted: a read-only
-block device made the menu's configuration save, the GPT/ESP installer and
-FSVariable's `\EFIVAR.BIN` discovery read-only too (`NVF: flush ... raw=0`).
-The re-land is read-write from the start, latches `Media.ReadOnly` only when
+That driver is read-write from the start, latches `Media.ReadOnly` only when
 the BIOS itself reports write protection, and resets the drive after a write
-so a later read cannot come from the BIOS's cache.  The `NVF` arm in `rig.yml`
-is the permanent gate for the part that regressed.
+so a later read cannot come from the BIOS's cache.  A read-only block device
+would make the menu's configuration save, the GPT/ESP installer and
+FSVariable's `\EFIVAR.BIN` discovery read-only too (`NVF: flush ... raw=0`).
+The `NVF` arm in `rig.yml` is the permanent gate for that path.
 
 The practical consequence for the harness is that a USB backing-file swap is
 seen by **the same** block device and FAT mount, which is exactly what the deep
@@ -217,7 +216,7 @@ ACPI tables or the memory map.  Its order is fixed:
 
 1. find `\Sse42HvDxe.efi` on the running volume (or any volume that carries it),
    `LoadImage` it, `StartImage` it, and check the returned status **and** that
-   the hypervisor protocol is now present;
+   the hypervisor protocol is present;
 2. if any of that fails, print `DRIVER FAILED - not starting anything` and halt -
    no menu, no guest.  A machine where the hypervisor is not live never reaches
    a screen that looks like success;
@@ -234,8 +233,8 @@ graphical page is drawn only after `StartHypervisor()` returned success, so a
 failed driver cannot be followed by a menu.
 
 The manager never calls `ExitBootServices`, so the hypervisor's deferred launch
-still happens exactly where it did before: inside the *selected loader's*
-`ExitBootServices` ([`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md)).
+happens inside the *selected loader's* `ExitBootServices`
+([`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md)).
 
 ## 6. The driver, and the handoff
 
@@ -277,3 +276,25 @@ open observation.
 [`README.md` §4.5](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#45-boot-chain).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* 0003's single-drive `BiosBlockIoDxe` is retained in the series for provenance but is no longer in the FV.
+* The `BiosVideoThunkDxe` return path used to pop an uninitialised `EFLAGS` with `TF=1` and triple-fault BDS.
+* The first version of that driver was read-only and was reverted: a read-only block device made the menu's configuration save, the GPT/ESP installer and FSVariable's `\EFIVAR.BIN` discovery read-only too (`NVF: flush ... raw=0`).
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | 99f0f05 | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-08 | f5eec94 | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | a8cee0f | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

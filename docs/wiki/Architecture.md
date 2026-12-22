@@ -129,9 +129,7 @@ every run whose `SizeOfImage` was `0x127000` failed stage 4 at the same guest
 point (CPU0 XGETBV, then a broadcast NMI; no console, no marker, no ladder) and
 every run whose `SizeOfImage` was `<= 0x126000` passed.  The failing layout puts
 the copy at `0xBEACE000` (original image `0xBEBF5000..`); the passing layout
-puts it at `0xBEAD0000` (original `0xBEBF6000..`).  This was first bisected on
-2026-12-17: a CR-exit trace in SVM-only code pushed the image over the boundary
-and broke the VT-x cell; deleting the trace restored it (`edc9179` -> `979a95f`).
+puts it at `0xBEAD0000` (original `0xBEBF6000..`).
 The mechanism behind the boundary is still unknown (the failing and passing
 guest logs are identical up to the crash); the working rule is to check the
 WinPE-arm image's `SizeOfImage` after a change and bisect before calling a
@@ -217,9 +215,8 @@ classified by one pure function, `VmxThunkCr0Action()`
 A wrong answer refuses the launch.  The transitions are counted and logged, so a
 board that never does this reports zero and a board that does shows the counts.
 
-Getting the paging-on case wrong is not hypothetical: the old model mistook
-SeaBIOS's `PE=1/PG=0` write for the thunk returning, which is why the nested
-phase exists and why the refusal is loud.
+The paging-on case is not hypothetical: SeaBIOS issues `PE=1/PG=0`, which is why
+the nested phase exists and why the refusal is loud.
 
 ## 7. Interrupts, APs and the park VMCSs
 
@@ -298,8 +295,8 @@ at all.
 
 Multi-vCPU S3 is armed like any other configuration: the resume re-parks every
 AP, so the arm does not depend on the vCPU count and there is no separate PCD for
-it (both legacy S3 PCDs were deleted on 2026-12-12).  Real-hardware multi-vCPU
-resume is still unvalidated - the 2-CPU cycle is proved in Bochs only
+it.  Real-hardware multi-vCPU resume is still unvalidated - the 2-CPU cycle is
+proved in Bochs only
 ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)).
 
 ## 10. The KAT gates: fail closed, refuse to launch
@@ -365,12 +362,11 @@ on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; the
 pre-pin tree reproduced 810/1164 on the same rig, so the counts moved, all of it
 I/O - the added pre-`VMRUN` work shifts boot timing, §16.5.1 of the design;
 `MpInitChangeApLoopCallback() done!` holds), and the VT-x 2-CPU control arm
-completes too (`why=ebs total=155`, marker).  **The launch VMCB now intercepts
+completes too (`why=ebs total=155`, marker).  **The launch VMCB intercepts
 `#UD` (`BIT6`)**, so the M2 emulation path applies to the OS-facing guest: a
-`POPCNT` that used to take the firmware's X64 `#UD` dump is emulated, and the
+`POPCNT` is emulated rather than taking the firmware's X64 `#UD` dump, and the
 guest-side proof shows `enabled=1 of 2` MADT entries, `CPUID.1H:ECX[20]=0`,
-`popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS`.  Before that fix M3
-demonstrated the launch; it did not demonstrate emulation on the launched CPU.
+`popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS`.
 The guest sees **one** CPU by design: the launch pins the MADT and the CPUID
 topology to the one virtualized BSP and refuses if it cannot prove it
 (`guest_visible_cpus <= virtualized_cpus`), which is a soundness property, not a
@@ -413,3 +409,27 @@ a captured screen is in
 [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* Layout sensitivity was first bisected on 2026-12-17: a CR-exit trace in SVM-only code pushed the image over the boundary and broke the VT-x cell; deleting the trace restored it (`edc9179` -> `979a95f`).
+* The old model mistook SeaBIOS's `PE=1/PG=0` write for the thunk returning.
+* Both legacy S3 PCDs were deleted on 2026-12-12.
+* Before the launch VMCB intercepted `#UD` (`BIT6`), a `POPCNT` took the firmware's X64 `#UD` dump, and M3 demonstrated the launch; it did not demonstrate emulation on the launched CPU.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 3f70745 | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-10 | 493c08e | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | 1debd79 | docs(svm): record the post-merge 1164 fingerprint, its bisected cause and the SVM limits |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |
