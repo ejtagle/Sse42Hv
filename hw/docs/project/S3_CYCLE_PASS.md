@@ -1,5 +1,8 @@
 # S3 suspend/resume cycle passes end to end
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Blocking gap **B2** is closed: the machine suspends, wakes, OVMF replays its S3
 boot script, **the hypervisor re-arms itself from that dispatch entry**, and the
 rest of the script runs as a VMX guest.

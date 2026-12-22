@@ -1,5 +1,8 @@
 # V57d — hardware panic screen, entry banner, and the "7" verdict
 
+> **Historical record.** This document records the state of the project as of revision V57 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 2026-12-05.  Tree `work\Sse42HvDxe_hw` (branch `hw-serial`, based on
 master `7314b38`; previous hardware commit `d25ef66`), private package
 `edkenv\edk2\Sse42HvHW` (`tools\build_hw.ps1`).  Deliverable

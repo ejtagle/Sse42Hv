@@ -1,5 +1,8 @@
 # E1: LANDED - see docs/E1_AP_BRINGUP_LANDED.md (HEAD be202c7) - the AP reaches start_secondary and Linux reports `smp: Brought up 1 node, 2 CPUs` on OVMF; this document is the earlier blocked-state record.
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 # Batch G - SMP/AP bring-up: E2 bisected and fixed, E1 blocked (honest gap)
 
 Status date: 2026-11-27 (evening).  Repo `work\Sse42HvDxe`, master `f872765`

@@ -1,5 +1,8 @@
 # v48 audit round — adjudication and fixes
 
+> **Historical record.** This document records the state of the project as of revision V48 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Subject: two independent audits of the same tree (`Sse42HvDxe_audit.md`,
 `Sse42Hv_hypervisor_audit_report.md`), master `684fdbe`.
 Branch: `v48-audit-lifecycle` (`work\Sse42HvDxe-v48`).

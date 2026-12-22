@@ -1,5 +1,8 @@
 # V36: the VM86 descriptor-table operand decode (Windows CPU1 SIPI triple fault)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02.  Worktree `work\Sse42HvDxe-sipi`, branch `v36-sipi-dt`, commit
 `8e86d4e` on top of master `50db1ae`.  Private package `edkenv\edk2\Sse42HvV36`
 via `tools\build_v36.ps1` (the re-root-every-INF/DSC variant).

@@ -1,5 +1,8 @@
 # V32 audit response — VM86-only interrupt exiting, production debug level, decode/sync/FPU fixes
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Branch: `v32-interrupts` in `work\Sse42HvDxe-v32`, rebased onto `47a7ba4`
 (master after the sse41-full merge + `PcdSse42HvS3TestArm`).
 Private package/build: `edkenv\edk2\Sse42HvV32` via `tools\build_v32.ps1`

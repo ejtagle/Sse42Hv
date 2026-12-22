@@ -1,5 +1,8 @@
 # V62 - the residual emulated-form KAT gaps: closure and oracles
 
+> **Historical record.** This document records the state of the project as of revision V62 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 2026-12-12.  Scope: the six residuals `docs/V61_KAT_FORM_COVERAGE.md`
 §7 named rather than fixed, plus the structural coverage that keeps them
 closed.  The KAT battery now runs **269 checks, 0 failed** on both Bochs CPU

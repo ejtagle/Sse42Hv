@@ -1,5 +1,8 @@
 # E1 landed: the SIPI AP runs the Linux trampoline and Linux brings up 2 CPUs
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status date: 2026-11-27 (late evening).  Repo `work\Sse42HvDxe`, branch
 `e1-final`, HEAD `be202c7` (six commits on top of `ea1ca99`).  Driver
 `out\Sse42HvDxe_RELEASE.efi` 180,192 B sha256

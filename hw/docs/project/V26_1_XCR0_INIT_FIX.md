@@ -1,5 +1,8 @@
 # V26-1: XCR0 must survive INIT - architectural fix, with the 0xD1 acceptance result
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: fix committed (`8798c5d` on branch `xcr0-init`, worktree
 `work/Sse42HvDxe-xcr0`); all three rigs green (KAT 105/0).
 

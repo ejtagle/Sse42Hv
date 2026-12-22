@@ -1,5 +1,8 @@
 # Parallel Bochs rig capacity
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: implemented and measured on this host (8 logical CPUs, 32 GB RAM).
 Scope: **test infrastructure only** -- no driver code is touched.
 

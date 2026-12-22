@@ -1,5 +1,8 @@
 # v32 + v33 hand-merge, and the A1/A2 isolation experiment
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Branches merged: `v32-interrupts` @ `007a641`, `v33-nmi-tsc` @ `fab92de`, both
 branched from `master` @ `47a7ba4`.  Merge worktree
 `work\Sse42HvDxe-m2` (linked worktree, private package `edkenv\edk2\Sse42HvM2`,

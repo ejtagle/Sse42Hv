@@ -1,5 +1,8 @@
 # Interrupt-window handling fixed the InvalidGuestState crash; 2-CPU S3 completes
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Root cause of the intermittent VM-entry failure
 
 The instrumentation paid off on the first try:

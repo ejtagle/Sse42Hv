@@ -1,5 +1,8 @@
 # Fast debug-log transport: guest memory ring + Bochs hook
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: implemented, measured on both Linux rigs and used to re-run one arm of
 the Windows A/B.  Serial remains the **default** transport; the ring is an
 opt-in rig instrument (`PcdSse42HvDebugTransport = 1`).

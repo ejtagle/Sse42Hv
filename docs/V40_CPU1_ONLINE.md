@@ -1,5 +1,8 @@
 # V40: the ONLINE processor count and the live INIT (CPU1 did not stay online)
 
+> **Historical record.** This document records the state of the project as of revision V40 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02.  Branch `v40-cpu1-online` (private worktree
 `work\Sse42HvDxe-cpu1`), based on `master` `8ebdbc2`.  Private package
 `edkenv\edk2\Sse42HvV40`, private build script `tools\build_v40.ps1`,

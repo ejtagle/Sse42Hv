@@ -1,5 +1,8 @@
 # CorePure64-17.1.iso: also BIOS-only, but its kernel is directly bootable
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## ISO evidence
 
 | check | result |

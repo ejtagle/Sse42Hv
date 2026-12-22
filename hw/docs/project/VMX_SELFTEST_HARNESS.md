@@ -1,5 +1,8 @@
 # VMX self-test harness (OVMF, production-like driver loading)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Why this exists
 
 The Clover BIOS chain was characterised completely (`BOCHS_TEST_RIG.md`):

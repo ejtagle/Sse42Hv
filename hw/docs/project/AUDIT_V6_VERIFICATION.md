@@ -1,9 +1,12 @@
 # Verification of the v6 Wolfdale audit against the current tree
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver 157,184 bytes, HEAD `52bd53d`.  Each claim checked in code; "fixed" cites
 the commit that closed it.
 
-## P0 — blockers
+## P0 ï¿½ blockers
 
 | # | claim | status |
 |---|---|---|
@@ -24,7 +27,7 @@ the commit that closed it.
 | 5 | Launch at ExitBootServices; bootmgfw/winload run unvirtualised | **by design** (documented); the circular-dependency risk it names is real and unchanged |
 | 6 | CR0/CR4 not adjusted to FIXED0/FIXED1 before VMXON | **open** - cheap to add, not yet done |
 
-## P1 — important
+## P1 ï¿½ important
 
 | claim | status |
 |---|---|
@@ -43,7 +46,7 @@ the commit that closed it.
 | INVD ignored | **open** (minor) |
 | Global state shared across CPUs without synchronisation | **open** |
 
-## P2 — hygiene
+## P2 ï¿½ hygiene
 
 VMCS encoding typos for unused fields (`EPT_POINTER`, `PREEMPTION_TIMER`,
 `GUEST_LINEAR_ADDR`), contradictory comments, mojibake, diagnostics in the

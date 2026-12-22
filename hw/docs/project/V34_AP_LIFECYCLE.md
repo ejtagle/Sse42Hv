@@ -1,5 +1,8 @@
 # V34: AP lifecycle — the silently disappearing CPU
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02.  Branch `v34-ap-lifecycle` (private worktree
 `work\Sse42HvDxe-ap`), based on `master` `6def30b`.  Private package
 `edkenv\edk2\Sse42HvV34`, private build script `tools\build_v34.ps1`.

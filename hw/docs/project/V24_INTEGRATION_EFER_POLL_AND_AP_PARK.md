@@ -1,5 +1,8 @@
 # V24 integration: the post-EBS RDMSR is IA32_EFER, and the 2-CPU AP park death
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 5).  Repo `work/Sse42HvDxe`, integration worktree
 `work/Sse42HvDxe_v24` (branch `v24-integration`, plus `v24-diag` for the
 diagnostic build).  Base `292429c`; `v23-fixes` tip `bb51bd1`; `xsave-osxsave`

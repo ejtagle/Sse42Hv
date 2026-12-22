@@ -1,5 +1,8 @@
 # V28: the lost CPU1 on OVMF + xAPIC — firmware AP HLT park -> WAIT_FOR_SIPI
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (evening, America/Buenos_Aires).  Repo `work\Sse42HvDxe`:
 branch `v28-ap-hlt-park` == `master` == **`eee2f4b`** (fast-forwarded from
 `v28-merge` = `f45782f`), tree clean.

@@ -1,5 +1,8 @@
 # V56 — adjudication and fixes for three new audits
 
+> **Historical record.** This document records the state of the project as of revision V56 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round: three independent source audits (v40-style `hypervisor_audit_report.md`,
 `msr-cpuid-apic-madt.md`, `AUDIT_REPORT.md`) adjudicated against the v54 merged
 tree (`f09e7da`).  Worktree `work\Sse42HvDxe_v56` (branch `v56-audit`), private

@@ -1,5 +1,8 @@
 # V37: the merge that proves CPU1, and the next exit-path levers
 
+> **Historical record.** This document records the state of the project as of revision V37 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02.  Worktree `work\Sse42HvDxe-v37` (branch `v37-merge`, merged into
 master as `33f1179`), private package `edkenv\edk2\Sse42HvV37T`, built by
 `tools\build_v37.ps1`.

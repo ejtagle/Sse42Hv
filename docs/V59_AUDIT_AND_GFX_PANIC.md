@@ -1,5 +1,8 @@
 # V59 — audit adjudication and the graphics-mode panic screen
 
+> **Historical record.** This document records the state of the project as of revision V59 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 This round adjudicates `hypervisor_audit_report_v43.md` and
 `Sse42Hv_Audit_Report_v2.md` against the tree at `d6d6c6e` + the V59 changes,
 and implements the graphics-mode panic screen those audits asked for (N-2),

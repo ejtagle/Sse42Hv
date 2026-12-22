@@ -1,5 +1,8 @@
 # Bug backlog: what is fixed, what remains
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver builds (201,408 bytes), HEAD `db1555b`.  Health gate on the rig after the
 last batch: CPUID self-test OK, VMXON OK, guest launches (no "BSP launch
 failed"), and the only failure is the known long-mode entry issue in the

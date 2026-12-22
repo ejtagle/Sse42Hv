@@ -1,5 +1,8 @@
 # WinPE round 4: the silence is ExitBootServices itself (EBS never returns)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 4).  Repo `work/Sse42HvDxe`, base `e22d8e4`, diagnostic commit
 **`292429c`** (`SSE42HV_POST_EBS_TRACE`, default 0).  Rig unchanged: OVMF (`bochstest/OVMFW.fd`
 sha256 `231C9D41…`) + Bochs 3.1 VMX=2, 2x core2_penryn_t9600, 3072 MB; guest console/firmware

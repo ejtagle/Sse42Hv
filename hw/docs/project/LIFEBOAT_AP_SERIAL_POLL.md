@@ -1,5 +1,8 @@
 # Why the OS never starts: the AP hangs polling the UART line status
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## The evidence
 
 With per-CPU exit tracing and a one-shot I/O log:

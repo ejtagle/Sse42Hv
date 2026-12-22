@@ -1,5 +1,8 @@
 # V39: final merge (v38-audit-triage + emubatch), rigs, and the Windows 2-CPU frame
 
+> **Historical record.** This document records the state of the project as of revision V39 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Both branches were based on master `18a32ee`; this document records the merge,
 the mechanical audit, the KAT reconciliation, the five rigs, and the Windows
 arm that captured the guest's own `NUMBER_OF_PROCESSORS=2` report.

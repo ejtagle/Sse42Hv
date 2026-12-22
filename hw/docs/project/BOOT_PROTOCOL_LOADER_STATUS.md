@@ -1,5 +1,8 @@
 # 32-bit boot protocol loader: implemented, stops in the mode switch
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What works (measured)
 
 ```

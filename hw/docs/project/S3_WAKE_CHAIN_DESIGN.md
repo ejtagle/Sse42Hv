@@ -1,5 +1,8 @@
 # S3 wake chaining for `Sse42HvDxe` on firmware without a PI S3 stack
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 **Design only.** No code was written or changed for this document; no machine was run.
 Everything below is derived from the sources in this workspace plus the pre-built
 `vmlinux` / `System.map` in `C:\Users\ejtagle\Downloads`.

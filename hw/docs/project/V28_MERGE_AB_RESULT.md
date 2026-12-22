@@ -1,5 +1,8 @@
 # V28: three-branch merge + Phase-2 A/B verdict
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (evening, America/Buenos_Aires).  Repo `work\Sse42HvDxe`.
 Final refs: `v28-merge` == `master` == `f45782f`, tree
 `dff1f926c2b92326c5748f3a3fa3753a04decb12`, worktree clean.  `master` was

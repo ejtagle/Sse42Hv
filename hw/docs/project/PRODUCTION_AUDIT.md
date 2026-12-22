@@ -1,5 +1,8 @@
 # Production-readiness audit — Sse42Hv on P5G41T-M LX / Wolfdale
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-23.  Scope: what exists in the driver today, what has actually
 been *measured*, and what still blocks "boots Windows 11 reliably".
 

@@ -1,5 +1,8 @@
 # V23 audit fixes — implementation and verification
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Branch `v23-fixes`, based on `292429c` (`feat(vmx): bounded post-ExitBootServices
 handoff trace`, winpe-kd's commit; the audit brief named `e22d8e4`, its parent).
 Linked worktree `work\Sse42HvDxe-v23`; private build package `Sse42HvV23`;

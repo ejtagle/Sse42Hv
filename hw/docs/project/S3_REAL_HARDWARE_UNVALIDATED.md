@@ -1,5 +1,8 @@
 # S3 on real hardware is UNPROVEN
 
+> **Historical record.** This document records the state of the project as of 2026-12-12 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 > **2026-12-12 status: the PCDs this record is about no longer exist.**
 > `PcdSse42HvS3Enable` and `PcdSse42HvS3TestArm` were deleted because
 > `S3Resume.c` had come to read them only to print them: S3 is armed from

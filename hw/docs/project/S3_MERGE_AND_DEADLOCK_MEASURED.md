@@ -1,5 +1,8 @@
 # Merge verification + the 2-CPU S3 blocker, measured
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: the merge `9d4fa1e` is verified on both rigs **after one fix** (commit
 `515aa97`, described below).  That fix is a cold-boot AP bring-up regression
 that the merge inherited from the winfix side; it is not a merge-conflict

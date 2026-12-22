@@ -1,5 +1,8 @@
 # Windows 0x5C HAL_INITIALIZATION_FAILED: the "Iommu" bugcheck is a correct HAL answer to a false x2APIC claim
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 7).  Repo `work/Sse42HvDxe`, commit **`fba0f59`**
 on top of `2a6b1d1` (branch `v25-ebs-ap-park`).  Rig: OVMF (`OVMFW.fd`
 `231C9D41…`) + Bochs 3.1 VMX=2, 2x core2_penryn_t9600; WinPE 25H2

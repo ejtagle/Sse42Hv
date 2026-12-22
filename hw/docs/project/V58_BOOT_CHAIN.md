@@ -1,5 +1,8 @@
 # V58 - real-hardware boot chain: what the "7" is, and the image set that decodes the next attempt
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 2026-12-04/05.  Tree `work\Sse42HvDxe_hw` (branch `hw-serial`).  **No
 driver code and no PCD changed this round** (the delivered driver is still the
 v57 hardware build, sha256 `62ACD4C6...D0042`, 563,584 B).

@@ -1,5 +1,8 @@
 # V54 — merge of `v53-audit`, MADT type-9 verdict, rigs and disk reclaim
 
+> **Historical record.** This document records the state of the project as of revision V54 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round: merge `v53-audit` (`69852ee`) into `master` (`b061390`) and verify it.
 Everything below was produced on the merged tree (`aa5dd8d`, i.e. `69852ee`
 plus the KAT-label follow-up) at

@@ -1,5 +1,8 @@
 # XSAVE/OSXSAVE advertisement, CPUID.0BH topology, and the VM86 snapshot audit
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 4).  Repo `work/Sse42HvDxe`.  The work was done in the
 isolated worktree `work/Sse42HvDxe_xsave` on top of `e22d8e4`:
 

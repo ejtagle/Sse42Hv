@@ -1,5 +1,8 @@
 # WinPE 25H2 blocker 3: the thunk's null call target was a null BIOS-call gate (rig defect)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 3).  Repo `work/Sse42HvDxe`, HEAD `248847f` + commit **`e22d8e4`** (the
 bounded `SPSTK` / `WPSRC` diagnostics; see section 6).  Rig unchanged:
 OVMF (private `bochstest/OVMFW.fd`, sha256 `231C9D41…`) + Bochs 3.1 VMX=2,

@@ -1,5 +1,8 @@
 # V60 - the first board run's failing KAT: `XSAVE_LEGACY_FDP`
 
+> **Historical record.** This document records the state of the project as of revision V60 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 2026-12-09.  Board: ASUS P5G41T-M LX, 45 nm Wolfdale/Penryn Core 2 Duo
 (E7500).  Image: the
 published legacy-BIOS USB image.  This is the first time the published image has

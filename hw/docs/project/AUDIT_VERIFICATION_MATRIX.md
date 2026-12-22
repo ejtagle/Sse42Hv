@@ -1,11 +1,14 @@
 # Verification against the full audit report
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Every item in the report, checked against the current tree.  "Fixed" means the
 code is changed and builds; "measured" adds rig evidence.
 
 ## 1. Critical
 
-| § | item | status |
+| ï¿½ | item | status |
 |---|---|---|
 | 1.1 | INVLPG unhandled, infinite exit loop | **fixed** - `case VmxExitReasonInvlpg` added, and a **generic RIP/RFLAGS/RSP write-back for every resume** at the end of the dispatcher, so the WBINVD/INVD case and the CPUID/XSETBV failure paths (which the report also names) can no longer lose the VMWRITE either. Measured: the kernel now executes 1113 CPUID exits and 7 #UD emulations without looping. |
 | 1.2 | AP bring-up needs EFER controls Penryn lacks | **fixed** - EFER is loaded at VM entry and the host's restored at VM exit through the **MSR-load lists** (`VmxSetGuestEfer`, `VmxEnableEferMsrLists`); `GUEST_IA32_EFER` writes are best-effort; the `SipiEmulateAndLaunch` precondition is gone. Measured: `VMX: EFER via MSR-load lists (guest=0xD00 host=0xD00)` and all APs launch. |
@@ -14,7 +17,7 @@ code is changed and builds; "measured" adds rig evidence.
 
 ## 2. High
 
-| § | item | status |
+| ï¿½ | item | status |
 |---|---|---|
 | 2.1 | single pending-interrupt slot | **fixed** - per-vCPU ring of 8 (`VmxQueueInterrupt`/`VmxPeekInterrupt`/`VmxPopInterrupt`); window exiting is cleared only when the ring is empty. |
 | 2.2 | MADT in boot-services memory | **fixed** - now `gBS->AllocatePages (EfiACPIReclaimMemory)`, which is what EDK2's AcpiTableDxe uses (the report suggested reclaim *or* NVS; reclaim is the conventional type for ACPI tables). |
@@ -46,5 +49,5 @@ code is changed and builds; "measured" adds rig evidence.
    verbose log until no re-injected #UD appears) is the plan; implementing the
    listed instructions plus KATs is mechanical but sizeable, and should be its
    own work item with the KAT harness extended first.
-2. **§2.7 shared runtime state block** - recommended redesign, no measured bug.
+2. **ï¿½2.7 shared runtime state block** - recommended redesign, no measured bug.
 3. Per-CPU x2APIC base/mode - benign per the audit.

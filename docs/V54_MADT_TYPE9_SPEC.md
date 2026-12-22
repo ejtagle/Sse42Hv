@@ -1,5 +1,8 @@
 # V54 — MADT type-9 field layout: spec verification
 
+> **Historical record.** This document records the state of the project as of revision V54 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Question raised while merging `v53-audit`: the v53 report says it "corrected"
 the Processor Local x2APIC layout to `+4 = x2APIC ID, +8 = flags,
 +12 = ACPI Processor UID`, and the merge task asserted the opposite

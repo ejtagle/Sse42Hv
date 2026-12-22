@@ -1,5 +1,8 @@
 # Building Sse42HvDxe
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 **Status: the driver builds.** `out/Sse42HvDxe_DEBUG.efi` (133,696 bytes) and
 `out/Sse42HvDxe_RELEASE.efi` (133,440 bytes) were produced from this tree by
 EDK2 with the CLANGPDB toolchain. Verified on the artifacts:

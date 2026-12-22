@@ -1,5 +1,8 @@
 # Final state
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver 153,952 bytes on `master` (`368dc43`).  Health gate: CPUID self-test OK,
 guest launches, kernel entry reached, then the documented paging wall.
 

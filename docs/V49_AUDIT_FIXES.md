@@ -1,5 +1,8 @@
 # v49 audit round — adjudication and fixes
 
+> **Historical record.** This document records the state of the project as of revision V49 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Subject: `Sse42Hv_Audit_Report.md` (v0.25.10, 2026-12-03), master `ce965c9`.
 Branch: `v49-audit-cpuid-xsetbv` (`work\Sse42HvDxe-v49`).
 Private build package: `edkenv\edk2\Sse42HvV49`, `tools\build_v49.ps1`

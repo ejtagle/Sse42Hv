@@ -1,5 +1,8 @@
 # V25: the 2-CPU `ExitBootServices` AP-park fix — real-mode CR0 view + deferred CR3
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 6).  Repo `work/Sse42HvDxe`, branch `v25-ebs-ap-park`,
 commit **`2a6b1d1`** on top of `775916b` (`v24-integration` merged into
 `master` first, fast-forward, KAT-80 baseline).  Private package

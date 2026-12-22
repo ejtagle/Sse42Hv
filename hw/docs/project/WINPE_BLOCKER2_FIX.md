@@ -1,5 +1,8 @@
 # WinPE 25H2 blocker 2: the deferred-CR3 / PG=0 illusion path was engaged wrongly (fix `cf7a3da`)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-11-30 (round 2).  Repo `work/Sse42HvDxe`, fix commit **`cf7a3da`** on top of
 `34a160a`.  Rig: OVMF (private `bochstest/OVMFW.fd`, sha256 `231C9D41…`) + Bochs 3.1 VMX=2,
 2x core2_penryn_t9600, 3072 MB, guest console COM1, driver DEBUG on COM2.
