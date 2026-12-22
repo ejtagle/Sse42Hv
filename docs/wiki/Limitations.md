@@ -173,7 +173,7 @@ final answer, not an open TODO.
   files the installer writes, not a measured arm; no UEFI firmware has been
   pointed at an installed disk.
 * **The CI Linux and WinPE boot arms** - the 2-CPU Linux arm is
-  gating and green at `a555ded`.  The x2APIC arms remain EXPERIMENTAL
+  gating and green.  The x2APIC arms remain EXPERIMENTAL
   (`continue-on-error`) and red or unproven.  A green required gate is green on
   the launcher arm while those are red.
 * **The VT-enable flow on a board** - no CMOS write and no `rdmsr(0x3A)` or
@@ -225,6 +225,7 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |

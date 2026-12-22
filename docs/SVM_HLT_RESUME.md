@@ -146,12 +146,11 @@ into `#VMEXIT(INIT)`).
   -> `AsmSvmLaunchGuest` -> `VMRUN`), and the policy flag is written in the
   relocated copy by the launch prepare itself.
 * **`Sse42HvRefusal` / CPUID overlay / VT-x**: untouched.
-* **Profiles**: no new SVM instruction, because the change is C in the
-  dispatcher.  The shipped profile (`SSE42HV_SVM_LAUNCH=0`) is still 0
-  `vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi`; the launch profile is
-  still exactly 8 (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`,
-  `clgi`).  Measured again for this commit with
-  `.github/scripts/build-profiles.ps1` and `llvm-objdump` (section 4.4).
+* **Profiles**: every profile builds the one image with
+  `SSE42HV_SVM_LAUNCH` fixed at 1; it contains exactly 8 SVM instructions
+  (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) and the
+  VMX instructions.  This change is C in the dispatcher; it adds no SVM
+  instruction (section 4.4).
 * No Bochs patch is added (the series stays at 16); the DUET series is
   untouched (13).
 
@@ -163,8 +162,8 @@ the baseline plus `hw/bochs/patches/0001..0016` and `BX_SUPPORT_SVM=1`.
 
 * Firmware: `out/rig/OVMF-ci-launcher-hlt.fd`, 4,194,304 B, SHA256
   `5D12DBD6FF8D5E6A52E80E34FCD183A490CA69E97D22914657A60944C92AE96D`.
-  Built from this tree's `hw/svm` with the driver staged at
-  `SSE42HV_SVM_LAUNCH=1` and the launcher's test-only `CI_LAUNCHER_HLT_IDLE`
+  Built from this tree's `hw/svm` with the AMD-V back-end always compiled in
+  (`SSE42HV_SVM_LAUNCH` is fixed at 1) and the launcher's test-only `CI_LAUNCHER_HLT_IDLE`
   block enabled in the staged copy (the committed default stays 0).
 * Build: `tools/hlt-resume/build_fw.ps1` (after
   `.github/scripts/prepare-ovmf.ps1 -Variant launcher -SvmLaunch` has created
@@ -301,21 +300,14 @@ never woke.  That is the frozen-frame symptom with no exception and no message,
 measured.  Excerpt committed as
 [`docs/logs/svm-hlt-resume-prefix.txt`](logs/svm-hlt-resume-prefix.txt).
 
-### 4.4 Profile counts, re-measured
+### 4.4 Profile counts
 
-`.github/scripts/build-profiles.ps1 -Profiles prod` (shipped, then with
-`-SvmLaunch`) produced both images in this worktree; `llvm-objdump -d` counted
-`vmrun|vmload|vmsave|vmmcall|stgi|clgi`:
-
-| profile | bytes | SVM instructions | `vmrun` |
-|---|---|---|---|
-| shipped (`SSE42HV_SVM_LAUNCH=0`) | 632,096 | **0** | 0 |
-| launch (`SSE42HV_SVM_LAUNCH=1`) | 716,832 | **8** | 3 |
-
-The eight are `vmrun` x3 at `0x5aaec`, `0x5abc0`, `0x5adaf`, then `vmmcall`,
-`vmload`, `vmsave`, `stgi`, `clgi` at `0x5adb3..0x5adc9`.  No growth: the
-change adds no SVM instruction, only C in the dispatcher (and the launcher
-payload is not part of the driver module at all).
+Every profile builds the one image with `SSE42HV_SVM_LAUNCH` fixed at 1;
+`llvm-objdump -d` counts `vmrun|vmload|vmsave|vmmcall|stgi|clgi` as **8**
+(three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`), and the
+VT-x instructions are present too.  The change adds no SVM instruction, only C
+in the dispatcher (and the launcher payload is not part of the driver module at
+all).  `-SvmSelftest` changes which tests run, not which back-end is built.
 
 ## 5. What the board should do differently
 
@@ -349,6 +341,7 @@ this branch.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
 | 2026-12-11 | 22876f4 | fix(svm): resume a guest HLT instead of ending the launch |

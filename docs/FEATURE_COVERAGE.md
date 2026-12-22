@@ -11,7 +11,7 @@ at `fd88f7d`); S3 works in WinPE on both back-ends.  The two required AMD-V
 real-OS arms (`boot-linux-amd`, `boot-linux-amd-s3`) pass on their own captures
 (2 CPUs and the full Linux S3 cycle - D13/D14/D16).  The image copy is made once
 at the first instruction of the driver entry and the driver runs from it
-(`docs/wiki/Architecture.md` §4; commits `13339be`/`adcf029`).  The WinPE-arm
+(`docs/wiki/Architecture.md` §4).  The WinPE-arm
 driver image must stay at `SizeOfImage <= 0x126000` (`0x127000` fails the VT-x
 cell deterministically; the current image is `0x126000`, `.text` `0x569a8`).
 **No AMD silicon exists and no row is upgraded to board evidence.**  The
@@ -108,8 +108,8 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **D12** APs under VT-x (park + OS bring-up) | APs are virtualized at driver entry; the OS's own INIT-SIPI-SIPI bring-up runs through the SIPI emulation; the BSP guest is launched at EBS | required `boot-linux-2cpu` (real Linux: `smp: Brought up 1 node, 2 CPUs`, guest `online=[0-1]`) and `boot`/`boot-merom`; WinPE KD sample: `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, CPU1 clock-interrupt count 28121 (`docs/V40_CPU1_ONLINE.md` section 5.3); local `vtx-2cpu-apwake-fixed-*.txt`; `svm-k8-osap-vtx-2cpu-*.txt` control | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
 | **D13** APs under SVM (park, re-park, start, invariant) | INIT intercept parks each AP in a stub below 1 MiB; the launch advertises the virtualized CPU set; the OS's SIPI starts a parked AP as a VMRUN guest at the guest's own vector (the stub hands the AP to the VMM's 64-bit host loop after the INIT); a later INIT re-parks it; S3 re-parks every AP | required `boot-amd` requires `[AP-PARKED]`; **required `boot-linux-amd` shows the OS-started AP: `[AP-PARKED]`, `[AP-INIT-REPARK]`, `[AP-RUN]`, `[AP-START]`, `smp: Brought up 1 node, 2 CPUs`, `GUEST: online=[0-1]`**; local logs `svm-k8-phase-a-park-*`, `svm-ap-park-placement-*`, `svm-k8-osap-cpupin-*`, `svm-k8-m3-2cpu-*`; invariant `guest_visible_cpus <= virtualized_cpus`, launch refused if unprovable.  No board | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler | proved in Bochs |
 | **D14** multi-CPU guest set and OS-started APs under SVM (`guest_visible_cpus <= virtualized_cpus`) | the SVM launch advertises exactly the CPUs it pre-staged: the MADT keeps the BSP and every pre-staged AP enabled, disables any other processor entry, repairs the checksum, and refuses unless the enabled count equals the virtualized set.  The OS's own INIT-SIPI-SIPI then starts each AP: the INIT is `#VMEXIT(0x63)`, the VV cascade resolves the SIPI vector, and the AP is `VMRUN` as a guest at `VV << 12` with the architectural INIT reset state (`hw/svm/SvmAp.c`, `docs/SVM_AP_START.md`).  A machine where the AP path cannot be armed falls back to the one-CPU pin (BSP only), which stays the fail-closed answer | **`boot-linux-amd` (required, turion64_tyler, 2 vCPUs), local reproduction: `SVM: guest CPU pin - MADT enabled=2 of 2 virtualized CPU(s)`, `SVM AP invariant: launch allowed - guest_visible=2`, `[AP-PARKED]`, `[AP-VV] source=Scan vv=0x97`, `[AP-START] ... csbase=0x97000`, `[AP-VECTOR]` = Linux's `trampoline_start` bytes, 16 recorded `[AP-EXIT]`s, the kernel's own `smp: Brought up 1 node, 2 CPUs`, guest `GUEST: cpuinfo processors=2`, `GUEST: online=[0-1]`, `GUEST: SMP-OK`, `GUEST: DONE`**; the fallback and the one-CPU pin remain proved by the local `svm-k8-osap-cpupin-1cpu-com2.txt` / `...-2cpu-com2.txt` / `svm-k8-osap-proof-com1.txt` logs and by every earlier `boot-linux-amd` run.  The two defects this arm found are named in `docs/SVM_AP_START.md` section 3 (`MSR_IA32_APICBASE.BSP` dropped from the guest view -> Linux's "crash kernel, limiting to one CPU"; and the start VMCB's INIT intercept, which must be clear on the entry that consumes the pending INIT) | synthetic CI launcher; **Linux 6.10.14** | turion64_tyler | **real OS in Bochs: 2 CPUs, the OS starts its own AP under SVM** |
-| **D15** S3 on VT-x (suspend + resume, APs, both resume chains) | FACS waking-vector hook (stub in FACS+0x0C, X_FWV zeroed, both raw values stashed), AP park, VMX rebuild, PI boot-script dispatch and legacy FACS wake chain; unconditional arm | **required** `rig.yml` `boot-ovmf-s3` (two dedicated firmwares, 2 vCPU): asserts the SLP_EN exit is trapped and not resumed, every AP parked/re-parked, the platform reset, VMX rebuilt, guest entered at its own stashed vector under VMX; evidence `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-legacy-measured.txt`, `s3-vtx-pi-measured.txt`; required since 2026-12-11.  No board, no real OS | synthetic 2-vCPU S3 launcher; WinPE 25H2 (2 vCPU, 2026-12-13) arms the policy and parks the AP but **refuses S3 itself** (`powercfg /a`: "Windows Preinstallation Environment does not support this standby state"), so the Windows FACS waking vector stays unmeasured - `docs/WINPE_S3.md`.  Since 2026-12-16 the two required ramdisk WinPE S3 cells (VT-x and AMD-V) run the device-gated virtio-gpu ladder and gate its guest journal (`VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP`, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`, `=== powercfg /a ===`); under a WIM boot the guest still refuses S3, so those cells are ladder evidence.  Since 2026-12-20 the two required **flat** (`winpe off`) WinPE cells - VT-x (`23d23d4`) and AMD-V (`d24a76c` wake selector, `10b8e22` host NMI gate on resume) - complete a real `SLP_EN` + S3 resume in WinPE on both back-ends (`VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`, `WINPE ASSERTION: PASS`; `docs/WINPE_VGPU_S3.md` sections 3.20, 3.21) | core2_penryn_t9600 + OVMF | proved in Bochs |
-| **D16** S3 on SVM (suspend + resume, APs) | package-reset model: FACS hook, `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA` rebuild, BSP VMCB at the stashed vector, AP re-park, `VV` cache invalidated, invariant re-checked | local Bochs: `docs/logs/s3-svm-ap-resume-bochs.txt`, `-com1.txt`, `-com2.txt`, `docs/logs/S3_SVM_AP_MEASURED.md`, `docs/S3_SVM_AP_RESUME.md` section 4.  `boot-linux-s3` now completes the **whole** PI resume (the real Linux guest takes OVMF's 16-bit FACS transfer and resumes, `S3INIT: WAKE-OK`, and the firmware's own relocated AP loop is parked for the OS so its INIT-SIPI-SIPI brings CPU1 back, `S3-OK cpu1_online=1`); the arm is **required** since that fix (`docs/S3_PI_16BIT_TRANSFER.md` sections 7.5 and 7.8).  The AMD-V **PI** path is a named limitation, not a regression (L2 below): `SvmCr0RejectLongModePe` refuses the transfer's `PE 1->0` write, and the AMD S3 arm uses the legacy chain.  The AMD arm (`boot-linux-amd-s3`, required) is now a **two-CPU** OS S3 cycle: the OS brings its AP up under SVM, suspends, the package resets, the wake entry re-parks the AP with `SvmApBuildParkVmcb()` (the builder the cold boot used - a started AP's VMCB holds the OS-start state, and patching it left the stub's handshake unrun: measured `[AP-S3-REPARK]` -> `[AP-S3-TIMEOUT]`, `0/1 AP(s)`), then the resumed OS brings its own AP back under SVM (`[AP-START]` after the resume): `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset (0 failure(s))`, `S3-SVM: invariant holds - guest_visible_cpus=2`, `VMRUN -> guest at CS:IP 971D:0000`, `CPU1 is up`, `S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]` (local reproduction, 2 vCPUs, `guest-s3.bin`; `docs/SVM_AP_START.md` section 5).  The ramdisk WinPE S3 / AMD-V cell (required from 2026-12-16) runs the ladder; the **flat** (`winpe off`) AMD-V cell (required since 2026-12-20) completes the real Windows S3 cycle in WinPE (wake-VMCB selector `d24a76c`, host NMI gate on resume `10b8e22`; `docs/WINPE_VGPU_S3.md` section 3.21).  Its first gated run (**49913034330**) was red at stages 4-5 (history: `docs/SVM_IDENTITY_MAP_PDPT.md`).  No board | synthetic S3 launcher; real Linux 6.10.14 (both OS arms); WinPE ladder only | turion64_tyler; core2_penryn_t9600 | proved in Bochs |
+| **D15** S3 on VT-x (suspend + resume, APs, both resume chains) | FACS waking-vector hook (stub in FACS+0x0C, X_FWV zeroed, both raw values stashed), AP park, VMX rebuild, PI boot-script dispatch and legacy FACS wake chain; unconditional arm | **required** `rig.yml` `boot-ovmf-s3` (two dedicated firmwares, 2 vCPU): asserts the SLP_EN exit is trapped and not resumed, every AP parked/re-parked, the platform reset, VMX rebuilt, guest entered at its own stashed vector under VMX; evidence `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-legacy-measured.txt`, `s3-vtx-pi-measured.txt`; required since 2026-12-11.  No board, no real OS | synthetic 2-vCPU S3 launcher; WinPE 25H2 (2 vCPU, 2026-12-13) arms the policy and parks the AP but **refuses S3 itself** (`powercfg /a`: "Windows Preinstallation Environment does not support this standby state"), so the Windows FACS waking vector stays unmeasured - `docs/WINPE_S3.md`.  The two required ramdisk WinPE S3 cells (VT-x and AMD-V) run the device-gated virtio-gpu ladder and gate its guest journal (`VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP`, `VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`, `=== powercfg /a ===`); under a WIM boot the guest still refuses S3, so those cells are ladder evidence.  The two required **flat** (`winpe off`) WinPE cells - VT-x (`23d23d4`) and AMD-V (`d24a76c` wake selector, `10b8e22` host NMI gate on resume) - complete a real `SLP_EN` + S3 resume in WinPE on both back-ends (`VGPU-AFTER-SLEEP rc=0`, `VGPU-LADDER-DONE`, `WINPE ASSERTION: PASS`; `docs/WINPE_VGPU_S3.md` sections 3.20, 3.21) | core2_penryn_t9600 + OVMF | proved in Bochs |
+| **D16** S3 on SVM (suspend + resume, APs) | package-reset model: FACS hook, `VM_CR`/`EFER.SVME`/`VM_HSAVE_PA` rebuild, BSP VMCB at the stashed vector, AP re-park, `VV` cache invalidated, invariant re-checked | local Bochs: `docs/logs/s3-svm-ap-resume-bochs.txt`, `-com1.txt`, `-com2.txt`, `docs/logs/S3_SVM_AP_MEASURED.md`, `docs/S3_SVM_AP_RESUME.md` section 4.  `boot-linux-s3` now completes the **whole** PI resume (the real Linux guest takes OVMF's 16-bit FACS transfer and resumes, `S3INIT: WAKE-OK`, and the firmware's own relocated AP loop is parked for the OS so its INIT-SIPI-SIPI brings CPU1 back, `S3-OK cpu1_online=1`); the arm is **required** since that fix (`docs/S3_PI_16BIT_TRANSFER.md` sections 7.5 and 7.8).  The AMD-V **PI** path is a named limitation, not a regression (L2 below): `SvmCr0RejectLongModePe` refuses the transfer's `PE 1->0` write, and the AMD S3 arm uses the legacy chain.  The AMD arm (`boot-linux-amd-s3`, required) is now a **two-CPU** OS S3 cycle: the OS brings its AP up under SVM, suspends, the package resets, the wake entry re-parks the AP with `SvmApBuildParkVmcb()` (the builder the cold boot used - a started AP's VMCB holds the OS-start state, and patching it left the stub's handshake unrun: measured `[AP-S3-REPARK]` -> `[AP-S3-TIMEOUT]`, `0/1 AP(s)`), then the resumed OS brings its own AP back under SVM (`[AP-START]` after the resume): `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset (0 failure(s))`, `S3-SVM: invariant holds - guest_visible_cpus=2`, `VMRUN -> guest at CS:IP 971D:0000`, `CPU1 is up`, `S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1 online=[0-1]` (local reproduction, 2 vCPUs, `guest-s3.bin`; `docs/SVM_AP_START.md` section 5).  The ramdisk WinPE S3 / AMD-V cell runs the ladder; the **flat** (`winpe off`) AMD-V cell completes the real Windows S3 cycle in WinPE (wake-VMCB selector `d24a76c`, host NMI gate on resume `10b8e22`; `docs/WINPE_VGPU_S3.md` section 3.21).  No board | synthetic S3 launcher; real Linux 6.10.14 (both OS arms); WinPE ladder only | turion64_tyler; core2_penryn_t9600 | proved in Bochs |
 | **D17** HLT: resume after interrupt (SVM) and the VT-x/VM86 HLT policy | a guest `HLT` is an idle, not a stop: the intercept is dropped, the guest halts natively until an interrupt and resumes at the next instruction; the VM86 thunk's `HLT` with `IF=0`/`VIF=0` is retired | SVM: local Bochs `docs/logs/svm-hlt-resume-com1/2.txt`, `docs/SVM_HLT_RESUME.md` (6 HLTs, `ticks>=1` read immediately after each HLT, guest still running); VT-x/VM86: KAT `KAT: VM86 HLT policy: PASS (12/12)` in the driver log (`docs/logs/two-model-penryn-com2.txt`).  No CI arm for the SVM run, no board | synthetic CI launcher | turion64_tyler; core2_penryn_t9600 | proved in Bochs |
 | **D18** MSR virtualization / policy | pass-through of the Wolfdale MSRs; trap and emulate absent/newer ones; shadow EFER/PAT/APIC_BASE/MCG; absent MSR -> `#GP(0)`; MTRR/PERF pass-through documented as a host exposure | KAT `MSR_CORE2_PASSTHROUGH`, `MSR_DEVIATION_ALLOWLIST`, `MSR_WRITE_BITMAP`; real Linux 6.10.14 and WinPE boot under the hypervisor (they program EFER/STAR/LSTAR/APIC_BASE); x2APIC MSR path is opt-in | synthetic CI launcher; Linux 6.10.14; WinPE | core2_penryn_t9600; core2_duo_merom_t7700 | proved in Bochs |
 | **D19** xAPIC and INIT/SIPI emulation | the guest drives the real `0xFEE00000` LAPIC; INIT/SIPI exits are caught on the receiving CPU, the AP trampoline runs in software, then the AP is launched under VMX | required `boot-linux-2cpu` (2 CPUs online), WinPE 2-CPU; KAT `APIC_SELF_IPI_DECODE`, `APIC_SELF_IPI_ROUTES`, `SIPI_VECTOR_RANGE`, `SIPI_VM86_GP_INTERCEPT`; local logs `vtx-2cpu-apwake-fixed-*.txt` | Linux 6.10.14; WinPE 25H2; synthetic CI launcher | core2_penryn_t9600 | proved in Bochs |
@@ -136,63 +136,16 @@ the `KAT_PCMPXSTR_GROUP` macro expands to six labels, so a run reports
 | **H2** a full Windows 11 installation | setup from Windows media onto a GPT disk and OOBE under the chain | furthest result is WinPE 25H2 user mode (`winpe.yml`; `docs/CI.md` "The Windows guest"); no setup, driver store, servicing stack or desktop; no board | WinPE 25H2 (not a full install) | core2_penryn_t9600 + OVMF; no board | not tested |
 | **H3** a real Windows-created ESP (Windows setup / `MBR2GPT`) | install/repair on an ESP produced by Windows rather than by `mkgptdisk.py` | `hw/install/README.md` "What is measured, and what is not" lists it as **not measured**; the rig ESP is built by `mkgptdisk.py` from the same layout rules; no board | none | none | not tested |
 
-**AMD-V real-OS status (2026-12-12).**  The required `boot-linux-amd` and
-`boot-linux-amd-s3` arms (`rig.yml`) are the first real-OS runs on the AMD-V
-backend.  The launch path runs a real Linux payload - install, identity-map
-self-test, `VMRUN`, the loader's boot_params/e820 handoff and the kernel's own
-instructions - and six real defects were found and fixed on the way
-(`docs/CI.md`, "The AMD-V real-OS arms"): the missing emulator paging provider on
-the deferred launch, `LMA = LME & CR0.PG` derivation on the EFER write, the
-per-CPU VMCB/HSAVE block allocated as OS-reusable memory, a `SvmEnable()`
-out-parameter that was left unwritten on refusal, the one-CPU initramfs that was
-a UTF-16LE text file instead of a gzip stream, and the stop-unwind that read the
-caller's stack after the guest had used it.
-
-The `SVM: VMRUN PDPTR check failed` blocker that this paragraph used to record as
-open is **diagnosed and fixed**: the guest's RDMSR of EFER was answered from a
-stale software mirror (`0x0`) instead of the VMCB's architectural field
-(`0x1D01`), so Linux's `rdmsr / bts SCE,NX / wrmsr` read-modify-write dropped LME
-and wrote `0x801` back; the read now derives from `VMCB.Save.Efer`.  With that
-fixed the kernel boots - version banner, e820/memblock, ACPI tables read from the
-firmware, PCI, the 8250 console, `i8042` - and, after the initrd and HLT fixes,
-**into user mode**: `Run /init as init process` at t=2.40 s.
-
-**The remaining blocker was not the model's task-state path.**  The earlier
-round attributed the post-`Run /init` double fault to Bochs' SVM not
-saving/loading TR/FS/GS in `VMRUN`/`#VMEXIT`.  That is not the architecture:
-`VMRUN`/`#VMEXIT` handle the ES/CS/SS/DS records plus GDTR/IDTR, EFER,
-CR0/2/3/4, DR6/7, RFLAGS, RIP/RSP/RAX and CPL, while FS, GS, TR, LDTR,
-KernelGsBase, STAR, LSTAR, CSTAR, SFMASK and SYSENTER_CS/ESP/EIP are the
-VMSAVE/VMLOAD set (APM Vol. 2 section 15.5.2; KVM's `vmenter.S` does exactly
-that vmload/vmrun/vmsave sequence).  Measured instead: the ring-3 -> ring-0
-transition works, and the failure is the guest's first `syscall`, which landed
-at CS=0:RIP=0 because STAR/LSTAR were still zero.  `hw/svm/Svm.c` now writes
-those intercepted MSRs through to the live register (the VT-x backend's own
-choice for the same MSRs), and the AMD guest reaches user mode and prints
-`GUEST: DONE` (docs/CI.md, "The AMD-V real-OS arms").  The S3 arm completes
-the full cycle: `/init` runs, the kernel prints `PM: suspend entry (deep)`,
-writes `mem`, the SLP_EN trap fires, the package resets, the wake entry
-rebuilds SVM and re-parks the AP, the guest resumes at its own vector
-(`GUEST: S3-OK cpu1_online=1 online=[0-1]`) and brings its AP back under SVM
-(`docs/CI.md`, "The AMD-V real-OS arms"; `SVM_AP_START.md` section 5).
-
-Both required arms pass their assertions on their own captures (measured
-locally on the firmware this branch builds), so the rows whose feature needs a
-completed boot are upgraded exactly where the matrix rows above record the
-completed evidence: D13/D14 (2 CPUs, the OS starts its own AP under SVM) and
-D16 (the full S3 cycle).  What the row now includes: WinPE on AMD - the required
-WinPE S3 / AMD-V cell (new 2026-12-16) **passes all five stages** in run
-**50361762297** (2026-12-18): 2-CPU WinPE, console, marker
-`...-AMD2-11247-26510`, `NPROC=2`, and the guest's own S3 ladder journal (five
-markers then; nine markers for three cycles since 2026-12-21, and the flat
-WinPE AMD-V cell passes three real resumes - `docs/WINPE_VGPU_S3.md` §3.22)
-(`docs/SVM_IDENTITY_MAP_PDPT.md` §5: the provider-lifetime fix
-`0bd941f` and the NMI-doorbell intercept fix `8c1df88`; the earlier kernel
-triple fault, identity-map and CPUID-overlay defects were fixed before them).
-The WinPE S3 / VT-x cell passes all five stages in the same run.  What is
-**not** upgraded: the WinPE guest still refuses to sleep (`docs/WINPE_S3.md`,
-`docs/WINPE_VGPU_S3.md`), so no Windows S3 resume is proved; and the board
-column stays untouched - no AMD silicon exists.
+**AMD-V real-OS status.**  The required `boot-linux-amd` and `boot-linux-amd-s3`
+arms pass on their own captures (2 CPUs and the full Linux S3 cycle - D13/D14/D16).
+The required WinPE S3 / AMD-V cell passes all five stages (2-CPU WinPE, console,
+marker, `NPROC=2`, the guest's own S3 ladder journal), and the flat WinPE AMD-V
+cell passes three real resumes (`docs/WINPE_VGPU_S3.md` §3.22).  The WinPE S3 /
+VT-x cell passes all five stages too.  What is **not** upgraded: the ramdisk
+WinPE cells gate the ladder only (under a WIM boot the guest refuses S3); the
+flat cells are the real sleep/resume evidence, and it is Bochs only.  The board
+column stays untouched - no AMD silicon exists.  The change history is in the
+History section below.
 
 **`[D]` is three pages.**  `MENU_DIAG_PAGE_ROWS` is 21 and `Pages` is
 `(mDiagLineCount + 20) / 21`, so the number is derived from the line count and
@@ -426,7 +379,7 @@ no row is upgraded to board evidence.
 
 **Update (2026-12-18): the four-cell S3 matrix is green.**  The image copy is
 made once at the first instruction of the driver entry and the driver runs from
-it (`docs/wiki/Architecture.md` §4; commits `13339be`/`adcf029`).  WinPE run
+it (`docs/wiki/Architecture.md` §4).  WinPE run
 **50361762297** (`8c1df88`) passes **both** WinPE cells' five stages: VT-x
 (KAT 269/265, `NPROC=2`, console + marker `...-VTX2-7988-14737`, five-marker S3
 journal) and AMD-V (`NPROC=2`, console + marker `...-AMD2-11247-26510`,
@@ -540,6 +493,7 @@ tense is historical.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: consolidated the four stacked Update blocks into one current-state opening; moved the dated records (incl. the closed-contradictions list) to the History section. |
 | 2026-12-21 | `c88ea48` | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
 | 2026-12-20 | `91440b3` | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |

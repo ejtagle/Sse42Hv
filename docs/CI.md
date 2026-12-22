@@ -187,7 +187,7 @@ the old 3.2 GHz constant is replaced by the measured rate.
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 18-patch and DUET 13-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
-| `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_SELFTEST 0` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12; the arm now fails if it returns) and the header `#error`s on a build that drops the backend; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the `-SvmSelftest` evidence build contains the same 8 and the M1..M3c markers the shipped image does not (the cascade is compiled in but not run) | nothing is booted here; the runtime half ("neither back-end executes on the wrong vendor") is the `boot-amd` arm of `rig.yml` |
+| `svm-profiles.yml` | `windows-2022` | any push/PR touching `hw/svm/**` (and the files that wire it in) | ~10 min | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_SELFTEST 0`, the header `#error`s on any build that sets `SSE42HV_SVM_LAUNCH` to 0, and the arm fails if a build drops or disables the AMD-V backend; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the `-SvmSelftest` evidence build contains the same 8 and the M1..M3c markers the shipped image does not (the cascade is compiled in but not run) | nothing is booted here; the runtime half ("neither back-end executes on the wrong vendor") is the `boot-amd` arm of `rig.yml` |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the thirteen-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the eighteen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed; the `boot-amd` two-model arm boots **one** firmware (`OVMF-ci-amd.fd`) on `core2_penryn_t9600` (VT-x selected, SVM entry counter **0**, KAT + VMLAUNCH + guest CPUID), on `turion64_tyler` with 3 vCPUs (SVM selected, **0** VMX initialisation/VMLAUNCH, install + AP park + VV scan/cache tiers) and on `p4_prescott_celeron_336` (no VT-x and no SVM: the named `no usable virtualization backend` refusal, native boot) | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **push (master) + `workflow_dispatch` + nightly** | measured in "Cost, measured"; up to the 120 min job cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a disk-marker `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** reaches `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (`console.png`: the WinPE desktop with its console window, read from the real VBE BAR `0xC0000000`) with the guest's own marker written into the boot disk image. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
@@ -250,17 +250,13 @@ it refuses a boot file that is not an x86-64 EFI PE image.
   configuration.  The S3 cycle's gate is `boot-ovmf-s3` (required since
   2026-12-11, below); the OS-level `linux-s3` arm became required on
   2026-12-12 as well (`docs/S3_PI_16BIT_TRANSFER.md` section 7.8).
-* **S3 is unconditional, and the S3 build switches are gone** (2026-12-11, PCDs
-  deleted 2026-12-12).  `PcdSse42HvS3Enable` and `PcdSse42HvS3TestArm` were
-  declared but **gated nothing**: every build arms S3 whenever the platform can
-  service it, and the arm allows multiple vCPUs because the resume re-parks
-  every AP (`docs/S3_SVM_AP_RESUME.md`).  `hw/s3/S3Resume.c` read them only to print
-  them, so both were removed from the DEC/DSC/INF together with the
-  `build-profiles.ps1` rewrites and the OVMF rig's per-variant settings.  What
-  replaces the rig's PCD assertion is an assertion of **absence**:
-  `prepare-ovmf.ps1` throws if the driver package re-declares either PCD, and
-  the S3 arms assert the behaviour (`S3 ARMED`, `S3 ENTRY: parking N AP(s)`).
-  A reader who knows only the old PCDs would assume the opposite.
+* **S3 is unconditional, and the S3 build switches are gone.**  There is no
+  `PcdSse42HvS3Enable` or `PcdSse42HvS3TestArm`: every build arms S3 whenever
+  the platform can service it, and the arm allows multiple vCPUs because the
+  resume re-parks every AP (`docs/S3_SVM_AP_RESUME.md`).  The rig asserts the
+  **absence** of either PCD: `prepare-ovmf.ps1` throws if the driver package
+  re-declares them, and the S3 arms assert the behaviour (`S3 ARMED`,
+  `S3 ENTRY: parking N AP(s)`).
 * **The unconditional arm is justified by a measured VT-x cycle, not by an
   intention** (`docs/S3_VTX_AP_RESUME.md`).  Both resume mechanisms the driver
   implements were measured end to end in Bochs: the FACS wake chain (the
@@ -447,23 +443,18 @@ it needs WinPE (`BOOT.WIM`, proprietary).
 
 ### `svm-profiles.yml` - the one-image gate
 
-Phase 5's M3c code sat outside `#if SSE42HV_SVM_LAUNCH` and called launch-only
-encoders, so the shipped profile stopped compiling while the launch profile
-still did.  `build.yml` runs on master and pull requests only, so a branch push
-could carry that defect as far as a rebase.  This workflow is path-filtered to
-`hw/svm/**` (plus `Sse42HvDxe.inf`, `hw/platform/DxeMain.c`, `hw/vmx/Vmx.c`, `hw/platform/Sse42HvBackend.h`,
-`hw/vmx/VmxHost.c` and `build-profiles.ps1`) and runs on any push or pull request that
-touches them.
-
-**The compile-time gating it guarded is gone (2026-12-12).**  One image now
-carries both back-ends; the CPU gate selects one at runtime from the CPUID
-vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()`).  What the workflow
-asserts, with the same `build-profiles.ps1` warning gate:
+This workflow is path-filtered to `hw/svm/**` (plus `Sse42HvDxe.inf`,
+`hw/platform/DxeMain.c`, `hw/vmx/Vmx.c`, `hw/platform/Sse42HvBackend.h`,
+`hw/vmx/VmxHost.c` and `build-profiles.ps1`) and runs on any push or pull
+request that touches them.  One image carries both back-ends; the CPU gate
+selects one at runtime from the CPUID vendor string
+(`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()`).  What the workflow asserts,
+with the same `build-profiles.ps1` warning gate:
 
 * the committed policy is the one image: `SSE42HV_SVM_LAUNCH 1`,
-  `SSE42HV_SVM_SELFTEST 0`, `SvmBuildFlags.h` still contains its `#error`
-  invariant, and the redundant `SSE42HV_SVM_BACKEND` (deleted 2026-12-12) is
-  absent - the step fails if it returns;
+  `SSE42HV_SVM_SELFTEST 0`, and `SvmBuildFlags.h` contains its `#error`
+  invariant, so no build can set `SSE42HV_SVM_LAUNCH` to 0 or drop the AMD-V
+  back-end;
 * the shipped image contains **exactly 8** SVM instructions - three `vmrun`
   plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi` - and at least one
   `vmxon`/`vmlaunch` (the VT-x backend is still there);
@@ -471,10 +462,9 @@ asserts, with the same `build-profiles.ps1` warning gate:
   markers are present **only** in that build, so "compiled in" and "run on
   every AMD boot" stay separate claims.
 
-A backend compiled out (the old `SSE42HV_SVM_LAUNCH=0` world), a ninth SVM
-instruction without a re-measured invariant, or a selftest that silently runs in
-the shipped image all fail the job.  It boots nothing: the runtime half is
-`rig.yml`'s `boot-amd` arm.
+A build that sets `SSE42HV_SVM_LAUNCH` to 0, a ninth SVM instruction without a
+re-measured invariant, or a selftest that silently runs in the shipped image all
+fail the job.  It boots nothing: the runtime half is `rig.yml`'s `boot-amd` arm.
 
 ### `build.yml` `duet-fv` - rebuild the DUET firmware volume
 
@@ -1190,14 +1180,11 @@ back-end, and the run at `8c84d63` confirms it: both VT-x S3 legs pass
 vector).
 **Not proven.**  Any AMD silicon (no AMD board has ever run this driver), a
 fourth suspend/resume cycle, and the VT-x LAPIC-base assumption.  WinPE on AMD
-is a *passing* required cell: WinPE S3 / AMD-V is required from 2026-12-16 and
-passes all five stages (run **50361762297**, 2026-12-18), three cycles per arm
-since 2026-12-21 (winpe run **50714417951**); the identity-map fix it needed
-(`docs/SVM_IDENTITY_MAP_PDPT.md`) is CI-verified - stage 1 passed at `dc623d3`
-and the cell was green at `8c1df88`.  Two CPUs on AMD and the Linux AMD S3
-cycle pass too: `boot-linux-amd` and `boot-linux-amd-s3` are required and pass
-their assertions - the OS brings its own AP up under SVM (`smp: Brought up 1
-node, 2 CPUs`, `GUEST: online=[0-1]`) and the S3 arm completes the
+is a *passing* required cell: WinPE S3 / AMD-V passes all five stages with
+three cycles per arm (winpe run **50714417951**).  Two CPUs on AMD and the Linux
+AMD S3 cycle pass too: `boot-linux-amd` and `boot-linux-amd-s3` are required
+and pass their assertions - the OS brings its own AP up under SVM (`smp:
+Brought up 1 node, 2 CPUs`, `GUEST: online=[0-1]`) and the S3 arm completes the
 package-reset/resume cycle (`S3INIT: WAKE-OK`, `GUEST: S3-OK cpu1_online=1`).
 S3 works in WinPE on both back-ends in the flat 2-CPU cells; the ramdisk cells
 gate the ladder and their `SetSuspendState` returns rc=0 without sleeping (see
@@ -1224,7 +1211,7 @@ none of them is a hardware result.
 | **`boot-linux-s3`** (`rig.yml`) | VT-x | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs | `assert-rig.ps1 -Mode linux-s3`: **three cycles** - per cycle `S3INIT: cycle=N/3`, `S3INIT: WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1 online=[0-1]`, then `GUEST: S3-CYCLES-OK cycles=3`; each cycle: the SLP_EN write is trapped and not resumed, the AP is parked, OVMF's PI resume runs, the firmware's S3 SIPI is parked, the guest resumes, the ring-0 16-bit transfer and VM86 wake guest run, and the OS brings CPU1 back; KAT 0 failed.  `docs/S3_PI_16BIT_TRANSFER.md` §7.8 and the 2026-12-21 update, `docs/S3_VTX_AP_RESUME.md` §8 |
 | **`boot-linux-amd-s3`** (`rig.yml`) | SVM | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs, `turion64_tyler`, `OVMF-ci-linuxlegacy.fd` | `assert-rig.ps1 -Mode svm-linux-s3`: **three cycles** (`S3INIT: cycle=N/3`, `WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1 online=[0-1]`, `GUEST: S3-CYCLES-OK cycles=3`); per cycle the SLP_EN write is trapped, the FACS is stashed, the AP is parked/re-parked (`[AP-S3-REPARK]`, `[AP-S3-OK]`, `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset`), `S3-SVM: invariant holds - guest_visible_cpus=2`, `S3-SVM: VMRUN -> guest at CS:IP 971D:0000`, `S3INIT: WAKE-OK`, `[AP-START]` after the resume, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; `GUEST: DONE`.  `docs/SVM_AP_START.md` §5, `docs/S3_SVM_AP_RESUME.md` §8 |
 | **WinPE S3 / VT-x** (`winpe.yml`) | VT-x | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1` | `assert-winpe.ps1`: KAT, `NPROC=2`, BDS -> Windows Boot Manager, the Windows loader's `ExitBootServices`, console frame + disk marker, **plus stage 5** - the guest's own S3-ladder journal (`-S3Journal` + `-RequireS3`) carries the **nine** markers: `VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP cycle=1/2/3`, `VGPU-AFTER-SLEEP rc=0 cycle=1/2/3`, `VGPU-LADDER-DONE` and `=== powercfg /a ===` (three cycles, read from a clean one-pass `VGPU-FINAL-START` snapshot).  This is a ladder and a sleep *call*, not a sleep: `powercfg /a` still refuses S3 and no `SLP_EN` is written (`docs/WINPE_VGPU_S3.md`, §3.22) |
-| **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS` (new 2026-12-16), the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  **Required and red in the first gated run, 49913034330 (2026-12-16):** stages 1-3 pass (`SVM identity map: PASS`, the EBS handoff, first `#VMEXIT` 0x72, `MADT enabled=2 of 2`), but the Windows kernel triple-faults before the console: `int3` at `nt!RtlpBreakWithStatusInstruction` with the IDT gate reported invalid (`interrupt(long mode): gate descriptor is not valid sys seg`), then `#VMEXIT SHUTDOWN 0x7F`; the host SHUTDOWN handler then #GPs at `0x9D008` (the S3-SVM wake page run as 64-bit code).  Stages 4-5 fail; the cell stays required.  `docs/SVM_IDENTITY_MAP_PDPT.md` §5 |
+| **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS`, the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  `docs/SVM_IDENTITY_MAP_PDPT.md` §5 |
 
 The two WinPE cells' step names in `winpe.yml` (2026-12-16):
 
@@ -1266,42 +1253,7 @@ all four WinPE cells; `docs/S3_VTX_AP_RESUME.md` §8, `docs/S3_SVM_AP_RESUME.md`
 §8, `docs/WINPE_VGPU_S3.md` §3.22).  The ramdisk WinPE cells
 do not prove a Windows `SLP_EN`/resume (the WIM-boot guest will not request
 S3); the flat cells do (`docs/WINPE_VGPU_S3.md` §3.20, §3.21).
-WinPE S3 / VT-x ran stages 1-4 in
-49842423562 (and the ladder's five journal markers are in that run's capture;
-that run predates the stage-5 gate).  The first gated run of both WinPE cells
-is **49913034330** (commit `dc623d3`, 2026-12-16): the VT-x cell passes all
-five stages (KAT, EBS, console, `NPROC=2`, the five ladder markers); the
-AMD-V cell passes stages 1-3 and fails stages 4-5 - the Windows kernel
-triple-faults (`int3` at `nt!RtlpBreakWithStatusInstruction`, invalid IDT
-gate, `#VMEXIT SHUTDOWN 0x7F`) and the host SHUTDOWN handler then #GPs at
-`0x9D008` (the S3-SVM wake page executed as 64-bit code).  The cell is
-required, so the four-cell matrix was then 3 green / 1 red until that defect
-was fixed; details in "Measured state at the time of writing" below.
-
-**Update (2026-12-18): the four-cell matrix is green.**  Commits `13339be` and
-`adcf029` make the image copy once, at the first instruction of the driver
-entry, and run everything from it (see "The WinPE S3 cells" ->
-"2026-12-18: ..." for the mechanism, the WinPE layout boundary and the run
-ids).  The cell history on 2026-12-18:
-
-* VT-x passed from run **50324982783** (`adcf029`, the restored `0x126000`
-  layout) on;
-* the AMD-V cell stayed red at its first post-launch `POPCNT` `#UD` until the
-  paging-provider fix (`0bd941f`, run **50348414996**, which got the Windows
-  kernel to a bugcheck screen), and then at `NMI_HARDWARE_FAILURE` until the
-  NMI-doorbell intercept fix (`8c1df88`);
-* **run 50361762297** (`8c1df88`) passes **both WinPE cells, all five stages**
-  (VT-x and AMD-V), the AMD-V journal carrying the five S3 markers
-  (`WINPE-CONSOLE-REACHED-50361762297-AMD2-11247-26510`);
-* the Linux S3 cells are green in the same commit's rig run **50361762326**
-  (`boot VT-x 2-vCPU S3`, `boot Linux 2-vCPU S3 ...`, `boot AMD-V 2-vCPU S3
-  with Linux`).
-
-The four-cell matrix is therefore **4 green / 0 red on `8c1df88`** (Linux S3
-VT-x and AMD-V in `rig`; WinPE S3 VT-x and AMD-V in `winpe`).  The 2026-12-16
-text above remains as the history of the earlier identity-map and triple-fault
-defects; the two `EXPERIMENTAL, not required` rig arms are outside the matrix
-and remain red as before.
+The two `EXPERIMENTAL, not required` rig arms are outside the matrix.
 
 **Update (2026-12-18, run 50384596883 / `71a60e0`): the same four cells stay
 green** (WinPE cells with the subsystem-ID fix and the new powercfg/pnputil/wevtutil
@@ -4647,6 +4599,7 @@ boot result.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: consolidated the five stacked status sections into one current-state section; moved the dated narratives to the History section above this table. |
 | 2026-12-21 | `dc538fc` | docs: the bootmenu-linux cell is green - the CSM shrink fixed the trampoline panic |
 | 2026-12-21 | `2d47092` | blobs: re-pin the DUET pair rebuilt with the 8259 redirect restored |
@@ -4677,6 +4630,8 @@ boot result.
 | 2026-12-18 | `52cb41c` | winpe: revert the BCD winpe-off step (STOP 0xF8 on the ramdisk boot); journal the display stack and WinPE markers |
 | 2026-12-18 | `656e5b6` | winpe: bind viogpudo with the PnP workaround; clear the BCD winpe flag for the S3 policy experiment |
 | 2026-12-18 | `9577636` | winpe: apply the WinPE PnP reboot-required workaround so viogpudo can bind; require the binding in stage 5b |
+| 2026-12-18 | `8c1df88` | svm: keep the NMI doorbell intercept armed for the guest's lifetime; the required WinPE S3 / AMD-V cell passes all five stages (run 50361762297) |
+| 2026-12-18 | `0bd941f` | svm: keep the paging-state provider published for the guest's lifetime; the AMD-V guest boots the Windows kernel to a bugcheck screen |
 | 2026-12-18 | `bf7baf8` | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
 | 2026-12-16 | `06430c3` | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
 | 2026-12-16 | `dc623d3` | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |

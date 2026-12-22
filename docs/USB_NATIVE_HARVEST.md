@@ -4,8 +4,9 @@
 `[D]`/`[U]` instruments; the DUET FV is built and static-verified, the menu
 builds and boots in Bochs, and Bochs does not yet show a native USB volume
 (section 9).  One image carries both back-ends and the CPU gate selects one at
-runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted (it
-gated nothing).  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+runtime from the CPUID vendor string (`SSE42HV_SVM_LAUNCH` is fixed at 1; no
+build can drop the AMD-V back-end).  Current status:
+[`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
 Round 2026-12-09.  Branch `feat/usb-native-harvest`, based on
 `volumes/int13-board-probe` (`309e0a8`).
@@ -644,6 +645,7 @@ change, not a rewrite.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |

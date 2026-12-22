@@ -58,9 +58,10 @@ stick is refused at the CPU gate, not discovered later as an anonymous VMXON
 failure.  `VmxSupported()` keeps the same sequence per CPU as a last line of
 defence and now verifies it too.  The AMD half is `SvmSelfEnableVmcr()`: it
 settles for `SVMDIS=0` ("already on"), refuses `LOCK=1` ("firmware-only"), and
-only clears `SVMDIS` when the firmware left it writable **and** this build
-could use SVM (`SSE42HV_SVM_BACKEND` or `SSE42HV_SVM_LAUNCH`); otherwise it
-reports `UNLOCKABLE` without changing a machine it will refuse anyway.
+only clears `SVMDIS` when the firmware left it writable and the image contains
+the AMD-V back-end (`SSE42HV_SVM_LAUNCH` is fixed at 1 in every build);
+otherwise it reports `UNLOCKABLE` without changing a machine it will refuse
+anyway.
 
 A failure after a successful self-enable is named by its later stage
 (`VmxEnable`, `VmxOn`, `SvmLaunch`), never folded back into "CPU gate".
@@ -280,6 +281,7 @@ and two Award images are a local acceptance run, like the analyser's.
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |

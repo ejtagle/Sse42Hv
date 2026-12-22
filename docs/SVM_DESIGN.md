@@ -1,36 +1,32 @@
 # AMD-V (SVM): the second backend
 
 > **Current state.**  **One image carries both back-ends**
-> (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`; `SSE42HV_SVM_BACKEND` was
-> deleted 2026-12-12 - it was pinned to 1 by the same `#error` as
-> `SSE42HV_SVM_LAUNCH`, and its only uses were one term of an OR that the other
-> term already made TRUE and one `DEBUG()` field, so no build could behave
-> differently with it 0) and the CPU gate selects one at runtime from the CPUID
-> vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
+> (`hw/svm/SvmBuildFlags.h` fixes `SSE42HV_SVM_LAUNCH 1`; a build that sets it
+> to 0 is a compile error) and the CPU gate selects one at runtime from the
+> CPUID vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
 > `hw/platform/DxeMain.c`).  The SVM backend installs on an AuthenticAMD CPU
-> with usable AMD-V; the shipped profile therefore contains **8** SVM
-> instructions (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`),
-> not zero.  What the gate does not do is *run* it on the wrong vendor:
-> `SvmEnable()` refuses by name unless SVM is the selected backend, and
-> `VmxInitializeForCpu()` refuses unless VT-x is.  Bochs proves both directions
-> (`rig.yml` `boot-amd`; logs `docs/logs/two-model-*.txt`).  **It is still
-> Bochs-only**: no K8/K10 board has run it.  Real Linux 6.10.14 guests boot
-> under SVM in Bochs - the required `boot-linux-amd` arm (2 CPUs, the OS starts
-> its own AP) and `boot-linux-amd-s3` (the full S3 cycle) - and the WinPE S3 /
-> AMD-V cell is required; its first gated run (49913034330) passes stages 1-3
-> (identity map, EBS, first #VMEXIT 0x72) but the Windows kernel triple-faults
-> before the console ([`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md)).
-> The image copy is made once, at the very first instruction of the driver
-> entry (`VmxHostRelocateSelfEarly`), and the driver runs from it;
-> `SvmHostPrepare()` only builds this backend's identity page tables
-> (`SvmHostAdoptImageCopy()` records the bases before the copy), so the
-> copy-sync manifest and `SvmHostSyncScalar` call sites are identity
-> operations.  Status:
-> [`docs/CAPABILITIES.md`](CAPABILITIES.md); the gate:
+> with usable AMD-V; the shipped profile contains **8** SVM instructions (three
+> `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  What the gate does
+> not do is *run* it on the wrong vendor: `SvmEnable()` refuses by name unless
+> SVM is the selected backend, and `VmxInitializeForCpu()` refuses unless VT-x
+> is.  Bochs proves both directions (`rig.yml` `boot-amd`; logs
+> `docs/logs/two-model-*.txt`).  **It is still Bochs-only**: no K8/K10 board has
+> run it.  Real Linux 6.10.14 guests boot under SVM in Bochs - the required
+> `boot-linux-amd` arm (2 CPUs, the OS starts its own AP) and
+> `boot-linux-amd-s3` (the full S3 cycle) - and the required WinPE S3 / AMD-V
+> cell passes all five stages (2-CPU WinPE, console, marker, `NPROC=2`, the
+> guest's own S3 ladder journal).  The image copy is made once, at the very
+> first instruction of the driver entry (`VmxHostRelocateSelfEarly`), and the
+> driver runs from it; `SvmHostPrepare()` only builds this backend's identity
+> page tables (`SvmHostAdoptImageCopy()` records the bases before the copy), so
+> the copy-sync manifest and `SvmHostSyncScalar` call sites are identity
+> operations.  Status: [`docs/CAPABILITIES.md`](CAPABILITIES.md); the gate:
 > [`docs/CI.md`](CI.md), "the one-image gate" and "the two-model arm".  The
-> phase sections below are the design and the round records that produced it;
-> where a phase record says "`SSE42HV_SVM_BACKEND=0`", "no installable AMD-V
-> backend" or "0 SVM instructions", that is the tree as it stood in that round.
+> phase sections below are the design and the round records that produced the
+> current state; they describe the tree as it stood in their round and are not
+> current build policy.  The current policy is always
+> `SSE42HV_SVM_LAUNCH 1`: there is no supported build with the AMD-V back-end
+> compiled out or disabled.
 
 This document is the design and the honest plan, not a claim of support.
 It answers four questions:
@@ -310,16 +306,10 @@ The verdict names, in order:
 | `SvmSupportFirmwareDisabled` | SVM bit set, `VM_CR.SVMDIS=1` | **"CPU gate: AMD-V disabled"** |
 | `SvmSupportUsable` | architecturally usable (gate installs the backend) | (none - the backend installs) |
 
-**Current behaviour (2026-12-12).**  `SvmSupportUsable` now *installs* the
-backend.  One image carries both back-ends (`hw/svm/SvmBuildFlags.h`:
-`SSE42HV_SVM_LAUNCH 1`; `SSE42HV_SVM_BACKEND` deleted), and the gate picked SVM
-from the CPUID vendor string before this classifier ran.
-
-The old fail-closed verdict - "AMD-V hardware is usable, but this build has no
-installable AMD-V backend", refused as `"CPU gate: AMD-V not implemented"` - is
-gone from the code: `git grep` finds no such string.  It happened while the
-backend was compiled out; the enum value survives because it still means
-"usable", and old logs quote the refusal text.
+**Current behaviour.**  `SvmSupportUsable` installs the backend.  One image
+carries both back-ends (`hw/svm/SvmBuildFlags.h` fixes `SSE42HV_SVM_LAUNCH 1`;
+a build that sets it to 0 is a compile error), and the gate picks SVM from the
+CPUID vendor string before this classifier runs.
 
 New refusal stages `Sse42HvRefusalStageSvmProbe` and
 `Sse42HvRefusalStageSvmLaunch` were appended to the existing enum so the boot
@@ -328,10 +318,10 @@ one.
 
 **Intel path:** untouched. The AMD branch is inserted before the Intel vendor
 check; no Intel code, message or control flow was changed except the shared
-"unknown vendor" sentence. The release image built from this branch contains
-**no SVM instruction at all**: `SSE42HV_SVM_LAUNCH` is 0 by default, the
-assembly bodies are `#if`'d on it, and the ISA guard reports 0 disallowed
-instructions on the prod image (see §8 evidence).
+"unknown vendor" sentence.  The shipped image contains both back-ends: **8**
+SVM instructions (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`,
+`clgi`), and the ISA guard allows them because the runtime CPU gate selects
+SVM only on an AuthenticAMD CPU with usable AMD-V.
 
 ---
 
@@ -345,7 +335,7 @@ instructions on the prod image (see §8 evidence).
 | `hw/svm/Svm.c` | `SvmProbeHost`, `SvmClassifyHost`, `SvmVerdictName`, `SvmCpuClassName`, `SvmEnable`, `SvmDisable`, and `SvmRunMinimalLaunchTest` behind `SSE42HV_SVM_LAUNCH` |
 | `hw/svm/SvmAsm_sysv.S` | SysV wrappers: `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` |
 | `hw/svm/SvmAsm_ms.S` | the Microsoft x64 twin; exactly one emits symbols per build, selected by `hw/vmx/VmxAsmAbi.h` |
-| `hw/svm/SvmBuildFlags.h` | the committed build policy (`LAUNCH` 0, `BACKEND` 0) |
+| `hw/svm/SvmBuildFlags.h` | the committed build policy (`SSE42HV_SVM_LAUNCH` fixed at 1; `SSE42HV_SVM_SELFTEST` 0 in the shipped image) |
 
 Because EDK II modules are flat, the two staging scripts
 (`build-profiles.ps1`, `prepare-ovmf.ps1`) copy `hw/svm/` next to the root
@@ -3797,6 +3787,7 @@ rows; every number is from a run of the image named beside it.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | `bf7baf8` | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
 | 2026-12-16 | `06430c3` | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
