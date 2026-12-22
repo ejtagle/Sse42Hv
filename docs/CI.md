@@ -32,9 +32,9 @@ The short version:
 > driver works on the board, that S3 works, or that any OS boots.**  The
 > 2-CPU Linux guest arm is gating and boots the real 6.10.14 kernel to
 > `/init` under VMX, with fbcon painted into the captured framebuffer; the S3
-> arm is gating too.  The boot-menu Linux arm is green; it and the x2APIC arm
-> stay EXPERIMENTAL/continue-on-error, not part of the required gate.  See "The
-> boot matrix" and the gate sections below.
+> arm and the x2APIC arms (Linux boot and Linux S3) are gating too.  The
+> boot-menu Linux arm is green but stays EXPERIMENTAL/continue-on-error, not
+> part of the required gate.  See "The boot matrix" and the gate sections below.
 
 ## Current status: the unified DUET volume and one BlockIo per medium
 
@@ -211,7 +211,7 @@ loader's `ExitBootServices`?**
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: green for `boot-linux-2cpu` and `boot-linux-s3`; EXPERIMENTAL for `-x2apic`.**  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  `linux-2cpu` reaches `GUEST: DONE` and `linux-s3` completes the S3 cycle; both are required.  `boot-linux-x2apic` stays `continue-on-error` until its own claim is observed (see "The Linux guest arms" below).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 4** (`workflow_dispatch`, nightly and push).  `winpe.yml` `winpe`.  Asserted on every gate run: driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** calls `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (the WinPE desktop + console window at the real VBE BAR `0xC0000000`) with the guest's own **disk marker** in the boot image.  See "The Windows guest" |
+| **OVMF (UEFI)** | **status: green for `boot-linux-2cpu`, `boot-linux-x2apic`, `boot-linux-x2apic-s3` and `boot-linux-s3`.**  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-x2apic-s3` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  `linux-2cpu` reaches `GUEST: DONE`, `linux-s3` completes the S3 cycle, and `linux-x2apic` / `linux-x2apic-s3` prove the x2APIC profile and its S3 cycles; all are required (see "The Linux guest arms" below).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 4** (`workflow_dispatch`, nightly and push).  `winpe.yml` `winpe`.  Asserted on every gate run: driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** calls `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (the WinPE desktop + console window at the real VBE BAR `0xC0000000`) with the guest's own **disk marker** in the boot image.  See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
 | **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: green** (EXPERIMENTAL, continue-on-error; history below).  `rig.yml` `bootmenu-linux`.  The image builds (the `bootusb-image` artifact); SeaBIOS boots it; the menu loads `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerates the second volume** (`volume 2 label=LINPAY`), `entries=1`; the 10 s timeout selects entry 1; `LoadImage`+`StartImage` starts `harness/SelfTest.efi` from that disk; the loader calls `ExitBootServices`; and the driver's `exit-summary why=ebs total=52` proves the deferred VMLAUNCH fired inside it.  The prod profile also prints the backend gate, KAT summary, `initialising VMX` and `launching BSP guest` milestone lines, and this arm asserts them.  The **real 6.10.14 kernel is entered** at its physical entry `0x10000000` and reaches `Run /init as init process` at 2.34 s and `GUEST: DONE` (75.4 s wall, `RESULT_linux.json` pass=true, zero assertion errors).  The loader's handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The CSM shrink in patch 0008 is the fix, not `SelfTest.c`: the INT13 bounce 17 -> 4 pages freed 13 NVS pages below 1 MiB, and the handoff e820 carries a 10-page usable window at `0x86000` plus `0x93000`, enough for `reserve_real_mode()`.  The INT 13h path still works (DEDUP suppressed=2 exposed=0).  The arm stays EXPERIMENTAL (continue-on-error, not required). | **status: green for the handoff** (required `winpe` job; history below).  `winpe.yml` `winpe`, the boot-menu cell.  The release image's menu enumerates the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), lists **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selects entry 1 and starts the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows prints its own `Loading files...` progress.  COM2 records the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The boot-menu chain is required: the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI`, and the driver's `ExitBootServices` handoff (`exit-summary why=ebs`, which is also the stop marker, so the cell reports the handoff instead of burning its budget on a dead guest).  The WinPE console is **not** reached: the guest writes the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ends there; the guest dies after the handoff on this legacy DUET chain (see "The boot-menu chain's guest dies after the handoff").  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The console observations - the framebuffer signature and the guest's disk marker - are captured as **evidence only**, never required: a required console would be a red control that can never go green.  The probe still watches the framebuffer live (`--console-settled`), so a console that ever appears stops the run early; making the console required on this cell is a one-line flag once the post-EBS death is fixed.  The OVMF cell above keeps the required console (stage 4 under `REQUIRE_CONSOLE`); the dead `REQUIRE_BOOTMENU_CONSOLE` dispatch input stays gone. |
 
@@ -560,9 +560,9 @@ The required jobs are `bochs`, `boot-spi` (the ICH7 SPI flash readback arm),
 release-candidate image from this commit, built exactly as the release gate
 builds it), `bootmenu-gpt` (the GPT/ESP install arm) and `bootmenu-pcivga` (the
 target board's PCI-VGA topology).  The Linux guest boot arms are
-separate jobs described in "The Linux guest arms" below: `boot-linux-2cpu` and
-`boot-linux-s3` are required; only `boot-linux-x2apic` is
-`continue-on-error`.  The boot-menu
+separate jobs described in "The Linux guest arms" below: `boot-linux-2cpu`,
+`boot-linux-x2apic`, `boot-linux-x2apic-s3` and `boot-linux-s3` are required.
+The boot-menu
 matrix's Linux cell is `bootmenu-linux` (ubuntu-latest - the image as the
 legacy-BIOS boot disk with `harness/SelfTest.efi` on a second ATA disk), which
 is `continue-on-error` and named EXPERIMENTAL; see "The boot matrix" above.
@@ -1174,8 +1174,9 @@ emulator is the full series.
 
 ### The four-cell S3 matrix
 
-The real-OS S3 evidence is **four required cells**: two backends x two real
-guests.  Each cell has its own assertion and fails the gate on its own evidence;
+The real-OS S3 evidence is **four required cells** for two backends x two real
+guests, plus the gating VT-x x2APIC-profile Linux cell (`boot-linux-x2apic-s3`,
+below).  Each cell has its own assertion and fails the gate on its own evidence;
 none of them is a hardware result.
 
 | cell | backend | guest | required, gated evidence |
@@ -1184,6 +1185,11 @@ none of them is a hardware result.
 | **`boot-linux-amd-s3`** (`rig.yml`) | SVM | Linux 6.10.14 `guest-s3.bin`, 2 vCPUs, `turion64_tyler`, `OVMF-ci-linuxlegacy.fd` | `assert-rig.ps1 -Mode svm-linux-s3`: **three cycles** (`S3INIT: cycle=N/3`, `WAKE-OK cycle=N`, `GUEST: S3-OK cycle=N cpu1_online=1 online=[0-1]`, `GUEST: S3-CYCLES-OK cycles=3`); per cycle the SLP_EN write is trapped, the FACS is stashed, the AP is parked/re-parked (`[AP-S3-REPARK]`, `[AP-S3-OK]`, `SVM: AP re-park: 1/1 AP(s) back under SVM after the reset`), `S3-SVM: invariant holds - guest_visible_cpus=2`, `S3-SVM: VMRUN -> guest at CS:IP 971D:0000`, `S3INIT: WAKE-OK`, `[AP-START]` after the resume, `GUEST: S3-OK cpu1_online=1 online=[0-1]`; `GUEST: DONE`.  `docs/SVM_AP_START.md` §5, `docs/S3_SVM_AP_RESUME.md` §8 |
 | **WinPE S3 / VT-x** (`winpe.yml`) | VT-x | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1` | `assert-winpe.ps1`: KAT, `NPROC=2`, BDS -> Windows Boot Manager, the Windows loader's `ExitBootServices`, console frame + disk marker, **plus stage 5** - the guest's own S3-ladder journal (`-S3Journal` + `-RequireS3`) carries the **nine** markers: `VGPU-LADDER-START`, `VGPU-BEFORE-SLEEP cycle=1/2/3`, `VGPU-AFTER-SLEEP rc=0 cycle=1/2/3`, `VGPU-LADDER-DONE` and `=== powercfg /a ===` (three cycles, read from a clean one-pass `VGPU-FINAL-START` snapshot).  This is a ladder and a sleep *call*, not a sleep: `powercfg /a` still refuses S3 and no `SLP_EN` is written (`docs/WINPE_VGPU_S3.md`, §3.22) |
 | **WinPE S3 / AMD-V** (`winpe.yml`) | SVM | WinPE 10.0.26100.1, 2 vCPUs, 3072 MB, `BX_VIRTIO_GPU=1`, `turion64_tyler` | the same stages, plus the SVM-specific required needs: `SVM identity map: PASS`, the launch record (`VMX-entry-calls=0 SVM-entry-calls>=1`), `SVM: deferred launch ARMED`, `SVM: ExitBootServices handoff`, `SVM: guest CPU pin - MADT enabled=2 of 2`, `SVM: launch guest's first #VMEXIT code=0x...`, and the stage-5 journal.  `docs/SVM_IDENTITY_MAP_PDPT.md` §5 |
+
+On the VT-x x2APIC profile, `boot-linux-x2apic-s3` adds a fifth gating real-OS
+S3 cell: the same Linux S3 guest on the `x2` firmware, asserted with
+`assert-rig.ps1 -Mode linux-x2apic-s3` (the x2APIC evidence plus the same
+three-cycle S3 milestones as `boot-linux-s3`).
 
 The two WinPE cells' step names in `winpe.yml`:
 
@@ -1404,17 +1410,16 @@ to the wake VM86 guest; the kernel resumes (`WAKE-OK`).  The firmware's
 S3-resume SIPI is classified and parked instead of launched as the OS's
 trampoline, and the OS's own `INIT-SIPI-SIPI` brings CPU1 back (`GUEST: S3-OK
 cpu1_online=1`).  `docs/S3_PI_16BIT_TRANSFER.md` section 7.8 has the
-measurement; `boot-linux-s3` is required in `rig.yml`, and the only Linux arm
-still `continue-on-error` is `boot-linux-x2apic`.
+measurement; `boot-linux-s3` is required in `rig.yml`, as are the Linux x2APIC
+boot and x2APIC+S3 arms.
 
-### The Linux guest arms (the 2-CPU arm is part of the required gate)
+### The Linux guest arms (all part of the required gate)
 
 The branch also carries a real Linux guest, because an OS is what makes S3 and
 x2APIC observable.  The guest **build** jobs are green and part of the gate;
-`linux-2cpu` and `linux-s3` are **green and gating** (the real OS S3 cycle
-through OVMF's 16-bit FACS transfer, `docs/S3_PI_16BIT_TRANSFER.md`).
-`linux-x2apic` is still `continue-on-error: true` until its own claim is
-observed, so it cannot turn the required `rig` gate red.
+`linux-2cpu`, `linux-s3` (the real OS S3 cycle through OVMF's 16-bit FACS
+transfer, `docs/S3_PI_16BIT_TRANSFER.md`), `linux-x2apic` and `linux-x2apic-s3`
+are all **green and gating**.
 
 **What is built and green**
 
@@ -1441,8 +1446,9 @@ observed, so it cannot turn the required `rig` gate red.
   Every variant's compiled PCDs are asserted from `AutoGen.h`, the loader
   must appear both in the EDK II build log and in the uncompressed
   `DXEFV.Fv`, and the firmware hashes are published as run notices.  The
-  2-CPU and x2APIC arms use the S3-off `x2` firmware; the S3 arm uses the
-  S3-armed `linux` firmware.
+  2-CPU and x2APIC arms use the `x2` firmware; the xAPIC S3 arm uses the
+  `linux` firmware; the x2APIC S3 arm runs the same S3 guest on the `x2`
+  firmware.
 
 **The boot arms and what they assert**
 
@@ -1451,6 +1457,10 @@ observed, so it cannot turn the required `rig` gate red.
 * `linux-x2apic` (2 vCPU): the kernel's own `x2apic: enabled by BIOS` line,
   a type-9-only MADT (`GUEST: madt type9=2 type0=0`), the driver's
   `MADT-REWRITE: ARMED profile=x2apic`, 2 CPUs online, KAT.
+* `linux-x2apic-s3` (2 vCPU): the same x2APIC guest with `S3_ARM=1` on the `x2`
+  firmware - the x2APIC evidence above, then three ACPI S3 suspend/resume cycles
+  through the PI 16-bit FACS transfer (`S3INIT: WAKE-OK`, `GUEST: S3-OK
+  cpu1_online=1` per cycle, `GUEST: S3-CYCLES-OK cycles=3`).
 * `linux-s3` (2 vCPU): the guest selects the ACPI `deep` state and writes
   `mem`; the driver parks the AP, the platform resets, OVMF runs its S3 resume,
   the driver re-arms VMX from the boot script and re-publishes the AP park slots,
@@ -1458,18 +1468,24 @@ observed, so it cannot turn the required `rig` gate red.
   OS waking vector`), which must enter the ring-0 real-mode view and hand over to
   the wake VM86 guest at the kernel's own vector, and the guest must print
   `S3INIT: WAKE-OK` and `GUEST: S3-OK cpu1_online=1`.
-* All three require the KAT total/0 and the driver entry path, forbid the
+* All four require the KAT total/0 and the driver entry path, forbid the
   crash/triple-fault/VM-entry-failure/panic markers, and print the measured
   KAT total (floor from source, never a pinned number).  The loader is the
   same `harness/SelfTest.c` the local rigs used; the guest init is the only
   user-space program.
 
-**Still not verified.**  The `linux-x2apic` arm remains
-`continue-on-error`/EXPERIMENTAL: the 2-CPU arm runs the xAPIC firmware, where
-the guest correctly reports `GUEST: X2APIC-ABSENT`; the x2APIC arm's own claim
-(the kernel's `x2apic: enabled by BIOS` on the x2APIC profile plus a type-9-only
-MADT) is unobserved.  Nothing here says anything about real hardware, and no
-screenshot is claimed (see above).
+**x2APIC under Linux, including S3.**  `boot-linux-x2apic` is green and gating:
+the kernel's own `x2apic: enabled by BIOS`, the rewritten type-9-only MADT
+(`GUEST: madt type9=2 type0=0`, `GUEST: X2APIC-OK`), `MADT-REWRITE: ARMED
+profile=x2apic`, 2 CPUs online, KAT.  The guest's MADT parser walks the entry
+list from offset 44 (ACPI header plus the 8-byte MADT header); it used to start
+at 36 and read the Local APIC Address field as an entry, which showed as
+`madt type9=0 type0=0` on every arm before the fix.  `boot-linux-x2apic-s3`
+runs the same guest through three ACPI S3 cycles on the `x2` firmware and is
+gating too.  x2APIC under Windows remains out of scope on this machine: native
+x2APIC makes interrupt remapping mandatory for the Windows HAL and there is no
+IOMMU.  Nothing here says anything about real hardware, and no screenshot is
+claimed (see above).
 
 ## The release gate: the legacy-BIOS USB boot image
 
@@ -2581,7 +2597,8 @@ back to `label-only` and the arm goes red saying so.
   `rig` does: it builds a real Linux guest from the pinned kernel.org tarball
   (GPL-2.0, never committed or redistributed), and `boot-linux-2cpu` plus
   `boot-linux-s3` are green and gating: they boot it to `/init` and through an
-  S3 cycle.  `boot-linux-x2apic` is still experimental.  A real Microsoft OS is
+  S3 cycle; the x2APIC Linux boot and x2APIC+S3 arms are gating too.  A real
+  Microsoft OS is
   only reached by the `winpe` arm (on the push path; see "The four-gate
   release"), which builds its WinPE image from
   the ADK at run time and deletes it with the job - no Microsoft payload is in
@@ -2598,8 +2615,8 @@ back to `label-only` and the arm goes red saying so.
 * **A 2-vCPU launch in the required gate.**  `boot-linux-2cpu` boots the real
   Linux 6.10.14 guest on 2 vCPUs and is gating, and `boot-amd` runs the Turion
   model with 3 vCPUs.  `boot-linux-s3` is required too
-  (`docs/S3_PI_16BIT_TRANSFER.md` section 7.8).  `boot-linux-x2apic` remains
-  experimental (`continue-on-error: true`).
+  (`docs/S3_PI_16BIT_TRANSFER.md` section 7.8), and the x2APIC Linux boot and
+  x2APIC+S3 arms are gating as well.
 * **The board's own PCI *VGA* firmware.**  This was the repository's blind
   spot; the topology is now fixed and covered by the required
   `bootmenu-pcivga` job, but the option ROM there is Bochs's VGA BIOS, not the
@@ -5019,6 +5036,7 @@ cover the tokens that were removed in place (not carried by a moved paragraph).
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |

@@ -1959,15 +1959,17 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # Boot: x2APIC arm.  The guest kernel must actually use x2APIC (its own
-  # dmesg), and the APIC table must be type-9 only.
+  # Boot: x2APIC arm - REQUIRED.  The guest kernel must actually use x2APIC
+  # (its own dmesg), and the APIC table must be type-9 only (GUEST: madt
+  # type9=2 type0=0, GUEST: X2APIC-OK).  The guest's MADT parser walks the
+  # entry list from offset 44 (ACPI header + the 8-byte MADT header); starting
+  # at 36 read the Local APIC Address field as an entry and hid the table.
   # ---------------------------------------------------------------------------
   boot-linux-x2apic:
-    name: boot Linux x2APIC guest - EXPERIMENTAL, not required (guest boot unverified)
+    name: boot Linux x2APIC guest - kernel x2APIC, type-9 MADT, 2 CPUs (required)
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
@@ -2072,21 +2074,20 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # Boot: x2APIC + S3 arm - EXPERIMENTAL.
+  # Boot: x2APIC + S3 arm - REQUIRED.
   #
   # The same Linux S3 guest as boot-linux-s3, on the x2APIC platform profile
   # (x2 firmware: PcdSse42HvForceX2ApicPlatform=TRUE, IO-APIC entry dropped)
   # rather than the xAPIC linux firmware.  The guest prints the x2APIC
   # evidence before its three ACPI S3 cycles; the assertion combines the
-  # linux-x2apic requirement (kernel x2apic evidence, type-9-only MADT) with
+  # linux-x2apic requirements (kernel x2apic evidence, type-9-only MADT) with
   # the linux-s3 milestones (S3 entry, PI 16-bit wake, AP back online).
   # ---------------------------------------------------------------------------
   boot-linux-x2apic-s3:
-    name: boot Linux x2APIC 2-vCPU S3 guest - EXPERIMENTAL, not required
+    name: boot Linux x2APIC 2-vCPU S3 guest - PI resume, 3 cycles, AP back online (required)
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit

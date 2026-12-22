@@ -82,7 +82,7 @@ decide it; none of them is a hardware result.
 | The driver, S3, the installer or the VT-enable flow on the target board | **not verified** - no board has reached an OS, no CMOS byte has been written | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | A full Windows 11 installation | **not verified anywhere**; the furthest point is the 25H2 WinPE console | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | 65 nm Core 2 SSE4.1 `#UD` path, and NetBurst execution | the Merom model runs the trap path end to end in Bochs; NetBurst has never run as a guest | [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) |
-| The experimental Linux x2APIC/S3 and boot-matrix cells | EXPERIMENTAL: red or unproven; none is part of the required gate | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| The Linux x2APIC boot and x2APIC+S3 arms | **gating and green**; the boot-matrix cells remain EXPERIMENTAL | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | The release image | `usb-2026.12.09-a555ded` published with nine assets from a green `master` | [`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md) |
 
 ## Pages
@@ -124,6 +124,7 @@ stated with the commit it was measured at; a statement the repository marks
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
