@@ -19,6 +19,8 @@
 #                 must request ACPI S3, the hypervisor must run its park /
 #                 re-arm chain, the machine must resume, and cpu1 must be back
 #                 online.
+#   linux-x2apic-s3  the same S3 guest on the x2APIC platform profile; combines
+#                 the linux-x2apic evidence with the linux-s3 milestones.
 #   vtx-s3-legacy the VT-x S3 cycle on the LEGACY FACS wake-chain branch (a
 #                 firmware with no PI S3 stack, the shipping board's condition):
 #                 the guest publishes its own waking vector, the SLP_EN trap
@@ -53,7 +55,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Com2,
     [Parameter(Mandatory = $true)][string]$BochsLog,
     [string]$KatAudit = "",
-    [ValidateSet("launcher", "linux-2cpu", "linux-x2apic", "linux-s3",
+    [ValidateSet("launcher", "linux-2cpu", "linux-x2apic", "linux-x2apic-s3", "linux-s3",
                  "vtx-s3-legacy", "vtx-s3-pi",
                  "svm-linux", "svm-linux-s3")]
     [string]$Mode = "launcher"
@@ -436,7 +438,7 @@ if ($launcherMode -or $s3LaunchMode) {
         }
     }
 
-    if ($Mode -eq "linux-x2apic") {
+    if ($Mode -in @("linux-x2apic", "linux-x2apic-s3")) {
         Need "x2APIC MADT rewrite armed" $com2 'MADT-REWRITE: ARMED profile=x2apic'
         Need "x2APIC kernel evidence"    $com1 '(?i)x2apic: enabled by BIOS'
         Need "guest APIC table"          $com1Guest 'GUEST: madt type9=2 type0=0'
@@ -444,7 +446,7 @@ if ($launcherMode -or $s3LaunchMode) {
         Forbid "guest x2APIC absent"     $com1Guest 'GUEST: X2APIC-ABSENT'
     }
 
-    if ($Mode -eq "linux-s3") {
+    if ($Mode -in @("linux-s3", "linux-x2apic-s3")) {
         Need "S3 armed in the driver"     $com2 'S3 ARMED: dispatch hook'
         Need "guest selected deep sleep"  $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
         #
@@ -695,6 +697,8 @@ $claim = if ($Mode -eq "launcher") {
     "KAT $katTotal/0, Linux 6.10 guest booted under VMX from the loader's initramfs (kernel accepted boot_params, RAMDISK, Run /init), 2 CPUs online, framebuffer console on the VESA LFB, no crash markers"
 } elseif ($Mode -eq "linux-x2apic") {
     "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
+} elseif ($Mode -eq "linux-x2apic-s3") {
+    "KAT $katTotal/0, Linux 6.10 guest on the x2APIC platform profile through THREE ACPI S3 suspend/resume cycles (kernel uses x2APIC, MADT type-9 only, PI 16-bit wake transfer, AP back online each cycle)"
 } elseif ($Mode -eq "svm-linux") {
     "KAT n/a (the VT-x machine-model battery is not run on the AMD path), Linux 6.10.14 booted on the AMD-V backend (turion64_tyler): SVM installed, identity map proved, VMRUN at ExitBootServices, the guest's MADT advertises both virtualized CPUs, the OS's own INIT-SIPI-SIPI is intercepted and each AP is started as a VMRUN guest at the OS's vector, kernel accepted boot_params, /init ran and both CPUs are online, no crash markers"
 } elseif ($Mode -eq "svm-linux-s3") {
