@@ -32,8 +32,9 @@ The short version:
 > driver works on the board, that S3 works, or that any OS boots.**  The
 > 2-CPU Linux guest arm is gating and boots the real 6.10.14 kernel to
 > `/init` under VMX, with fbcon painted into the captured framebuffer; the S3
-> arm joined it on 2026-12-12, and only the x2APIC arm remains experimental.
-> See "The Linux guest booted" and "The Linux console reaches the adapter"
+> arm joined it on 2026-12-12.  The boot-menu Linux arm is green (run
+> 50944103694); it and the x2APIC arm stay EXPERIMENTAL/continue-on-error, not
+> part of the required gate.  See "The boot matrix" and the gate sections
 > below.
 
 ## Current status: the unified DUET volume and one BlockIo per medium
