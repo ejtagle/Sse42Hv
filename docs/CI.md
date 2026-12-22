@@ -41,22 +41,22 @@ The short version:
 The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
 ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
-`5BDF1108B2C22D5F8499432D8DE57A2BC4D8DBD90438869BD9D10491CFE9661D`
-(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,632 B used by the 54 FFS files
-plus the volume header, 14,944 B free) and the committed `Efildr20` is
-`220A09E5D45D23E926082FCBEDEA92AAAB36E45F1A55FA0A11DF63137C38376F`
+`745AD0476CEFAD627F1729CE938E8C9F1CDAC6CE499BA9F3097470FBBC3130D3`
+(**1,048,576 B, 16 x 64 KiB blocks**, 1,033,920 B used by the 54 FFS files
+plus the volume header, 14,656 B free) and the committed `Efildr20` is
+`CCC5CD41D8B60EA30D1C61D3856FFDF00A2B681DF36B1D62AC1CA28D253FDA99`
 (495,616 B).  This round also carries the **CSM low-memory shrink** in 0008
-(INT13 bounce 17 -> 4 pages, transfer cap `0xFE00` -> `0x3E00`, the redundant
-8259 redirect dropped, a 4-page thunk floor) so the kernel gets a free sub-1-MiB
-page for its real-mode trampoline - the fix for the `bootmenu-linux` cell below.
+(INT13 bounce 17 -> 4 pages, transfer cap `0xFE00` -> `0x3E00`, a 4-page thunk
+floor; the 8259 redirect is kept) so the kernel gets 13 free sub-1-MiB pages for
+its real-mode trampoline - the fix for the `bootmenu-linux` cell below.
 The five native USB drivers (86,364 B) and the six ATA/SCSI/NVMe
 drivers (110,984 B) do not fit the old 15-block 983,040 B envelope - the used
 prefix is 50,848 B over - and **no driver was dropped**: GenFds emitted the next whole
 block.  The loader is 495,616 B (12 KiB larger than the 483,328 B nine-patch one):
 the boot page table moved from `0x70000` to `0x73000` (`GenPage.c` and the one
 immediate pair in each of `St16_64.com`, `St32_64.com`, `Start64.com`) when
-OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,160 B,
-1,880 B under that offset, and the table at `0x93000` still ends at `0x99000`.
+OHCI's payload no longer fit under `0x71000`.  `Efildr20Pure` is 469,277 B,
+1,763 B under that offset, and the table at `0x93000` still ends at `0x99000`.
 
 **The dedup rule is enforced in the firmware, not in the menu.**
 `DuetPkg/Int13BlockIoDxe/Int13Dedup.c` reads sector 0 through INT 13h and from
@@ -775,13 +775,13 @@ turns the job red.  After the thirteen-patch unification (master 0001-0009 +
 native USB 0010 + ATA/SCSI/NVMe and the dedup rule 0011 + OHCI 0012 + the
 PCI function-0 scan 0013) and the CSM low-memory shrink in 0008, the pinned
 volume is
-`5BDF1108B2C22D5F8499432D8DE57A2BC4D8DBD90438869BD9D10491CFE9661D`
+`745AD0476CEFAD627F1729CE938E8C9F1CDAC6CE499BA9F3097470FBBC3130D3`
 (**1,048,576 B, 16 x 64 KiB blocks**), with `Efildr20`
-`220A09E5D45D23E926082FCBEDEA92AAAB36E45F1A55FA0A11DF63137C38376F`
+`CCC5CD41D8B60EA30D1C61D3856FFDF00A2B681DF36B1D62AC1CA28D253FDA99`
 (495,616 B) and `Efildr20Pure`
-`0E8A76282215E933F216B67BFF5EFB31790FE3456FEC9D9DF9510285D16FC3F6`
-(469,160 B).  The unified set does **not** fit the old 15-block envelope: the
-used prefix is 1,033,632 B, 50,592 B over the 983,040 B of blocks, and no driver
+`66B9E128CA5B965D767EFA84736DBACDB9D2899347BC782020F388B856C04160`
+(469,277 B).  The unified set does **not** fit the old 15-block envelope: the
+used prefix is 1,033,920 B, 50,880 B over the 983,040 B of blocks, and no driver
 was dropped to close that gap.  The loader is 12 KiB larger than the
 nine-patch one because the extra compressed payload needed the boot page table
 moved from `0x70000` to `0x73000` (patch 0011 carries that offset in `GenPage`

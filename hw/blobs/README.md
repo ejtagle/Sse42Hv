@@ -33,7 +33,7 @@ because rebuilding requires the private EDK2 environment described in
 |---|---|---|
 | `fv/DUETEFIMAINFV.Fv` | 1,048,576 | RELEASE DUET firmware volume (GenFds + PostBuild output; 16 x 64 KiB blocks) |
 | `fv/Efildr20` | 495,616 | 32-bit DUET EFI loader (`mkduet.py` copies this as `EFILDR20`; page table at `0x73000`) |
-| `fv/Efildr20Pure` | 469,160 | pure loader used by the CSM image (under the `0x73000` page-table offset) |
+| `fv/Efildr20Pure` | 469,277 | pure loader used by the CSM image (under the `0x73000` page-table offset) |
 | `launcher/Sse42HvLauncher.efi` | 9,152 | `\EFI\BOOT\BOOTX64.EFI` launcher that loads and starts `Sse42HvDxe.efi` before bootmgfw |
 | `launcher/NvTest_pad.efi` | 9,152 | test-only NV-variable probe app (never in the shipped FV) |
 | `bootsector/Mbr.com` | 512 | DUET MBR; `mkduet.py` grafts the partition table |
@@ -48,19 +48,19 @@ one-BlockIo-per-medium dedup rule 0011, OHCI 0012, the PCI function-0 scan 0013)
 plus the no-media LUN, zero-`BlockSize` and FAT logical-sector-size corrections
 in 0010.  This round also carries the **CSM low-memory shrink** in 0008: the INT13
 bounce buffer drops from 17 to 4 pages, the transfer cap from `0xFE00` to `0x3E00`,
-the redundant 8259 redirect is gone, and the thunk region gets a 4-page floor - all
-to hand the kernel a free sub-1-MiB page for its real-mode trampoline (see
+the 8259 redirect is kept, and the thunk region gets a 4-page floor - all
+to hand the kernel 13 free sub-1-MiB pages for its real-mode trampoline (see
 `hw/duet/patches/0008-*.patch` and `docs/CI.md`, "The boot matrix").  They are now
-`5BDF1108B2C22D5F8499432D8DE57A2BC4D8DBD90438869BD9D10491CFE9661D` (1,048,576 B,
+`745AD0476CEFAD627F1729CE938E8C9F1CDAC6CE499BA9F3097470FBBC3130D3` (1,048,576 B,
 16 x 64 KiB blocks - the six native storage drivers and the five gated USB
 drivers do not fit the old 15-block envelope; no driver was dropped) and
-`220A09E5D45D23E926082FCBEDEA92AAAB36E45F1A55FA0A11DF63137C38376F` (495,616 B);
+`CCC5CD41D8B60EA30D1C61D3856FFDF00A2B681DF36B1D62AC1CA28D253FDA99` (495,616 B);
 `Efildr20Pure` is
-`0E8A76282215E933F216B67BFF5EFB31790FE3456FEC9D9DF9510285D16FC3F6` (469,160 B).
+`66B9E128CA5B965D767EFA84736DBACDB9D2899347BC782020F388B856C04160` (469,277 B).
 The loader is 495,616 B because the page table sits at `0x73000` (absolute
 `0x93000`, ending at `0x99000`) instead of the nine-patch `0x70000`; patch 0011
 carries that offset in `GenPage` and in the three `St*_64.com` boot stubs.
-`Efildr20Pure` is 469,160 B, 1,880 B under the offset, so this round did not
+`Efildr20Pure` is 469,277 B, 1,763 B under the offset, so this round did not
 need another move.
 The release gate assembles the boot image from this `Efildr20` plus the
 driver/menu built by the same commit and records the image hash in the release;
