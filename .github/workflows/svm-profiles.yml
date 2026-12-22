@@ -1,21 +1,20 @@
 # The one-image / both-back-ends gate.
 #
-# Why this workflow exists: phase 5's M3c code sat outside
-# `#if SSE42HV_SVM_LAUNCH` and called launch-only encoders, so the SHIPPED
-# profile (`SSE42HV_SVM_LAUNCH=0`) stopped compiling while the launch profile
-# still did.  The regular build gate never saw it because `build.yml` runs on
-# master and pull requests only, and the branch that carried the defect was
-# neither.  It was found on a rebase, which is one commit too late.
+# Why this workflow exists: a phase-5 defect sat outside a compile-time guard
+# and called launch-only encoders, so one profile stopped compiling while
+# another still did.  The regular build gate never saw it because `build.yml`
+# runs on master and pull requests only, and the branch that carried the defect
+# was neither.  It was found on a rebase, which is one commit too late.
 #
-# The compile-time gating is GONE (2026-12-12): the driver is ONE image that
-# carries both back-ends and selects one at runtime from the CPUID vendor
-# string (hw/platform/Sse42HvBackend.h, hw/platform/DxeMain.c ShouldRunHere()).  The invariant this arm
-# asserts is therefore:
+# The compile-time gating is gone: the driver is ONE image that carries both
+# back-ends and selects one at runtime from the CPUID vendor string
+# (hw/platform/Sse42HvBackend.h, hw/platform/DxeMain.c ShouldRunHere()).  The
+# AMD-V backend is compiled in unconditionally - there is no switch for it (the
+# old `SSE42HV_SVM_LAUNCH` and `SSE42HV_SVM_BACKEND` flags were removed).  The
+# invariant this arm asserts is therefore:
 #
-#   * the committed policy is both back-ends compiled in
-#     (`SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0`) and the header refuses
-#     any other combination; the redundant `SSE42HV_SVM_BACKEND` was deleted on
-#     2026-12-12 and this arm now fails if it is re-introduced;
+#   * both back-ends are compiled in unconditionally and `SSE42HV_SVM_SELFTEST`
+#     defaults to 0; this arm fails if a backend switch is re-introduced;
 #   * the shipped image compiles warning-free and contains EXACTLY the 8 SVM
 #     instructions the AMD-V backend needs - three `vmrun` plus `vmmcall`,
 #     `vmload`, `vmsave`, `stgi`, `clgi` - and at least one `vmxon`/`vmlaunch`
@@ -155,22 +154,19 @@ jobs:
       # The committed policy is the one image: both back-ends in, self-test out.
       # Assert it rather than assuming build-profiles.ps1 picked it up.
       #
-      # SSE42HV_SVM_BACKEND is deliberately NOT asserted any more: it was
-      # deleted on 2026-12-12 because it was pinned to 1 by the same #error as
-      # SSE42HV_SVM_LAUNCH and its only code use was a term of an OR that the
-      # other term already made TRUE.  The assertion below now fails if the
-      # redundant flag comes back, which is the useful direction: one flag per
-      # invariant.
+      # The backend is unconditional: no SSE42HV_SVM_LAUNCH / SSE42HV_SVM_BACKEND
+      # flag exists any more.  The assertion below fails if one is re-introduced;
+      # the only remaining build switch is the evidence-only SELFTEST.
       - name: The committed policy is both back-ends in one image
         shell: pwsh
         run: |
           $flags = Get-Content hw/svm/SvmBuildFlags.h -Raw
-          foreach ($pair in @(@('SSE42HV_SVM_LAUNCH','1'), @('SSE42HV_SVM_SELFTEST','0'))) {
-            $pat = '#define\s+' + $pair[0] + '\s+' + $pair[1]
-            if ($flags -notmatch $pat) { throw "SvmBuildFlags.h does not default $($pair[0]) to $($pair[1])" }
+          if ($flags -notmatch '#define\s+SSE42HV_SVM_SELFTEST\s+0') { throw "SvmBuildFlags.h does not default SSE42HV_SVM_SELFTEST to 0" }
+          foreach ($removed in @('SSE42HV_SVM_LAUNCH','SSE42HV_SVM_BACKEND')) {
+            if ($flags -match ('(?:define|ifdef|ifndef)\s+' + $removed)) { throw "SvmBuildFlags.h re-introduced $removed; the AMD-V backend is unconditional and has no switch" }
           }
-          if ($flags -match '#define\s+SSE42HV_SVM_BACKEND') { throw "SvmBuildFlags.h re-introduced SSE42HV_SVM_BACKEND; it gated nothing and was deleted (one flag per invariant)" }
-          if ($flags -notmatch '#error') { throw "SvmBuildFlags.h lost its compile-time invariant (#error on a one-backend build)" }
+          $stray = Select-String -Path hw/svm/Svm.c,hw/svm/Svm.h,hw/svm/SvmHost.c,hw/svm/SvmS3.c,hw/svm/SvmAp.c,hw/svm/SvmDecode.c,hw/svm/SvmExitAsm.S,hw/svm/SvmAsm_ms.S,hw/svm/SvmAsm_sysv.S,hw/platform/DxeMain.c -Pattern 'SSE42HV_SVM_LAUNCH'
+          if ($stray) { throw "SSE42HV_SVM_LAUNCH came back: $($stray[0].Path):$($stray[0].LineNumber)" }
 
       - name: Build the shipped image (one image, both back-ends)
         shell: pwsh
@@ -192,9 +188,9 @@ jobs:
             -SvmSelftest
 
       # The whole point of the arm.  A shipped image without the 8 SVM
-      # instructions means the AMD-V backend was compiled out (the old
-      # SSE42HV_SVM_LAUNCH=0 world creeping back); a count other than 8 means a
-      # new SVM instruction was added and the invariant in AGENTS.md /
+      # instructions means the AMD-V backend was compiled out; a count other
+      # than 8 means a new SVM instruction was added and the invariant in
+      # AGENTS.md /
       # docs/CAPABILITIES.md / docs/CI.md was not re-measured.  The self-test
       # markers must exist only in the evidence image: "compiled in" and
       # "executed on every AMD boot" are different claims.

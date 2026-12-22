@@ -223,8 +223,9 @@ fallback design is PAUSE-only, which the measured post-SIPI loop supports
 
 ### Profiles
 
-Every profile builds the one image with `SSE42HV_SVM_LAUNCH` fixed at 1; the
-shipped image contains **exactly 8** SVM instructions (three `vmrun`, plus
+Every profile builds the one image with the AMD-V back-end compiled in
+unconditionally; the shipped image contains **exactly 8** SVM instructions
+(three `vmrun`, plus
 `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) and the VT-x instructions
 (`docs/CAPABILITIES.md`).  `-SvmSelftest` changes which tests run, not which
 back-end is built.
@@ -376,6 +377,7 @@ loop - a fraction of the run.  One clock exit was enough.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

@@ -27,7 +27,6 @@
 #include "Emulator.h"
 #include "Sse42HvBackend.h"
 
-#if SSE42HV_SVM_LAUNCH
 
 //
 // Not in Svm.h because only the self-test guests used it until now.
@@ -749,77 +748,3 @@ SvmS3GuestFinalize (
           (UINT32)(Armed ? 1 : 0), mS3State.Pm1aPort, mS3State.Pm1bPort,
           mS3State.WakePagePa));
 }
-
-#else  // !SSE42HV_SVM_LAUNCH
-
-BOOLEAN
-SvmS3IsSleepPort (
-  IN UINT16  Port
-  )
-{
-  (VOID)Port;
-  return FALSE;
-}
-
-EFI_STATUS
-SvmS3HandleSleepWrite (
-  IN OUT VOID    *VcpuVirtual,
-  IN OUT VOID    *Guest,
-  IN     UINT16   Port,
-  IN     UINT32   Size,
-  IN     UINT64   Value
-  )
-{
-  (VOID)VcpuVirtual; (VOID)Guest; (VOID)Port; (VOID)Size; (VOID)Value;
-  return EFI_UNSUPPORTED;
-}
-
-VOID
-S3SvmSyncArmState (
-  VOID
-  )
-{
-}
-
-BOOLEAN
-S3SvmLaunchArmed (
-  VOID
-  )
-{
-  return FALSE;
-}
-
-BOOLEAN
-S3SvmParkReady (
-  IN UINTN  NumCpus
-  )
-{
-  (VOID)NumCpus;
-  return FALSE;
-}
-
-UINT64
-S3SvmIdentityPml4 (
-  VOID
-  )
-{
-  return 0;
-}
-
-BOOLEAN
-S3SvmWakeEntry (
-  IN UINTN  WakePage
-  )
-{
-  (VOID)WakePage;
-  return FALSE;
-}
-
-VOID
-SvmS3GuestFinalize (
-  VOID
-  )
-{
-}
-
-#endif // SSE42HV_SVM_LAUNCH

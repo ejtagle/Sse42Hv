@@ -12,11 +12,9 @@
 #include "SvmBuildFlags.h"
 
 //
-// The decoder exists only for the AMD-V bring-up paths; a shipped (release)
-// profile must not carry it, exactly like Svm.c's test code.  The host-side
-// verification harness compiles with -DSSE42HV_SVM_LAUNCH=1.
+// The decoder is part of the AMD-V backend, which is compiled into every
+// build; the host-side verification harness exercises the same code.
 //
-#if SSE42HV_SVM_LAUNCH
 
 #define SVM_MODE_16  X86_DECODE_MODE_16
 #define SVM_MODE_32  X86_DECODE_MODE_32
@@ -666,5 +664,3 @@ SvmDecodeInstructionLength (
   }
   return EFI_SUCCESS;
 }
-
-#endif // SSE42HV_SVM_LAUNCH

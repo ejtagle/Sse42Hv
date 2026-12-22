@@ -85,9 +85,8 @@ Three consequences:
   by the guard for the same reason VMX instructions are allowed: the product
   is a hypervisor and the gate proves the CPU's virtualization extension is
   present before the instruction can run. **One image, both back-ends**: the
-  shipped profile always assembles the SVM wrappers
-  (`SSE42HV_SVM_LAUNCH` is fixed at 1; a build that sets it to 0 is a compile
-  error), so a prod image contains the six SVM mnemonics
+  shipped profile always assembles the SVM wrappers (the AMD-V back-end is
+  compiled in unconditionally), so a prod image contains the six SVM mnemonics
   (measured: **8** instructions - three `vmrun`, `vmmcall`, `vmload`, `vmsave`,
   `stgi`, `clgi` - plus the VMX instructions).  What keeps them safe is the
   runtime selection, not their absence: on a GenuineIntel CPU the gate selects
@@ -413,6 +412,7 @@ exits 1 and prints all 13 guest probes, e.g.
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |

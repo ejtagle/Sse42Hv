@@ -89,11 +89,8 @@ VmxHostAtomicOrGuestPhysical64 (
 
 //
 // Phase-3 helpers used before their definitions (the phase-1 launch test's
-// CPUID length decode).  The definitions sit with the rest of phase 3 below,
-// which is bring-up code: a shipped build has neither the definitions nor
-// these declarations (an unused static declaration is a -Werror failure).
+// CPUID length decode).  The definitions sit with the rest of phase 3 below.
 //
-#if SSE42HV_SVM_LAUNCH
 STATIC
 EFI_STATUS
 SvmDecodeAtLinear (
@@ -147,7 +144,6 @@ SvmMsrViewInit (
 // Windows-on-SVM early-crash diagnostic; see the RDMSR EFER handler).
 //
 STATIC UINT32 mSvmEferRdDump;
-#endif // SSE42HV_SVM_LAUNCH
 
 //
 // CPUID.0 vendor words, "AuthenticAMD" in little-endian register order.
@@ -338,9 +334,9 @@ SvmSelfEnableVmcr (
 
   if (!AllowWrite) {
     //
-    // The decision, not the action: the shipped build has no AMD-V backend,
-    // so lifting the veto would change a machine this build refuses anyway.
-    // The boot menu treats this as "no firmware change is needed".
+    // The decision, not the action: report the unlockable state without
+    // touching an MSR.  The boot menu treats this as "no firmware change is
+    // needed".
     //
     return SvmSelfEnableUnlockable;
   }
@@ -544,7 +540,7 @@ SvmDisable (
   IN UINT64  SavedEfer
   )
 {
-#if SSE42HV_SVM_LAUNCH && !SSE42HV_SVM_CONTROL_NO_REARM
+#if !SSE42HV_SVM_CONTROL_NO_REARM
   AsmSvmStgi ();
 #endif
   //
@@ -575,7 +571,7 @@ SvmDisable (
   return EFI_SUCCESS;
 }
 
-#if SSE42HV_SVM_GIF_SELFTEST && SSE42HV_SVM_LAUNCH
+#if SSE42HV_SVM_GIF_SELFTEST
 //
 // Diagnostic evidence for section 15.12.5, part 3: "prove the BSP now receives
 // interrupts".  A timer event created and armed *after* the last SVM test can
@@ -872,7 +868,6 @@ SvmGifEbsProbe (
 }
 #endif
 
-#if SSE42HV_SVM_LAUNCH
 
 /**
   Fill one flat segment record.  Base 0, limit 4 GiB, attribute from the
@@ -1625,7 +1620,6 @@ SvmVcpuPrepare (
   //
   SvmPublishVcpu (CpuIndex);
 
-#if SSE42HV_SVM_LAUNCH
   //
   // Phase 5: program this CPU's MSRPM and IOPM from the policy tables.  Both
   // maps live in the same runtime block as the VMCB, so a VMCB built later only
@@ -1637,7 +1631,6 @@ SvmVcpuPrepare (
                   SVM_MSRPM_SIZE);
   SvmIopmEncode ((UINT8 *)Vcpu->Block + SVM_VCPU_IOPM_PAGE * EFI_PAGE_SIZE,
                  SVM_IOPM_SIZE);
-#endif
   return EFI_SUCCESS;
 }
 
@@ -8287,5 +8280,3 @@ SvmVcpuPrepareForLaunch (
 {
   return SvmVcpuPrepare (CpuIndex);
 }
-
-#endif // SSE42HV_SVM_LAUNCH

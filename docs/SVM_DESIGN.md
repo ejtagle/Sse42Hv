@@ -1,8 +1,8 @@
 # AMD-V (SVM): the second backend
 
-> **Current state.**  **One image carries both back-ends**
-> (`hw/svm/SvmBuildFlags.h` fixes `SSE42HV_SVM_LAUNCH 1`; a build that sets it
-> to 0 is a compile error) and the CPU gate selects one at runtime from the
+> **Current state.**  **One image carries both back-ends** (the AMD-V back-end
+> is compiled in unconditionally; there is no build switch for it) and the CPU
+> gate selects one at runtime from the
 > CPUID vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
 > `hw/platform/DxeMain.c`).  The SVM backend installs on an AuthenticAMD CPU
 > with usable AMD-V; the shipped profile contains **8** SVM instructions (three
@@ -24,9 +24,9 @@
 > [`docs/CI.md`](CI.md), "the one-image gate" and "the two-model arm".  The
 > phase sections below are the design and the round records that produced the
 > current state; they describe the tree as it stood in their round and are not
-> current build policy.  The current policy is always
-> `SSE42HV_SVM_LAUNCH 1`: there is no supported build with the AMD-V back-end
-> compiled out or disabled.
+> current build policy.  The AMD-V back-end is always compiled in: the old
+> `SSE42HV_SVM_LAUNCH` flag is removed and there is no supported build with the
+> back-end compiled out or disabled.
 
 This document is the design and the honest plan, not a claim of support.
 It answers four questions:
@@ -307,9 +307,8 @@ The verdict names, in order:
 | `SvmSupportUsable` | architecturally usable (gate installs the backend) | (none - the backend installs) |
 
 **Current behaviour.**  `SvmSupportUsable` installs the backend.  One image
-carries both back-ends (`hw/svm/SvmBuildFlags.h` fixes `SSE42HV_SVM_LAUNCH 1`;
-a build that sets it to 0 is a compile error), and the gate picks SVM from the
-CPUID vendor string before this classifier runs.
+carries both back-ends (the AMD-V back-end is compiled in unconditionally), and
+the gate picks SVM from the CPUID vendor string before this classifier runs.
 
 New refusal stages `Sse42HvRefusalStageSvmProbe` and
 `Sse42HvRefusalStageSvmLaunch` were appended to the existing enum so the boot
@@ -332,10 +331,10 @@ SVM only on an AuthenticAMD CPU with usable AMD-V.
 | file | contents |
 |---|---|
 | `hw/svm/Svm.h` | VMCB packed structures, 76 `STATIC_ASSERT`s pinning every used offset and the three structure sizes, intercept bits, `EXITCODE` values, segment attributes, `SVM_HOST_INFO`, verdict enum, `SvmEnable`/`SvmDisable` and launch-test declarations |
-| `hw/svm/Svm.c` | `SvmProbeHost`, `SvmClassifyHost`, `SvmVerdictName`, `SvmCpuClassName`, `SvmEnable`, `SvmDisable`, and `SvmRunMinimalLaunchTest` behind `SSE42HV_SVM_LAUNCH` |
+| `hw/svm/Svm.c` | `SvmProbeHost`, `SvmClassifyHost`, `SvmVerdictName`, `SvmCpuClassName`, `SvmEnable`, `SvmDisable`, and `SvmRunMinimalLaunchTest` |
 | `hw/svm/SvmAsm_sysv.S` | SysV wrappers: `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` |
 | `hw/svm/SvmAsm_ms.S` | the Microsoft x64 twin; exactly one emits symbols per build, selected by `hw/vmx/VmxAsmAbi.h` |
-| `hw/svm/SvmBuildFlags.h` | the committed build policy (`SSE42HV_SVM_LAUNCH` fixed at 1; `SSE42HV_SVM_SELFTEST` 0 in the shipped image) |
+| `hw/svm/SvmBuildFlags.h` | the diagnostic build switches (`SSE42HV_SVM_SELFTEST` 0 in the shipped image; the AMD-V back-end itself has no switch) |
 
 Because EDK II modules are flat, the two staging scripts
 (`build-profiles.ps1`, `prepare-ovmf.ps1`) copy `hw/svm/` next to the root
@@ -2459,7 +2458,7 @@ satisfied by a single-CPU arm; a 2-CPU arm needs the AP lifecycle parity named
 in 15.12.3.
 
 The shipped profile builds the launch machinery unconditionally:
-`SSE42HV_SVM_LAUNCH` is fixed at 1 and `SSE42HV_SVM_BACKEND` is gone; the CI
+`SSE42HV_SVM_LAUNCH` and `SSE42HV_SVM_BACKEND` are gone; the CI
 `svm-profiles` arm asserts the shipped image's 8 SVM instructions.  The
 measurements in the round's tree (both builds warning-free) predate that
 unconditional profile: the shipped image is **631,104 B**, SHA256
@@ -3821,6 +3820,7 @@ rows; every number is from a run of the image named beside it.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

@@ -315,8 +315,8 @@ S3ResumePrepare (
 // The AMD-V entry path returns from the driver entry before the shared S3
 // preparation runs (its launch is armed early and the entry ends), so this
 // helper locates MP services itself and performs the same preparation from the
-// gate.  Defined in S3Resume.c; a no-op-free stub is not needed - the caller is
-// inside #if SSE42HV_SVM_LAUNCH.
+// gate.  Defined in S3Resume.c; a no-op-free stub is not needed - the caller
+// is always compiled in.
 //
 EFI_STATUS
 S3ResumePrepareForSvm (
@@ -534,8 +534,8 @@ Sse42HvArmExitBootServicesHook (
   AMD-V (SVM) counterpart of ShouldRunHere().
 
   ONE IMAGE, BOTH BACK-ENDS.  The AMD-V backend is compiled into every profile
-  (hw/svm/SvmBuildFlags.h; a build that drops it is a compile error), so this
-  function returns TRUE - the gate selects SVM - on an AMD part whose hardware
+  unconditionally, so this function returns TRUE - the gate selects SVM - on an
+  AMD part whose hardware
   is usable: AMD vendor, long mode, CPUID.80000001H:ECX[2]=1, and VM_CR.SVMDIS
   either already clear or clearable by this driver.  Otherwise it returns FALSE
   with a *named* reason: "no AMD-V", "firmware disabled and locked it", "no
@@ -631,17 +631,17 @@ ShouldRunHereAmd (
   // the one case the boot menu may offer to fix in NVRAM.
   //
   // The write is allowed because this image always carries the AMD-V backend
-  // (SvmBuildFlags.h): a build that could not use SVM would only report the
-  // state instead of changing a machine it would refuse.
+  // (it is compiled in unconditionally), so SVM can actually be used after the
+  // veto is lifted.
   //
   {
     SVM_SELF_ENABLE  Self;
     BOOLEAN          AllowWrite;
 
     //
-    // Always TRUE: one image carries the backend, and SvmBuildFlags.h makes a
-    // build that drops it a compile error.  The parameter stays because the
-    // helper is shared with paths that only report the state.
+    // Always TRUE: one image carries the backend unconditionally.  The
+    // parameter stays because the helper is shared with paths that only report
+    // the state.
     //
     AllowWrite = TRUE;
     Self = SvmSelfEnableVmcr (&Info, AllowWrite);
@@ -798,7 +798,7 @@ ShouldRunHereAmd (
   }
 
   //
-  // Both back-ends are compiled into this one image (SvmBuildFlags.h), and the
+  // Both back-ends are compiled into this one image, and the
   // CPU gate selected this one from the CPUID vendor string: the VT-x path is
   // never entered on this machine.  Log the decision, then run the AMD-V
   // evidence cascade only on the evidence build (SSE42HV_SVM_SELFTEST); a
@@ -2141,7 +2141,7 @@ ShouldRunHereVmx (
   The CPU gate: pick the back-end from the CPUID vendor string.
 
   ONE IMAGE, BOTH BACK-ENDS.  The shipped image contains the Intel VT-x path
-  and the AMD-V/SVM path (hw/svm/SvmBuildFlags.h).  This function is the only
+  and the AMD-V/SVM path.  This function is the only
   place that decides which one this machine runs, and it decides from the
   vendor string, before any backend instruction:
 
@@ -3913,7 +3913,7 @@ Sse42HvExitBootServicesHook (
     }
   }
 
-#if SSE42HV_SVM_GIF_SELFTEST && SSE42HV_SVM_LAUNCH
+#if SSE42HV_SVM_GIF_SELFTEST
   //
   // Diagnostic-only: every SVM test has run and the firmware's timer is live.
   // Prove that a timer interrupt is taken (and that GIF=0 holds it) before the
@@ -3944,7 +3944,6 @@ Sse42HvExitBootServicesHook (
 
   Status = mOriginalExitBootServices (ImageHandle, MapKey);
   if (!EFI_ERROR (Status)) {
-#if SSE42HV_SVM_LAUNCH
     //
     // The original ExitBootServices has returned, so the firmware's own EBS
     // notification (CpuDxe's MpInitChangeApLoopCallback) has already completed
@@ -3954,9 +3953,9 @@ Sse42HvExitBootServicesHook (
     // succeeded this code is running as the launch guest - SvmApParkAfterEbs
     // uses no boot services and never executes STGI.
     //
-    // ONE IMAGE, BOTH BACK-ENDS: this block is compiled in every image now
-    // (SSE42HV_SVM_LAUNCH is always 1), so it MUST also check that AMD-V is the
-    // selected backend.  Without the check a successful VT-x launch would run
+    // ONE IMAGE, BOTH BACK-ENDS: this block is compiled in every image, so it
+    // MUST also check that AMD-V is the selected backend.  Without the check a
+    // successful VT-x launch would run
     // the AMD-V AP park and S3 finalize on an Intel machine - measured: the
     // first build of this tree did exactly that on core2_penryn_t9600 and
     // logged "S3-SVM: finalize".  The selected-backend test is what makes
@@ -3974,7 +3973,6 @@ Sse42HvExitBootServicesHook (
       //
       SvmS3GuestFinalize ();
     }
-#endif
     Sse42HvExitBootServicesBookkeeping ();
   }
   return Status;
@@ -5163,9 +5161,8 @@ Sse42HvDxeEntryFromCopy (
     Sse42HvHwConsole (
       L"Sse42Hv: CPU gate NOT PASSED - driver NOT installed, booting native\r\n");
     Sse42HvHwConsoleHold ();
-#if SSE42HV_SVM_LAUNCH
     //
-    // AMD-V bring-up build only.  ShouldRunHereAmd() has already armed the
+    // AMD-V path: ShouldRunHereAmd() has already armed the
     // deferred launch and installed the gBS->ExitBootServices wrapper before
     // it returned FALSE.  With the early self-copy (Sse42HvDxeEntry) the
     // wrapper, the relocated launch and every installed protocol/callback live
@@ -5182,7 +5179,6 @@ Sse42HvDxeEntryFromCopy (
               "its ExitBootServices wrapper live in the relocated copy\n"));
       return EFI_SUCCESS;
     }
-#endif
     return EFI_UNSUPPORTED;
   }
 
@@ -6690,7 +6686,6 @@ Sse42HvDeferredLaunch (
   UINTN       NumFwCpus;
   UINTN       Drift;
 
-#if SSE42HV_SVM_LAUNCH
   //
   // The AMD bring-up path owns the launch when it armed one.  Everything below
   // this block is the VT-x machine model (VMCS host fields, MADT truncation,
@@ -6789,7 +6784,6 @@ Sse42HvDeferredLaunch (
             "now running as the guest (VMRUN succeeded)\n"));
     return EFI_SUCCESS;
   }
-#endif
 
   //
   // v60: from here on boot services may already be unusable (this callback is

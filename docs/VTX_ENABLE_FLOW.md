@@ -59,7 +59,7 @@ failure.  `VmxSupported()` keeps the same sequence per CPU as a last line of
 defence and now verifies it too.  The AMD half is `SvmSelfEnableVmcr()`: it
 settles for `SVMDIS=0` ("already on"), refuses `LOCK=1` ("firmware-only"), and
 only clears `SVMDIS` when the firmware left it writable and the image contains
-the AMD-V back-end (`SSE42HV_SVM_LAUNCH` is fixed at 1 in every build);
+the AMD-V back-end (compiled in unconditionally in every build);
 otherwise it reports `UNLOCKABLE` without changing a machine it will refuse
 anyway.
 
@@ -285,6 +285,7 @@ and two Award images are a local acceptance run, like the analyser's.
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |

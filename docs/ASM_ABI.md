@@ -19,7 +19,7 @@ carried by a file name and a hand-maintained macro list - is what §2 removes.
 | `hw/vmx/VmxAsm_sysv.S` | same | System V AMD64 for the same routines | the exact complement of the list above, duplicated in the twin | yes - `hw/vmx/VmxAsm_ms.S` |
 | `hw/vmx/VmxExitAsm.S` | same | Microsoft x64 **only** - but it only calls EFIAPI functions, and EDK II defines `EFIAPI` as `__attribute__((ms_abi))` for GCC and clang, so the convention does not depend on the compiler default | no ABI guard needed; the header comment said so | not applicable (no default-ABI callee) |
 | `harness/BootProtocolAsm.S` | `harness/SelfTest.inf` (out-of-tree test loader; `SelfTest` is **not** in the shipped DSC) | Microsoft x64, because `AsmJumpKernel64` is declared `EFIAPI` | none - it hardcoded `%ecx/%edx/%r8d` with no statement of *why* those registers are correct | not applicable |
-| `hw/svm/SvmExitAsm.S` | `Sse42HvDxe.inf` (main driver, X64), staged from `hw/svm/` like `Svm.c`; assembled in every build (`SSE42HV_SVM_LAUNCH` is fixed at 1; the header refuses 0) | Microsoft x64 **only** - the SVM exit trampoline calls `SvmExitDispatch()` (EFIAPI), so the same argument as `hw/vmx/VmxExitAsm.S` applies | new file (phase 2): it includes `hw/vmx/VmxAsmAbi.h` and `#error`s unless `SSE42HV_ASM_EFIAPI_IS_MS`, so an unknown toolchain fails at assembly time | not applicable (no default-ABI callee) |
+| `hw/svm/SvmExitAsm.S` | `Sse42HvDxe.inf` (main driver, X64), staged from `hw/svm/` like `Svm.c`; assembled in every build (the AMD-V back-end is compiled in unconditionally) | Microsoft x64 **only** - the SVM exit trampoline calls `SvmExitDispatch()` (EFIAPI), so the same argument as `hw/vmx/VmxExitAsm.S` applies | new file (phase 2): it includes `hw/vmx/VmxAsmAbi.h` and `#error`s unless `SSE42HV_ASM_EFIAPI_IS_MS`, so an unknown toolchain fails at assembly time | not applicable (no default-ABI callee) |
 | `hw/svm/SvmAsm_ms.S`, `hw/svm/SvmAsm_sysv.S` | same | the one-instruction SVM wrappers (`VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`), the same MS/SysV twin pair as the VMX intrinsics | the same `SSE42HV_ASM_ABI` guard as their VMX twins | yes - each is the other's twin |
 | `tools/bootprobe.asm`, `tools/lba_probe.asm` | not built by EDK II | 16/32-bit bare-metal probe payloads (NASM) | not a C ABI; out of scope | not applicable |
 
@@ -133,6 +133,7 @@ the cheap tripwire.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
