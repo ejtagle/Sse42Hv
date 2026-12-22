@@ -246,10 +246,12 @@ jobs:
   # 0001-0013 series re-pinned it to C9AC7280... (native USB on request, the
   # ATA/SCSI/NVMe stack with the one-BlockIo-per-medium rule, OHCI, and the
   # PCI function-0 scan), and later patch-0010 fixes (no-media LUN handling)
-  # moved the pin on to 7E12BCDE... - the value build_fv_ci.ps1 carries and the
+  # moved the pin on to 7E12BCDE...; the CSM low-memory
+  # shrink round of patch 0008 moved it to 5BDF1108..., and the restored 8259
+  # redirect moved it to 745AD047... - the value build_fv_ci.ps1 carries and the
   # job compares against on every run.  The unified FV is 1,048,576 B (16
   # blocks), the loader is 495,616 B after the page-table move, and the pure
-  # loader is 469,290 B (1,750 B under the 0x73000 table offset).
+  # loader is 469,277 B (1,763 B under the 0x73000 table offset).
   # ---------------------------------------------------------------------------
   duet-fv:
     name: DUET firmware volume from the thirteen-patch series
