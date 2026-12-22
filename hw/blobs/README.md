@@ -64,11 +64,7 @@ carries that offset in `GenPage` and in the three `St*_64.com` boot stubs.
 need another move.
 The release gate assembles the boot image from this `Efildr20` plus the
 driver/menu built by the same commit and records the image hash in the release;
-it is no longer pinned here because it is not a DUET artifact.  The previous
-values were `AFD9A29B...` (FV) / `06BF6CB5...` (loader) for the read-only
-INT13 attempt that was reverted, `E64FBF2E...` (FV) / `D26888A4...` (loader)
-for the seven-patch series, and `7D32DA0D…` (FV) / `311E951C…` (loader) before
-the PCI-VGA fix.
+the boot-image hash is not pinned here because it is not a DUET artifact.
 
 The FV and loader were the exact inputs used to build
 `out\Sse42Hv_DUET_csm_final.img` (that CSM image predates the 2026-12-07
@@ -108,8 +104,7 @@ the payload from `0xE00` onward differs.
 
 ### What is rebuildable, and what is not
 
-This corrects the earlier blanket "cannot be rebuilt" statement. Full details,
-recipe and verification are in [`../clover/README.md`](../clover/README.md) §6.
+Full details, recipe and verification are in [`../clover/README.md`](../clover/README.md) §6.
 
 | part | size | rebuildable? |
 |---|---|---|
@@ -142,3 +137,23 @@ Each file above is <= 1,048,576 bytes except the Clover `CLOVERX64.EFI` files
 acceptable; committing the 610 MB-1 GB images would not be. The images are
 recorded by SHA256 and rebuild recipe in `MANIFEST.md` / `MANIFEST.sha256`
 instead.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | 2d47092 | blobs: re-pin the DUET pair rebuilt with the 8259 redirect restored - earlier FV/loader pins: `AFD9A29B...`/`06BF6CB5...` (reverted read-only INT13 attempt), `E64FBF2E...`/`D26888A4...` (seven-patch series), `7D32DA0D…`/`311E951C…` (before the PCI-VGA fix) |
+| 2026-12-21 | 41019f8 | blobs: re-pin the DUET pair rebuilt from the CSM-shrink patch series |
+| 2026-12-11 | 2a56b09 | duet: publish a sane BlockSize for a no-media USB LUN |
+| 2026-12-11 | 6fbeb18 | docs: make the repin's own numbers add up, and describe the merged [D] page |
+| 2026-12-10 | 3ba9799 | duet: publish no-media LUNs as empty, refuse short FAT BPB |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | 99f0f05 | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-08 | f5eec94 | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | a8cee0f | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-07 | c3d198d | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-06 | b9a355d | docs: correct the Clover hardware record and what is rebuildable - replaced an earlier blanket "cannot be rebuilt" statement |
+| 2026-12-06 | 906766c | hw/blobs: add small irreplaceable binaries and the large-artifact manifest |

@@ -1,5 +1,8 @@
 # Bochs-first working plan (agreed) and where we are
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Policy: implement everything, debug everything **in Bochs**, and only go to real
 hardware once it fully works here.  That reorders the audit's advice - "UP on real
 hardware first" becomes "UP on the Bochs rig first".

@@ -1,5 +1,8 @@
 # PM1a dynamic trap: implemented.  Vmx.c recovery: incomplete.  Read this before building.
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Your finding is valid, and the fix is in
 
 The hardcoded trap ranges were wrong: PM1a_CNT is firmware-supplied and on an ICH7

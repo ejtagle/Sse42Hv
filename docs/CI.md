@@ -32,11 +32,12 @@ The short version:
 > driver works on the board, that S3 works, or that any OS boots.**  The
 > 2-CPU Linux guest arm is gating and boots the real 6.10.14 kernel to
 > `/init` under VMX, with fbcon painted into the captured framebuffer; the S3
-> arm joined it on 2026-12-12, and only the x2APIC arm remains experimental.
-> See "The Linux guest booted" and "The Linux console reaches the adapter"
+> arm joined it on 2026-12-12.  The boot-menu Linux arm is green (run
+> 50944103694); it and the x2APIC arm stay EXPERIMENTAL/continue-on-error, not
+> part of the required gate.  See "The boot matrix" and the gate sections
 > below.
 
-## Current status (2026-12-11): the unified DUET volume and one BlockIo per medium
+## Current status: the unified DUET volume and one BlockIo per medium
 
 The DUET patch series is now **one contiguous thirteen-patch series**: master's
 `0001-0009` unchanged, then `0010` native USB on request and `0011`
@@ -128,195 +129,8 @@ board test is **done, partial**: the board's `[U]` enumerated the stick
 (`blk 11 -> 13`) and exposed the no-media `BlockSize=0` bug, which is fixed;
 no `SimpleFileSystem` bound, so no file system was reached
 (`docs/USB_NATIVE_HARVEST.md`).
-## Current status (2026-12-09, release unblock: the Linux arm's screen)
 
-The `release` run **48323377239** was red at its gate: `verify` and `build`
-were green, `rig` was red on one gating job, `boot-linux-2cpu` step 11
-("Convert the framebuffer capture, and assert it is not a flat frame"; `rig`
-run **48311132498**, job `148332809471`), so nothing was published.  The
-release was blocked by a **test-harness/emulator defect, not by the driver or
-the guest**: the Linux kernel booted to `/init`, fbcon was up, and the capture
-hook was reading the adapter correctly, but the emulated ACPI host-bridge
-window told Linux to move the VGA BAR away from the address the firmware had
-published in `screen_info`.  The kernel then painted into an address nothing
-decoded, and the adapter's window still contained the firmware's TianoCore
-splash - which is what the capture asserted against.
-
-This batch fixes the cause, and makes the assertion specific rather than weaker
-(nothing is deleted, relaxed or made non-gating):
-
-* **Bochs patch `0015`** rewrites the PCI0 `_CRS` 32-bit window in the
-  generated DSDT to the aperture OVMF actually uses for the configured RAM
-  (`0x80000000` at 1 GB, `0xC0000000` at 3 GB, unchanged), using the same
-  power-of-two rule as `PlatformQemuUc32BaseInitialization`, and repairs the
-  DSDT checksum.  The full measured cause, the guest log lines and both
-  directions are below in "The actual cause was the emulated ACPI window".
-* **The arm's screen assertion is now a content assertion.**  `run-rig.sh`
-  snapshots the pre-console firmware frame; step 11 requires the final frame
-  to contain the kernel's console text below the fbcon logo, requires the
-  pre-console frame not to, and requires the two to differ.  `assert-rig.ps1`
-  also forbids the kernel's VGA-BAR re-assignment and the adapter's window
-  move, and requires the patch-0015 log line.  Nothing was deleted, weakened
-  or made non-gating: `boot-linux-2cpu` remains a required job and `release`
-  still refuses anything but three green gates on the same commit.
-
-**Measured outcome.**  `release` run **48332428067** is green and published
-`usb-2026.12.09-a555ded` with nine assets; `verify`, `build` and `rig` are green
-for `a555ded`.  The red release gate **48323377239** above is history, not the
-current state.  The three experimental arm groups stay red under
-`continue-on-error` and are not part of the required gate.
-
-The local reproduction (Windows build of the pinned baseline + all fifteen
-patches, same OVMF firmware, kernel container and `guest-normal.bin` as the
-arm) is the measured evidence in the section below; the hosted run that
-carries this commit is the `rig` run in the workflow history, and the
-`release` run that follows it is the one that can publish.
-
-## Previous status (2026-12-09): the USB and wiki gates (fixed at 071d015)
-
-At commit **`240d005`** the required gates were **not** all green:
-
-* `build` was green (run **48290851006**);
-* `verify` was red on the wiki-publish check: `docs/wiki/Tools.md` had changed
-  without a republish (`verify` run **48290850743**, step 11);
-* `rig` was red on `bootmenu-gpt`'s deep-rescan arms with
-  `usbswap: ohci port 1: a bulk transfer is in flight; retry when the guest is
-  idle`, reproduced on the rerun (`rig` run **48290850820**, attempt 2, job
-  `148278154922`);
-* the `release` gate therefore failed at its first step ("the three CI gates
-  must be green for the same commit", run **48299472526**) and published
-  nothing.
-
-This batch fixes both causes in the harness, not in the arm:
-
-* **Bochs patch 0014** makes `usbswap` queue the request instead of failing
-  when a bulk transfer is in flight; the deferred packet's DMA buffer lives in
-  the SCSI device a swap would destroy, and the debugger owns the CPU so the
-  seek timer that would finish it cannot fire.  `probe_usbswap.py` resumes the
-  guest, waits for the menu's bypass scan (`bypass check`), breaks again and
-  retries, bounded (`--usbswap-retries`, default 8), recording every attempt in
-  `RESULT_*.json`.  The arm still requires the swap and the `deep-rescan`
-  verdict; it does not skip or weaken either.
-* **The wiki sources were refreshed and republished** from the same tree
-  (`tools/wiki_publish.py --push`), so the live wiki is the byte-exact render of
-  `docs/wiki/` again.
-
-The measured result at commit **`071d015`** (the first batch carrying patch 0014
-and the republished wiki) is:
-
-| gate | run | result |
-|---|---|---|
-| `verify` | **48311132535** | **green** - the then-14-patch series applies, the wiki check passes, all analyser/extractor/fixture jobs pass |
-| `build` | **48311132297** | **green** - five profiles and the DUET volume |
-| `rig` | **48311132498** | **red**, and **not** on the swap arms: `bootmenu-gpt` step 8 (deep rescan) is green; the only failure is the gating `boot-linux-2cpu` arm, step 11 "Convert the framebuffer capture, and assert it is not a flat frame" (job `148332809471`) |
-| `release` | **48316322826** | refused at the gate: `rig` was red for the same commit; nothing published |
-
-The `usbswap` failure is therefore fixed and measured (the deep-rescan step ran
-2 min 21 s and passed), and the wiki gate is fixed.  The **release gate was
-then blocked by the `boot-linux-2cpu` framebuffer capture** - a separate,
-pre-existing failure that this batch fixes at its measured cause (patch 0015,
-top of this page).  The arm was **not** made non-gating and the release gate
-was **not** relaxed; the arm stays required and the release still refuses
-anything but three green gates on the same commit.
-
-Nothing in this section changes the rule that a green check is emulated
-evidence, never a board result.
-
-## Current status (2026-12-08)
-
-**The Linux guest boots.**  Run **48081617616** (commit `fd871d9`) is the first
-hosted run in which the real 6.10.14 kernel booted under VMX to `/init`: the
-kernel accepted the loader's `boot_params`, printed its own `RAMDISK:` line,
-unpacked the initramfs, brought 2 CPUs up, ran `/init`, and the guest printed
-`GUEST: DONE`.  `linux-2cpu` is green and gating as of that run.  The fix that
-unblocked it, and the `0x1000004D` red herring the earlier traces ended on, are
-below in "The Linux guest booted: `linux-2cpu` is green and gating".
-`linux-s3` joined it on 2026-12-12; the x2APIC arm is still
-EXPERIMENTAL/`continue-on-error`.
-
-## Current status (2026-12-07)
-
-**The silence is now explained, and it was never the hypervisor or the
-loader.**  Run **47889048264** (commit `3032dd0`) ran the rig firmware with the
-bounded post-`ExitBootServices` handoff trace enabled, so COM2 has one line per
-VM exit with the guest RIP.  It shows the kernel executing the entry, the CR3
-switch, `reset_early_page_tables`, `__early_make_pgtable` (the early `#PF` for
-`__va(boot_params)` being handled, i.e. `copy_bootdata` completing),
-`load_ucode_bsp` - and then `#UD` at `cgroup_init_subsys+0xca`, whose bytes are
-`C4 E2 79 F7 D2` (**SHLX**), followed by `#UD` inside `vsnprintf+0xa9`
-(`C4 E2 42 F7 ..`, **SARX**), the printk path the `#UD` handler itself uses,
-until the exception frames exhaust the stack.  Both are **BMI2** instructions,
-and the guest CPU (`core2_penryn_t9600`) has no BMI2.  The CI kernel contained
-them because `CONFIG_GENERIC_CPU=y` (the defconfig default) does not pin
-`-march`, so the kernel was built for the runner compiler's default target -
-x86-64-v3 on the image's GCC 15.2.  Fixed in `27a2ddc`: `CONFIG_MCORE2=y`
-(`-march=core2`, which is also the truthful description of the target this
-project is validated on), a build-time check that `CONFIG_MCORE2` survived the
-merge, a disassembly check that rejects a `vmlinux` containing any BMI2
-mnemonic, and `-march=core2` for the guest init as well.  **Measured after the
-fix** (run **47897605161**, job `build Linux 6.10.14 guest`): the kernel builds
-with `CONFIG_MCORE2=y`, `CONFIG_GENERIC_CPU` unset, and the scoped disassembly
-check passes - `cgroup_init_subsys` and `vsnprintf`, the two functions that
-raised `#UD`, contain no BMI2 instruction in the new `vmlinux`
-(sha256 in that run's artifact).  **Not yet observed:** the kernel reaching
-`Linux version`/`/init`.  That run's boot arms were *skipped* because its
-`ovmf` job failed on an unrelated, concurrently pushed change (a new `diag`
-firmware variant whose build reports "SelfTest is absent from the EDK II build
-log"), so the arms did not execute; a later run has to boot it.  A local
-attempt (the same MCORE2 container on the Windows rig, 420 s) did not even
-reach the loader, so it proves nothing either way and is not cited.
-
-**New in this round: the Linux handoff is observable end to end, and the
-open item is now named precisely.**  Three things changed in run
-**47883925461** (commit `4ded1f0`):
-
-1. the loader programs `EFER` itself before `ExitBootServices` (SCE, plus NXE
-   when the CPU has NX), so a *raw vmlinux* handoff no longer starts with
-   `EFER.NXE=0` - the bzImage path never had that problem because its
-   decompressor sets NXE natively.  The driver now logs
-   `guest EFER=0xD01` at the MSR-load setup and the kernel's first `mov cr3`
-   runs with `efer=0xD01`, and the kernel's own `Setup EFER` write is skipped
-   (`cmpl %edx,%eax; je`), so the handoff no longer depends on the
-   hypervisor's EFER emulation.  Measured in the boot-menu arm's COM2.
-2. the loader prints the whole handoff description on COM1 before the jump:
-   `cmd_line_ptr` and the command-line bytes (`earlyprintk=serial,ttyS0,115200
-   ...`), `initrd` image/size (passed in `boot_params`, no `initrd=` needed),
-   `acpi_rsdp`, all e820 entries with base/len/type (35 from DUET's EFI map,
-   96 from OVMF's - the zero page holds 128), and `screen_info`.
-3. the guest kernel builds a framebuffer console and `screen_info` is filled
-   (see "The boot matrix" for what that measured).
-
-**New in the previous round: the boot matrix.**  Two cells that had never been tested
-now have jobs: the **release-candidate boot image itself as the boot medium**
-with a Linux payload (`rig.yml` `bootmenu-image` + `bootmenu-linux`, per push)
-and with a WinPE payload (`winpe.yml` `bootmenu-winpe`; nightly at the time,
-now on the push path with the rest of `winpe.yml`).  First
-results: the image builds and the Linux cell's *ordering* half passed in run
-**47861236365** (the menu enumerated the second disk, started the loader, and
-the driver's `exit-summary why=ebs` proves the deferred VMLAUNCH fired inside
-its `ExitBootServices`); the **kernel** half is red - the real 6.10.14 kernel
-was entered but printed nothing and did not reach `/init`.  The WinPE cell was
-dispatched as run **47861373511**.  Both are EXPERIMENTAL; the matrix's
-"current status" column is the record.
-
-These are real runs on the hosted runners, not a design description.  The
-first green run was at **`5bb540c`** (PR #1, `ci/workflows`).  The branch was
-then rebased onto `master` and carries the correctness fixes this rig and the
-N-3/N-4 audits exposed (the CPUID.0BH core-shift derivation, the TSC
-calibration and the deferred-gate fail-stop).  The rebased code tip
-**`84544ed`** re-ran all three gates green:
-
-| gate | runner | status | evidence |
-|---|---|---|---|
-| `verify` | `ubuntu-latest` | **green** | run **47748520692** (push run 47748514148): the then-current five-patch Bochs series applied to the pinned baseline, the ASM ABI audit passes, manifest/KAT-registration/SPDX/whitespace pass |
-| `build` | `windows-2022` | **green** | run **47748520689**: all five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`) compile warning-free |
-| `rig` | `ubuntu-latest` | **green** | run **47748520741**: Bochs (configure/make + POSIX channel smoke test) and OVMF (CLANGPDB) build, the driver boots, and the assertion passes: `RIG ASSERTION: PASS - KAT 173/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers`.  The verbose guest self-test now runs in VMX non-root and the rig requires its `=== GUEST SELF-TEST PASSED: 15 passed, 0 failed ===` line |
-
-The merge to `master` is the same tree (the only delta is the documentation
-edit you are reading); the master push re-ran the three workflows and their
-run IDs are in the workflow history for the merge commit.
-
-### The USB boot arm is now measured in CI (2026-12-08)
+### The USB boot arm in CI
 
 `rig.yml`'s `bochs` job now configures Bochs with `--enable-usb` (UHCI),
 `--enable-usb-ohci` and `--enable-usb-ehci` (plus the rest of the committed
@@ -367,89 +181,6 @@ default.  Observed in the `rig` run:
 instead of trusted.  On the 2.93 GHz target the PM-timer path is accepted and
 the old 3.2 GHz constant is replaced by the measured rate.
 
-### The first green `rig` run, in numbers (historical)
-
-Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
-
-| job | time | result |
-|---|---|---|
-| `build Bochs 3.1 + 18 patches` | 15 s (warm cache) | baseline + eighteen patches applied, `configure && make`, POSIX channel smoke test passes |
-| `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
-| `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
-
-Observed boot evidence:
-
-* `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167 at that time;
-  the current tree measures 269 with a floor of 265 - see "The KAT total"
-  below - and the assertion checks the floor plus the measured value, never a
-  pinned figure);
-* `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
-  `launching BSP guest (VMLAUNCH, deferred)...`, `ExitBootServices: host
-  state is in reserved memory - VM-exits remain fully operational`, with
-  `exit-summary why=ebs ... cpu-exits 0=59`;
-* the launcher on COM1: DXE entry, ReadyToBoot armed, the deferred timer
-  handoff, `ExitBootServices returned`, and
-  `guest CPUID.40000000H eax=0x0000000040000001 ebx=0x0000000034657353
-  ecx=0x0000000044764832 edx=0x0000000000006578` (`Sse42HvDxe`) followed by
-  `guest workload done`;
-* no launch-gate refusal, VM-entry failure, triple fault or `>>PANIC<<`.
-
-The channel smoke client printed:
-
-```
-channel: /tmp/bochsdbg (Unix socket)
-controller 1: first prompt b'<bochs:0> '
-controller 2: first prompt  b'<bochs:0> '
-CHANNEL SMOKE: PASS - re-accept-per-command works and the framing is identical on this platform
-```
-
-### How it got there (and what changed on the way)
-
-1. **Windows was red before boot.**  `windows-2022` ships VS2022 14.44 while
-   the project pins VS2019 14.29; the 32-bit `GenFfs.exe` built by VS2022
-   crashes with `0xC0000005`.  Building host tools 64-bit is blocked by
-   `VfrCompile`'s Pccts/antlr.  The rig moved to `ubuntu-latest`.
-2. **The debugger channel was Win32-only.**  Patch 0001 was made portable
-   (Win32 named pipe / POSIX Unix socket, same protocol); the Bochs job
-   proves it over the Unix socket on every run.
-3. **The driver's assembly ABI was file-name-selected.**  `hw/vmx/VmxAsmAbi.h` now
-   chooses MS x64 vs System V from the toolchain, with an `#error` for an
-   unknown toolchain; this exposed and fixed C callees that were missing
-   `EFIAPI` and two PIE-unsafe symbol stores.
-4. **The GCC OVMF build compiles and links** - that run is the driver's GCC
-   compile proof - **but its PEI/SEC exception path reset-loops in Bochs**
-   (exception 14 at the handler stack, `DT_TEXTREL` in the link log).  The
-   rig firmware is therefore **CLANGPDB**, the toolchain every historical rig
-   used; lld-link emits the PE directly.
-5. **The launcher's ReadyToBoot callback was starving the driver's, and then its
-   timer never fired.**  EDK II signals event notifications LIFO, so a
-   later-registered callback runs first; calling `ExitBootServices` there
-   skipped the driver's ACPI/S3 pass and the launch gate refused.  The launcher
-   moved the handoff to a 10 ms timer - and on the AMD rig that timer never
-   signaled: a 100 ms `TPL_CALLBACK` heartbeat timer armed in the launcher's
-   entry point logged **zero** notifications over the whole boot, and BDS ends
-   in `PlatformBootManagerUnableToBoot()`'s `gBS->WaitForEvent(ConIn)` loop,
-   which never unwinds the TPL.  The launcher now drains the notifications
-   still queued behind it (`RaiseTPL(TPL_HIGH_LEVEL)` then
-   `RestoreTPL(TPL_APPLICATION)`, which runs the driver's callback) and calls
-   `ExitBootServices` **directly from the ReadyToBoot notification** - no
-   timer, no dependence on a tick arriving after BDS stops unwinding.
-6. **The verbose guest self-test runs (and passes) in the rig firmware.**  It
-   used to be disabled because its CPUID.0BH.1 check hard-coded `EAX == 4`,
-   while the driver correctly returns the core shift (0 for the single-vCPU
-   rig); the failure then led into XSAVE instruction checks and a `#UD` before
-   the launcher.  The driver now derives the expected shift and count from the
-   vCPU set it publishes (`CpuidPlatformCoreShift/CoreCount`), the KAT pins the
-   derivation for 1, 2 and 4 vCPUs, and the rig firmware leaves
-   `PcdSse42HvVerbose` at its default TRUE.  The rig asserts the guest
-   self-test's `=== GUEST SELF-TEST PASSED` line together with the KAT, the
-   driver entry path, the deferred VMLAUNCH and the launcher's guest CPUID
-   workload.
-
-**No CI result says anything about real hardware.**  A green `rig` check
-proves the driver compiles, boots and hands off under emulation with this
-Bochs/OVMF pair; it is not a board result, not an S3 result and not an OS
-boot result.
 
 ## The workflows
 
@@ -4624,3 +4355,457 @@ the DISM injection build the media on the runner, the BOOT.WIM/disk image are
 deleted before the job ends, and the upload step names six text files and fails
 if any `*.wim`/`*.img`/`*.iso` exists.  Nothing derived from Microsoft's payload
 is committed, cached, uploaded or encrypted.
+
+
+## History of the gates (dated records)
+
+These sections are the dated record of how the gates got to their
+current state.  They are kept because several carry the counterfactual
+AGENTS.md section 4 requires (the failing run, not just the passing one);
+the current state is above and in the sections below.
+
+### 2026-12-09: the release unblock - the Linux arm's screen
+
+The `release` run **48323377239** was red at its gate: `verify` and `build`
+were green, `rig` was red on one gating job, `boot-linux-2cpu` step 11
+("Convert the framebuffer capture, and assert it is not a flat frame"; `rig`
+run **48311132498**, job `148332809471`), so nothing was published.  The
+release was blocked by a **test-harness/emulator defect, not by the driver or
+the guest**: the Linux kernel booted to `/init`, fbcon was up, and the capture
+hook was reading the adapter correctly, but the emulated ACPI host-bridge
+window told Linux to move the VGA BAR away from the address the firmware had
+published in `screen_info`.  The kernel then painted into an address nothing
+decoded, and the adapter's window still contained the firmware's TianoCore
+splash - which is what the capture asserted against.
+
+This batch fixes the cause, and makes the assertion specific rather than weaker
+(nothing is deleted, relaxed or made non-gating):
+
+* **Bochs patch `0015`** rewrites the PCI0 `_CRS` 32-bit window in the
+  generated DSDT to the aperture OVMF actually uses for the configured RAM
+  (`0x80000000` at 1 GB, `0xC0000000` at 3 GB, unchanged), using the same
+  power-of-two rule as `PlatformQemuUc32BaseInitialization`, and repairs the
+  DSDT checksum.  The full measured cause, the guest log lines and both
+  directions are below in "The actual cause was the emulated ACPI window".
+* **The arm's screen assertion is now a content assertion.**  `run-rig.sh`
+  snapshots the pre-console firmware frame; step 11 requires the final frame
+  to contain the kernel's console text below the fbcon logo, requires the
+  pre-console frame not to, and requires the two to differ.  `assert-rig.ps1`
+  also forbids the kernel's VGA-BAR re-assignment and the adapter's window
+  move, and requires the patch-0015 log line.  Nothing was deleted, weakened
+  or made non-gating: `boot-linux-2cpu` remains a required job and `release`
+  still refuses anything but three green gates on the same commit.
+
+**Measured outcome.**  `release` run **48332428067** is green and published
+`usb-2026.12.09-a555ded` with nine assets; `verify`, `build` and `rig` are green
+for `a555ded`.  The red release gate **48323377239** above is history, not the
+current state.  The three experimental arm groups stay red under
+`continue-on-error` and are not part of the required gate.
+
+The local reproduction (Windows build of the pinned baseline + all fifteen
+patches, same OVMF firmware, kernel container and `guest-normal.bin` as the
+arm) is the measured evidence in the section below; the hosted run that
+carries this commit is the `rig` run in the workflow history, and the
+`release` run that follows it is the one that can publish.
+
+
+### 2026-12-09: the USB and wiki gates (fixed at 071d015)
+
+At commit **`240d005`** the required gates were **not** all green:
+
+* `build` was green (run **48290851006**);
+* `verify` was red on the wiki-publish check: `docs/wiki/Tools.md` had changed
+  without a republish (`verify` run **48290850743**, step 11);
+* `rig` was red on `bootmenu-gpt`'s deep-rescan arms with
+  `usbswap: ohci port 1: a bulk transfer is in flight; retry when the guest is
+  idle`, reproduced on the rerun (`rig` run **48290850820**, attempt 2, job
+  `148278154922`);
+* the `release` gate therefore failed at its first step ("the three CI gates
+  must be green for the same commit", run **48299472526**) and published
+  nothing.
+
+This batch fixes both causes in the harness, not in the arm:
+
+* **Bochs patch 0014** makes `usbswap` queue the request instead of failing
+  when a bulk transfer is in flight; the deferred packet's DMA buffer lives in
+  the SCSI device a swap would destroy, and the debugger owns the CPU so the
+  seek timer that would finish it cannot fire.  `probe_usbswap.py` resumes the
+  guest, waits for the menu's bypass scan (`bypass check`), breaks again and
+  retries, bounded (`--usbswap-retries`, default 8), recording every attempt in
+  `RESULT_*.json`.  The arm still requires the swap and the `deep-rescan`
+  verdict; it does not skip or weaken either.
+* **The wiki sources were refreshed and republished** from the same tree
+  (`tools/wiki_publish.py --push`), so the live wiki is the byte-exact render of
+  `docs/wiki/` again.
+
+The measured result at commit **`071d015`** (the first batch carrying patch 0014
+and the republished wiki) is:
+
+| gate | run | result |
+|---|---|---|
+| `verify` | **48311132535** | **green** - the then-14-patch series applies, the wiki check passes, all analyser/extractor/fixture jobs pass |
+| `build` | **48311132297** | **green** - five profiles and the DUET volume |
+| `rig` | **48311132498** | **red**, and **not** on the swap arms: `bootmenu-gpt` step 8 (deep rescan) is green; the only failure is the gating `boot-linux-2cpu` arm, step 11 "Convert the framebuffer capture, and assert it is not a flat frame" (job `148332809471`) |
+| `release` | **48316322826** | refused at the gate: `rig` was red for the same commit; nothing published |
+
+The `usbswap` failure is therefore fixed and measured (the deep-rescan step ran
+2 min 21 s and passed), and the wiki gate is fixed.  The **release gate was
+then blocked by the `boot-linux-2cpu` framebuffer capture** - a separate,
+pre-existing failure that this batch fixes at its measured cause (patch 0015,
+top of this page).  The arm was **not** made non-gating and the release gate
+was **not** relaxed; the arm stays required and the release still refuses
+anything but three green gates on the same commit.
+
+Nothing in this section changes the rule that a green check is emulated
+evidence, never a board result.
+
+
+### 2026-12-08: the Linux guest boots
+
+**The Linux guest boots.**  Run **48081617616** (commit `fd871d9`) is the first
+hosted run in which the real 6.10.14 kernel booted under VMX to `/init`: the
+kernel accepted the loader's `boot_params`, printed its own `RAMDISK:` line,
+unpacked the initramfs, brought 2 CPUs up, ran `/init`, and the guest printed
+`GUEST: DONE`.  `linux-2cpu` is green and gating as of that run.  The fix that
+unblocked it, and the `0x1000004D` red herring the earlier traces ended on, are
+below in "The Linux guest booted: `linux-2cpu` is green and gating".
+`linux-s3` joined it on 2026-12-12; the x2APIC arm is still
+EXPERIMENTAL/`continue-on-error`.
+
+
+### 2026-12-07: the BMI2 cascade, the observable handoff, and the first boot matrix
+
+**The silence is now explained, and it was never the hypervisor or the
+loader.**  Run **47889048264** (commit `3032dd0`) ran the rig firmware with the
+bounded post-`ExitBootServices` handoff trace enabled, so COM2 has one line per
+VM exit with the guest RIP.  It shows the kernel executing the entry, the CR3
+switch, `reset_early_page_tables`, `__early_make_pgtable` (the early `#PF` for
+`__va(boot_params)` being handled, i.e. `copy_bootdata` completing),
+`load_ucode_bsp` - and then `#UD` at `cgroup_init_subsys+0xca`, whose bytes are
+`C4 E2 79 F7 D2` (**SHLX**), followed by `#UD` inside `vsnprintf+0xa9`
+(`C4 E2 42 F7 ..`, **SARX**), the printk path the `#UD` handler itself uses,
+until the exception frames exhaust the stack.  Both are **BMI2** instructions,
+and the guest CPU (`core2_penryn_t9600`) has no BMI2.  The CI kernel contained
+them because `CONFIG_GENERIC_CPU=y` (the defconfig default) does not pin
+`-march`, so the kernel was built for the runner compiler's default target -
+x86-64-v3 on the image's GCC 15.2.  Fixed in `27a2ddc`: `CONFIG_MCORE2=y`
+(`-march=core2`, which is also the truthful description of the target this
+project is validated on), a build-time check that `CONFIG_MCORE2` survived the
+merge, a disassembly check that rejects a `vmlinux` containing any BMI2
+mnemonic, and `-march=core2` for the guest init as well.  **Measured after the
+fix** (run **47897605161**, job `build Linux 6.10.14 guest`): the kernel builds
+with `CONFIG_MCORE2=y`, `CONFIG_GENERIC_CPU` unset, and the scoped disassembly
+check passes - `cgroup_init_subsys` and `vsnprintf`, the two functions that
+raised `#UD`, contain no BMI2 instruction in the new `vmlinux`
+(sha256 in that run's artifact).  **Not yet observed:** the kernel reaching
+`Linux version`/`/init`.  That run's boot arms were *skipped* because its
+`ovmf` job failed on an unrelated, concurrently pushed change (a new `diag`
+firmware variant whose build reports "SelfTest is absent from the EDK II build
+log"), so the arms did not execute; a later run has to boot it.  A local
+attempt (the same MCORE2 container on the Windows rig, 420 s) did not even
+reach the loader, so it proves nothing either way and is not cited.
+
+**New in this round: the Linux handoff is observable end to end, and the
+open item is now named precisely.**  Three things changed in run
+**47883925461** (commit `4ded1f0`):
+
+1. the loader programs `EFER` itself before `ExitBootServices` (SCE, plus NXE
+   when the CPU has NX), so a *raw vmlinux* handoff no longer starts with
+   `EFER.NXE=0` - the bzImage path never had that problem because its
+   decompressor sets NXE natively.  The driver now logs
+   `guest EFER=0xD01` at the MSR-load setup and the kernel's first `mov cr3`
+   runs with `efer=0xD01`, and the kernel's own `Setup EFER` write is skipped
+   (`cmpl %edx,%eax; je`), so the handoff no longer depends on the
+   hypervisor's EFER emulation.  Measured in the boot-menu arm's COM2.
+2. the loader prints the whole handoff description on COM1 before the jump:
+   `cmd_line_ptr` and the command-line bytes (`earlyprintk=serial,ttyS0,115200
+   ...`), `initrd` image/size (passed in `boot_params`, no `initrd=` needed),
+   `acpi_rsdp`, all e820 entries with base/len/type (35 from DUET's EFI map,
+   96 from OVMF's - the zero page holds 128), and `screen_info`.
+3. the guest kernel builds a framebuffer console and `screen_info` is filled
+   (see "The boot matrix" for what that measured).
+
+**New in the previous round: the boot matrix.**  Two cells that had never been tested
+now have jobs: the **release-candidate boot image itself as the boot medium**
+with a Linux payload (`rig.yml` `bootmenu-image` + `bootmenu-linux`, per push)
+and with a WinPE payload (`winpe.yml` `bootmenu-winpe`; nightly at the time,
+now on the push path with the rest of `winpe.yml`).  First
+results: the image builds and the Linux cell's *ordering* half passed in run
+**47861236365** (the menu enumerated the second disk, started the loader, and
+the driver's `exit-summary why=ebs` proves the deferred VMLAUNCH fired inside
+its `ExitBootServices`); the **kernel** half is red - the real 6.10.14 kernel
+was entered but printed nothing and did not reach `/init`.  The WinPE cell was
+dispatched as run **47861373511**.  Both are EXPERIMENTAL; the matrix's
+"current status" column is the record.
+
+These are real runs on the hosted runners, not a design description.  The
+first green run was at **`5bb540c`** (PR #1, `ci/workflows`).  The branch was
+then rebased onto `master` and carries the correctness fixes this rig and the
+N-3/N-4 audits exposed (the CPUID.0BH core-shift derivation, the TSC
+calibration and the deferred-gate fail-stop).  The rebased code tip
+**`84544ed`** re-ran all three gates green:
+
+| gate | runner | status | evidence |
+|---|---|---|---|
+| `verify` | `ubuntu-latest` | **green** | run **47748520692** (push run 47748514148): the then-current five-patch Bochs series applied to the pinned baseline, the ASM ABI audit passes, manifest/KAT-registration/SPDX/whitespace pass |
+| `build` | `windows-2022` | **green** | run **47748520689**: all five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`) compile warning-free |
+| `rig` | `ubuntu-latest` | **green** | run **47748520741**: Bochs (configure/make + POSIX channel smoke test) and OVMF (CLANGPDB) build, the driver boots, and the assertion passes: `RIG ASSERTION: PASS - KAT 173/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers`.  The verbose guest self-test now runs in VMX non-root and the rig requires its `=== GUEST SELF-TEST PASSED: 15 passed, 0 failed ===` line |
+
+The merge to `master` is the same tree (the only delta is the documentation
+edit you are reading); the master push re-ran the three workflows and their
+run IDs are in the workflow history for the merge commit.
+
+
+### The first green rig run, in numbers
+
+Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
+
+| job | time | result |
+|---|---|---|
+| `build Bochs 3.1 + 18 patches` | 15 s (warm cache) | baseline + eighteen patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
+| `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
+
+Observed boot evidence:
+
+* `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167 at that time;
+  the current tree measures 269 with a floor of 265 - see "The KAT total"
+  below - and the assertion checks the floor plus the measured value, never a
+  pinned figure);
+* `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
+  `launching BSP guest (VMLAUNCH, deferred)...`, `ExitBootServices: host
+  state is in reserved memory - VM-exits remain fully operational`, with
+  `exit-summary why=ebs ... cpu-exits 0=59`;
+* the launcher on COM1: DXE entry, ReadyToBoot armed, the deferred timer
+  handoff, `ExitBootServices returned`, and
+  `guest CPUID.40000000H eax=0x0000000040000001 ebx=0x0000000034657353
+  ecx=0x0000000044764832 edx=0x0000000000006578` (`Sse42HvDxe`) followed by
+  `guest workload done`;
+* no launch-gate refusal, VM-entry failure, triple fault or `>>PANIC<<`.
+
+The channel smoke client printed:
+
+```
+channel: /tmp/bochsdbg (Unix socket)
+controller 1: first prompt b'<bochs:0> '
+controller 2: first prompt  b'<bochs:0> '
+CHANNEL SMOKE: PASS - re-accept-per-command works and the framing is identical on this platform
+```
+
+
+### How it got there (and what changed on the way)
+
+1. **Windows was red before boot.**  `windows-2022` ships VS2022 14.44 while
+   the project pins VS2019 14.29; the 32-bit `GenFfs.exe` built by VS2022
+   crashes with `0xC0000005`.  Building host tools 64-bit is blocked by
+   `VfrCompile`'s Pccts/antlr.  The rig moved to `ubuntu-latest`.
+2. **The debugger channel was Win32-only.**  Patch 0001 was made portable
+   (Win32 named pipe / POSIX Unix socket, same protocol); the Bochs job
+   proves it over the Unix socket on every run.
+3. **The driver's assembly ABI was file-name-selected.**  `hw/vmx/VmxAsmAbi.h` now
+   chooses MS x64 vs System V from the toolchain, with an `#error` for an
+   unknown toolchain; this exposed and fixed C callees that were missing
+   `EFIAPI` and two PIE-unsafe symbol stores.
+4. **The GCC OVMF build compiles and links** - that run is the driver's GCC
+   compile proof - **but its PEI/SEC exception path reset-loops in Bochs**
+   (exception 14 at the handler stack, `DT_TEXTREL` in the link log).  The
+   rig firmware is therefore **CLANGPDB**, the toolchain every historical rig
+   used; lld-link emits the PE directly.
+5. **The launcher's ReadyToBoot callback was starving the driver's, and then its
+   timer never fired.**  EDK II signals event notifications LIFO, so a
+   later-registered callback runs first; calling `ExitBootServices` there
+   skipped the driver's ACPI/S3 pass and the launch gate refused.  The launcher
+   moved the handoff to a 10 ms timer - and on the AMD rig that timer never
+   signaled: a 100 ms `TPL_CALLBACK` heartbeat timer armed in the launcher's
+   entry point logged **zero** notifications over the whole boot, and BDS ends
+   in `PlatformBootManagerUnableToBoot()`'s `gBS->WaitForEvent(ConIn)` loop,
+   which never unwinds the TPL.  The launcher now drains the notifications
+   still queued behind it (`RaiseTPL(TPL_HIGH_LEVEL)` then
+   `RestoreTPL(TPL_APPLICATION)`, which runs the driver's callback) and calls
+   `ExitBootServices` **directly from the ReadyToBoot notification** - no
+   timer, no dependence on a tick arriving after BDS stops unwinding.
+6. **The verbose guest self-test runs (and passes) in the rig firmware.**  It
+   used to be disabled because its CPUID.0BH.1 check hard-coded `EAX == 4`,
+   while the driver correctly returns the core shift (0 for the single-vCPU
+   rig); the failure then led into XSAVE instruction checks and a `#UD` before
+   the launcher.  The driver now derives the expected shift and count from the
+   vCPU set it publishes (`CpuidPlatformCoreShift/CoreCount`), the KAT pins the
+   derivation for 1, 2 and 4 vCPUs, and the rig firmware leaves
+   `PcdSse42HvVerbose` at its default TRUE.  The rig asserts the guest
+   self-test's `=== GUEST SELF-TEST PASSED` line together with the KAT, the
+   driver entry path, the deferred VMLAUNCH and the launcher's guest CPUID
+   workload.
+
+**No CI result says anything about real hardware.**  A green `rig` check
+proves the driver compiles, boots and hands off under emulation with this
+Bochs/OVMF pair; it is not a board result, not an S3 result and not an OS
+boot result.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: consolidated the five stacked status sections into one current-state section; moved the dated narratives to the History section above this table. |
+| 2026-12-21 | `dc538fc` | docs: the bootmenu-linux cell is green - the CSM shrink fixed the trampoline panic |
+| 2026-12-21 | `2d47092` | blobs: re-pin the DUET pair rebuilt with the 8259 redirect restored |
+| 2026-12-21 | `41019f8` | blobs: re-pin the DUET pair rebuilt from the CSM-shrink patch series |
+| 2026-12-21 | `c88ea48` | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | `91440b3` | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |
+| 2026-12-20 | `43c46a1` | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-19 | `72b478d` | winpe: CI.md/WINPE_S3.md section 3.20 updates (flat S3 cycle PASS; flat AMD-V cell) |
+| 2026-12-19 | `39eb04e` | winpe: flat journal read-back via the mounted FAT32 ESP (S:), X: in the volume loops, NPROC marker scan |
+| 2026-12-19 | `900b65f` | winpe: four-cell matrix green; AMD-V virtio-vga passes; flat boot reaches the ladder; flat journal read-back still open |
+| 2026-12-19 | `c544186` | winpe: flat journal on the system volume (X:); record SystemStartOptions/SystemSetupInProgress |
+| 2026-12-19 | `cd53c86` | winpe: flat MiniNT run results; fix the flat assert marker [int64] and the S3Journal wiring |
+| 2026-12-19 | `9bdd775` | winpe: flat winpe off BSOD is SCM dying on the WUDF probe; restore the runtime Control\MiniNT marker offline |
+| 2026-12-19 | `d784673` | winpe: the AMD-V cell was killed by a stale VT-X journal; pristine winpe-amd.img, this-cell-only markers, flat journal isolation |
+| 2026-12-19 | `f03b5f1` | winpe: flat run results (the flat kernel BSODs CRITICAL_PROCESS_DIED); assert [int64] |
+| 2026-12-19 | `1a0aa17` | winpe: flat (non-ramdisk) WinPE with winpe off - the S3 route as a CI experiment |
+| 2026-12-19 | `3bef126` | winpe: the command path works (GET_DISPLAY_INFO answered, ISR read); fix its response layout; add legacy-window/VBE logs |
+| 2026-12-19 | `8dd24a9` | winpe: fix the queue-address byte masks - the root cause of the used-push loop, the 1 GB log and the missing commands |
+| 2026-12-19 | `0a32b37` | winpe: dump the avail/desc/used ring state and the first pops; bound the ctrl drain |
+| 2026-12-19 | `2f8476f` | winpe: fix the vring_desc flags/next offsets - the root cause of the stall, the flood and the missing scanout |
+| 2026-12-19 | `bed0483` | winpe: the VT-x cell is green; skip the alt-frame self-copy that failed the AMD-V step |
+| 2026-12-19 | `a7baabf` | winpe: the virtio-gpu works (queues, DRIVER_OK, handoff, scanout); log the command/ISR path to find the stall after the display handoff |
+| 2026-12-19 | `e320212` | winpe: store the virtio config vector and rebuild the device config on reset so viogpudo's init proceeds |
+| 2026-12-19 | `2960fe9` | winpe: set the PCI Capabilities List status bit so viogpudo's modern virtio layer finds the device |
+| 2026-12-19 | `31fb78d` | winpe: fix the virtio-gpu emulation (queue size, backing, transfer, capture) and make the virtio-vga display evidence journal-driven |
+| 2026-12-18 | `dc9449b` | winpe: make the patch-0018 device a virtio-vga so viogpudo (VGA class) can take the boot display over from MSBDD |
+| 2026-12-18 | `eeb8dca` | docs: record run 50409122606 (stage 5b green, MSBDD/MiniNT/Winlogon probes) and the rundll32 rc caveat |
+| 2026-12-18 | `52cb41c` | winpe: revert the BCD winpe-off step (STOP 0xF8 on the ramdisk boot); journal the display stack and WinPE markers |
+| 2026-12-18 | `656e5b6` | winpe: bind viogpudo with the PnP workaround; clear the BCD winpe flag for the S3 policy experiment |
+| 2026-12-18 | `9577636` | winpe: apply the WinPE PnP reboot-required workaround so viogpudo can bind; require the binding in stage 5b |
+| 2026-12-18 | `bf7baf8` | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-16 | `06430c3` | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
+| 2026-12-16 | `dc623d3` | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |
+| 2026-12-14 | `0b7393b` | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-13 | `16b9c2b` | winpe: boot-menu cell asserts the menu chain + handoff; console becomes evidence |
+| 2026-12-13 | `6e53218` | docs(ci): align the stale linux-s3/EXPERIMENTAL claims with rig.yml |
+| 2026-12-13 | `d534e2b` | ci(winpe): consolidate the console assertion into the boot-menu cell |
+| 2026-12-13 | `ed734da` | docs: record the two-CPU AMD-V OS evidence - D13/D14/D16, the S3 arm, SVM_AP_START |
+| 2026-12-13 | `a9d2568` | hw/svm: start the OS's AP as a VMRUN guest - two CPUs on the AMD-V arm |
+| 2026-12-13 | `8b8f9b8` | docs(winpe): a real Windows guest refuses S3, and where the 44 minutes go |
+| 2026-12-13 | `4645055` | hardware-run: release identity on the text menu and [S]; ship the milestone log |
+| 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | `81c8884` | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | `2b1746e` | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | `dd646ee` | docs: repair the section-sign mojibake the bochs-nvme merge reintroduced |
+| 2026-12-12 | `ec0e992` | hw/svm: forward a non-sleep PM1 write instead of stopping the run - the AMD S3 cycle completes |
+| 2026-12-12 | `f8b4d29` | hw/svm: the first syscall was the double fault, not the TSS - write the SYSCALL MSRs through |
+| 2026-12-12 | `5dc942c` | docs: record the AMD KAT evidence gap and the s3legacy PCD fix |
+| 2026-12-12 | `00db2c4` | docs: record the AMD-V user-mode entry and the model's task-state gap |
+| 2026-12-12 | `fd7d2d3` | ci(winpe): assert the console the guest actually reaches, and make it the gate |
+| 2026-12-12 | `797ca4d` | hw/svm: fix the EFER read that dropped LME, and the two defects behind it |
+| 2026-12-12 | `c162994` | S3: park the firmware's relocated AP at its halt so the PI resume's AP survives |
+| 2026-12-12 | `1c5c0cf` | rig: hold the boot-menu feature arm back instead of making a red job required |
+| 2026-12-12 | `861a599` | rig: assert the backup holds the TARGET's bytes; fix the local build scripts' absolute -OutDir |
+| 2026-12-12 | `1697ae3` | docs: record the AMD-V real-OS arms, the two fixes and the open PDPTR blocker |
+| 2026-12-12 | `97dac2c` | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | `d301372` | docs(s3): record why the PI AP-SIPI window cannot work, and two audit limitations |
+| 2026-12-12 | `c9b6aca` | hw/bochs: add a simple NVMe controller (patch 0017) and prove the DUET driver |
+| 2026-12-12 | `5c13dad` | ci(rig): drive the installer's write path and the menu's USB keyboard |
+| 2026-12-12 | `ec1b9bc` | S3: run OVMF's 16-bit FACS transfer in a ring-0 real-mode view |
+| 2026-12-12 | `c1899dc` | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | `7dfb2b1` | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | `cfe37b0` | ci: gate the boot menu's own actions, and release on the Windows guest |
+| 2026-12-12 | `28e529d` | ci(rig): assert the AMD arm's real launch marker, not the unreachable one |
+| 2026-12-12 | `7b01247` | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-12 | `3f70745` | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-12 | `9d0e840` | ﻿kat: one vector per emulated form, and the #UD/#GP class XSAVE got wrong |
+| 2026-12-11 | `8f9a9d9` | s3(vtx): prove both VT-x resume branches in Bochs and gate S3 on it |
+| 2026-12-11 | `ae8779f` | docs(ci): S3 is now unconditional - the two legacy PCDs gate nothing |
+| 2026-12-11 | `2c28355` | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-11 | `2a56b09` | ﻿duet: publish a sane BlockSize for a no-media USB LUN |
+| 2026-12-11 | `4667135` | bootmenu: decode a CPUID word with the table's bit NUMBERS, not as masks |
+| 2026-12-11 | `d0509aa` | bootmenu: label host CPUID, guest CPUID and the policy as three things |
+| 2026-12-11 | `6fbeb18` | ﻿docs: make the repin's own numbers add up, and describe the merged [D] page |
+| 2026-12-10 | `3ba9799` | duet: publish no-media LUNs as empty, refuse short FAT BPB |
+| 2026-12-10 | `c475b2c` | docs(ci): the black screen was BDS switching video modes |
+| 2026-12-10 | `55f5618` | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | `91fbb8e` | tools(diag): derive the visibility geometry; build the 17-block diagnostic image |
+| 2026-12-10 | `0072853` | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | `4d1fb23` | fix(duet,bootmenu): enumerate a hidden PCI function 0; paint [D] on the menu's surface |
+| 2026-12-09 | `f8ca161` | tools: git-push.ps1 sets its working directory inside the job; docs: pin the current DUET loader hash |
+| 2026-12-09 | `5ccc111` | docs(release): the gate reads required jobs; name the built commit correctly |
+| 2026-12-09 | `caa1d41` | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | `856c26e` | fix(rig): the NVF arm proves the native path, not the suppressed INT 13h copy |
+| 2026-12-09 | `5abb4dc` | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | `894e2da` | fix(duet): restore the legacy-USB handoff PCD; ship the USB diagnostic |
+| 2026-12-09 | `1462cc4` | fix(ci): hand off to ExitBootServices from ReadyToBoot, not a timer |
+| 2026-12-09 | `70d24a7` | diag(bootmenu): name the four volume failures, probe INT13 live, stop promising a rescan can hotplug |
+| 2026-12-09 | `d8db01b` | docs(svm): phase 5c - 83/83, the armed launch, and the shipped-profile correction |
+| 2026-12-09 | `adf513e` | fix(kat): make XSAVE_LEGACY_FDP deterministic and architectural |
+| 2026-12-09 | `c126c0b` | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | `99f0f05` | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-09 | `ffa4d29` | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | `a555ded` | fix(ci): the ACPI PCI window, so the Linux console reaches the capture |
+| 2026-12-09 | `243ddec` | docs: record the measured CI result and correct the Linux arm status |
+| 2026-12-09 | `071d015` | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-09 | `72422a1` | feat(vtx): reach the menu with the ICH7 SPI controller and drive the enable flow |
+| 2026-12-09 | `6e667c3` | bochs: patch 0010 - SVM harness fidelity (HSAVE page, VMRUN intercept) |
+| 2026-12-08 | `7ec74b4` | feat(bootmenu): require an active hypervisor, with a deliberate override |
+| 2026-12-08 | `f5eec94` | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | `fe199e5` | docs(ci): say diagauto is the per-push arm, not a release-gate arm |
+| 2026-12-08 | `588b6d8` | fix(bootmenu): empty media is a state, and NOT ACTIVE now says why |
+| 2026-12-08 | `a8cee0f` | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-08 | `600b3b1` | feat(bochs): run the unmodified VtxReadRom ladder against the ICH7 SPI model |
+| 2026-12-08 | `7cbf146` | fix(bochs): make the ICH7 SPI controller opt-in (BX_ICH7_SPI=1) |
+| 2026-12-08 | `2719d22` | feat(bochs): ICH7 SPI flash controller, and the rung-1 readback arm that proves it |
+| 2026-12-08 | `b7eead9` | docs(screenshots): current menu and install-flow screens, captured through the fixed hook |
+| 2026-12-08 | `95a8778` | fix(bochs): the framebuffer capture reads the adapter, and a flat frame fails by name |
+| 2026-12-08 | `23318bd` | feat(bootmenu): name the bypassed hypervisor, and keep settings on the media |
+| 2026-12-08 | `7e53955` | fix(linux-guest): publish type_of_loader, and gate the 2-CPU arm on an observed boot |
+| 2026-12-08 | `fa06e77` | feat(release): ship the boot image compressed, byte-identically verified |
+| 2026-12-08 | `c8e7a77` | fix(release): update the release by id, not by a non-existent tags endpoint |
+| 2026-12-08 | `b9b4101` | fix(release): probe copies, so booting cannot rewrite the released image |
+| 2026-12-08 | `2f215e9` | fix(release): give publish a flat, verified payload |
+| 2026-12-08 | `d44d2a0` | docs: the rescan follows a swapped medium in the two stale places |
+| 2026-12-08 | `5653b87` | docs(ci): record the hosted deep-rescan arm evidence (run 47987774896) |
+| 2026-12-08 | `914ea23` | docs: record the deep-rescan measurement, both mechanisms and the honest scope |
+| 2026-12-08 | `a68d72e` | test(bochs): add a Merom model and boot the driver on it |
+| 2026-12-08 | `cef8a60` | feat(bochs): usbswap debugger command; measure the boot menu's rescan |
+| 2026-12-08 | `316a9c2` | fix(install): verify compares ESP file contents, not just presence |
+| 2026-12-08 | `8d492b1` | docs(wiki): republish the wiki and gate published mode on master |
+| 2026-12-07 | `cc4e53f` | docs(ci): count KAT rows from the code, and gate the GPT/ESP and PCI-VGA jobs |
+| 2026-12-07 | `29b06ba` | docs(ci): record the green USB arm and the Bochs measurements |
+| 2026-12-07 | `25a77f5` | docs(install): the user-facing flow from no OS to booting without a stick |
+| 2026-12-07 | `87cb281` | ci(bochs): build USB models into the Linux rig and un-skip the USB arm |
+| 2026-12-07 | `ec84569` | test(kat): pin every POPCNT encoding at boot |
+| 2026-12-07 | `f526941` | ci(install): record the USB arm as SKIPPED where the emulator has no USB model |
+| 2026-12-07 | `bec5098` | feat(install): GPT/ESP boot chain - stage 1, and install/verify/repair on the menu |
+| 2026-12-07 | `df74c3b` | ci(duet): gate the DUET FV job now that the hosted run is green |
+| 2026-12-07 | `cf838a2` | ci(duet): apply the committed DUET patches byte-exactly |
+| 2026-12-07 | `ebd858e` | build(duet): rebuild the FV in CI from source |
+| 2026-12-07 | `c3d198d` | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-07 | `312edf7` | docs(pci-vga): the rig already has PCI on; correct the matrix wording |
+| 2026-12-07 | `13fe4f7` | docs(pci-vga): the BDS triple fault is DUET's thunk return, not the VGA ROM |
+| 2026-12-07 | `46aa435` | fix(ci): RIP_PROGRESS is a diagnostic-only label, not a parity failure |
+| 2026-12-07 | `936db4f` | build(isa): pin the Wolfdale baseline, audit the shipped PEs, add a CI guard |
+| 2026-12-07 | `ba10678` | docs(ci): document the gfxpack round-trip job and the Bochs PCI test gap |
+| 2026-12-07 | `1001a7f` | docs(ci): state the post-fix evidence and what is still unobserved |
+| 2026-12-07 | `4d0ac2b` | fix(kat): isolate XSAVE_LEGACY_FDP from firmware FPU context saves |
+| 2026-12-07 | `3465ad1` | docs(ci): record the BMI2 root cause, the handoff log and the trace evidence |
+| 2026-12-07 | `4961c7c` | fix(ci): build the guest for the emulated Penryn - BMI2 was killing the kernel |
+| 2026-12-07 | `e3ad39e` | docs(matrix): record the WinPE cell - bootmgr ran, the console did not |
+| 2026-12-07 | `2b190ff` | feat(banner): identity banner, graphical splash with the project logo, support page |
+| 2026-12-07 | `2f5001c` | docs(matrix): record run 47861236365 - the RC chain passes, the kernel stops silent |
+| 2026-12-07 | `8bb05a5` | ci(matrix): boot the release-candidate image with Linux and WinPE payload disks |
+| 2026-12-07 | `07b31e2` | docs(ci,readme): record run 47809771183 and the 0x90000000 blocker |
+| 2026-12-07 | `7c885ec` | fix(ci,loader,s3): boot the raw vmlinux and publish the AP park state |
+| 2026-12-07 | `2042000` | docs(ci): record the branch gate run; restore the master-only trigger |
+| 2026-12-07 | `effeb10` | docs(ci): record the Linux guest arms, their build evidence and their blockers |
+| 2026-12-07 | `18d2509` | docs(ci): the Windows guest arm - what it proves, the licence boundary, the measured cost |
+| 2026-12-07 | `69a866e` | ci(release): queue on master, and prove the deferred VMLAUNCH for the menu chain |
+| 2026-12-07 | `ec5ad00` | feat(release): boot manager, generic legacy-BIOS USB image and release pipeline |
+| 2026-12-07 | `a876aa3` | docs(ci): record the rebased tip's three green runs, the measured KAT 173 and the failtest proof |
+| 2026-12-07 | `3e442c5` | docs(ci): note that the documentation tip re-ran green |
+| 2026-12-07 | `3916ccb` | docs(ci): record the green Linux rig run and its numbers |
+| 2026-12-06 | `8f7e92d` | docs(ci): record the first real Linux rig run |
+| 2026-12-06 | `6eaeb45` | docs(ci): record the ReadyToBoot LIFO fix and the GCC 13 flag |
+| 2026-12-06 | `5df6974` | docs: do not claim a CI run that has not happened |
+| 2026-12-06 | `ba3e9ba` | ci(verify): exempt patch-file diff context from the whitespace gate |
+| 2026-12-06 | `d6d1edb` | docs(ci): record the Linux rig, the portable channel and the ABI rule |
+| 2026-12-06 | `2024bb8` | docs(ci): record the real run status: verify+build green, rig blocked on GenFfs |
+| 2026-12-06 | `d6ad1ba` | ci: init MipiSysT/MdeModule Brotli submodules and drop VfrCompile /WX |
+| 2026-12-06 | `f26d66e` | ci: add verify/build/rig workflows, CI-only OVMF launcher, docs/CI.md |

@@ -1,12 +1,15 @@
 # Hand-written assembly: choosing the x86-64 calling convention
 
-This page is the inventory and the rule for every `.S` file in the driver.
-It exists because of audit finding **L-7**: `hw/vmx/VmxAsm_ms.S`'s `AsmVmfunc` read
+**Outcome:** the x86-64 calling convention is chosen from the toolchain, never
+from a file name, and every `.S` file states which ABI it assumes.
+
+This page is the inventory and the rule for every `.S` file in the driver.  It
+exists because of audit finding **L-7**: `hw/vmx/VmxAsm_ms.S`'s `AsmVmfunc` read
 `%edi` (the System V first-argument register) while the rest of the file
 documented and used `%ecx` (Microsoft x64).  That code compiled and linked
 cleanly and would have executed `VMFUNC` with a garbage EPTP index.  The
-register was corrected, but the *shape* that produced it - an ABI decision
-carried by a file name and a hand-maintained macro list - was still present.
+register is now correct, and the *shape* that produced it - an ABI decision
+carried by a file name and a hand-maintained macro list - is what §2 removes.
 
 ## 1. Inventory
 
@@ -125,3 +128,14 @@ the cheap tripwire.
   compile proof; the boot firmware is CLANGPDB for an unrelated OVMF
   PEI/SEC issue (see `docs/CI.md`), and its `#UD` in the guest self-test is
   not an ABI-selection failure - the selected image is the MS twin.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-09 | 03df8e9 | feat(svm): per-CPU VMCB/HSAVE, exit trampoline, and M2 |
+| 2026-12-06 | 8f7e92d | docs(ci): record the first real Linux rig run |
+| 2026-12-06 | a1c6023 | asm: choose the x86-64 calling convention from the toolchain |

@@ -314,20 +314,18 @@ cell result for AMD-V: the first attempt failed in the WinPE OVMF build
 - the guest boots (EBS, 2 CPUs, `MpInitChangeApLoopCallback() done!`, CPU1
 CR3/NMI activity) but the WinPE shell/console never renders (0 text rows, no
 marker, no 0xB004 I/O; Bochs ends ~209 s; the passing 49913034330 run rendered
-the console at ~141 s with 95 text rows).  `c3c7bce` is SVM-only, so the
-VT-x stage-4 failure in the reruns is a runner/media issue to clear with a
-fresh workflow run; the WinPE S3 / AMD-V cell with the overlay has not been
-measured yet.
+the console at ~141 s with 95 text rows).  `c3c7bce` is SVM-only, and the
+WinPE S3 / AMD-V cell with the overlay has not been measured yet.
 
-**Correction (rounds 39-40): the VT-x stage-4 regression starts at `edc9179`,
-not at the runner/media.**  `49989902134` (`e4a35d9`, 06:12 UTC) still had the
+**The VT-x stage-4 boundary is `edc9179`, not the runner/media.**
+`49989902134` (`e4a35d9`, 06:12 UTC) still had the
 VT-x cell green (95 text rows, marker) and the AMD-V cell ran (the early-boot
 `view=0` failure); `49995899232` (`edc9179`, 06:53 UTC) is the first run whose
 VT-x cell fails at stage 4, and every later one fails the same way - including
 `c3c7bce`, its revert (`5af8ba8`) and the workflow after `pnputil.dll` was
 dropped from the injected list.  The runner image version and the ADK
-(10.1.26100.9457) are the same in both runs, so the "runner/media changed"
-explanation recorded below is not supported.  `edc9179`'s only delta over
+(10.1.26100.9457) are the same in both runs, so a runner/media change is not
+the cause.  `edc9179`'s only delta over
 `e4a35d9` is the CR-exit trace in `SvmHandleCrExit` plus `mSvmCrTraceCount`
 (the S3 arm prints a different dispatch-hook address, `0xBEAE2714` vs
 `0xBEAE46E4`); the failing guests stop mid-ladder after 6 (vs 11) `0xB004`
@@ -363,8 +361,7 @@ through the normal refusal path.  This does not change the WinPE diagnosis
    copied entry point; every later global, callback, provider array and exit
    handler lives in that one image.  `mPagingStateProvider[]` and the
    `SvmPagingStateProviderOn(Vcpu)` publish therefore refer to the same array
-   the emulator reads, so the 2026-12-17 diagnosis ("the copy's provider array
-   was never synced") no longer applies.  `SvmEmulateAtRip()` is not wrapped in
+   the emulator reads.  `SvmEmulateAtRip()` is not wrapped in
    a second provider publish (the `0d751c8` experiment, reverted in `efa3661`).
 
 2. *The provider experiment was reverted for a second reason: the WinPE VT-x
@@ -423,7 +420,7 @@ through the normal refusal path.  This does not change the WinPE diagnosis
    mask (`[AP-VV-DB] keep`), and `SvmApHandleNmi()` classifies every NMI by the
    AP's `DoorbellSeq != DoorbellAck` flag: in-flight/later rings are consumed
    in the host and only a real NMI is forwarded once through `EVENTINJ`.  The
-   capture-miss path no longer clears it either.  Result: run **50361762297**
+   capture-miss path clears it too.  Result: run **50361762297**
    (`8c1df88`, 2026-12-18) is **green on both WinPE cells** - the AMD-V cell
    passes all five stages (console, marker
    `WINPE-CONSOLE-REACHED-50361762297-AMD2-11247-26510`, `NPROC=2`,
@@ -502,3 +499,19 @@ through the normal refusal path.  This does not change the WinPE diagnosis
   (identity-map test); `SVM_AP_START.md` (the AP/2-CPU work, not this defect).
 * S3 ladder and WinPE evidence: `WINPE_VGPU_S3.md`; the four-cell matrix:
   `CI.md` "The four-cell S3 matrix (2026-12-16)".
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-17 | 8d2a3e5 | docs: correct the WinPE VT-x regression boundary - it starts at edc9179 |
+| 2026-12-17 | 3ee8de2 | docs: record the CPUID overlay + no-OSXSAVE fix (c3c7bce), rig green, and the WinPE runner blocks |
+| 2026-12-17 | e65734d | docs: OSXSAVE CR4 write never reaches the SVM handler - Bochs validates CR4 before the intercept |
+| 2026-12-17 | d2c013a | docs: record the CR4 shadow verification and the OSXSAVE CR4-write block |
+| 2026-12-17 | 8659427 | docs: record the CR4-intercept bisect result and the firmware #UD it causes |
+| 2026-12-17 | d2577fe | docs: record the WinPE AMD-V root cause (bugcheck 0x5D, raw host CPUID) and the reverted fix |
+| 2026-12-17 | b42ba78 | docs: record the Windows-on-SVM crash diagnostic (run 49957418990) |
+| 2026-12-16 | 06430c3 | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
+| 2026-12-16 | dc623d3 | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |

@@ -223,7 +223,7 @@ The HP SoftPaq is a self-extracting EXE whose real CAB starts at offset
 `SWinFlash/BIOS.WPH`.  The two WPH files are **not duplicates**: their first
 1 MiB differ in 645 224 bytes, so both were kept and both were analysed.
 
-### 3.1 The brief's premise, corrected by the bytes
+### 3.1 The brief's premise, tested by the bytes
 
 * **M2A-VM is not AMI.**  Both 5001 and 2302 carry `*MRB*` at EOF-11, the
   "Award BootBlock" banner and an Award LHA table at 0x30000; the analyser
@@ -457,10 +457,9 @@ and `svm_cpuid_other_*` for the Award 80000008 test) and leaves `Presence` at
 ## 8. The HP case: decoded, and not a `VM_CR` lock
 
 The brief says HP reportedly sets **SVMDIS + LOCK**, making it the "genuinely
-locked" case.  **This section is a correction, not a retraction:** that claim was
-published here as external research marked **[unverified]**, and the decoded
-bytes now show it is false for these images.  The images now decode, so the
-answer is no longer "the core is unsupported".  Version 5 added
+locked" case.  **The decoded bytes falsify that claim for these images** (it was
+published here as external research marked **[unverified]**); the images decode,
+and the answer is not "the core is unsupported".  Version 5 added
 `VTX_CORE_PHOENIX_TRUSTEDCORE`; the full report
 is [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md).  What the
 decoded bytes show on all three images (`30B7F43.WPH`, `SWinFlash/BIOS.WPH`,
@@ -625,6 +624,12 @@ python tools/bios/corpus_vtx_analyse.py \
     --out tmp/fc9/results_amd.json --timeout 60
 ```
 
-The analyser is read-only: every driver hashes each image before and after its
-analysis and fails if it changes.  No ROM, decoded module, WPH or F-segment dump
-is committed.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 58e24b2 | feat(bios): Phoenix/TrustedCore core, LZINT and the TEMPLAT gate |
+| 2026-12-09 | c8df692 | fix(bios): close the two AMD gaps the K8/K10 batch named |
+| 2026-12-09 | 2487d1c | docs(bios): K8/K10 batch - 34 ROMs, 9 answers, two named AMD gaps |
+| 2026-12-09 | 4f62ecc | feat(bios): AMD SVM target (VM_CR) with token, direct and inline gates |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

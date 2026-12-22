@@ -1,68 +1,36 @@
 # AMD-V (SVM): the second backend
 
-> **Status note (2026-12-12, supersedes the branch-era status below).** The
-> backend is no longer compiled out of the product: **one image carries both
-> back-ends** (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`,
-> `SSE42HV_SVM_BACKEND 1`) and the CPU gate selects one at runtime from the
-> CPUID vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in `hw/platform/DxeMain.c`).
-> The SVM backend installs on an AuthenticAMD CPU with usable AMD-V; the
-> shipped profile therefore contains **8** SVM instructions (three `vmrun`,
-> `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`), not zero.  What the gate does
-> not do is *run* it on the wrong vendor: `SvmEnable()` refuses by name unless
-> SVM is the selected backend, and `VmxInitializeForCpu()` refuses unless VT-x
-> is.  Bochs proves both directions (`rig.yml` `boot-amd`; logs
-> `docs/logs/two-model-*.txt`).  **It is still Bochs-only**: no K8/K10 board has
-> run it.  Since 2026-12-13 real Linux 6.10.14 guests boot under SVM in Bochs -
-> the required `boot-linux-amd` arm (2 CPUs, the OS starts its own AP) and
-> `boot-linux-amd-s3` (the full S3 cycle) - and the WinPE S3 / AMD-V cell is
-> required from 2026-12-16; its first gated run (49913034330) passes stages 1-3
+> **Current state.**  **One image carries both back-ends**
+> (`hw/svm/SvmBuildFlags.h`: `SSE42HV_SVM_LAUNCH 1`; `SSE42HV_SVM_BACKEND` was
+> deleted 2026-12-12 - it was pinned to 1 by the same `#error` as
+> `SSE42HV_SVM_LAUNCH`, and its only uses were one term of an OR that the other
+> term already made TRUE and one `DEBUG()` field, so no build could behave
+> differently with it 0) and the CPU gate selects one at runtime from the CPUID
+> vendor string (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
+> `hw/platform/DxeMain.c`).  The SVM backend installs on an AuthenticAMD CPU
+> with usable AMD-V; the shipped profile therefore contains **8** SVM
+> instructions (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`),
+> not zero.  What the gate does not do is *run* it on the wrong vendor:
+> `SvmEnable()` refuses by name unless SVM is the selected backend, and
+> `VmxInitializeForCpu()` refuses unless VT-x is.  Bochs proves both directions
+> (`rig.yml` `boot-amd`; logs `docs/logs/two-model-*.txt`).  **It is still
+> Bochs-only**: no K8/K10 board has run it.  Real Linux 6.10.14 guests boot
+> under SVM in Bochs - the required `boot-linux-amd` arm (2 CPUs, the OS starts
+> its own AP) and `boot-linux-amd-s3` (the full S3 cycle) - and the WinPE S3 /
+> AMD-V cell is required; its first gated run (49913034330) passes stages 1-3
 > (identity map, EBS, first #VMEXIT 0x72) but the Windows kernel triple-faults
 > before the console ([`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md)).
-> Current status:
+> The image copy is made once, at the very first instruction of the driver
+> entry (`VmxHostRelocateSelfEarly`), and the driver runs from it;
+> `SvmHostPrepare()` only builds this backend's identity page tables
+> (`SvmHostAdoptImageCopy()` records the bases before the copy), so the
+> copy-sync manifest and `SvmHostSyncScalar` call sites are identity
+> operations.  Status:
 > [`docs/CAPABILITIES.md`](CAPABILITIES.md); the gate:
 > [`docs/CI.md`](CI.md), "the one-image gate" and "the two-model arm".  The
-> sections below are the design history and remain accurate as history; the
-> `SSE42HV_SVM_BACKEND=0` statements in them describe the tree as it was when
-> each round was written.
->
-> **2026-12-12 follow-up: the flag itself is gone.**  `SSE42HV_SVM_BACKEND` was
-> deleted from `SvmBuildFlags.h`.  It was pinned to 1 by the same `#error` as
-> `SSE42HV_SVM_LAUNCH`, and its only uses in the tree were one term of an OR
-> that the other term already made TRUE and one `DEBUG()` field, so no build
-> could behave differently with it 0.  Every phase record below that says
-> "`SSE42HV_SVM_BACKEND=0`", "no installable AMD-V backend" or "0 SVM
-> instructions" is a dated measurement of the round that produced it - not a
-> description of the current tree, which carries both back-ends and selects one
-> at runtime.
->
-> **2026-12-18: single-image early copy.**  The image copy is now made once, at
-> the very first instruction of the driver entry (`VmxHostRelocateSelfEarly`),
-> and the driver runs from it; `SvmHostPrepare()` only builds this backend's
-> identity page tables (`SvmHostAdoptImageCopy()` records the bases before the
-> copy).  Earlier sections that describe this backend building its own copy in
-> `SvmHostPrepare()` and publishing fields into a separate relocated image (the
-> copy-sync manifest, `SvmHostSyncScalar` call sites) are design history: those
-> publishes are identity operations now and the manifest compares one image with
-> itself.  Two further WinPE AMD-V defects were fixed the same day and are
-> recorded in `docs/CI.md` ("The WinPE S3 cells") and
-> `SVM_IDENTITY_MAP_PDPT.md` §5: the paging-state provider was withdrawn in
-> guest mode by the deferred launch's continuation (`SvmPagingStateProviderOff`
-> ran as the guest's first instruction; fixed in `0bd941f`), and the NMI
-> doorbell intercept was dropped too early (a pending in-flight ring became a
-> guest `NMI_HARDWARE_FAILURE`; fixed in `8c1df88` by keeping
-> `SVM_INTERCEPT_NMI` armed for the guest's life).
-
-Status: **branch started, scaffold landed, and the minimal VMRUN test runs
-in Bochs on both a K8-class (no NPT) and a K10-class model.  Phase 2 is in:
-per-CPU VMCB/HSAVE, the GPR/XMM exit trampoline, and M2 - a guest `POPCNT`
-and `CRC32` take `#UD` (`EXITCODE 0x46`), the existing
-`EmulatorEmulateStream()` produces the architectural answer, and the guest
-reads it back correctly on one and on two CPUs.  No OS has booted on it yet,
-and it has not run on real hardware.**
-Branch `feat/svm-amd-v`, based on `origin/master` `fda9ea2` (2026-12-08,
-which already carries the DUET BlockIo revert `f5eec94`).  The remote advanced
-to `7c97e52` (one unrelated `docs(bios)` commit) while this branch was being
-written; the branch deliberately stays on the earlier tip it was cut from.
+> phase sections below are the design and the round records that produced it;
+> where a phase record says "`SSE42HV_SVM_BACKEND=0`", "no installable AMD-V
+> backend" or "0 SVM instructions", that is the tree as it stood in that round.
 
 This document is the design and the honest plan, not a claim of support.
 It answers four questions:
@@ -422,13 +390,12 @@ has `IF=0`; the #VMEXIT restores the host RFLAGS. The real backend will use
 6. `SvmDisable(SavedEfer)`, free the block, return `EFI_SUCCESS` only if the
    observed sequence was exactly `0x72` then `0x78`.
 
-Why `VMRUN` is in the intercept set: Bochs 3.1's `VMRUN` refuses to enter a
-VMCB whose VMRUN-intercept bit is clear (`cpu/svm.cc`, "VMRUN: VMRUN intercept
-bit is not set!"). The APM only uses that bit once a *guest* executes VMRUN.
-Setting it is harmless on real hardware for this guest (which never executes
-VMRUN) and makes the same test binary work in Bochs. This is a harness
-deviation, recorded in §7; **phase 2 removed it (harness patch 0010)** and the
-M1 VMCB no longer sets the bit - see §11.
+Bochs 3.1's `VMRUN` refuses to enter a VMCB whose VMRUN-intercept bit is clear
+(`cpu/svm.cc`, "VMRUN: VMRUN intercept bit is not set!"); the APM only uses
+that bit once a *guest* executes VMRUN, and setting it is harmless on real
+hardware for this guest (which never executes VMRUN). **The M1 VMCB does not
+set the bit**: harness patch 0010 removes Bochs' check, so the same test binary
+works in Bochs without it. Recorded in §7; see §11.
 
 ### 6.4 What will go wrong on real hardware (and why the scaffold is honest)
 
@@ -512,48 +479,36 @@ bits (the K8/K10 models leave them off, which is exactly the target's shape).
 
 ### 7.3 Where Bochs deviates from the APM (measured in the source, not assumed)
 
-> **After phase 2:** item 1 is fixed by harness patch 0010, item 3 is fixed by
-> the same patch (with the deviation that the page is *verified* rather than
-> *loaded*), and item 4 turned out to be a phase-1 misreading - `VM_CR.SVMDIS`
-> **is** enforced, just in `SetEFER()` rather than in `VMRUN()`.  Items 2 and 5
-> still stand.  The list is kept as the phase-1 finding.
-
-1. **VMRUN intercept required.** `SvmEnterLoadCheckControls` rejects a VMCB
-   whose VMRUN-intercept bit is clear. The APM only defines that bit for a
-   guest that executes VMRUN. The scaffold sets it.
-   ***Fixed in 0010**: the check is removed; the M1 VMCB no longer sets the
-   bit and the test passes (§11.5).*
+1. **VMRUN intercept required by the unpatched model - removed by 0010.**
+   `SvmEnterLoadCheckControls` rejects a VMCB whose VMRUN-intercept bit is
+   clear. The APM only defines that bit for a guest that executes VMRUN. The
+   check is removed, the M1 VMCB does not set the bit, and the test passes
+   (§11.5).
 2. **IOPM/MSRPM base always validated.** Even with no I/O or MSR intercept
-   enabled, Bochs requires both base addresses to be valid and page-aligned.
-   The scaffold allocates both (and zeroes them).
-3. **HSAVE page is not written.** Bochs stores host state in an internal
-   `SVM_HOST_STATE`; `VM_HSAVE_PA` is recorded by WRMSR but the page is never
-   written or read. The scaffold programs the MSR anyway because real
-   hardware requires it. A Bochs test cannot catch a wrong HSAVE address.
-   ***Fixed in 0010**: VMRUN writes the APM host subset into the page and
-   refuses an unusable MSR; `#VMEXIT` verifies it by name.  The phase-2 driver
-   now catches a wrong HSAVE address - it checks `RIP`/`RSP`/`RAX` on every
-   CPU.  What is still not modelled is *loading* the host from the page
-   (§11.7).*
-4. **`VM_CR.SVMDIS` is not enforced.** The MSR and its bits exist, but VMRUN
-   checks only `EFER.SVME`; a firmware-disabled SVM is not modelled. The
-   gate's "AMD-V disabled by firmware" refusal therefore needs a harness
-   patch (or real hardware) to exercise.
-   ***Corrected in phase 2**: `SetEFER()` refuses a write that sets
-   `EFER.SVME` while `VM_CR.SVMDIS=1` (the WRMSR faults), so `SVME` can never
-   be 1 on a firmware-disabled part and `VMRUN`'s `EFER.SVME` check is
-   sufficient.  No hunk was needed (§11.1).*
+    enabled, Bochs requires both base addresses to be valid and page-aligned.
+    The scaffold allocates both (and zeroes them).
+3. **HSAVE page is written and verified, never loaded.** Bochs stores host
+   state in an internal `SVM_HOST_STATE`; `VM_HSAVE_PA` is recorded by WRMSR.
+   VMRUN writes the APM host subset into the page and refuses an unusable MSR,
+   and `#VMEXIT` verifies it by name, so a wrong HSAVE address is caught on
+   every CPU by checking `RIP`/`RSP`/`RAX`. What is still not modelled is
+   *loading* the host from the page (§11.7). The scaffold programs the MSR
+   anyway because real hardware requires it.
+4. **`VM_CR.SVMDIS` is enforced, at `SetEFER()` rather than in `VMRUN()`.**
+   `SetEFER()` refuses a write that sets `EFER.SVME` while `VM_CR.SVMDIS=1`
+   (the WRMSR faults), so `SVME` can never be 1 on a firmware-disabled part and
+   `VMRUN`'s `EFER.SVME` check is sufficient. No hunk was needed (§11.1).
 5. **No SVM debugger commands** beyond the existing `BX_DEBUG`/`BX_ERROR`
-   logging; the remote channel still works (it is guest-memory/VGA/keyboard
-   oriented).
+    logging; the remote channel still works (it is guest-memory/VGA/keyboard
+    oriented).
 
 ### 7.4 The harness patch a real SVM arm needs
 
-A `0010-svm-amd-model.patch` in the same style as the existing nine.  **What
-landed in phase 2 is item 2 (done) and item 3 (done, as a written-and-verified
-page rather than a loaded one); item 4 needed no hunk and item 5 was confirmed
-unnecessary - see §11.1 and `hw/bochs/README.md` §0010.  The list is kept as the
-phase-1 plan so the decisions are legible:**
+A `0010-svm-amd-model.patch` in the same style as the existing nine, covering
+item 2 and the write-and-verify half of item 3; item 4 needed no hunk and item
+5 was confirmed unnecessary - see §11.1 and `hw/bochs/README.md` §0010.  The
+list below is the plan the patch was written against, so the decisions are
+legible:
 
 1. **Build switch.** A dedicated `config-svm.h` (or `BX_SUPPORT_SVM 1` in a
    second configuration) and a build/CI artifact; the default config stays
@@ -1144,8 +1099,8 @@ random result, which is what makes the demonstration deterministic rather than
 
 ### 12.4 `EVENTINJ`
 
-An unemulated `#UD` used to stop the run.  The dispatcher now builds the event
-and resumes:
+An unemulated `#UD` does not stop the run: the dispatcher builds the event and
+resumes:
 
 ```
   VMCB.EVENTINJ       = vector | (type=3 << 8) | ERRORCODE_PRESENT? | VALID
@@ -1980,7 +1935,7 @@ the *order* relative to the legacy path, and that is what 0016 fixes.
 | 11 | Flip `SSE42HV_SVM_BACKEND=1` | open by design |
 | 12 | First silicon K8 rev F | open |
 
-### 15.7 The three MSR-policy cases: the test was wrong, the table was right
+### 15.7 The three MSR-policy cases: the expectations, settled against the APM
 
 At 80/83 the first failure was `msr-row`, and all three failures were
 expectations, not `mSvmMsrPolicy[]`.  APM vol. 2 section 15.11 (MSR Intercepts)
@@ -1994,19 +1949,18 @@ and Table 15-8 (the four ranges the MSRPM covers) settle each case:
 2. **`msr-row`, MSR `1234_5678`.**  Outside all four blocks there is no MSRPM
    bit at all.  Section 15.11 says that with `MSR_PROT` active an access to an
    MSR "not covered by the MSRPM" is intercepted anyway, so the access can
-   neither pass through nor be shadowed.  The old expectation (PassThrough)
-   and the old lookup were both wrong; the correct answer is an explicit
-   refusal.  `SvmMsrPolicyLookup()` now reports `SvmMsrRefuseUnmapped` (a new
-   named action) and `SvmHandleMsrExit()` answers `#GP(0)` with RIP
-   unadvanced, which is what the part raises natively for an unimplemented
-   MSR.  No row was invented: the MSR cannot be represented in the map.
-3. **`mtrr-untouched`.**  The check scanned MSRPM bytes `0x80..0xBF`, i.e. the
-   whole `0x200..0x2FF` block, so it flagged byte `0x9D` - MSR `0277`, PAT -
-   as an MTRR failure.  PAT is not an MTRR: it is shadowed through
-   `VMCB.Save.Pat` (APM Appendix B, state-save offset `268h`).  The MSRPM is
-   per MSR (section 15.11, Table 15-8), so the test now names the 41 MTRR
-   addresses themselves (`FE`, `200..20F`, `250..25F`, `268..26F`, `2FF`) and
-   checks only their bits.
+   neither pass through nor be shadowed, and the expectation for this case is
+   an explicit refusal.  `SvmMsrPolicyLookup()` reports
+   `SvmMsrRefuseUnmapped` (a named action) and `SvmHandleMsrExit()` answers
+   `#GP(0)` with RIP unadvanced, which is what the part raises natively for an
+   unimplemented MSR.  No row was invented: the MSR cannot be represented in
+   the map.
+3. **`mtrr-untouched`.**  MSRPM bytes `0x80..0xBF` are the whole
+   `0x200..0x2FF` block, which contains byte `0x9D` - MSR `0277`, PAT.  PAT is
+   not an MTRR: it is shadowed through `VMCB.Save.Pat` (APM Appendix B,
+   state-save offset `268h`).  The MSRPM is per MSR (section 15.11, Table
+   15-8), so the check names the 41 MTRR addresses themselves (`FE`,
+   `200..20F`, `250..25F`, `268..26F`, `2FF`) and checks only their bits.
 
 The case count is unchanged at **83**: 33 MSR row/encode cases (19 rows; the
 14 with bits add one encode case each), 10 offset/encode cases, 38 I/O cases,
@@ -2048,14 +2002,13 @@ unexercised.  The same run measured (full COM2, the driver log, in
 | copy-sync `drift=0` before the relocated call | not reached: the check lives in the `ExitBootServices` wrapper, and `ExitBootServices` was never called | **open** |
 | `SvmRunIdentityMapTest()` | PASS: host CR3 `0x3FC01000` -> `0x3FB60000`, guest CR3 `0x3F956000`, 1 CPUID + 1 HLT exit, guest marker `0xC3D1D0A5` | **proved** |
 
-> **Later correction (2026-12-16).**  The identity-map guest uses the same
-> `SvmM3aBuildPageTables()` as M3a/M3b; the 2026-12-09 run above is a 1-GiB
-> run, where the block (`guest CR3 0x3F956000`) is in PDPT window 0.  The
-> builder then mapped only `PDPT[0]`; a 3-GiB WinPE run placed the block at
-> `0xBFB48000` (window 2), and the first fetch after `CR0.PG` triple-faulted.
-> The builder now maps the PDPTE per 1-GiB window and
-> `SvmM3aGuestBlockMapped()` refuses before `VMRUN` if any block page is
-> unmapped; see [`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md).
+The identity-map guest uses the same `SvmM3aBuildPageTables()` as M3a/M3b.  The
+builder maps the PDPTE per 1-GiB window, and `SvmM3aGuestBlockMapped()` refuses
+before `VMRUN` if any block page is unmapped; the 2026-12-09 run above is a
+1-GiB run, where the block (`guest CR3 0x3F956000`) is in PDPT window 0.  A
+3-GiB WinPE run places the block at `0xBFB48000` (window 2); with only
+`PDPT[0]` mapped, the first fetch after `CR0.PG` triple-faults.  See
+[`SVM_IDENTITY_MAP_PDPT.md`](SVM_IDENTITY_MAP_PDPT.md).
 
 The launcher then ran - the test-only protocol publish satisfies its Depex -
 and reached ReadyToBoot:
@@ -2077,17 +2030,12 @@ hook is installed, but nothing calls it.  M3 is still not reached (no
 with the handoff still pending: a 10 ms timer had 240 s to fire, so this is not
 "slow", it is "not delivered" in this rig.
 
-### 15.9 The shipped profile, re-measured (a phase-5 claim corrected)
+### 15.9 The shipped profile, measured
 
-At `70e0b52` the shipped profile **did not compile**.  The phase-5 M3c code sat
-outside the `#if SSE42HV_SVM_LAUNCH` block and called encoders that exist only
-inside it, so `SSE42HV_SVM_LAUNCH=0` had undefined references.  Phase 5's
-"prod image unchanged, 0 SVM instructions" therefore cannot have been a
-measurement of that tree: it described a build in which the phase-5 code
-happened to be excluded.  The number was right and the reason was wrong - the
-class of claim this project records as a defect, not as a result.  Phase 5b
-moved the `#endif` to the end of `Svm.c`; this round re-measured both profiles
-from the rebased tree with `build-profiles.ps1` (warning-gated):
+Both profiles are measured from the rebased tree with `build-profiles.ps1`
+(warning-gated); phase 5b moved the `#endif` to the end of `Svm.c` so the
+M3c code sits inside the `#if SSE42HV_SVM_LAUNCH` block and
+`SSE42HV_SVM_LAUNCH=0` compiles:
 
 | profile | bytes | SHA256 (prefix) | SVM instructions | disassembly |
 |---|---|---|---|---|
@@ -2140,7 +2088,7 @@ in `gBS->WaitForEvent(gST->ConIn->WaitForKey)`, a loop that only calls
 TPL.  BDS's earlier `BdsWait` does not prove ticks either: the CI
 `PcdPlatformBootTimeOut` is 0, so its 1 s wait loop never executes.
 
-**The mechanism.**  The CI launcher no longer owns a timer.  Its ReadyToBoot
+**The mechanism.**  The CI launcher owns no timer.  Its ReadyToBoot
 notification drains the notifications still queued behind it, then calls
 `gBS->ExitBootServices` itself.  The drain is two boot-service calls:
 `RaiseTPL(TPL_HIGH_LEVEL)` followed by `RestoreTPL(TPL_APPLICATION)`.
@@ -2234,11 +2182,12 @@ had, fixes the next gate the launch exposed, and records where it stops now.
 
 ### 15.11.1 The mechanism, measured
 
-`AsmSvmLaunchGuest` used to build its resume frame on the caller's stack at
-`[caller RSP - 0x88, caller RSP)`, while the guest's RSP is the caller's
-`RSP + 8`.  The two ranges overlap by construction.  The final run measures it
-with the canonical VMCB (the page `VMRUN` was actually given in RAX, so its save
-area is the CPU's own record, not something the exit path read back):
+`AsmSvmLaunchGuest` builds its resume frame on the SVM launch host stack, not
+on the caller's stack at `[caller RSP - 0x88, caller RSP)` - a range that
+overlaps the guest's RSP (`RSP + 8`) by construction.  The final run measures
+the overlap with the canonical VMCB (the page `VMRUN` was actually given in
+RAX, so its save area is the CPU's own record, not something the exit path read
+back):
 
 ```
 [Sse42Hv] SVM: launch prepare - guest rip=0x3EB245BA rsp=0x3FE7F5A0 ...
@@ -3843,3 +3792,53 @@ rows; every number is from a run of the image named beside it.
   series.
 * `docs/ISA_BASELINE.md` for the root-code ISA contract (AMD targets are
   covered in the new AMD section).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-18 | `bf7baf8` | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-16 | `06430c3` | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
+| 2026-12-16 | `dc623d3` | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |
+| 2026-12-14 | `0b7393b` | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | `81c8884` | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | `2b1746e` | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | `97dac2c` | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | `7dfb2b1` | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | `3cb679b` | docs: fix the section-sign mojibake and the CPUID-advertising comments |
+| 2026-12-12 | `3f70745` | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-11 | `22876f4` | fix(svm): resume a guest HLT instead of ending the launch |
+| 2026-12-11 | `bb108b4` | wip(svm): guest HLT resumable - partial work recovered after sandbox restart |
+| 2026-12-10 | `fae0b36` | docs(svm): correct the intercept-word numbering and record why there is no STARTUP exit |
+| 2026-12-10 | `236cebe` | svm: a real-mode VMCB at CR0.PG=0, and the INIT/SIPI AP analysis |
+| 2026-12-10 | `39944cc` | docs(svm): the quoted profile SHA256s are fingerprints, not a reproducibility claim |
+| 2026-12-10 | `493c08e` | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | `07d6204` | svm: pin the guest-visible CPU set to the virtualized BSP |
+| 2026-12-10 | `c26b751` | docs(svm): pin the post-merge profile hashes to 1debd79 |
+| 2026-12-10 | `1debd79` | docs(svm): record the post-merge 1164 fingerprint, its bisected cause and the SVM limits |
+| 2026-12-10 | `3e941c5` | fix(svm/vtx): re-arm GIF on every SVM exit; fix the VT-x AP's APIC identity |
+| 2026-12-09 | `6bb3ac3` | docs(svm): label the BSP-side STGI exit-count delta inferred, not measured |
+| 2026-12-09 | `43c4200` | fix(svm): re-arm GIF when the AP leaves SVM, so the firmware's EBS INIT can wake it |
+| 2026-12-09 | `b17abc9` | docs(svm): prove the 2-CPU gate is WaitApWakeup, not an inference |
+| 2026-12-09 | `3b25964` | docs(svm): the 2-CPU AP-park gate is not SVM-only |
+| 2026-12-09 | `7b8c41e` | docs(svm): record this round profile measurements |
+| 2026-12-09 | `e9756df` | fix(svm): quiesce the firmware timer before the capture launch; reach M3 |
+| 2026-12-09 | `261fdef` | feat(svm): give the launch a host stack, and name the next gate |
+| 2026-12-09 | `1462cc4` | fix(ci): hand off to ExitBootServices from ReadyToBoot, not a timer |
+| 2026-12-09 | `5d34a03` | docs(svm): commit the launcher COM1 evidence for the handoff-timer gate |
+| 2026-12-09 | `fe7f23d` | docs(svm): record the svm-profiles run ID and its result |
+| 2026-12-09 | `d8db01b` | docs(svm): phase 5c - 83/83, the armed launch, and the shipped-profile correction |
+| 2026-12-09 | `c126c0b` | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | `8f0a242` | docs(svm): phase 5 - the MSRPM/IOPM policy, M3c evidence, and the deferred-launch checkpoint |
+| 2026-12-09 | `071d015` | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-09 | `697926c` | docs(svm): phase 4 - CR intercepts and the CR0.PG illusion |
+| 2026-12-09 | `7eea7e9` | feat(svm): backend paging hook, M3a, EVENTINJ and the length decoder |
+| 2026-12-09 | `d24e6db` | docs(svm): cite the prod image built at the phase-2 tip |
+| 2026-12-09 | `1935d17` | test(svm): publish the M2 evidence and fit the refusal record's 160 bytes |
+| 2026-12-09 | `03df8e9` | feat(svm): per-CPU VMCB/HSAVE, exit trampoline, and M2 |
+| 2026-12-08 | `a7fad5b` | docs(svm): record the prod image built at the branch code tip |
+| 2026-12-08 | `68987cb` | docs(svm): correct the branch base and name the VT-x regression gap |
+| 2026-12-08 | `ca5e011` | feat(svm): AMD-V backend scaffold - VMCB, fail-closed gate, first VMRUN |

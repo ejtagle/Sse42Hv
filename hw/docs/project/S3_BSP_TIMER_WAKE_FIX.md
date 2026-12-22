@@ -1,5 +1,8 @@
 # S3 2-CPU resume: the BSP's timer wakeups were lost behind HLT/MWAIT (fixed)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: **fixed and verified**.  Commit `38f61bb` (`VmxExit.c`, +206/-1).  The
 Clover 2-CPU S3 resume now completes: `S3INIT: WAKE-OK`, `CPU1 is up`,
 `S3INIT: ALIVE after resume`, KAT 67/67.  The 1-CPU S3 `WAKE-OK` is preserved

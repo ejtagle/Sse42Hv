@@ -1,5 +1,8 @@
 # VMX initialisation now runs; VMXON fails inside Bochs' VMX page handling
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What changed to get here
 
 `VmxHostPrepare` previously stopped right after relocating the image.  The cause

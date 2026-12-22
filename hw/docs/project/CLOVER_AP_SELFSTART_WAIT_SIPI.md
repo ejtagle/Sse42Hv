@@ -1,5 +1,8 @@
 # Clover 2 CPUs: the self-started AP parks in WAIT_FOR_SIPI and the OS's SIPI starts it
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: 2026-11-28. Repo `work\Sse42HvDxe`, commit `8159539` on top of
 `82af697`. Driver `out\Sse42HvDxe_RELEASE.efi`, 204,768 B, sha256
 `9BF688F725C46186FA8392251020D1EA5AE61F142D04AEE9AA824DE91711EC54`

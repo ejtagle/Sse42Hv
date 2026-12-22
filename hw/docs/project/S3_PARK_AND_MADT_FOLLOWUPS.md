@@ -1,5 +1,8 @@
 # S3 follow-ups: legacy 2-CPU park, MADT checksum, x2APIC-only PIC path
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: tasks 1 and 2 are fixed and verified; task 3 is scoped and documented
 (the shipping PCD stays FALSE).  Both production rigs stay green, and the
 1-CPU legacy S3 cycle still reaches `S3INIT: WAKE-OK`.

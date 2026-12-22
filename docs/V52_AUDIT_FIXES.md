@@ -1,5 +1,8 @@
 # V52 — Sse42HvDxe audit round (C-1/H-1/H-2/H-3/H-3b, M-1..M-6, L-1..L-8)
 
+> **Historical record.** This document records the state of the project as of revision V52 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Worktree: `work\Sse42HvDxe-v52`, branch `v52-audit`, based on master
 `d8641e2` (clean). Private build package `edkenv\edk2\Sse42HvV52`
 (build script `tools\build_v52.ps1`, untracked — same provenance gap as

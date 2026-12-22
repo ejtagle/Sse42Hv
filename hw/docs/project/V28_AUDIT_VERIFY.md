@@ -1,5 +1,8 @@
 # V28 audit: adjudication and fixes
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: complete on branch `v28-verify` (head `428bd7e`), based on `master`
 `1a750d0`.  Four private Linux rigs green, KAT 113/0.  Branch/worktree:
 `work\Sse42HvDxe-v28`; private package `edkenv\edk2\Sse42HvV28`.

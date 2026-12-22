@@ -2,9 +2,9 @@
 
 The project's Clover work took a prebuilt bootloader apart, instrumented its
 start block, built a Clover-flavoured firmware volume for the S3 rigs, and then
-moved to DUET. Until now the **sources** behind that work were only build
-inputs on the host: `clover_new`, `clover_src`, `clover_master`,
-`cloverbuild` are all `.gitignore`d. This directory pins them the same way
+moved to DUET. The **sources** behind that work are build inputs on the host
+(`clover_new`, `clover_src`, `clover_master`, `cloverbuild`, all
+`.gitignore`d); this directory pins them the same way
 [`../bochs/README.md`](../bochs/README.md) and
 [`../toolchain/README.md`](../toolchain/README.md) pin Bochs and the compilers:
 exact upstream commit, supplied-archive hashes, a full-tree digest, and every
@@ -463,9 +463,8 @@ opaque release binaries.**
 
 ## 7. Hardware status (what was and was not tested on the board)
 
-This matters for how the Clover work is described, and the repository
-previously understated the record. On the P5G41T-M LX, exactly two software
-stacks have ever run:
+This matters for how the Clover work is described. On the P5G41T-M LX,
+exactly two software stacks have ever run:
 
 | stack | result on the board |
 |---|---|
@@ -556,3 +555,10 @@ Clover is BSD-2-Clause (its `LICENSE`); OpenCorePkg is BSD-3-Clause
 (`LICENSE.txt`). The local patches are offered under the same terms. Only
 provenance, hashes and patches are committed here - no upstream code is
 vendored, and the trees stay `.gitignore`d.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-06 | d3a4473 | hw/clover: pin the Clover and OpenCorePkg baselines, recover the Clover patch series |

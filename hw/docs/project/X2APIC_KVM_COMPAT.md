@@ -1,5 +1,8 @@
 # x2APIC on Clover: the "timer storm", and the KVM-compat route (2026-11-28)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Two things are answered here.
 
 * **A - what the Clover x2APIC-only "timer storm" actually is.**  It is not a

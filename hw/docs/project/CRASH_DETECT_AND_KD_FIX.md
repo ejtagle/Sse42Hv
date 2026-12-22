@@ -1,5 +1,8 @@
 # Phase 3 tooling: content-aware crash detector + KD duplicate-reply fix
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-01.  Both changes are host-side tooling (`tools\`), not driver
 code, so they do not alter the `master` artifact.
 

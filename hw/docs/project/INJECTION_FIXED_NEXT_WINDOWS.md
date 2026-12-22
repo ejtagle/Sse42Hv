@@ -1,5 +1,8 @@
 # Injection bug fixed; the next step is the Windows path, not Linux
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Measured now (driver `447ad89`, 219,744 bytes)
 
 ```

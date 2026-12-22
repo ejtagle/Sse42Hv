@@ -1,5 +1,8 @@
 # V50 - KAT audit: the DE and DPPS/DPPD findings, adjudicated
 
+> **Historical record.** This document records the state of the project as of revision V50 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-03
 Tree: `work/Sse42HvDxe-v50` (branch `v50-kat-de`, base `ce965c9`)
 Audit: `kat_audit_findings.txt` (86 lines, independent exact-arithmetic

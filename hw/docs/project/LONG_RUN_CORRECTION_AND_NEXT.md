@@ -1,5 +1,8 @@
 # Methodology correction: my timeouts were the "hang"
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 You were right: I was calling `taskkill` after 200-240 s of wall clock and then
 reading the last line as a hang.  With a 18-minute run the picture changes.
 

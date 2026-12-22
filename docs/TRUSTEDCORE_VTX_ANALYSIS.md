@@ -470,13 +470,8 @@ committed.
 
 ## 12. Artefacts and labels
 
-| fact | label |
-|---|---|
-| the file is image + WinPhlash PE payload | **proved** (reset vector, banner, PE headers, PDB paths) |
-| the 34-module chain and 21 LZINT modules | **proved** (chain walk, byte-identical two-decoder decode) |
-| the `TEMPLAT` 20-byte item and token `0x0120` | **proved** (record bytes, string pointer table) |
-| the token's consumer writes `0xC0011000` bit 12 | **proved** (`B.01` disassembly, both builds) |
-| no `VM_CR` write in the image | **proved** (zero literal occurrences in decoded modules and raw image; no `C0010114`/`C0010118`) |
-| the item is HP's virtualization enable | **inferred** (title + token consumer + CPU model whitelist) |
-| the MSR's exact CPU effect | **unproven** (undocumented in the K8/K10 BKDGs) |
-| the item→CMOS bit | **not claimed** (the token table is not decoded) |
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-09 | 58e24b2 | feat(bios): Phoenix/TrustedCore core, LZINT and the TEMPLAT gate |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

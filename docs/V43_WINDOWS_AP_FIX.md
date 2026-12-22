@@ -1,5 +1,8 @@
 # V43: the Windows AP-bring-up bugcheck — CPUID leaf 1/4 topology overlay
 
+> **Historical record.** This document records the state of the project as of revision V43 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-03.  Branch `v43-windows-ap-fix` off `v41-reproduced-fixes`
 (`4a22734`), worktree `work\Sse42HvDxe-v41`.  Private build
 `tools\build_v41.ps1`, containers `bochstest\par\lb_v43fix_*.bin`.

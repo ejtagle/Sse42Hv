@@ -1,5 +1,8 @@
 # Applied fixes — v0.25.10 + audit patch + `fixes_c6_c8.patch`
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Eight changes, chosen because each one is (a) independently fatal or provably
 wrong, (b) small and reviewable, and (c) verifiable either on the target board
 or by a harness in `tests/`. Nothing here is speculative: every change either

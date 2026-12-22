@@ -1,5 +1,8 @@
 # Clover AP self-start: what landed, and the exact stopping point
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: 2026-11-28. Repo `work\Sse42HvDxe`, HEAD `58fa276` (one commit on top of
 `1a9d86b`). Driver `out\Sse42HvDxe_RELEASE.efi`, 186,272 B, sha256
 `AAB02B8C91BCD36B400FADBF9BCB4D0BC9515E61244C3EC99AB4A6CAA887A2B7`;

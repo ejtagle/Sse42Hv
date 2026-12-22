@@ -531,7 +531,8 @@ recorded result), a photo of the frozen screen, and the last `MODE CR3w` line's
 `rip`/`cr3`/`efer` verbatim.
 
 **Proves / falsifies:** with the `exit-summary why=ebs` line present the
-deferred launch is no longer `†` - that alone is a new recorded board result.
+deferred launch becomes board-recorded, not `†` - that alone is a new recorded
+board result.
 If the freeze lands after a `MODE CR3w` line, the defect is above the launch,
 and the Windows-logo hypothesis can be narrowed with the last `rip`.  The
 `backend: gate SELECTED=` line also settles the backend-attribution question
@@ -745,7 +746,7 @@ VMX, and Windows' own `CPU1: SIPI vec=0x87` / `vec=0x01 -> launch`.
 * A frozen logo **after** `exit-summary why=ebs` is not explained by `\_S3`
   being absent.  Do not flash an "all features on" build expecting this to
   change: S3 has been unconditional since `2326133` (2026-12-11), and the
-  `PcdSse42HvS3Enable` / `PcdSse42HvS3TestArm` PCDs are no longer in the tree
+  `PcdSse42HvS3Enable` / `PcdSse42HvS3TestArm` PCDs are not in the tree
   or in the `usb-2026.12.12-*` images at all.  Each of those tags descends from
   `2326133`; at the newest pre-deletion tag (`c1899dc`) `S3ResumePrepare`
   reads both PCDs only inside one `DEBUG()` line and says the gates are gone.
@@ -971,26 +972,11 @@ stages above; each one narrows what a stage can prove.
 
 What is **still** open:
 
-1. **The INT13 page cannot answer the re-enumeration question.**  `readable
-   after reset:` is `not run` in a shipped build (3.1); `RE-ENUMERATED` needs
-   the test build.  `docs/INT13_BOARD_PROBE.md` §7 asks for a comparison the
-   release image cannot produce.
-2. **S3 has no operator trigger.**  It is guest-driven only
-   (`PcdSse42HvTestTriggerS3` is FALSE in every shipped profile), so Stage 7 is
-   blocked behind the OS boot.  When it does run, the arm/entry lines are now
-   on COM2; the trigger is still missing.
-3. **No diagnostic-profile image is published.**  The release carries the
-   `prod` image (`ERROR | MILESTONE`); the `diag` profile (generic `INFO`,
-   stats, trace) is built by CI but not shipped.  A board session cannot get
-   the full INFO log without building it - which is a firmware change and out
-   of scope here.
-4. **No published asset carries the USB diagnostic image** for this tag.  If
-   `[U]` fails, the `[D]` media page is the only instrument on the stick.
-5. **The board's serial support is an add-on, and the driver's fixed `0x2F8`
-   assumption is unverified for a PCI card.**  Nothing in the tree proves that
-   any particular card maps its second UART to `0x2F8`; check it off-board
-   (2.2).  COM1 is not a fallback: it is not a capture target.
-6. **The `[D]` USB-controller page has no CI arm** (`docs/FEATURE_COVERAGE.md`
-   B17: "not tested").  It is read-only PCI config space and is the pre-flight
-   for `[U]`, but its rendering on real ICH7 is unknown - record whatever
-   appears rather than expecting a layout.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-13 | 8b65229 | docs(hardware): the old S3-disarmed image is not the frozen-logo reproducer |
+| 2026-12-13 | 4645055 | hardware-run: release identity on the text menu and [S]; ship the milestone log |
+| 2026-12-13 | a4c4cae | docs: correct the release-vs-master delta in the hardware runbook |
+| 2026-12-13 | af2b66c | docs: add the first real-hardware runbook |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

@@ -1,5 +1,8 @@
 # V31: the C-1/C-2/C-3/C-4/H-1/H-5 batch (+ H-4)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: implementation complete on branch `v31-critical` (linked worktree
 `work\Sse42HvDxe-v31`, based on `master` = `1a750d0`).  Private package
 `edkenv\edk2\Sse42HvV31`; build `tools\build_v31.ps1`; rigs

@@ -1,5 +1,8 @@
 # Milestone: ACPI, two CPUs, and userspace - all under the hypervisor
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Commits `27828b0` (RSDP on the command line) and `860fd45` (PAE PDPT, UC window,
 VM86 MOV r,CR0, segment rebuild, entry-mode caller).
 

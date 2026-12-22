@@ -1,5 +1,8 @@
 # V61 - emulated-form coverage: every implemented form has an oracle vector
 
+> **Historical record.** This document records the state of the project as of revision V61 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 2026-12-11/12.  Scope: the instruction emulator (`Emulator.c`,
 `EmulatorCrypto.c`, `Xsave.c`) and its boot KAT (`EmulatorKAT.c`).  Two
 questions were answered together:

@@ -50,3 +50,11 @@ BX_LOADFILE=guest-out/guest-s3.bin bochs -q -f rig.bxrc
 
 The kernel version is pinned to `v6.10.14` in `rig.yml`; the tarball SHA256 is
 the one published by kernel.org in `sha256sums.asc` for that release.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-07 | 7131488 | feat(ci): boot a Linux guest built from source; add 2-CPU, x2APIC and S3 arms |

@@ -2,72 +2,20 @@
 
 Evidence snapshot: `origin/master` = `c1899dc` (2026-12-12), read after
 `git fetch`.  This document is analysis only: no product code was changed by
-the survey that created it.  The AMD-V real-OS follow-up (the
-`boot-linux-amd` / `boot-linux-amd-s3` arms, the SVM paging-state fix and the
-`linuxlegacy` rig firmware) moves the AMD rows that gained real-OS evidence to
-the `real OS in Bochs` status and is called out where it affects a row.  No AMD
-row is `proved in Bochs` + board: there is no AMD machine.
+the survey that created it.  Every status below is current as of
+**2026-12-21**.
 
-**Update (2026-12-16).**  Since this snapshot: the two required AMD-V arms
-(`boot-linux-amd`, `boot-linux-amd-s3`) pass their assertions on their own
-captures (2 CPUs and the full Linux S3 cycle - D13/D14/D16); the two WinPE S3
-cells (VT-x and AMD-V) are required and gate the guest's own S3-ladder journal
-(`CI.md`, "The four-cell S3 matrix (2026-12-16)"), but the WinPE guest still
-refuses to sleep (`WINPE_S3.md`, `WINPE_VGPU_S3.md`); and the WinPE AMD-V
-cell's first defect - the identity-map PDPT window (`SVM_IDENTITY_MAP_PDPT.md`)
-- is fixed in the worktree with its CI run pending.  No AMD silicon exists and
-no row is upgraded to board evidence.
-
-**Update (2026-12-18): the four-cell S3 matrix is green.**  The image copy is
-made once at the first instruction of the driver entry and the driver runs from
-it (`docs/wiki/Architecture.md` §4; commits `13339be`/`adcf029`).  WinPE run
-**50361762297** (`8c1df88`) passes **both** WinPE cells' five stages: VT-x
-(KAT 269/265, `NPROC=2`, console + marker `...-VTX2-7988-14737`, five-marker S3
-journal) and AMD-V (`NPROC=2`, console + marker `...-AMD2-11247-26510`,
-`[AP-PARKED]` + `[AP-START]`, five-marker S3 journal); the Linux S3 cells are
-green in the same commit's rig run **50361762326**.  The AMD-V cell was red at
-its first post-launch `POPCNT` `#UD` until the paging-provider fix (`0bd941f`)
-and then at `NMI_HARDWARE_FAILURE` until the NMI-doorbell intercept fix
-(`8c1df88`) (`docs/CI.md`, "The WinPE S3 cells"; `docs/SVM_IDENTITY_MAP_PDPT.md`
-§5).  The WinPE-arm driver image must stay at `SizeOfImage <= 0x126000`:
-`0x127000` fails the VT-x cell deterministically; the current image is
-`0x126000` (`.text` `0x569a8`).  No AMD silicon exists and no row is upgraded
-to board evidence.
-
-**Update (2026-12-20): S3 now works in WinPE on both back-ends.**  The two
-flat (non-ramdisk, `winpe off` + offline `Control\MiniNT`) WinPE cells are
-required in `winpe.yml` and complete a real `SetSuspendState` -> `SLP_EN` ->
-platform reset -> hypervisor re-arm -> guest-resume cycle: VT-x (`23d23d4`) and
-AMD-V (`10b8e22`, winpe run 50643103693).  The flat AMD-V leg needed two post-wake hypervisor fixes -
-the wake-VMCB CS selector (`d24a76c`; the guest triple-faulted at `rip=0x675`
-with `GDTR 0x0/0x0`) and the host NMI gate rebuilt from the live IDTR on
-resume (`10b8e22`; the first required run, `43c46a1`, resumed the guest and
-then host-triple-faulted in the AP's NMI doorbell because `mSvmHostNmiReady`
-survived S3 while the wake stub's IDTR `0/0xFFFF` stayed live).  Both flat
-assertions report `WINPE ASSERTION: PASS` with the guest's five-marker S3
-journal; the ramdisk WinPE cells remain the required ladder/device cells and
-the Linux S3 arms stay green (`docs/WINPE_VGPU_S3.md` §3.20, §3.21; `CI.md`).
-No row is upgraded to board evidence.
-
-**Update (2026-12-21): every S3 test runs three suspend/resume cycles.**  `rig`
-run **50714417895** (`fd88f7d`) is green for the synthetic VT-x legacy-FACS
-and PI arms (3x `RVM...M334E4753`, `S3-CYCLES-DONE`), the Linux VT-x PI arm and
-the Linux AMD-V arm (`S3-CYCLES-OK cycles=3`, `S3INIT: WAKE-OK cycle=N`);
-`winpe` run **50714417951** (`fd88f7d`) is green for all four WinPE cells, each
-journal carrying the nine markers (`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP
-rc=0` cycle 1..3 + `VGPU-LADDER-DONE`), with three real resumes on the flat
-cells and a clean `VGPU-FINAL-START` snapshot read-back.  The repeat paths
-needed the FACS-to-guest-vectors restore, the WAIT_FOR_SIPI-parked AP
-handling, the PI BSP re-arm (host state/controls + live EFER, PG=0 illusion
-dropped), the VM86 wake guest's S3 write and the in-place wake-page rebuild
-(never zeroing the BSP root stack).  `docs/WINPE_VGPU_S3.md` §3.22,
-`docs/S3_VTX_AP_RESUME.md` §8, `docs/S3_SVM_AP_RESUME.md` §8, `CI.md`.  No row
-is upgraded to board evidence; three cycles are Bochs evidence only.
-
-It answers one question per row: **is this feature tested, by what, on which
-guest, on which CPU, and how strong is that evidence?**  A feature existing in
-the source is not evidence that it was tested; a row with no rig, no CI arm and
-no log is marked *not tested* even when the code is large.
+**Current state (2026-12-21).**  All four S3 cells are green with **three
+suspend/resume cycles each** (`rig` run 50714417895, winpe run 50714417951, both
+at `fd88f7d`); S3 works in WinPE on both back-ends.  The two required AMD-V
+real-OS arms (`boot-linux-amd`, `boot-linux-amd-s3`) pass on their own captures
+(2 CPUs and the full Linux S3 cycle - D13/D14/D16).  The image copy is made once
+at the first instruction of the driver entry and the driver runs from it
+(`docs/wiki/Architecture.md` §4; commits `13339be`/`adcf029`).  The WinPE-arm
+driver image must stay at `SizeOfImage <= 0x126000` (`0x127000` fails the VT-x
+cell deterministically; the current image is `0x126000`, `.text` `0x569a8`).
+**No AMD silicon exists and no row is upgraded to board evidence.**  The
+2026-12-16/18/20/21 change notes are in the History section at the end.
 
 ## How to read the matrix
 
@@ -426,6 +374,116 @@ are models.
 | **D25/D24** shutdown/triple fault and S5 | a guest-driven reset/power-off on real firmware | a guest that triple-faults and one that writes S5, observed on the board |
 | **D23** the board's own IGD VGA BIOS return | the rig uses Bochs's VGA BIOS, not the G41 IGD option ROM | a photo/capture of the board booting the PCI-VGA thunk path |
 
+
+## Evidence index
+
+| what | where |
+|---|---|
+| CI jobs and assertions | `.github/workflows/verify.yml`, `build.yml`, `rig.yml`, `svm-profiles.yml`, `release.yml`, `winpe.yml` |
+| CI contract, per-arm history | `docs/CI.md` |
+| committed boot logs | `docs/logs/` and its `README.md` |
+| board results | `docs/V60_KAT_XSAVE_LEGACY_FDP.md`, `docs/INT13_BOARD_PROBE.md`, `docs/PCI_USB_ENUMERATION.md` |
+| installer | `hw/install/README.md`, `docs/INSTALL_FLOW.md`, `Sse42HvInstall.c` |
+| installer operator path (keys + disk assertions) | `tools/install_operator_rig.py`, `docs/logs/install-operator-rig.txt` |
+| boot menu source | `hw/release/bootmenu/Sse42HvBootMenu.c` (14,019 lines) |
+| emulator and KAT | `hw/emu/EmulatorKAT.c`, `hw/emu/EmulatorKATForms.h`, `hw/emu/EmulatorKATSse41.h`, `hw/emu/EmulatorKATPcmpxstr.h`, `hw/emu/EmulatorKATPopcnt.h` |
+| SVM design and proofs | `docs/SVM_DESIGN.md`, `docs/SVM_AP_CASCADE.md`, `docs/SVM_HLT_RESUME.md`, `docs/S3_SVM_AP_RESUME.md` |
+| VT-x S3 | `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-*-measured.txt` |
+| enable-virtualization flow | `docs/VTX_ENABLE_FLOW.md`, `docs/logs/vtx-enable-bochs-local.txt`, `tools/bios/test_vtx_enable.py` |
+| screenshots and provenance | `docs/screenshots/README.md` |
+| release image | `hw/release/README.md`, `hw/release/verify_bootusb.py`, `hw/blobs/SHA256SUMS` |
+| warnings / known limits | `docs/wiki/Limitations.md`, `README.md` section 8, `AGENTS.md` sections 1, 4, 9 |
+
+---
+
+*Scope note.*  This document deliberately does not count "the code exists" as a
+test, does not upgrade a † observation, and does not count a Bochs result as a
+board result.  The only "proved on hardware" row is the board's INT13
+enumeration, which the project records from a quoted board screen; everything
+else that has run on the board is marked partially proved and says which part.
+
+
+## History (dated records)
+
+These are the dated update notes that produced the current state above;
+they are kept because they name the runs and fixes that the body now
+states as fact.
+
+### 2026-12-16
+
+**Update (2026-12-16).**  Since this snapshot: the two required AMD-V arms
+(`boot-linux-amd`, `boot-linux-amd-s3`) pass their assertions on their own
+captures (2 CPUs and the full Linux S3 cycle - D13/D14/D16); the two WinPE S3
+cells (VT-x and AMD-V) are required and gate the guest's own S3-ladder journal
+(`CI.md`, "The four-cell S3 matrix (2026-12-16)"), but the WinPE guest still
+refuses to sleep (`WINPE_S3.md`, `WINPE_VGPU_S3.md`); and the WinPE AMD-V
+cell's first defect - the identity-map PDPT window (`SVM_IDENTITY_MAP_PDPT.md`)
+- is fixed in the worktree with its CI run pending.  No AMD silicon exists and
+no row is upgraded to board evidence.
+
+
+### 2026-12-18
+
+**Update (2026-12-18): the four-cell S3 matrix is green.**  The image copy is
+made once at the first instruction of the driver entry and the driver runs from
+it (`docs/wiki/Architecture.md` §4; commits `13339be`/`adcf029`).  WinPE run
+**50361762297** (`8c1df88`) passes **both** WinPE cells' five stages: VT-x
+(KAT 269/265, `NPROC=2`, console + marker `...-VTX2-7988-14737`, five-marker S3
+journal) and AMD-V (`NPROC=2`, console + marker `...-AMD2-11247-26510`,
+`[AP-PARKED]` + `[AP-START]`, five-marker S3 journal); the Linux S3 cells are
+green in the same commit's rig run **50361762326**.  The AMD-V cell was red at
+its first post-launch `POPCNT` `#UD` until the paging-provider fix (`0bd941f`)
+and then at `NMI_HARDWARE_FAILURE` until the NMI-doorbell intercept fix
+(`8c1df88`) (`docs/CI.md`, "The WinPE S3 cells"; `docs/SVM_IDENTITY_MAP_PDPT.md`
+§5).  The WinPE-arm driver image must stay at `SizeOfImage <= 0x126000`:
+`0x127000` fails the VT-x cell deterministically; the current image is
+`0x126000` (`.text` `0x569a8`).  No AMD silicon exists and no row is upgraded
+to board evidence.
+
+
+### 2026-12-20
+
+**Update (2026-12-20): S3 now works in WinPE on both back-ends.**  The two
+flat (non-ramdisk, `winpe off` + offline `Control\MiniNT`) WinPE cells are
+required in `winpe.yml` and complete a real `SetSuspendState` -> `SLP_EN` ->
+platform reset -> hypervisor re-arm -> guest-resume cycle: VT-x (`23d23d4`) and
+AMD-V (`10b8e22`, winpe run 50643103693).  The flat AMD-V leg needed two post-wake hypervisor fixes -
+the wake-VMCB CS selector (`d24a76c`; the guest triple-faulted at `rip=0x675`
+with `GDTR 0x0/0x0`) and the host NMI gate rebuilt from the live IDTR on
+resume (`10b8e22`; the first required run, `43c46a1`, resumed the guest and
+then host-triple-faulted in the AP's NMI doorbell because `mSvmHostNmiReady`
+survived S3 while the wake stub's IDTR `0/0xFFFF` stayed live).  Both flat
+assertions report `WINPE ASSERTION: PASS` with the guest's five-marker S3
+journal; the ramdisk WinPE cells remain the required ladder/device cells and
+the Linux S3 arms stay green (`docs/WINPE_VGPU_S3.md` §3.20, §3.21; `CI.md`).
+No row is upgraded to board evidence.
+
+
+### 2026-12-21
+
+**Update (2026-12-21): every S3 test runs three suspend/resume cycles.**  `rig`
+run **50714417895** (`fd88f7d`) is green for the synthetic VT-x legacy-FACS
+and PI arms (3x `RVM...M334E4753`, `S3-CYCLES-DONE`), the Linux VT-x PI arm and
+the Linux AMD-V arm (`S3-CYCLES-OK cycles=3`, `S3INIT: WAKE-OK cycle=N`);
+`winpe` run **50714417951** (`fd88f7d`) is green for all four WinPE cells, each
+journal carrying the nine markers (`VGPU-BEFORE-SLEEP` / `VGPU-AFTER-SLEEP
+rc=0` cycle 1..3 + `VGPU-LADDER-DONE`), with three real resumes on the flat
+cells and a clean `VGPU-FINAL-START` snapshot read-back.  The repeat paths
+needed the FACS-to-guest-vectors restore, the WAIT_FOR_SIPI-parked AP
+handling, the PI BSP re-arm (host state/controls + live EFER, PG=0 illusion
+dropped), the VM86 wake guest's S3 write and the in-place wake-page rebuild
+(never zeroing the BSP root stack).  `docs/WINPE_VGPU_S3.md` §3.22,
+`docs/S3_VTX_AP_RESUME.md` §8, `docs/S3_SVM_AP_RESUME.md` §8, `CI.md`.  No row
+is upgraded to board evidence; three cycles are Bochs evidence only.
+
+It answers one question per row: **is this feature tested, by what, on which
+guest, on which CPU, and how strong is that evidence?**  A feature existing in
+the source is not evidence that it was tested; a row with no rig, no CI arm and
+no log is marked *not tested* even when the code is large.
+
+
+### Contradictions found in the tree, and how they were closed
+
 ## Contradictions found in the tree, and how they were closed
 
 The matrix found eleven places where a document asserted something the tree
@@ -476,29 +534,33 @@ tense is historical.
     foreign-MBR refusals are read-only scan paths that a `mkgptdisk.py` flag plus
     one `bootmenu-gpt` assertion could close cheaply.
 
-## Evidence index
 
-| what | where |
-|---|---|
-| CI jobs and assertions | `.github/workflows/verify.yml`, `build.yml`, `rig.yml`, `svm-profiles.yml`, `release.yml`, `winpe.yml` |
-| CI contract, per-arm history | `docs/CI.md` |
-| committed boot logs | `docs/logs/` and its `README.md` |
-| board results | `docs/V60_KAT_XSAVE_LEGACY_FDP.md`, `docs/INT13_BOARD_PROBE.md`, `docs/PCI_USB_ENUMERATION.md` |
-| installer | `hw/install/README.md`, `docs/INSTALL_FLOW.md`, `Sse42HvInstall.c` |
-| installer operator path (keys + disk assertions) | `tools/install_operator_rig.py`, `docs/logs/install-operator-rig.txt` |
-| boot menu source | `hw/release/bootmenu/Sse42HvBootMenu.c` (14,019 lines) |
-| emulator and KAT | `hw/emu/EmulatorKAT.c`, `hw/emu/EmulatorKATForms.h`, `hw/emu/EmulatorKATSse41.h`, `hw/emu/EmulatorKATPcmpxstr.h`, `hw/emu/EmulatorKATPopcnt.h` |
-| SVM design and proofs | `docs/SVM_DESIGN.md`, `docs/SVM_AP_CASCADE.md`, `docs/SVM_HLT_RESUME.md`, `docs/S3_SVM_AP_RESUME.md` |
-| VT-x S3 | `docs/S3_VTX_AP_RESUME.md`, `docs/logs/s3-vtx-*-measured.txt` |
-| enable-virtualization flow | `docs/VTX_ENABLE_FLOW.md`, `docs/logs/vtx-enable-bochs-local.txt`, `tools/bios/test_vtx_enable.py` |
-| screenshots and provenance | `docs/screenshots/README.md` |
-| release image | `hw/release/README.md`, `hw/release/verify_bootusb.py`, `hw/blobs/SHA256SUMS` |
-| warnings / known limits | `docs/wiki/Limitations.md`, `README.md` section 8, `AGENTS.md` sections 1, 4, 9 |
 
----
+## Document history
 
-*Scope note.*  This document deliberately does not count "the code exists" as a
-test, does not upgrade a † observation, and does not count a Bochs result as a
-board result.  The only "proved on hardware" row is the board's INT13
-enumeration, which the project records from a quoted board screen; everything
-else that has run on the board is marked partially proved and says which part.
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11: consolidated the four stacked Update blocks into one current-state opening; moved the dated records (incl. the closed-contradictions list) to the History section. |
+| 2026-12-21 | `c88ea48` | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | `91440b3` | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |
+| 2026-12-20 | `43c46a1` | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-18 | `bf7baf8` | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-16 | `06430c3` | docs: record the first gated WinPE S3 / AMD-V run (49913034330): 3 green / 1 red |
+| 2026-12-16 | `dc623d3` | svm: map the PDPT entry for the block's 1-GiB window; gate SHUTDOWN on its exit code; promote WinPE S3 / AMD-V to a required CI cell |
+| 2026-12-13 | `ed734da` | docs: record the two-CPU AMD-V OS evidence - D13/D14/D16, the S3 arm, SVM_AP_START |
+| 2026-12-13 | `a9d2568` | hw/svm: start the OS's AP as a VMRUN guest - two CPUs on the AMD-V arm |
+| 2026-12-13 | `8b8f9b8` | docs(winpe): a real Windows guest refuses S3, and where the 44 minutes go |
+| 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | `81c8884` | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | `00db2c4` | docs: record the AMD-V user-mode entry and the model's task-state gap |
+| 2026-12-12 | `797ca4d` | hw/svm: fix the EFER read that dropped LME, and the two defects behind it |
+| 2026-12-12 | `c162994` | S3: park the firmware's relocated AP at its halt so the PI resume's AP survives |
+| 2026-12-12 | `1697ae3` | docs: record the AMD-V real-OS arms, the two fixes and the open PDPTR blocker |
+| 2026-12-12 | `57b03c0` | hw/svm: boot a real Linux guest on AMD-V, and fix the two defects it found |
+| 2026-12-12 | `57be7e1` | install: back up the TARGET's files, not the stick's; [D] is three pages |
+| 2026-12-12 | `d301372` | docs(s3): record why the PI AP-SIPI window cannot work, and two audit limitations |
+| 2026-12-12 | `c9b6aca` | hw/bochs: add a simple NVMe controller (patch 0017) and prove the DUET driver |
+| 2026-12-12 | `ec1b9bc` | S3: run OVMF's 16-bit FACS transfer in a ring-0 real-mode view |
+| 2026-12-12 | `c1899dc` | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | `a1ecf74` | docs: add the feature coverage matrix |

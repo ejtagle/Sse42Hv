@@ -1,5 +1,8 @@
 # A real bug found by tracing: IA32_APIC_BASE never reported the BSP
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## How it surfaced
 
 With `DEBUG_VERBOSE` on and the opcode bytes added to the unhandled-instruction

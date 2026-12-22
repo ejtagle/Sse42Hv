@@ -1,5 +1,8 @@
 # Sse42Hv — production readiness plan
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Target: ASUS P5G41T-M LX (G41 + ICH7) · Wolfdale/Penryn Core 2 Duo (E8400/8500/8600)
 · CloverEFI (boot7) · Windows 11 25H2 x64.
 

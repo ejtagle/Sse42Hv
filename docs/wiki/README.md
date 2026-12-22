@@ -57,8 +57,8 @@ read both in the repository and on the wiki:
 
 ## Publishing
 
-The publish path is `tools/wiki_publish.py`, the scripted form of the manual
-procedure this file used to describe.  It clones `Sse42Hv.wiki.git` (or updates
+The publish path is `tools/wiki_publish.py`, the scripted form of the publish
+procedure.  It clones `Sse42Hv.wiki.git` (or updates
 an existing clone), renders every page, copies the referenced images into
 `images/`, runs `tools/wiki_check.py --wiki-dir` over the result, commits, and -
 with `--push` - pushes `master`:
@@ -129,3 +129,16 @@ immediately before the commit, i.e. on every publication.
 * The wiki is a **guided tour**, not the authority.  Where a page and the
   repository disagree, the repository is right - `README.md` §8 for what is and
   is not verified.
+
+## Document history
+
+Notes moved from the body:
+
+* The publish path is `tools/wiki_publish.py`, the scripted form of the manual procedure this file used to describe.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-08 | 8d492b1 | docs(wiki): republish the wiki and gate published mode on master |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |
+| 2026-12-07 | 2f86a26 | docs(screenshots): version the boot captures and the wiki page with per-image claims |

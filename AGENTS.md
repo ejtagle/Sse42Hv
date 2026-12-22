@@ -298,3 +298,45 @@ Each design doc names its own model limits; this list is the common ones.
   branch.** Once a fix or improvement is proved by its gate (the marker, on
   the same commit), open the PR and merge it; then delete the branch (local
   and remote). A green branch left unmerged is not finished work.
+
+## 11. Documentation policy — current state up front (2026-12-21)
+
+The reader must be able to read the top of a document and know the current
+state.  A document that states a fact and then corrects it further down forces
+the reader to reconstruct the state themselves; that is unacceptable.  Rules:
+
+- **The body states only the current state.**  When a fact changes, edit the
+  statement in place to the new fact.  Do not leave the old fact standing with
+  a "was / no longer / superseded / corrected" note attached to it in the body.
+- **History moves to the end.**  Dated narrative ("what was true, then what
+  changed") belongs in a **Document history** table at the end of the document:
+  `| Date | Revision | What changed |`, generated from `git log --follow`.  A
+  correction that carries real information (a counterfactual, a measured cause)
+  is kept as one line in that history, not deleted — move, never destroy.
+- **No stacked status sections.**  A document has exactly one current-state
+  section.  "Current status (date A)" followed by "Current status (date B)" is
+  the defect this policy exists to remove.
+- **Historical records are exempt, not rewritten.**  `docs/V*.md`,
+  `hw/docs/project/*.md`, `SESSION_HANDOFF.md` and the audit/fix records are
+  records of a past state on purpose.  They get a one-line banner at the top
+  ("historical record — for the current state see …") and are never restated as
+  current.  Do not "fix" them into current-state documents.
+- **Truth hierarchy on conflict:** `README.md` §8, `docs/CAPABILITIES.md` and
+  `docs/CI.md` win over design docs; design docs describe the design as built.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Added the documentation policy (§11); history table added. |
+| 2026-12-21 | `8fc59c5` | AGENTS.md: documentation policy - current state up front, history at the end |
+| 2026-12-21 | `8e166e8` | AGENTS.md: merge verified work into master - do not let it linger on a task branch |
+| 2026-12-12 | `3a757f0` | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | `a4a850b` | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | `81c8884` | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | `2b1746e` | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | `c9b6aca` | hw/bochs: add a simple NVMe controller (patch 0017) and prove the DUET driver |
+| 2026-12-12 | `7dfb2b1` | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | `3f70745` | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-12 | `9d0e840` | ﻿kat: one vector per emulated form, and the #UD/#GP class XSAVE got wrong |
+| 2026-12-11 | `06073e8` | docs: add AGENTS.md so a new agent starts with the trap list |

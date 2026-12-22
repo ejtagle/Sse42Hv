@@ -1,5 +1,8 @@
 # Correction, and the real reason the boot-protocol handoff dies
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Correction to my previous conclusion
 
 I said "Bochs does not trap the CR0.PG write".  **That was wrong.**  The Bochs

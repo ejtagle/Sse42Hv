@@ -13,7 +13,7 @@ this file is only the build/run recipe.
 | `SvmDecodeTests.h` | generated table of 100 NASM-assembled encodings consumed by the decoder self-test (`tools/svm_decode_corpus.py`) |
 | `SvmAsm_sysv.S`, `SvmAsm_ms.S` | `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` wrappers; exactly one ABI variant emits symbols, selected by `hw/vmx/VmxAsmAbi.h` (a root source, staged next to these files) |
 | `SvmExitAsm.S` | the GPR/XMM trampoline around `vmrun` and the C dispatcher |
-| `SvmBuildFlags.h` | committed build policy: `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0` - one image with both back-ends; the header `#error`s on a build that drops this one.  `SSE42HV_SVM_BACKEND` was deleted 2026-12-12: it was pinned to 1 by the same `#error` and read only by a dead OR term, so it could not change behaviour |
+| `SvmBuildFlags.h` | committed build policy: `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0` - one image with both back-ends; the header `#error`s on a build that drops this one. |
 
 ## Why the files are not compiled in place
 
@@ -150,3 +150,18 @@ host identity map is proved under a guest that installs its own CR3, and the CI
 launcher reaches ExitBootServices as the payload.  Section 15 has the evidence
 and the one open harness question (the first I/O instruction of a guest run is
 not attributed); section 15.7 is the updated parity list.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing - SSE42HV_SVM_BACKEND was pinned to 1 by the same #error and read only by a dead OR term |
+| 2026-12-12 | 3f70745 | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-09 | c126c0b | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | 8f0a242 | docs(svm): phase 5 - the MSRPM/IOPM policy, M3c evidence, and the deferred-launch checkpoint |
+| 2026-12-09 | 697926c | docs(svm): phase 4 - CR intercepts and the CR0.PG illusion |
+| 2026-12-09 | 7eea7e9 | feat(svm): backend paging hook, M3a, EVENTINJ and the length decoder |
+| 2026-12-08 | ca5e011 | feat(svm): AMD-V backend scaffold - VMCB, fail-closed gate, first VMRUN |

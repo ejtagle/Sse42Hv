@@ -1,5 +1,8 @@
 # V41: reproduced defects, the fixes, and the KATs that pin them
 
+> **Historical record.** This document records the state of the project as of revision V41 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02/03.  Branch `v41-reproduced-fixes` (private worktree
 `work\Sse42HvDxe-v41`), private package `edkenv\edk2\Sse42HvV41`, private
 build script `tools\build_v41.ps1`.

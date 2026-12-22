@@ -1,5 +1,8 @@
 # VMX assembly: one file per calling convention, selected at compile time
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Why it is needed
 
 The VMX intrinsics take several register arguments, so they depend on the
@@ -77,12 +80,12 @@ The rule that decides it:
 
 * A C function declared **`EFIAPI`** is `ms_abi` on both MSVC and GCC/clang, so
   assembly may hardcode RCX/RDX/R8/R9 and one file works everywhere.  That is
-  `VmxExitAsm.S`, which is why it never had the bug — it passes its argument in
+  `VmxExitAsm.S`, which is why it never had the bug ï¿½ it passes its argument in
   RCX, reserves the 32-byte home area, and preserves R11 (volatile in both
   ABIs) across its two calls.
 * A C function with a **plain** declaration follows the compiler default, which
   differs between MSVC/clang-cl (Microsoft x64) and GCC/clang (SysV).  That is
-  `VmxLaunchGuestForCpu`, called from the launch trampoline — hence the two
+  `VmxLaunchGuestForCpu`, called from the launch trampoline ï¿½ hence the two
   variants.
 
 ### Fragility to watch

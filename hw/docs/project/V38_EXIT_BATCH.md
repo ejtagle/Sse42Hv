@@ -1,5 +1,8 @@
 # V38: exit batching — measured and rejected (and the sticky-RF defect it found)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02.  Worktree `work\Sse42HvDxe-emub`, branch `emubatch`:
 `19eb4d1` (batching, default off) -> `08e36b8` (RF fix) -> `501b1e5` (merge of
 v37 levers `18a32ee`, so the branch is current master + this work).  Private

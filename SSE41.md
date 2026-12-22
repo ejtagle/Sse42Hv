@@ -1,5 +1,9 @@
 # SSE4.1 emulation — scope, count and how to audit it
 
+**Outcome:** all 49 of the SDM's SSE4.1 mnemonics are emulated, so
+`CPUID.01H:ECX.SSE4_1 = 1` is an honest promise on a 65 nm Core 2 that raises
+`#UD` for all of them.
+
 This branch (`sse41-full`) completes the SSE4.1 emulation so that
 `CPUID.01H:ECX.SSE4_1 = 1` is an honest promise on a 65 nm Core 2
 (Conroe/Kentsfield: VT-x + Intel 64, no SSE4.1), where every SSE4.1
@@ -154,7 +158,7 @@ comparing both the result and the MXCSR flag bits.  **433,664 cases, 0
 divergences from Intel hardware.**  (That check needs a host with SSE4.1; it is
 a development aid, not part of the shipped test.)
 
-The hardware path is no longer throw-away: `scripts/sse41_diff.cc --hw-rows
+The hardware path is kept: `scripts/sse41_diff.cc --hw-rows
 <file>` replays a row file in the KAT's own terms (`op imm mxcsr A B table_out
 table_flags`) through the driver model *and* through the host CPU, and reports
 model-vs-table, hardware-vs-model and hardware-vs-table per row.  It is what
@@ -194,3 +198,15 @@ form, silently truncating to the low half, using lane `imm8[1:0]` instead of
 `imm8[0]`, and (for `pextrq`) writing only four bytes.  They now honour
 `REX.W` (64-bit GPR source/destination, `m64` memory, lane `imm8[0]`), and
 `SSE41_PINSRQ_PEXTRQ` round-trips `0x123456789ABCDEF0` through both.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-07 | cc4e53f | docs(ci): count KAT rows from the code, and gate the GPT/ESP and PCI-VGA jobs |
+| 2026-12-06 | d6d6c6e | docs: align shadow paging, WinPE wording, XSAVE and KAT counts |
+| 2026-12-03 | 48cf167 | v50: KAT-audit adjudication, AESIMC operand fix, crypto KAT coverage |
+| 2026-12-01 | 8d86352 | test(sse41): fix KAT row generation and record the rig evidence |
+| 2026-12-01 | 845e783 | feat(sse41): implement the complete SSE4.1 instruction set (43 opcodes) |

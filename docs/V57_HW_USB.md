@@ -1,5 +1,8 @@
 # V57 â€” real-Wolfdale hardware profile: silent serial, ConOut milestones, S3, USB image
 
+> **Historical record.** This document records the state of the project as of revision V57 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 2026-12-04.  Tree `work\Sse42HvDxe_hw` (branch `hw-serial`, based on
 master `7314b38`), private package `edkenv\edk2\Sse42HvHW`
 (`tools\build_hw.ps1`).  The target board has **no serial ports at all**, so
@@ -291,7 +294,7 @@ Evidence (SeaBIOS + Bochs, the same firmware path as the rigs):
 
 The UEFI image (`Sse42Hv_USB.img`/`.iso`) is kept but is NOT for this board.
 
-## 9. V57d — panic screen, entry banner, and the "7" verdict (2026-12-05)
+## 9. V57d ï¿½ panic screen, entry banner, and the "7" verdict (2026-12-05)
 
 The v57c image's real-hardware symptom ("a `7`, then reboot") is documented in
 `docs/V57D_PANIC_AND_ENTRY.md`.  The `7` is Clover's boot7 stage marker

@@ -1,5 +1,8 @@
 # V53 — Sse42HvDxe audit round (F-01..F-24)
 
+> **Historical record.** This document records the state of the project as of revision V53 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Worktree: `work\Sse42HvDxe-v53`, branch `v53-audit`, based on master
 `b061390` (clean). Private build package `edkenv\edk2\Sse42HvV53` (build script
 `tools\build_v53.ps1`, untracked — same provenance pattern as previous rounds).

@@ -1,5 +1,8 @@
 # V45: the 2-CPU S3 wake AP (cf7a3da's exit) and the x2APIC AP launch
 
+> **Historical record.** This document records the state of the project as of revision V45 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-03.  Worktree `work\Sse42HvDxe` (master, child of `48abf61`).
 Private package `edkenv\edk2\Sse42HvV45`, private build script
 `tools\build_v45.ps1`.  Containers `bochstest\par\lb_v45*.bin`; rig specs

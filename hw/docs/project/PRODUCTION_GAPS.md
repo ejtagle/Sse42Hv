@@ -1,5 +1,8 @@
 # Production gaps — Sse42Hv on P5G41T-M LX / Wolfdale
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Scope: what is missing or wrong *beyond* the SSE4.2 emulation layer, which is
 now verified (0/8192 PCMPxSTRx cases vs hardware; SIPI interpreter at 235
 opcodes, 0 semantic mismatches; the driver builds).

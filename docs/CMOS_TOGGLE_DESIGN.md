@@ -3,10 +3,9 @@
 **Status (2026-12-09):** the design is implemented in
 `hw/release/bootmenu/Sse42HvVtxEnable.c` and the boot menu's `[V]` flow, and
 exercised end to end in Bochs (`docs/VTX_ENABLE_FLOW.md` §4); **no hardware
-write has been performed**.  The Award/Phoenix item is now derivable from the
+write has been performed**.  The Award/Phoenix item is derivable from the
 ROM alone (`docs/VTX_ROM_ANALYSER.md` §5), and the AMD `VM_CR` target has its own
-analysis (`docs/AMD_SVM_ROM_ANALYSIS.md`); §3.2 and §6 below keep the historical
-blocker text where it is still relevant.
+analysis (`docs/AMD_SVM_ROM_ANALYSIS.md`).
 **Scope:** `IA32_FEATURE_CONTROL` / "Intel(R) Virtualization Tech" on the boards already
 analysed in [`ASUS_AMI_MSR3A_VTX_TRACE.md`](ASUS_AMI_MSR3A_VTX_TRACE.md) and
 [`AWARD_PHOENIX_VTX_TRACE.md`](AWARD_PHOENIX_VTX_TRACE.md).
@@ -27,8 +26,8 @@ The user-facing consequence is the important part:
 > **Flipping `0xAA` without also rewriting `0x3E/0x3F` is worse than not flipping it.**
 > The BIOS verifies both sums at POST (`F000:21C8`, called from `4000:34C4`). On a
 > mismatch it sets the CMOS diagnostic bits and takes the CMOS/defaults path, which
-> **discards the user's other settings**. The old note that "`0xB5/0xB6` may be the
-> high-bank checksum" was a candidate list, not a proof; the code disproves it.
+> **discards the user's other settings**. `0xB5/0xB6` are ordinary checksummed bytes,
+> not checksum storage; the code disproves the high-bank-checksum candidate (Appendix C).
 
 ---
 
@@ -399,7 +398,10 @@ The tool must know the core and the board/BIOS before it can choose the algorith
 2. match against `hw/bios/known-boards.json` (board + BIOS version keys). Unknown board,
    unknown BIOS version, or a core we have not decoded → **refuse**;
 3. AMI core + one of the ten P5G41T-M LX versions (or 1101) → the algorithm in §4.1;
-4. Award core → **refuse today** (no item byte, and the item's location is the blocker).
+4. Award core → the item byte is derived from the ROM (`_ITEM.BIN` record or the
+   embedded F-segment page table, `docs/VTX_ROM_ANALYSER.md` §5); the 6
+   `AWARD_AMBIGUOUS_ITEM` images still refuse because two titles exist and the
+   identity rule does not consult the record table (§6).
 
 Never infer the core from the ROM file name; use the decoded container/core banner and
 the DMI identity.
@@ -534,7 +536,7 @@ machine before the write. If it does not, the answer is `REFUSED_CHECKSUM`, not 
    embedded F-segment page table (Gigabyte) derive the byte/bit from the ROM
    alone; see `docs/VTX_ROM_ANALYSER.md` §5.  The 6 `AWARD_AMBIGUOUS_ITEM`
    images still refuse because two titles exist and the current identity rule
-   does not consult the record table - a named gap, not the old blocker.
+   does not consult the record table - a named gap.
 2. **Award checksum reachability - still inferred.** The `E000:EF40` routine has
    no direct branch target; the entry is via the decompression module's
    stack-based state machine.  A single trace (or an emulator run) would settle
@@ -609,10 +611,9 @@ def verify_ami(c):
 The tool in `tools/bios/cmos_checksum.py` is this function plus the ROM-side locator and
 the dry-run delta/read-back helpers.
 
-## Appendix C — why the old `0xB5/0xB6` hypothesis was wrong
+## Appendix C — why `0xB5/0xB6` is not the high-bank checksum
 
-The old note listed `0xB5/0xB6` as "scratch, best candidates for the high-bank
-checksum". The decode shows:
+The `0xB5/0xB6` high-bank-checksum candidate is disproved by the decode:
 
 * `0xB5`/`0xB6` are **logical indices inside `0x37–0xF5`** and are **not** in the
   exclusion table; they are summed like any other byte;
@@ -661,10 +662,9 @@ INFERRED, NOT DERIVED FROM THIS IMAGE: CMOS 0x5E bit 6 (mask 0x0040)
 The warning comes first on purpose, so a line truncated to a menu row still says
 the one thing that matters.  The boot menu's own vocabulary is
 `SSE42HV_BOOT_VTX_DERIVED_WORD` / `SSE42HV_BOOT_VTX_INFERRED_WORD`
-(`hw/release/bootmenu/Sse42HvBootText.h`), and its static VT-x advice line no
-longer names a bit at all: it used to print "CMOS bit 7 of 0xAA" on every board,
-a derived claim for one board printed everywhere.  The bit, and its provenance,
-now come from the analyser through the `[V]` flow and the refusal record.
+(`hw/release/bootmenu/Sse42HvBootText.h`), and its static VT-x advice line names
+no bit at all: the bit, and its provenance, come from the analyser through the
+`[V]` flow and the refusal record.
 
 ### 8.3 What an inference may and may not do here
 
@@ -734,3 +734,17 @@ reported polarity rather than the item's name.
 checksum story differs per board: M3A32's `0x4D` is inside the `0x3E/0x3F` sum,
 so a flip must rewrite `0x3E/0x3F`; the two Award boards' bytes are outside the
 `0x10–0x2D` loop, so their flip is checksum-free.  No flip has been performed.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-09 | 2988469 | docs: drop the trailing blank line at EOF |
+| 2026-12-09 | 4f62ecc | feat(bios): AMD SVM target (VM_CR) with token, direct and inline gates |
+| 2026-12-09 | aa486a0 | feat(bios): item-CMOS bit map, collision check, hidden items, labelled transfer |
+| 2026-12-08 | 75299ec | feat(bios): answer the Award VT-x item from _ITEM.BIN, no F-segment needed |
+| 2026-12-08 | ef22a6d | feat(bios): derive the VT-x CMOS bit from the ROM itself, no database |
+| 2026-12-08 | 2d387f4 | docs(bios): resolve the CMOS checksums that cover the VT-x toggle |

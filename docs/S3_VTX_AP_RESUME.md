@@ -1,17 +1,19 @@
 # S3 on VT-x with every AP: the FACS wake chain and the PI boot-script dispatch
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome (current state, 2026-12-21):** the VT-x S3 cycle with every AP is
+proved in Bochs on both resume branches and gated into CI; every S3 test now
+runs three suspend/resume cycles (`fd88f7d`).  One image carries both back-ends
+and the CPU gate selects one at runtime from the CPUID vendor string
+(`SSE42HV_SVM_BACKEND` was deleted; it gated nothing).  Current status:
+[`docs/CAPABILITIES.md`](CAPABILITIES.md).  The record below is dated
+2026-12-11 and describes the fix as first built.
 
 Date: 2026-12-11.  Task: prove the VT-x S3 cycle in Bochs to the standard of the
 AMD-V proof (`docs/S3_SVM_AP_RESUME.md`), cover both wake branches, and make the
 cycle a required CI gate.  Base `origin/master` **`ae8779f`**.  Scope: the VT-x
 S3 path (`S3Resume.c`, `VmxExit.c`, the rig variants), `.github/scripts` and
 `docs/`.  No `hw/svm` behaviour, no CPUID overlay, no `Sse42HvRefusal`, no
-`hw/blobs`, no Bochs patch change, `SSE42HV_SVM_BACKEND` stays 0.
+`hw/blobs`, no Bochs patch change.
 
 Every result below is **Bochs 3.1.devel, OVMF/CLANGPDB, Intel VT-x, 2 CPUs,
 1 GiB, no disk**, with the committed patch series (no patch was added or
@@ -192,12 +194,12 @@ defect.
    publishes `X_FirmwareWakingVector`, so OVMF takes the 32-bit
    `AsmDisablePaging64` path and never exercises `AsmTransferControl`.  A real
    Linux guest publishes only `FirmwareWakingVector`, and OVMF's 16-bit
-   transfer runs `rdmsr`/`wrmsr`/`mov cr4` at ring 0 in real mode - which the
-   hypervisor used to turn into a CPL-3 VM86 guest, where they `#GP` and were
-   skipped (721,800 times in 550 s; the kernel executed nothing).  It now runs
-   in a **ring-0 real-mode view** built from the same 16-bit protected-mode
-   state `VmxLeaveWakeGuest` uses, and its real-mode far jump hands over to the
-   one VM86 wake-guest entry both chains share.  Measured with the real
+   transfer runs `rdmsr`/`wrmsr`/`mov cr4` at ring 0 in real mode; in a CPL-3
+   VM86 guest those instructions `#GP` and are skipped (measured: 721,800 times
+   in 550 s; the kernel executed nothing).  The transfer runs in a **ring-0
+   real-mode view** built from the same 16-bit protected-mode state
+   `VmxLeaveWakeGuest` uses, and its real-mode far jump hands over to the one
+   VM86 wake-guest entry both chains share.  Measured with the real
    kernel: `S3INIT: WAKE-OK`; the same round found and fixed the AP park page
    being reused by OVMF's S3 wakeup buffer (`S3RepublishParkSlots`, plus a
    dummy reservation of the top page below 1 MiB).  The AP half is fixed too:
@@ -329,10 +331,10 @@ The second and third cycles exposed four repeat-path defects, all fixed:
   and 3rd 16-bit FACS transfers now take the ring-0 real-mode view again
   (`16-bit FACS transfer -> RING-0`, far jump, VM86 wake guest).
 * **A VM86 wake guest's S3 write.**  The synthetic blob asks for cycles 2 and 3
-  from inside the VM86 wake guest.  The VM86 I/O handler used to refuse a PM1
-  write (`VM86: REFUSED OUT ... PM1_CNT`); when `WakeGuestMode` is set and the
-  write is an S3-typed PM1 write with the S3 path armed it now runs the armed
-  teardown (`S3PerformArmedSleep`).  Firmware thunks keep the refusal.
+  from inside the VM86 wake guest.  The VM86 I/O handler refuses a PM1 write
+  (`VM86: REFUSED OUT ... PM1_CNT`); when `WakeGuestMode` is set and the write
+  is an S3-typed PM1 write with the S3 path armed it runs the armed teardown
+  (`S3PerformArmedSleep`).  Firmware thunks keep the refusal.
 
 The 16-bit transfer's `S3 WAKE: 16-bit FACS transfer -> RING-0 real-mode view`
 line is printed while the firmware's relocated AP loop is still printing on the
@@ -344,3 +346,16 @@ wake-guest entry, 3x forward continuation.
 
 Still Bochs-only: the synthetic arm's PI/legacy chains, the Linux guest and the
 2-CPU rig; no board S3 and no fourth cycle has been run here.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | 43c46a1 | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-12 | c162994 | S3: park the firmware's relocated AP at its halt so the PI resume's AP survives |
+| 2026-12-12 | d301372 | docs(s3): record why the PI AP-SIPI window cannot work, and two audit limitations |
+| 2026-12-12 | ec1b9bc | S3: run OVMF's 16-bit FACS transfer in a ring-0 real-mode view |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-11 | 8f9a9d9 | s3(vtx): prove both VT-x resume branches in Bochs and gate S3 on it |

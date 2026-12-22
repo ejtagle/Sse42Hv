@@ -1,5 +1,8 @@
 # B5 closed: the production arming path is validated, and it found two bugs
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## How it was tested without hardware
 
 Production runs with `PcdSse42HvDeferVmxonToExitBootServices = TRUE`: the driver

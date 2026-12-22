@@ -1,16 +1,13 @@
 # Runtime ROM self-analysis: reading the flash and deriving the VT-x CMOS bit without a database
 
-**Status (updated): milestone 1 is implemented.** The analyser and the read-only
-flash reader described here now exist as `hw/bios/vtx_rom_analyse.c` and
+**Status: milestone 1 is implemented.** The analyser and the read-only
+flash reader described here exist as `hw/bios/vtx_rom_analyse.c` and
 `hw/bios/vtx_rom_read.c`; they are host-tested against the eleven AMI images
 (231 parts decoded byte-identically against `tools/bios/lh5.py`) and against
 generated fixtures in CI, and they write nothing. See
 [`VTX_ROM_ANALYSER.md`](VTX_ROM_ANALYSER.md) for what was implemented, the
-per-ROM verdicts, the Award F-segment gap and what remains. The design below is
-kept as written: it is what the implementation follows.
-
-**Original status: design only, written before the implementation.** Every claim
-below carries a label:
+per-ROM verdicts and what remains. The design below is kept as written: it is
+what the implementation follows. Every claim below carries a label:
 
 * **[proved]** — established by decoding/inspecting an artefact in this workspace, with the
   evidence named (file, offset, bytes).
@@ -598,12 +595,11 @@ gap.
 
 ## 8. Artefacts
 
-* `tools/bios/pmw1_unpack.py` — PMW1 (PMODE/W 1.3x) unpacker, written for §1.1 and usable
-  on any PMODE/W-based DOS utility. Read-only: it parses and decompresses, never executes.
-* This document.
-* Reference material used for §2.3 (not committed; fetched from upstream):
-  coreboot `util/inteltool/spi.c` (`ICH78_SPIBAR 0x3020`, `ich7_spi_bar_registers[]`),
-  u-boot `drivers/spi/ich.h` (`struct ich7_spi_regs`, `SPIS_*`/`SPIC_*`, opcode menu) and
-  `drivers/spi/ich.c` (cycle setup and status polling).
-* The AFUDOS archive, `AFUDOS.EXE` and the decompressed objects are **not committed**; only
-  their hashes and the offsets in this document are.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-09 | d03e50b | feat(bios): AMD SB and nVidia MCP SPI read backends, and Bochs models |
+| 2026-12-08 | ef22a6d | feat(bios): derive the VT-x CMOS bit from the ROM itself, no database |
+| 2026-12-08 | 98bdbf6 | docs(bios): design the runtime ROM self-analysis path, and what AFUDOS really does |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

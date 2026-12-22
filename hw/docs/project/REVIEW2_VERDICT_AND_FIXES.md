@@ -1,5 +1,8 @@
 # Second review: verified, fixed, and one false positive
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver 152,096 bytes, commit `4b6a71f`.  Rig check after the fixes: CPUID
 self-test OK, procbased controls read back `0xF3F99E8C`, all APs launch, BSP
 launches, then the known trampoline #GP (separate work).

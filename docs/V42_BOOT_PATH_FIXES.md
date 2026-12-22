@@ -1,5 +1,8 @@
 # V42 — Boot-path and real-hardware fixes (audit A–I, P3)
 
+> **Historical record.** This document records the state of the project as of revision V42 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Tree: `work\Sse42HvDxe-v42`, branch `v42-boot-path-fixes` (master `a2f24f4`).
 Build: private package `Sse42HvV42`, `tools\build_v42.ps1`, CLANGPDB RELEASE,
 0 compiler warnings.  All artifacts SHA-256 below.

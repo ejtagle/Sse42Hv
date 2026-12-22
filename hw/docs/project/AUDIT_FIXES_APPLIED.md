@@ -1,5 +1,8 @@
 # Every audit finding fixed; what the rig shows now
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver: 150,912 bytes.  Builds clean.  KAT harness passes (30 entries).
 
 ## What changed

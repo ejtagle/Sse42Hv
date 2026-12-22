@@ -1,5 +1,8 @@
 # S3 test trigger + x2APIC cluster IPIs: root causes and fix
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: both defects closed.  OVMF and Clover stay green with the production
 PCDs (2 CPUs, /init, KAT 51/51, S3 ARMED, 0 resets / VM-entry failures /
 triple faults / check_CR0 / gate faults).  The PI S3 cycle is proven again and

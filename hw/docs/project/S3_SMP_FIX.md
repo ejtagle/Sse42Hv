@@ -1,5 +1,8 @@
 # S3 arming on SMP: two bugs found and fixed
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 On the 1-CPU rig S3 armed fine.  On the 2-CPU rig it refused:
 
 ```

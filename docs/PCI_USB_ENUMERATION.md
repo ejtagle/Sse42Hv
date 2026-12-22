@@ -1,5 +1,7 @@
 # Why DUET's PCI bus did not enumerate the ICH7 USB controllers
 
+**Outcome: the hidden-function-0 hypothesis does not apply to this board.**  All five `00:1d` functions answer the firmware's own config cycle and are published as `PciIo` handles with their BARs assigned (board photograph of the v2 early frame, 2026-12-10); patch 0013 removes a real in-tree bug (the function-0 break) but was **not** the reason the board reported `WORLD 1` — that was the v1 image — and the remaining USB question is below the PCI layer (world 2/3/5), not visibility.
+
 Round 2026-12-10.  The board (ASUS P5G41T-M LX, G41 + ICH7) reports
 `WORLD 1: NO PCI USB CONTROLLER` from the USB diagnostic while Linux and
 Windows on the same machine list five controllers:
@@ -100,12 +102,12 @@ MMIO/IO through that root bridge.
 scanners:
 
 * `DuetPkg/PciBusNoEnumerationDxe/PciEnumeratorSupport.c` — the function-0
-  `break` is removed.  Function 0's absence no longer ends the device;
+  `break` is removed.  Function 0's absence does not end the device;
   functions 1-7 are probed.  The `IS_PCI_MULTI_FUNC` shortcut still applies
   when function 0 **was** read successfully, which is the only case where its
   header type is meaningful.
 * `DuetPkg/PciRootBridgeNoEnumerationDxe/PcatPciRootBridge.c` — the device
-  scan no longer breaks on `VendorId == 0xffff && Function == 0`; a missing
+  scan does not break on `VendorId == 0xffff && Function == 0`; a missing
   function is skipped, and every function that answers contributes its BARs to
   the root bridge's apertures.
 
@@ -238,6 +240,16 @@ diagnostic envelope (table `0x98000..0x9E000`).  It edits the scratch tree
 only - the shipped FV/loader are unchanged.  The measured build and boot are
 in [`../hw/duet/diag/FINDINGS.md`](../hw/duet/diag/FINDINGS.md) §v3.
 
-Read page 1 in the COM1 dump (`===== SSE42HV-USB-DIAG =====`) or on screen.
-The measured Bochs output for the control is in
-[`../hw/duet/diag/FINDINGS.md`](../hw/duet/diag/FINDINGS.md) §v2.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 2a56b09 | duet: publish a sane BlockSize for a no-media USB LUN |
+| 2026-12-11 | 6fbeb18 | docs: make the repin's own numbers add up, and describe the merged [D] page |
+| 2026-12-10 | 3ba9799 | duet: publish no-media LUNs as empty, refuse short FAT BPB |
+| 2026-12-10 | 55f5618 | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | 91fbb8e | tools(diag): derive the visibility geometry; build the 17-block diagnostic image |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | 02f6a6e | duet: keep series at twelve until the shipped FV blob is rebuilt with 0013 |
+| 2026-12-10 | 4d1fb23 | fix(duet,bootmenu): enumerate a hidden PCI function 0; paint [D] on the menu's surface |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

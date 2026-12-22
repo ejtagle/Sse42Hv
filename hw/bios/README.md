@@ -154,3 +154,15 @@ CMOS field differs across the ROMs in the run.
   set; a prior agent that left other bits set would change the value.
 * `0x1` is what the ROM would write; a CPU without VT-x, or a board that is not
   this model, need not reach the writer at all.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-09 | f4a740d | docs: the three SPI rungs are now exercised in Bochs, not board-only |
+| 2026-12-09 | d03e50b | feat(bios): AMD SB and nVidia MCP SPI read backends, and Bochs models |
+| 2026-12-08 | eadc920 | fix(bios): widen the AMI cross-check by its measured structure |
+| 2026-12-08 | ef22a6d | feat(bios): derive the VT-x CMOS bit from the ROM itself, no database |
+| 2026-12-08 | 6c76388 | docs(bios): correct two details in the ten-version section |
+| 2026-12-08 | ced7ba3 | feat(bios): derive the VT-x CMOS bit for all ten P5G41T-M LX BIOS versions |

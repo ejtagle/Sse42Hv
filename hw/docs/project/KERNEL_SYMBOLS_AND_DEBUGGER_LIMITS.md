@@ -1,5 +1,8 @@
 # Kernel symbols are in place; the debugger needs a different payload path
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What the supplied artifacts gave us
 
 `System.map` (7 MB), `vmlinux` (397 MB), `vmlinux.zst`, `config`, and a rebuilt

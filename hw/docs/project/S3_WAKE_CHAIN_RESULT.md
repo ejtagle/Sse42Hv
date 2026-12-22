@@ -1,5 +1,8 @@
 # S3 wake chain — RESULT (legacy Clover/SeaBIOS path)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 **Verdict: the chain works end-to-end.** The platform suspends, resumes at our
 stub, the stub re-arms VMX, VMLAUNCHes into the OS's own FACS wake vector as a
 VM86 guest, the new forward-continuation path survives the OS's real→protected

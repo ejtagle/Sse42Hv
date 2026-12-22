@@ -20,7 +20,7 @@ the one local modification we needed is carried as a patch.
 | flex | 2.6.16 | `edkenv\flex` | no | - |
 | bison | 3.8.2 | `edkenv\bison` | no | - |
 | MSVC / MSBuild | VS2019 BuildTools, MSVC 14.29.30133 | `C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools` | no | - |
-| Bochs | 3.1.devel @ `8012eb41a` | see [`../bochs/README.md`](../bochs/README.md) | **yes - 10 files** | `2F03B8D8...E5321` |
+| Bochs | 3.1.devel @ `8012eb41a` | see [`../bochs/README.md`](../bochs/README.md) | **yes - 40 files modified, 7 added** | `2F03B8D8...E5321` |
 
 ## How "pristine" was established
 
@@ -175,3 +175,10 @@ only.
    matches `739C597B...A5DF9`.
 4. Put `tools\nasm-3.02` on `PATH`; point the EDK2 build at
    `work\duet\py27` and `work\duet\bt32`; Perl from `tools\perl`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-06 | 3489272 | hw: recover the Bochs source modifications as a five-patch series |

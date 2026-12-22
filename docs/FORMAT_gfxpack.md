@@ -8,7 +8,7 @@ link.  Everything below is derived from the encoder sources, and every
 statement was checked by re-packing the supplied faces and decoding them back
 (`make -C hw/fonts roundtrip`, `tools/fonts/gfxpack.py verify`).
 
-The encoder now also reads Adobe **BDF** bitmap fonts directly (a plain-text
+The encoder also reads Adobe **BDF** bitmap fonts directly (a plain-text
 parser, `ImportBDF.cpp` - no FreeType); the container it writes is byte-for-byte
 the same format, so nothing in this document changed for it.  §10 records how a
 BDF's fields map onto the container.  The two Helvetica BDF faces the boot menu
@@ -122,8 +122,8 @@ defect.  The decoder marks such a face **`NominalAdvance`** (proportional, but
 all stored advances equal) and the pitch rule uses the glyph's own bitmap width
 + 1 instead: 2 px for `i`, 6 px for `W`, i.e. the source's ink plus the cell
 gap.  A face with real advances (the u8glib Marlin: 3 px `i`, 5 px `W`) is used
-as-is; the boot menu no longer draws with either legacy face (its title and
-body are the two Helvetica BDF imports), so the rule stays covered by the host
+as-is; the boot menu draws with the two Helvetica BDF imports (its title and
+body), not with either legacy face, so the rule stays covered by the host
 layout test rather than by the menu.
 `tools/fonts/test_layout.py` measures this from the committed blobs: `"iiii"`
 8 px vs `"WWWW"` 24 px at 1.0x, and it fails if they are equal.
@@ -274,7 +274,7 @@ menu now draws its title with `Sse42HvFontHelvB24` and its body with
 `Sse42HvFontHelvB14`**: a BDF's DWIDTH is a genuine per-glyph advance (5 px `i`,
 17 px `W` in the body face at 1.0x), so `NominalAdvance` does not engage for
 either and the pen follows the stored byte.  The four ISO/Marlin faces remain
-committed and are the **host** round trip's regression set; they are no longer
+committed and are the **host** round trip's regression set; they are not
 linked into the boot menu executable (§7).
 
 **Are they antialiased?**  No: all six are **1-bit monochrome** (the
@@ -315,7 +315,7 @@ legacy faces.
 
 **Only the two Helvetica faces are linked into the boot menu executable.**  Its
 font payload is 5,006 B and its runtime font KAT covers exactly those two faces
-(2 x 95 = 190 glyphs; it used to hash all six).  The four legacy faces are
+(2 x 95 = 190 glyphs).  The four legacy faces are
 linked into nothing: they stay committed in `hw/fonts/data` and stay in the
 host round trip, which is the format's regression matrix.  The split is
 deliberate:
@@ -470,3 +470,13 @@ Two practical points:
 
 The two faces imported this way are third-party Adobe/DEC data; their licence
 and provenance are recorded in `docs/fonts/README.md` §9 and `NOTICE` §5.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-07 | 1db7019 | feat(bootmenu): unlink the four legacy font faces from the binary |
+| 2026-12-07 | eed00aa | feat(bootmenu): Helvetica BDF faces, styled key hints, measured table columns |
+| 2026-12-07 | f625d6f | fix(bootmenu): circular logo crop and a proportional body face |
+| 2026-12-07 | 97a81fc | feat(bootmenu): proportional antialiased text, GfxPack fonts, JPEG logo |

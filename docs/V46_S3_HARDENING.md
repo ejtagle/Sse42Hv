@@ -1,5 +1,8 @@
 # V46: S3 hardware-hazard hardening and audit follow-ups
 
+> **Historical record.** This document records the state of the project as of revision V46 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-03.  Worktree `work\Sse42HvDxe-v46` (branch `v46-audit`, base
 `48abf61`).  Private package `edkenv\edk2\Sse42HvV46`, private build script
 `tools\build_v46.ps1`.  Containers `bochstest\par\lb_v46_*.bin`; rig pool

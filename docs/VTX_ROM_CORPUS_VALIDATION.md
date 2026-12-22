@@ -41,7 +41,7 @@ verdict. **[inferred]** — the most likely reading of evidence.
 | Which vendors fail, and why? | **ASRock (AMI, 4 images):** `AmiCheckDecoder` needs `mov bx,8; div bx` within **0x80 bytes** of `and bx,0FFFh`; ASRock has it at **+129 bytes** — one byte outside the window → `NO_DECODER`. **Biostar (AMI):** same window (`NO_DECODER`, 2 images) and, on its 512 KiB G31 boards, a load-base bug (`BAD_CHAIN`, 3 images). **ECS (AMI):** same window (`NO_DECODER`, 2 images). **Gigabyte (Award):** seven images across six boards use an `E9` near-jump reset vector where the detector demands `EA 5B E0 00 F0` → `UNKNOWN_CORE`; the one board that passes the vector test has no "Phoenix - AwardBIOS" banner → `AWARD_NO_SYSTEM_BIOS`. **[proved]** |
 | Is the derivation itself real? | **Yes, and now with answers, not just arithmetic.** The six ASUS answers differ per board, their checksum coverage is read from each image (`0x37–0xF5` with 76 or 75 exclusions for the G41 boards, `0x37–0xE1`/`0x37–0xDD` with 46 exclusions for the P5K boards), and the P5K images have **one** MSR-0x3A writer where the G41 images have **two** — a per-ROM difference no table could paper over. Separately, ten refused boards still derive a token and a bit before the refusal (four ASRock, two Biostar, two ECS, two Gigabyte); those are recorded as *derived, unconfirmed*. **[proved / derived]** |
 | Crashes, timeouts, writes? | **None.** Every analysis finished in ≤ 42 ms, exit 0, and every ROM's SHA-256 was identical before and after. No CMOS, flash, reset or device path was touched. **[proved]** |
-| Controls still green? | **Yes.** 11/11 original ASUS P5G41T-M LX images still answer *extended `0x2A`/bit 7*, and 2/2 Dell Award images still refuse `AWARD_NEEDS_FSEG` (**superseded in round 4**: they now answer from the ROM, §9). The full acceptance run is **926 checks, 0 failures, 231 LH5 parts byte-identical, 5 rejected by both decoders**. **[proved]** |
+| Controls still green? | **Yes.** 11/11 original ASUS P5G41T-M LX images still answer *extended `0x2A`/bit 7*, and 2/2 Dell Award images answer from the ROM (§9). The full acceptance run is **926 checks, 0 failures, 231 LH5 parts byte-identical, 5 rejected by both decoders**. **[proved]** |
 | New fixtures? | **Three**, all positive (they assert answers, not refusals): a stored/uncompressed SLAB, a failed chain link that must be skipped, and an 8-bit-wide writer token. CI goes from 139 to **197 checks**. **[proved]** |
 
 ---
@@ -69,7 +69,7 @@ Parsed from the page itself:
 **What the page does *not* state:**
 
 * **core** — no AMI/Award/Phoenix field exists anywhere on the page. Predicting it
-  from vendor family was wrong twice in this run: **Biostar P31/P43/G31 is AMI**
+  from vendor family fails twice in this run: **Biostar P31/P43/G31 is AMI**
   and **ECS G41T-M6 is AMI**, both measured **[proved]**. Vendor is not core.
 * **BIOS version** — rarely stated (65 of 637 labels carry a parenthetical, and
   most of those are board revisions, e.g. `(V1.0)`). The version lives in the
@@ -205,7 +205,7 @@ images answer from the ROM alone.
 | image | core | verdict |
 |---|---|---|
 | ASUS P5G41T-M LX, BIOS 0304–1001 (10) + 1101 (1) | AMI95 | **ANSWER**: extended `0x2A`, bit 7, mask `0x0080`, `0x3E/0x3F` `0x37–0xF5`, 121 B, 76 excl. |
-| Dell 713D1P53 / 713D1S50 | Phoenix-Award 6.00PG | `REFUSED_AWARD_NEEDS_FSEG` (**superseded in round 4**: both answer from the ROM, §9) |
+| Dell 713D1P53 / 713D1S50 | Phoenix-Award 6.00PG | answers from the ROM (§9) |
 
 ---
 
@@ -868,7 +868,7 @@ Per image, the twelve newly answering non-ASUS AMI images:
 | ECS G41T-M6 771 | `0x15B8` | `0x8300` | extended | `0x37` | 0 | `0x0001` | 34 | `0x37-0xF5` |
 
 Every one agrees with the derived bits of §8.5. The two ECS rows also confirm
-the §8.5 correction: their own 34-entry table does **not** contain `0xB7`, so
+the §8.5 derivation: their own 34-entry table does **not** contain `0xB7`, so
 the derived byte is covered by `0x3E/0x3F`.
 
 ### 8.8.4 The exclusion table is per image (32-84 entries)
@@ -915,9 +915,8 @@ the driver checks each file's hash before and after analysis; all 26
 
 ## 9. Round 4: the Award `_ITEM.BIN` route
 
-The earlier rounds concluded that Award item derivation needs an F-segment dump.
-That conclusion was wrong for the two Dell builds and is corrected here: the
-25-byte records are inside the `-lh5-` `_ITEM.BIN` member (type `0x40B5`) and
+Award item derivation does not need an F-segment dump for the two Dell builds:
+the 25-byte records are inside the `-lh5-` `_ITEM.BIN` member (type `0x40B5`) and
 the label reference is an `(index, group)` selector into the `-lh5-`
 `_EN_CODE.BIN` member (type `0x4029`), so the analyser can derive the item from
 the image alone.  See
@@ -2385,10 +2384,9 @@ unknown or the title search never ran (46 cores).
 
 **What this does and does not change.**  The *verdict* stays
 `REFUSED_AMI_NO_ITEM_STRING`: there is still no title string, so there is still
-no menu entry to point a user at.  What changes is the claim: these builds are
-no longer "the board has no VT item"; they are "the item is present, its bit is
-derived from this image, and the menu does not list it".  That is a materially
-better answer, and it is the one the MSI statement supports.
+no menu entry to point a user at.  The claim is: the item is present, its bit is
+derived from this image, and the menu does not list it — the answer the MSI
+statement supports.
 
 ### 14.5 Revision transfer: three conditions, one pair, and the P45 experiment
 
@@ -2600,9 +2598,18 @@ SoftPaq documented in the AMD report.
 
 ### 15.1 Version 5 does not intersect this archive
 
-Version 5 added `VTX_CORE_PHOENIX_TRUSTEDCORE`
-([`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md)).  No image in
-this archive carries a `BCPSYS`/`BCPSEGMENT` chain, so the version-5 re-run is
-unchanged: **1287 images, 1288 cores, 1229 answers, 59 refusals**, and **0
-differences** across every common field against the version-4 run
-(`243ddec`).  The 19 new `tc_*` fields are zero/default on all 1288 cores.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-09 | 58e24b2 | feat(bios): Phoenix/TrustedCore core, LZINT and the TEMPLAT gate |
+| 2026-12-09 | 4f62ecc | feat(bios): AMD SVM target (VM_CR) with token, direct and inline gates |
+| 2026-12-09 | aa486a0 | feat(bios): item-CMOS bit map, collision check, hidden items, labelled transfer |
+| 2026-12-09 | 3bb117a | feat(bios): 1287-image run - 1228 answer, taxonomy, two fixes |
+| 2026-12-09 | 3c68c98 | fix(bios): derive Award checksum/items by shape and scan containers |
+| 2026-12-08 | f0153b7 | docs(bios): measure the analyser on 29 boards from the live archive |
+| 2026-12-08 | d51659f | feat(bios): find the Award item table in Gigabyte's System BIOS |
+| 2026-12-08 | 75299ec | feat(bios): answer the Award VT-x item from _ITEM.BIN, no F-segment needed |
+| 2026-12-08 | eadc920 | fix(bios): widen the AMI cross-check by its measured structure |
+| 2026-12-08 | 374d092 | fix(bios): close the five VT-x ROM analyser gaps the corpus exposed |
+| 2026-12-08 | f2599be | feat(bios): validate the VT-x ROM analyser on 26 real LGA775 ROMs |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

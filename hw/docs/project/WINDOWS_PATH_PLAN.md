@@ -1,5 +1,8 @@
 # From here to Windows
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Where we are
 
 Linux boots to userspace under the hypervisor (commit `be8c880`): 1 GB RAM, two

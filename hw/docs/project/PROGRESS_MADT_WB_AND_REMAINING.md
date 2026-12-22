@@ -1,5 +1,8 @@
 # Progress: MADT now exercised, host map WB, and what is left
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver builds (154,752 bytes) and the rig confirms: kernel reaches 0.1203 s, no
 exception dumps, MADT rewritten and verified.
 

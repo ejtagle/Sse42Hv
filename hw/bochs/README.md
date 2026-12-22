@@ -3,11 +3,10 @@
 Every piece of evidence this project has produced - the DUET/CSM boots, the
 Clover S3 arms, the WinPE framebuffer captures, the fast-log ring runs, the
 VMX/APIC diagnostics - came out of a **locally patched Bochs 3.1.devel**.
-Until 2026-12-06 only the build configuration (`config.h`, `config-usb.diff`)
-and the prebuilt `bochs-3.1-usb-uhci-ehci-ohci.exe` were in git; **the source
-edits were not**. This directory now carries them as a patch series against a
-pinned upstream baseline, so the emulator can be rebuilt from the repository
-alone.
+This directory carries the source edits as a patch series against a pinned
+upstream baseline, alongside the build configuration (`config.h`,
+`config-usb.diff`) and the prebuilt `bochs-3.1-usb-uhci-ehci-ohci.exe`, so the
+emulator can be rebuilt from the repository alone.
 
 The series also adds **`core2_duo_merom_t7700`**, a 65 nm Core 2 CPU model that
 has no SSE4.1, no SSE4.2, no POPCNT and no XSAVE.  Bochs 3.1 ships only the
@@ -779,31 +778,14 @@ required to instantiate it; every other arm runs the machine it ran before.
 Future harness devices should default off for the same reason: a few
 microseconds of extra PCI enumeration can move a timing-sensitive boot arm.
 
-> **Correction to the C-side documents (patch 0009).**  Patch 0009 makes rung 1
-> testable in emulation; `docs/ROM_SELF_ANALYSIS.md` §6 and
-> `docs/VTX_ROM_ANALYSER.md` predate it and are corrected here until their
-> owner updates them.  The stale statements are:
->
-> * `docs/ROM_SELF_ANALYSIS.md` line 46 (decision D8: "this path **cannot be
->   validated in emulation**" / "Bochs has no ICH7 SPI controller and no
->   RCBA") and lines 515-529 (§6 "The honest gap: this cannot be validated in
->   emulation", the "**Bochs has no ICH7 SPI controller.**" paragraph, and the
->   bullets "rung 1 **cannot be executed at all** under Bochs" and "nothing
->   about the real flash controller ... can be learned from the emulator").
-> * `docs/VTX_ROM_ANALYSER.md` line 27 ("the first execution on real hardware
->   is on the board (Bochs has no ICH7 SPI controller)") and lines 316-325
->   ("**the real flash controller**: Bochs has no ICH7 SPI model, no RCBA, no
->   `SPIBAR`"; the "**the real alias**" bullet that says rung 0 under Bochs
->   proves only the parser).
-> * `hw/bios/vtx_rom_read.h` lines 4-9, "THIS IS THE ONE PART OF THE FEATURE
->   THAT CANNOT BE TESTED HERE ... Bochs (the only emulator in this tree)
->   models neither".
->
-> What remains true after patch 0009: the register facts are still
-> **[unverified]** against real silicon, real ICH7 behaviour is still unproven
-> (a model is not a board), and the reader's first hardware execution is still
-> on the board.  Only the claim that the path cannot be exercised in emulation
-> is obsolete.
+> **Emulation coverage (patch 0009).**  Patch 0009 models the ICH7 LPC bridge
+> and a read-only SPI controller, so rung 1 is testable in emulation.  The
+> register facts are still **[unverified]** against real silicon, real ICH7
+> behaviour is still unproven (a model is not a board), and the reader's first
+> hardware execution is still on the board.  `docs/ROM_SELF_ANALYSIS.md` §6,
+> `docs/VTX_ROM_ANALYSER.md` and `hw/bios/vtx_rom_read.h` predate patch 0009
+> and describe the path as un-testable in emulation; this README states the
+> current coverage.
 
 **Contract for the firmware-side `VtxReadRom()`.**  Register offsets are
 SPIBAR-relative: `SPIS 0x00`, `SPIC 0x02`, `SPIA 0x04`, `SPID 0x08`,
@@ -977,7 +959,7 @@ harness addition and recorded here so the choice is visible.
 7369 insertions(+), 15 deletions(-)** (40 modified + 7 added), recomputed for
 the eighteen-patch series on 2026-12-14.  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
-the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
+the phase-1 M1 VMRUN test (whose VMCB **does not set the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
 evidence in `docs/SVM_DESIGN.md` section 11.  `BX_SUPPORT_SVM` stays `0` in the
 committed `hw/bochs/config.h`, so the shipped binary and every other arm are
@@ -1695,3 +1677,36 @@ build inputs on both platforms:
 Bochs is LGPL-2.1-or-later. The patched sources and the redistributed
 executable are covered by that licence; the patches are offered under the same
 terms.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | dd646ee | docs: repair the section-sign mojibake the bochs-nvme merge reintroduced |
+| 2026-12-12 | 4e423c3 | hw/bochs: state the 17-patch totals in the verification paragraph |
+| 2026-12-12 | c9b6aca | hw/bochs: add a simple NVMe controller (patch 0017) and prove the DUET driver |
+| 2026-12-12 | 5c13dad | ci(rig): drive the installer's write path and the menu's USB keyboard |
+| 2026-12-09 | c126c0b | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | a555ded | fix(ci): the ACPI PCI window, so the Linux console reaches the capture |
+| 2026-12-09 | 243ddec | docs: record the measured CI result and correct the Linux arm status |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-09 | 72422a1 | feat(vtx): reach the menu with the ICH7 SPI controller and drive the enable flow |
+| 2026-12-09 | 51696bd | feat(bootmenu,driver): self-enable virtualization, and the verified NVRAM fallback |
+| 2026-12-09 | d03e50b | feat(bios): AMD SB and nVidia MCP SPI read backends, and Bochs models |
+| 2026-12-09 | 6e667c3 | bochs: patch 0010 - SVM harness fidelity (HSAVE page, VMRUN intercept) |
+| 2026-12-08 | 600b3b1 | feat(bochs): run the unmodified VtxReadRom ladder against the ICH7 SPI model |
+| 2026-12-08 | 7cbf146 | fix(bochs): make the ICH7 SPI controller opt-in (BX_ICH7_SPI=1) |
+| 2026-12-08 | 2719d22 | feat(bochs): ICH7 SPI flash controller, and the rung-1 readback arm that proves it - superseded the "cannot be validated in emulation" statements in docs/ROM_SELF_ANALYSIS.md §6, docs/VTX_ROM_ANALYSER.md and hw/bios/vtx_rom_read.h |
+| 2026-12-08 | 95a8778 | fix(bochs): the framebuffer capture reads the adapter, and a flat frame fails by name |
+| 2026-12-08 | 914ea23 | docs: record the deep-rescan measurement, both mechanisms and the honest scope |
+| 2026-12-08 | 6adead6 | docs(bochs): the apply section counts seven patches, not six |
+| 2026-12-08 | a68d72e | test(bochs): add a Merom model and boot the driver on it |
+| 2026-12-08 | cef8a60 | feat(bochs): usbswap debugger command; measure the boot menu's rescan |
+| 2026-12-07 | 29b06ba | docs(ci): record the green USB arm and the Bochs measurements |
+| 2026-12-07 | 87cb281 | ci(bochs): build USB models into the Linux rig and un-skip the USB arm |
+| 2026-12-07 | 3916ccb | docs(ci): record the green Linux rig run and its numbers |
+| 2026-12-06 | d6d1edb | docs(ci): record the Linux rig, the portable channel and the ABI rule |
+| 2026-12-06 | 3489272 | hw: recover the Bochs source modifications as a five-patch series |
+| 2026-12-06 | c7b0d35 | hw/bochs: add USB-enabled Bochs config, project files and prebuilt binary |

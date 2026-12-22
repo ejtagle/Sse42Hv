@@ -1,5 +1,8 @@
 # AP park during S3: the AP never sees the INIT/SIPI exits
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What the run shows
 
 With two CPUs the S3 cycle completes (suspend, wake, firmware resume, hypervisor

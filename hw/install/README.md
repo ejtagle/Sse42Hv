@@ -422,15 +422,10 @@ current one is this build's; and the **files** from `\SSE42HV\backup\files`.
 It refuses when there is no backup.
 
 **The backup is the target's bytes, and that is what makes `[U]` an undo.**  The
-file backup used to be taken from the volume the menu booted from (the stick),
-on the assumption that it was "the only copy that exists before the install".
-On a disk that already boots Windows it is not: `\EFI\BOOT\BOOTX64.EFI` there
-is the Windows Boot Manager, so the backup held *this project's* menu and `[U]`
-put our loader back instead of the file the install displaced - an uninstall
-that undoes nothing.  The backup is now a copy of the target's own file
-(`BackupBeforeWrite()`, `Sse42HvInstall.c`), taken before anything is written and
-write-once.  A target that does not carry the file gets no backup for it, which
-is the pre-existing contract: restore only puts back what was there.
+backup is a copy of the target's own file (`BackupBeforeWrite()`,
+`Sse42HvInstall.c`), taken before anything is written and write-once.  A target
+that does not carry the file gets no backup for it, which is the contract:
+restore only puts back what was there.
 
 Proved by the operator rig in a two-disk configuration - the menu booted from the
 stick, the target carrying a `\EFI\BOOT\BOOTX64.EFI` that differs from the
@@ -642,3 +637,22 @@ powershell -File .github/scripts/build-bootmenu.ps1 -EdkRoot C:\edk2 -RepoRoot .
 
 `hw/install/README.md` (this file) is the design record;
 `docs/CI.md` records the CI job and what a green check does and does not prove.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 57be7e1 | install: back up the TARGET's files, not the stick's; [D] is three pages - the stick's \EFI\BOOT\BOOTX64.EFI is this project's menu, not the Windows Boot Manager an install on an existing disk displaces |
+| 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | 99f0f05 | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-08 | f5eec94 | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | a8cee0f | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-08 | 23318bd | feat(bootmenu): name the bypassed hypervisor, and keep settings on the media |
+| 2026-12-08 | 316a9c2 | fix(install): verify compares ESP file contents, not just presence |
+| 2026-12-07 | 29b06ba | docs(ci): record the green USB arm and the Bochs measurements |
+| 2026-12-07 | 87cb281 | ci(bochs): build USB models into the Linux rig and un-skip the USB arm |
+| 2026-12-07 | f526941 | ci(install): record the USB arm as SKIPPED where the emulator has no USB model |
+| 2026-12-07 | bec5098 | feat(install): GPT/ESP boot chain - stage 1, and install/verify/repair on the menu |

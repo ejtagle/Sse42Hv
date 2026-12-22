@@ -5,8 +5,8 @@ This directory is the rig for
 Bochs 3.1 has no NVMe controller model upstream - the pinned tree's `iodev/`
 has ATA, PCI IDE, USB, VGA and the two SPI bridges, and `iodev/devices.txt`
 lists no NVMe device - so the DUET volume's `MdeModulePkg/Bus/Pci/NvmExpressDxe`
-(added by `hw/duet/patches/0011`) had never executed anywhere.  Patch 0017
-adds a small controller and this rig runs the real driver against it.
+(added by `hw/duet/patches/0011`) has no upstream controller to bind against.
+Patch 0017 adds a small controller and this rig runs the real driver against it.
 
 **A model, not a controller.**  A green run proves the boot driver's bind,
 enumerate and read/write/verify path against this model.  It does not prove
@@ -192,9 +192,17 @@ required.
 ## CI
 
 The full run costs about 4-5 minutes (menu build ~83 s, two image builds,
-~60-90 s of Bochs).  It is **not wired into `.github/workflows/rig.yml` in
-this branch**: that file is another task's area.  A `boot-nvme` job would need
+~60-90 s of Bochs).  It is **not wired into `.github/workflows/rig.yml`**:
+that file is another task's area.  A `boot-nvme` job would need
 the same 18-patch Bochs build, the autotest menu build, `mk_bootusb.py`,
 `mkgptdisk.py`/`patch_espfile.py`, the 128 KiB rombios from the Bochs tree, and
 this script with `-Negative` as the second step.  The manual rig is the
 documented evidence until that job exists.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | c9b6aca | hw/bochs: add a simple NVMe controller (patch 0017) and prove the DUET driver |

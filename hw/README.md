@@ -19,7 +19,7 @@ Start with:
 * [`duet/README.md`](duet/README.md) - exact upstream tag, the thirteen patches and
   what each one fixes, the bs32 VBR patch, and the full build recipe.
 * [`bochs/README.md`](bochs/README.md) - the pinned Bochs 3.1.devel baseline
-  (upstream commit `8012eb41a`), the **fifteen-patch series** in `bochs/patches/`
+  (upstream commit `8012eb41a`), the **eighteen-patch series** in `bochs/patches/`
   that adds the remote debugger pipe, the VGA/keyboard/log-ring remote control,
   the ACPI S3 waking vector, the Merom CPU model, the USB backing-image swap,
   the adapter-side framebuffer capture and the read-only ICH7 SPI flash
@@ -68,3 +68,21 @@ r5176 was), and only `boot7`'s 3,584-byte start block is rebuildable from the
 pinned Clover tree (recipe in `clover/README.md`). The documentation is the
 `out/*.md` evidence set plus the previously unversioned workspace `docs\`
 archive.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |
+| 2026-12-09 | 5abb4dc | feat(duet): unify the patch series, rebuild the FV, and dedup the block devices |
+| 2026-12-09 | 99f0f05 | feat(duet): re-land the INT13 BlockIo path read-write, with the NVF gate |
+| 2026-12-09 | 6e667c3 | bochs: patch 0010 - SVM harness fidelity (HSAVE page, VMRUN intercept) |
+| 2026-12-08 | f5eec94 | revert(duet): read-only BlockIo breaks config, install and NV writes |
+| 2026-12-08 | a8cee0f | feat(duet): one storage path - INT13 BlockIo, native USB/ATA stacks pruned |
+| 2026-12-08 | 2719d22 | feat(bochs): ICH7 SPI flash controller, and the rung-1 readback arm that proves it |
+| 2026-12-07 | c3d198d | fix(duet): initialise the BiosVideo thunk IRET EFLAGS word |
+| 2026-12-06 | d3a4473 | hw/clover: pin the Clover and OpenCorePkg baselines, recover the Clover patch series |
+| 2026-12-06 | 3489272 | hw: recover the Bochs source modifications as a five-patch series |
+| 2026-12-06 | da5a2d3 | licence: correct authorship and adopt the emulation-disclosure licence |

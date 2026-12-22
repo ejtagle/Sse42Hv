@@ -169,8 +169,7 @@ ROMs that record is `0x14 "Phoenix - AwardBIOS"`**, not `v6.00PG`, so `biosGetVe
 returns `Unknown` and the editor refuses the image before parsing anything (§6.1).  The
 actual `Phoenix - AwardBIOS v6.00PG` string is the separate length-prefixed record at
 `0x12DF7` (length `0x1D` at `0x12DF6`).  So the version is still a string in a decoded
-component, but it is **not** the record `awdbedit` reads — an important correction to the
-first reading of `biosGetVersion()`.
+component, but it is **not** the record `awdbedit` reads.
 
 `v4.51PG` is absent from both images; `Phoenix` appears only in the `Phoenix - AwardBIOS`
 banner pair, never as a standalone PhoenixBIOS core banner.  So:
@@ -1169,5 +1168,12 @@ committed.  `awdbedit` was cloned (read-only reference) to `tmp\bios\awd\awdbedi
 `8159a66a076dde22aff00278c0a0410979cdc424`; only its source was read, it was not built, and
 it is GPL-2.0-or-later (see §6.1).
 
-Nothing in this document is committed as firmware: the two ROMs and all 34 decoded members
-stay in `tmp\`.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-08 | d51659f | feat(bios): find the Award item table in Gigabyte's System BIOS |
+| 2026-12-08 | 75299ec | feat(bios): answer the Award VT-x item from _ITEM.BIN, no F-segment needed |
+| 2026-12-08 | 36ba618 | docs(bios): quote the complete status block and the CMOS local |
+| 2026-12-08 | 5660606 | docs(bios): recover the Award ItemAward layout from awdbedit's source |
+| 2026-12-08 | eb38092 | feat(bios): unpack the Award/Phoenix SFX container and find its VT-x gate |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

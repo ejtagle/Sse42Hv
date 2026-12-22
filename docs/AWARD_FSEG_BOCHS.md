@@ -1,20 +1,19 @@
 # Booting the Dell Award/Phoenix 6.00PG ROM in Bochs — the F-segment attempt
 
-**Status: negative for the dump — and no longer the only route.** The two 2 MiB
+**Outcome: negative for the dump — and the answer does not need it.** The two 2 MiB
 Dell/Phoenix-Award 6.00PG images boot in Bochs, and the F-segment can be dumped
 from the live machine, but the Dell build does not reach the point where
 `_ITEM.BIN` is expanded. The dump is the **unexpanded boot block**, byte-for-byte
 the ROM's own `F000` block plus a 118-byte boot shim. It contains no
 `ItemAward` records and no `Virtualization Technology` string.
 
-**Superseded for the answer.** The item does not need the dump any more: the
-25-byte records and the string pool are inside ordinary `-lh5-` members, and
-`docs/AWARD_PHOENIX_VTX_TRACE.md` §6.2 decodes them from the ROM alone
-(`cmosIndex 0x44`, `cmosMask 0x0010`, bit 4, status `0x0000`, defaults `0`/`0`).
-This document still matters because the F-segment is the runtime truth: when a
-caller supplies a dump, the analyser prefers it over the ROM route, and the
-Bochs harness here is how such a dump is produced on a machine that boots.
-This document records exactly what was configured, what the dump contains, and
+The VT-x item is answered from the ROM alone: the 25-byte records and the string
+pool are inside ordinary `-lh5-` members, and `docs/AWARD_PHOENIX_VTX_TRACE.md`
+§6.2 decodes them (`cmosIndex 0x44`, `cmosMask 0x0010`, bit 4, status `0x0000`,
+defaults `0`/`0`). This document still matters because the F-segment is the
+runtime truth: when a caller supplies a dump, the analyser prefers it over the
+ROM route, and the Bochs harness here is how such a dump is produced on a machine
+that boots. It records exactly what was configured, what the dump contains, and
 which assumptions of the "just boot it in Bochs" plan did not survive contact
 with the Dell 965/ICH7 firmware.
 
@@ -230,8 +229,8 @@ when that is skipped, in self-IPI resets or a beep loop. The F-segment is
 mapped and dumpable — the harness capability is real — but it contains the
 boot block, not the expanded table.
 
-The item itself no longer waits on this dump: the offline route was found and
-implemented (`AWARD_PHOENIX_VTX_TRACE.md` §6.2), so the analyser answers from
+The item does not wait on this dump: the offline route is implemented
+(`AWARD_PHOENIX_VTX_TRACE.md` §6.2), so the analyser answers from
 the image alone and the dump is the *confirmation*, not the source. A dump is
 still worth taking, and the next attempt should supply the platform the ROM was
 built for, not more patching of the ROM:
@@ -267,7 +266,9 @@ bochs.exe -q -debugger -f award-p53-shim.bochsrc
 #   writemem "fseg-at-halt.bin" 0xf0000 0x10000
 #   writemem "eseg-at-halt.bin" 0xe0000 0x10000
 
-# 5. parse
-python tools/bios/award_item.py --fseg fseg-at-halt.bin --find "Virtualization Technology"
-./vtx analyse 713D1P53.rom --fseg fseg-at-halt.bin
-```
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-08 | 75299ec | feat(bios): answer the Award VT-x item from _ITEM.BIN, no F-segment needed |
+| 2026-12-08 | 7c97e52 | docs(bios): record the Bochs Award F-segment attempt |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

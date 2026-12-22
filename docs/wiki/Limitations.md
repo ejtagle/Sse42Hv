@@ -13,18 +13,17 @@ G41 + ICH7, AMI legacy BIOS, no serial port), and neither reached an OS:
 * **Clover r5176** cleared the screen, printed its `7` stage marker and reset in
   under a second; an instrumented loader printed `Clover revision: 5176` but never
   reached `LoadDrivers`, and no log was produced;
-* **plain DUET**, before the CSM work, reached `WELCOME TO EFI WORLD!` in text mode
+* **plain DUET** reached `WELCOME TO EFI WORLD!` in text mode
   and then went black.  That is the **high-water mark**: the board's boot chain
-  reaches DUET's DXE console, not an OS.  The black screen was once attributed to
-  DUET's EHCI stack not seeing the USB stick, but that attribution was **never
-  proven**.
+  reaches DUET's DXE console, not an OS.  The cause of the black screen is
+  **not proven**.
 
 The current better candidate is the **PCI-VGA thunk fault**: on this board the
 graphics device is a PCI VGA (the G41 IGD), so DUET's `BiosVideoThunkDxe` binds,
 calls `INT 10h` through its 16-bit thunk, and the thunk's return path popped an
 uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS.  The mechanism is
 confirmed and fixed (DUET patch 0007), the rebuilt loader is in the shipped image,
-and the `slot1=pcivga` rig now reaches the menu
+and the `slot1=pcivga` rig reaches the menu
 ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 **It has not been observed on the board.**
 
@@ -46,7 +45,7 @@ flow reaches them:
    block driver can expose the same disk twice), an internal ATA disk, or nothing
    but the boot volume.  This single observation decides whether an installer can
    come from a second stick, from the ESP of the hypervisor stick itself, or from
-   an internal disk.  The menu's rescan now performs a connect-all and a volume
+   an internal disk.  The menu's rescan performs a connect-all and a volume
    remount, so a device whose **contents** change in place is seen; whether a
    device **attached after power-on** appears still depends on the firmware's USB
    stack, which is unmeasured on the board ([Installing](Installing) draws the
@@ -147,7 +146,7 @@ final answer, not an open TODO.
   never responds the guest spins at 100% rather than sitting in a park.  This is
   the deliberate trade for the DUET+CSM hang it fixed.
 * **Multi-vCPU S3 is armed, but real-hardware resume is unvalidated.**  There is
-  no S3 build switch any more (both legacy S3 PCDs were deleted on 2026-12-12):
+  no S3 build switch:
   S3 is armed whenever the platform can service it, and the resume re-parks every
   AP, so the arm does not depend on the vCPU count.  The 2-CPU cycle is proved in
   Bochs only.
@@ -163,9 +162,9 @@ final answer, not an open TODO.
 
 ## 8. What is unproven even in emulation
 
-* **The 65 nm Core 2 SSE4.1 `#UD` path on silicon** - the Merom model now runs
-  the trap -> emulate -> resume path end to end in Bochs, so the emulator is no
-  longer exercised only by its KAT; but the model is a reconstruction and no
+* **The 65 nm Core 2 SSE4.1 `#UD` path on silicon** - the Merom model runs
+  the trap -> emulate -> resume path end to end in Bochs, which exercises the
+  emulator beyond its KAT; but the model is a reconstruction and no
   65 nm part has run the driver.
 * **NetBurst** - any execution at all.
 * **A full Windows 11 installation** - the furthest point is the 25H2 WinPE
@@ -173,9 +172,8 @@ final answer, not an open TODO.
 * **The native UEFI boot of an installed ESP** - a design consequence of the
   files the installer writes, not a measured arm; no UEFI firmware has been
   pointed at an installed disk.
-* **The CI Linux and WinPE boot arms** - the 2-CPU Linux arm first reached
-  `/init` in run 48081617616; after the emulated ACPI PCI-window fix it is
-  gating and green at `a555ded`.  The x2APIC/S3 arms remain EXPERIMENTAL
+* **The CI Linux and WinPE boot arms** - the 2-CPU Linux arm is
+  gating and green at `a555ded`.  The x2APIC arms remain EXPERIMENTAL
   (`continue-on-error`) and red or unproven.  A green required gate is green on
   the launcher arm while those are red.
 * **The VT-enable flow on a board** - no CMOS write and no `rdmsr(0x3A)` or
@@ -189,19 +187,18 @@ final answer, not an open TODO.
   not decoded.
 * **Real flash** - the ICH7/AMD SB/nVidia MCP readers have only run against Bochs
   models; real ROM Armor, GPIO routing, part size and timing are unproven.
-* **The AMD-V backend** - Bochs-only (runtime-selected from one image); no OS boot and
-  no K8/K10 board.  The phased bring-up runs in Bochs only: the deferred launch
-  reaches the M3 marker on 1 and 2 CPUs (809 / 1171; the pre-pin 810/1164 moved,
-  I/O-only boot timing, design §16.5.1), and the launch VMCB intercepts `#UD`,
-  so the emulator is active on the OS-facing CPU.  The guest sees **one** CPU by
-  design: the MADT/CPUID are pinned to the one virtualized BSP and the launch
-  refuses if it cannot prove `guest_visible_cpus <= virtualized_cpus`.  That is
-  a soundness property, not a limitation to apologise for; it does mean SMP is
-  not offered under SVM.  Full AP virtualization is designed and costed but
-  **not implemented**.  NMI/SMI delivery is not directly injectable (only the
-  timer path is measured), and there is no board result.  What is **inferred,
-  not proved**: that a production OS honours `Enabled=0` and never starts the
-  parked APs - the guest-side proof is a synthetic launcher.
+* **The AMD-V backend** - Bochs-only (runtime-selected from one image); no
+  K8/K10 board has run it.  The phased bring-up runs in Bochs only: the deferred
+  launch reaches the M3 marker on 1 and 2 CPUs (809 / 1171), and the launch
+  VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU.
+  `guest_visible_cpus <= virtualized_cpus` is the invariant: the launch
+  advertises exactly the CPUs it pre-staged (the BSP and the parked APs) and
+  refuses if it cannot prove it; the OS's own INIT-SIPI-SIPI starts each parked
+  AP as a `VMRUN` guest.  The required `boot-linux-amd` arm boots Linux 6.10.14
+  to `/init` with 2 CPUs, `boot-linux-amd-s3` completes the full S3 cycle, and
+  the WinPE S3 / AMD-V cell is required - all in Bochs.  Unproven: a fourth
+  suspend/resume cycle, NMI/SMI delivery beyond the measured timer path, and
+  any board result.
 
 ---
 
@@ -214,3 +211,27 @@ final answer, not an open TODO.
 [`docs/V35_EXIT_PROFILE.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/V35_EXIT_PROFILE.md).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* There is no S3 build switch any more: both legacy S3 PCDs were deleted on 2026-12-12.
+* The Merom model now runs the trap -> emulate -> resume path end to end in Bochs, so the emulator is no longer exercised only by its KAT.
+* The 2-CPU Linux arm first reached `/init` in run 48081617616; after the emulated ACPI PCI-window fix it is gating and green at `a555ded`.
+* The black screen was once attributed to DUET's EHCI stack not seeing the USB stick, but that attribution was **never proven**; plain DUET ran before the CSM work.
+* The x2APIC/S3 arms remained EXPERIMENTAL (`continue-on-error`) and red or unproven.
+* the pre-pin 810/1164 moved, I/O-only boot timing, design §16.5.1.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 3f70745 | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-10 | 493c08e | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | 1debd79 | docs(svm): record the post-merge 1164 fingerprint, its bisected cause and the SVM limits |
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-08 | 11ff91b | docs(wiki): the rescan is connect-all plus remount; the swap verdict is deep-rescan |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

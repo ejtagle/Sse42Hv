@@ -1,5 +1,8 @@
 # S3 trigger implemented; it exposed a guest-state sync defect first
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What was added (test-only, behind a PCD)
 
 `PcdSse42HvTestTriggerS3` (DEC 0x00000006, FALSE by default, TRUE in the rig's

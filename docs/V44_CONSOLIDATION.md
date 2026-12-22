@@ -1,5 +1,8 @@
 # V44: consolidation of `v42-boot-path-fixes` and `v43-windows-ap-fix`
 
+> **Historical record.** This document records the state of the project as of revision V44 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-03.  Worktree `work\Sse42HvDxe` (master).  Private package
 `edkenv\edk2\Sse42HvV44`, private build script `tools\build_v44.ps1`.
 Containers `bochstest\par\lb_v44_*.bin`; rig pool `bochstest\par\launch_par.ps1`

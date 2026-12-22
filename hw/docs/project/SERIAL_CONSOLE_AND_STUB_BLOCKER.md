@@ -1,5 +1,8 @@
 # Kernel console: enabled on the firmware side; the kernel still never runs
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What your suggestion produced
 
 `console=ttyS1,...` would land on COM2; this rig captures COM1, so the line now

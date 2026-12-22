@@ -18,17 +18,16 @@ available to the guest. Two findings close it, in the order the evidence came:
    user mode: `0xc000021a` (STATUS_SYSTEM_PROCESS_TERMINATED), console screenshot
    in view. The lever cannot be used to test anything about S3.
 
-> **Correction (2026-12-19): the `MiniNT` key is created at runtime by the
-> kernel, and the WinPE userland does branch on it.** The offline `SYSTEM` hive
-> has none because `ntoskrnl` (`CreateMiniNtBootKey`, called from
-> `Phase1InitializationDiscard` only when `InitIsWinPEMode` is set) creates
-> `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` on every WinPE boot; a later
-> run recorded it present at runtime ([WINPE_S3.md](WINPE_S3.md), run
-> 50409122606). The probe's finding that the image ships no key is true, but
-> "the marker is unused" does not follow: SCM's `IsWinPE()`, winlogon's WinPE
-> check and smss/wininit read it, and the `winpe off` flat boot's
-> `CRITICAL_PROCESS_DIED` is SCM terminating itself because the key is absent
-> there. See [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md) §3.17.
+The missing offline key does not make the marker unused: `ntoskrnl` creates
+`HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` at runtime on every WinPE boot
+(`CreateMiniNtBootKey`, called from `Phase1InitializationDiscard` only when
+`InitIsWinPEMode` is set), and the WinPE userland branches on it - SCM's
+`IsWinPE()`, winlogon's WinPE check and smss/wininit read it, and the
+`winpe off` flat boot's `CRITICAL_PROCESS_DIED` is SCM terminating itself
+because the key is absent there. A later run recorded the key present at
+runtime ([WINPE_S3.md](WINPE_S3.md), run 50409122606). The offline scan proves
+only that the image ships no key; see [WINPE_VGPU_S3.md](WINPE_VGPU_S3.md)
+§3.17.
 
 With the swap reverted (original `winlogon.exe`, hash-verified) and the probe
 `startnet.cmd` kept, the guest boots to the console and the ladder runs to its
@@ -46,7 +45,7 @@ the baseline. **Verdict: (c) NO CHANGE - the hypothesis is false.**
   nogui`, LFB read at the adapter's real BAR `0xC0000000`, COM1 = firmware
   console, COM2 = driver, volatile journal disk (512 MiB, CHS 1044/16/63).
 * **Firmware:** `tmp\s3-winpe\out\OVMF-s3-winpe.fd`, sha256 `5B273B99...`, the
-  same build the baseline used (the `73284787...` fixture no longer exists on
+  same build the baseline used (the `73284787...` fixture does not exist on
   this host). The S3 refusal is guest-side and identical on this firmware.
 * **Media:** `work\duet\winpe\SOURCES\BOOT.WIM` (pristine, 340,134,390 B,
   sha256 `FBCBDB1C...`), edited offline with `wimlib-imagex 1.14.5` (boot index
@@ -191,7 +190,7 @@ driver's, exactly as the baseline established.
 ## 5. Verdict and what remains open
 
 **Verdict: (c) NO CHANGE.** Removing the `MiniNT` key is not a testable
-operation on this image (the key does not exist), and the prescribed
+operation on this image (the image ships no key; it is created at runtime), and the prescribed
 `winlogon`->`winpeshl` swap is boot-fatal. With the swap reverted the guest's
 `powercfg /a` is unchanged from the baseline: S3 is refused by the WinPE power
 policy, `SetSuspendState` returns success without sleeping, and no S3 write
@@ -215,3 +214,11 @@ What this does **not** establish, and does not claim:
   read back out of the run's journal (the guest's own writes).
 * `screenshots/winpe-minint-2026-12-14-swap-bsod.png` - the swap-run console
   showing `Stop code: 0xc000021a`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-19 | 9bdd775 | winpe: flat winpe off BSOD is SCM dying on the WUDF probe; restore the runtime Control\MiniNT marker offline |
+| 2026-12-14 | 17917b1 | docs: winpe-minint probe - the winlogon->winpeshl swap is boot-fatal; the pristine image has no MiniNT key; verdict (c) no change |

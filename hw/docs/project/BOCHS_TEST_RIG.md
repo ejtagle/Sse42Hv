@@ -1,5 +1,8 @@
 # Bochs / OVMF test rig — current state
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 > **Production topology (the one that matters):** legacy BIOS → CloverEFI
 > `boot7` → `EFI/CLOVER/drivers/UEFI/Sse42HvDxe.efi` → Windows. The OVMF path
 > below is only a stepping stone; the Clover chain is described at the end.

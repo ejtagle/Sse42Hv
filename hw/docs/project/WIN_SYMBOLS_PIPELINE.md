@@ -1,5 +1,8 @@
 # Windows symbol pipeline: real PDBs, resolved RIPs, decoded KD stream
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round 5, 2026-11-30. Repo `work/Sse42HvDxe` untouched (HEAD `292429c`, tree clean);
 everything here is new tooling under `tools/` plus caches under `symbols/` and
 `tmp/winbin/`.  No rig was used: all of it works from `tmp/boot.wim`, the images

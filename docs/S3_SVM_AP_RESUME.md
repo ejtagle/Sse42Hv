@@ -1,10 +1,12 @@
 # S3 with the hypervisor and every AP: the FACS hook, the AMD-V resume, the re-park
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome (current state, 2026-12-21):** AMD-V S3 with every AP is proved in
+Bochs and gated into CI; every S3 test now runs three suspend/resume cycles
+(`fd88f7d`, run 50714417951).  One image carries both back-ends and the CPU
+gate selects one at runtime from the CPUID vendor string
+(`SSE42HV_SVM_BACKEND` was deleted; it gated nothing).  Current status:
+[`docs/CAPABILITIES.md`](CAPABILITIES.md).  The record below is dated
+2026-12-11 and describes the fix as first built.
 
 Date: 2026-12-11.  Task: "do our best to make S3 work in the OS with all APs" -
 "if it works on the emulator, it is not optional, it will always be compiled
@@ -19,7 +21,7 @@ an OS result unless it says so.
 
 ---
 
-## 1. What the current S3 policy did, and why it cannot work under a real reset
+## 1. What the policy this change replaced did, and why it cannot work under a real reset
 
 ### 1.1 What it did
 
@@ -93,8 +95,7 @@ carries `SLP_TYP=S3|SLP_EN` it:
    sends OVMF through `AsmDisablePaging64` (32-bit protected-mode entry), where
    the stub's first `movw %ax,%ss` `#GP`s.  That is measured on the flat WinPE
    AMD-V cell (`36bd96b`; `docs/WINPE_VGPU_S3.md` §3.21,
-   `docs/S3_PI_16BIT_TRANSFER.md` §3.1).  The first implementation wrote the
-   stub into **both** fields and is superseded; the guest's own 64-bit value is
+   `docs/S3_PI_16BIT_TRANSFER.md` §3.1).  The guest's own 64-bit value is
    still stashed in `S3_WB_OSVEC64_RAW`.  The FADT's 32-bit `FIRMWARE_CTRL` and
    64-bit `X_FIRMWARE_CTRL` are followed to the same FACS;
 4. fills the wake block, flushes caches (`WBINVD`) and - on the Bochs rig only -
@@ -203,12 +204,12 @@ one CPU (the virtualized BSP) and every other machine CPU is parked under SVM.
 
 ### 3.5 Unconditional in the shipped build
 
-`S3ResumePrepare` no longer reads `PcdSse42HvS3Enable` or
-`PcdSse42HvS3TestArm`.  Those two PCDs were **deleted on 2026-12-12**: they had
-been declared (and the release build scripts and the OVMF rig asserted their
-values) but they gated nothing, because a build with either FALSE behaved
-exactly like one with them TRUE.  What decides whether S3 may sleep is
-serviceability - no FACS, no park, no resume hook means S3Armed stays FALSE,
+`S3ResumePrepare` reads neither `PcdSse42HvS3Enable` nor `PcdSse42HvS3TestArm`;
+both PCDs are **deleted**: they had been declared (and the release build scripts
+and the OVMF rig asserted their values) but they gated nothing, because a build
+with either FALSE behaved exactly like one with them TRUE.  What decides whether
+S3 may sleep is serviceability - no FACS, no park, no resume hook means S3Armed
+stays FALSE,
 `\_S3` is removed and an S3-typed write is dropped.  The rig-only
 `PcdSse42HvS3WakeChainPorts` adds the emulator's private vector channel and
 cannot disable the hook either.
@@ -219,8 +220,7 @@ cannot disable the hook either.
 
 Rig (all artefacts under `work\Sse42HvDxe\tmp\s3aps`): OVMF/CLANGPDB built by
 `prepare-ovmf.ps1` with the private `s3launcher` variant (xAPIC, S3 PCDs TRUE,
-wake ports TRUE), the driver staged with `SSE42HV_SVM_LAUNCH=1`
-(`SSE42HV_SVM_BACKEND` stays 0), the CI launcher extended with a test-only S3
+wake ports TRUE), the driver staged with `SSE42HV_SVM_LAUNCH=1`, the CI launcher extended with a test-only S3
 block (`CI_LAUNCHER_S3`, default 0 in the committed image) and a real-mode
 resume blob (`hw/ci/launcher/CiS3Resume.nasm`).  Bochs 3.1.devel, locally
 patched harness series (patches 0001-0015; **no** patch 0016), `BX_SUPPORT_SVM
@@ -228,8 +228,9 @@ patched harness series (patches 0001-0015; **no** patch 0016), `BX_SUPPORT_SVM
 (4,194,304 B, SHA256 `7DDE72C6EA641450E9842D1709E44E5AA7DAFF94E62E160510C7D3019DBFB5FC`);
 the firmware build asserted the compiled PCDs (S3Enable/S3TestArm/
 S3WakeChainPorts TRUE, x2APIC FALSE).  The shipped-profile driver built from the
-same sources contains **0** SVM instructions; the launch profile contains **8**
-(3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
+same sources contained **0** SVM instructions under the old two-profile policy;
+the shipped image now carries both back-ends and the one-image gate asserts
+exactly **8** (3 `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
 
 **What the launcher (as the guest) does**, exactly like an OS:
 
@@ -427,3 +428,17 @@ stage / wake page:
 
 Still Bochs-only and 2-CPU: no AMD-V board, and no fourth cycle has been run
 here.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-20 | 91440b3 | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |
+| 2026-12-20 | 43c46a1 | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |
+| 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-11 | 8f9a9d9 | s3(vtx): prove both VT-x resume branches in Bochs and gate S3 on it |
+| 2026-12-11 | a48fe82 | docs(s3): note the one dropped breadcrumb byte, and why it is not evidence loss |
+| 2026-12-11 | 2326133 | s3: survive the package reset - FACS hook, AMD-V resume, AP re-park |

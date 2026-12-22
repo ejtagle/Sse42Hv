@@ -1,5 +1,8 @@
 # V55 — evidence prune, stale probe process, and the `KiBugCheckData = 0xEF` question
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Round scope: reclaim disk on the superseded per-round evidence, kill the stale
 `v48z_kd` probe, and close the one open item from v54 (a debugger-attached
 WinPE arm read `KiBugCheckData[0] = 0xEF` where v53 read 0).

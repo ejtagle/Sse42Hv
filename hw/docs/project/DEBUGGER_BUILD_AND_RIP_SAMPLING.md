@@ -1,5 +1,8 @@
 # Debugger-enabled Bochs built; why it needs a smarter break
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## Done this turn
 
 * Built Bochs from source with MSVC (VS2019 solution, x64 Release):

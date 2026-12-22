@@ -1,5 +1,8 @@
 # V35: merge v34 + fastlog, kill the VMREAD spam, and the 1800 s Windows boot
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Date: 2026-12-02.  Master worktree `work\Sse42HvDxe` (was `6def30b`).
 Private package `edkenv\edk2\Sse42HvV34` via `tools\build_v34.ps1`.
 This file is the run report; Job 3's section is filled after the long pool.

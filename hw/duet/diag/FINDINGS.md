@@ -1,5 +1,9 @@
 # Native USB on DUET: what the artefacts say, and the instrument that settles it
 
+> **Dated investigation record (rounds 2026-12-09 to 2026-12-11).**  The rounds
+> below record what each diagnostic measured at the time; for the current state
+> see [`README.md`](README.md) and [`../README.md`](../README.md).
+
 Round 2026-12-09.  Scope: **diagnosis**, not a re-land.  The brief that opened
 the round assumed the native USB stack had been removed because binding EHCI
 clears the BIOS's legacy bit; the record says otherwise, and the user's field
@@ -464,3 +468,15 @@ The diagnostic FV in that new test image is `D82150D3...` (1,114,112 B,
 the instrument, not a BDS failure and not a hardware fault.  The new image
 keeps the report visible after BDS leaves VGA text mode; the old image's COM1
 output was always complete.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-10 | 55f5618 | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | 91fbb8e | tools(diag): derive the visibility geometry; build the 17-block diagnostic image |
+| 2026-12-10 | 4d1fb23 | fix(duet,bootmenu): enumerate a hidden PCI function 0; paint [D] on the menu's surface |
+| 2026-12-09 | 894e2da | fix(duet): restore the legacy-USB handoff PCD; ship the USB diagnostic |
+| 2026-12-09 | 7d253a7 | diag(duet): UsbDiagDxe - name which USB world the board is in |

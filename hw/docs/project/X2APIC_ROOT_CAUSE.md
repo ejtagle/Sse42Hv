@@ -1,5 +1,8 @@
 # Why x2APIC never turns on in this guest
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## The mechanism (from the kernel side)
 
 `try_to_enable_x2apic()` is only reached through `enable_IR_x2apic()`, and it enables

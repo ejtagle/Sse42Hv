@@ -1,5 +1,8 @@
 # Windows 11 25H2 (WinPE) under the hypervisor — how far it got, 2026-11-30
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 > **Round 3 update (supersedes the "blocker 2 is open" status below):**
 > blocker 2 was fixed in `cf7a3da`, and blocker 3 is closed in
 > `docs/WINPE_BLOCKER3_FIX.md` (diagnostics committed as `e22d8e4`).  Summary:

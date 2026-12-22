@@ -23,8 +23,10 @@ VT-x fused off, and are refused rather than installed.
 
 **AMD (`AuthenticAMD`).**  K8 rev F and K10 with `CPUID.80000001H:ECX[2]`, long
 mode and a usable `VM_CR`: the SVM back-end installs.  It is **Bochs-only** - no
-K8/K10 board has run it and no OS has booted under it - so this is "the code is
-there and the gate selects it", not a hardware-support claim.  An AMD part whose
+K8/K10 board has run it - so this is "the code is there and the gate selects
+it", not a hardware-support claim.  In Bochs the required `boot-linux-amd` arm
+boots Linux 6.10.14 to `/init` with 2 CPUs, `boot-linux-amd-s3` completes the
+full S3 cycle, and the WinPE S3 / AMD-V cell is required.  An AMD part whose
 firmware set `SVMDIS` **and** `LOCK` is refused by name; that refusal is
 code-enforced and cannot be exercised in Bochs.
 
@@ -124,7 +126,7 @@ MBR Windows disk the supported conversion is Microsoft's
 Three things can break the chain: a feature update or `bcdboot` rewriting
 `\EFI\BOOT\BOOTX64.EFI`, a disk tool rewriting the ESP boot sector or the MBR
 code area, and partitioning tools moving or reformatting the ESP.  The first is
-the dangerous one, and it is no longer invisible:
+the dangerous one, and the menu makes it visible:
 
 * `V` compares the ESP files by **size and digest** against the running stick.
   When the file that differs is `\EFI\BOOT\BOOTX64.EFI` while `\EFILDR20`,
@@ -235,3 +237,20 @@ two statements are reported, not silently reconciled
 [`docs/EMULATED_POPCNT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/EMULATED_POPCNT.md).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* The bypassed hypervisor is no longer invisible: `V` compares the ESP files by size and digest, and the menu's own scan reports the same thing.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-08 | 23318bd | feat(bootmenu): name the bypassed hypervisor, and keep settings on the media |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

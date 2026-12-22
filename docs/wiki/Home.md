@@ -21,22 +21,18 @@ is **Bochs-only and runtime-selected**: one image carries both back-ends and the
 the HSAVE page, the exit trampoline, M2/M3a/M3b, the MSR/I/O permission maps,
 the deferred launch and the OS-AP CPU-set pin are merged and run in Bochs; the
 launch reaches the payload marker on **1 and 2 CPUs** (`launch exits=809`; 2-CPU
-`=1171`; the pre-pin tree reproduced 810/1164 on the same rig, I/O only - the
-added pre-`VMRUN` work shifts boot timing, §16.5.1).
+`=1171`).
 `MpInitChangeApLoopCallback() done!` and `M2: PASS on 2 CPU(s)` hold.  **The
-launch VMCB now intercepts `#UD`:** it used to carry `InterceptExceptions=0`, so
-a `POPCNT` in the OS-facing guest took the firmware's X64 `#UD` dump instead of
-the emulator - until that fix, M3 demonstrated the launch, not emulation on the
-launched CPU.  The guest now sees **one** CPU by design: the MADT and CPUID
-topology are pinned to the one virtualized BSP and the launch refuses if it
-cannot prove it (`guest_visible_cpus <= virtualized_cpus`), which is a
-**soundness property** - every CPU the OS can run is virtualized - not a
-limitation to apologise for.  A production OS honouring `Enabled=0` is
-**inferred**, not measured.  No OS has booted on it and no AMD board
-has run it; NMI/SMI delivery, the VT-x LAPIC-base assumption and any board
-result remain unproven.  Full AP virtualization is designed and costed but
-**not implemented**.  The contrast and the
-reuse inventory are [Architecture](Architecture) §11 and
+launch VMCB intercepts `#UD`,** so the emulator is active on the OS-facing CPU.
+`guest_visible_cpus <= virtualized_cpus` is the invariant: the launch
+advertises exactly the CPUs it pre-staged (the BSP and every parked AP) and
+refuses if it cannot prove it - every CPU the OS can run is virtualized.  The
+OS's own INIT-SIPI-SIPI starts each parked AP as a `VMRUN` guest; the required
+`boot-linux-amd` arm measures 2 CPUs online, `boot-linux-amd-s3` completes the
+full S3 cycle, and the WinPE S3 / AMD-V cell is required - all in Bochs.  No
+AMD board has run it; a fourth suspend/resume cycle, NMI/SMI delivery, the
+VT-x LAPIC-base assumption and any board result remain unproven.  The contrast
+and the reuse inventory are [Architecture](Architecture) §11 and
 [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md).
 
 Getting there drives the architecture.  Because the CPU cannot run a guest with
@@ -77,7 +73,7 @@ decide it; none of them is a hardware result.
 | The driver boots under OVMF/Bochs, KAT `269/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 265 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Repository invariants: 18-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green at `a555ded` | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
-| AMD-V (SVM) | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12) and the CPU gate installs it on a usable AMD-V part (8 SVM instructions in the shipped image); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171 - the pre-pin 810/1164 moved, I/O only, §16.5.1) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the guest sees 1 CPU by design; `Enabled=0` honoured by a real OS is inferred; no OS boot, no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
+| AMD-V (SVM) | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`) and the CPU gate installs it on a usable AMD-V part (8 SVM instructions in the shipped image); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required; no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs (CI run 48290850820); **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
 | BIOS analyser: four firmware families; 1228/1287 Intel images and 33/34 AMD ROMs answer; Phoenix/TrustedCore recognised and refused by name (`REFUSED_TC_GATE_NOT_VM_CR`) | verified locally (corpus not committed); the bit has not been compared with a live menu; the TrustedCore token→CMOS map is not decoded | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §15.1, [`docs/TRUSTEDCORE_VTX_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/TRUSTEDCORE_VTX_ANALYSIS.md) |
 | SPI reader rungs 0-3 | verified in Bochs byte-for-byte; no real flash read | [`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5 |
@@ -85,7 +81,7 @@ decide it; none of them is a hardware result.
 | A GPT disk with a FAT32 ESP boots the chain with no USB stick | verified in Bochs/SeaBIOS, as ATA and as OHCI USB | [`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md) |
 | The driver, S3, the installer or the VT-enable flow on the target board | **not verified** - no board has reached an OS, no CMOS byte has been written | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | A full Windows 11 installation | **not verified anywhere**; the furthest point is the 25H2 WinPE console | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
-| 65 nm Core 2 SSE4.1 `#UD` path, and NetBurst execution | the Merom model now runs the trap path end to end in Bochs; NetBurst has never run as a guest | [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) |
+| 65 nm Core 2 SSE4.1 `#UD` path, and NetBurst execution | the Merom model runs the trap path end to end in Bochs; NetBurst has never run as a guest | [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) |
 | The experimental Linux x2APIC/S3 and boot-matrix cells | EXPERIMENTAL: red or unproven; none is part of the required gate | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | The release image | `usb-2026.12.09-a555ded` published with nine assets (release run 48332428067) from a green `master` | [`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md) |
 
@@ -116,3 +112,29 @@ stated with the commit it was measured at; a statement the repository marks
 ---
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* The pre-pin tree reproduced 810/1164 on the same rig, I/O only - the added pre-`VMRUN` work shifts boot timing, §16.5.1; the pre-pin 810/1164 moved, I/O only.
+* The launch VMCB used to carry `InterceptExceptions=0`, so a `POPCNT` in the OS-facing guest took the firmware's X64 `#UD` dump instead of the emulator - until that fix, M3 demonstrated the launch, not emulation on the launched CPU.
+* The redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-12 | 3f70745 | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-12 | 9d0e840 | kat: one vector per emulated form, and the #UD/#GP class XSAVE got wrong |
+| 2026-12-10 | 493c08e | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | 1debd79 | docs(svm): record the post-merge 1164 fingerprint, its bisected cause and the SVM limits |
+| 2026-12-09 | c126c0b | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 243ddec | docs: record the measured CI result and correct the Linux arm status |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

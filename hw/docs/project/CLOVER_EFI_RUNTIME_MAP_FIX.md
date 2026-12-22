@@ -1,5 +1,8 @@
 # Clover EFI runtime panic: root cause and fix (commit `34ce8b9`)
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Status: **Clover is genuinely green** (2 CPUs, `/init`, 51/51 KAT, S3 ARMED,
 0 resets / VM-entry failures / check_CR0 / gate faults); OVMF unchanged.
 

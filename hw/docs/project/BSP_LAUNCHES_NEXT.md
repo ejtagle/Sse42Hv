@@ -1,5 +1,8 @@
 # Milestone: the BSP launches into VMX non-root
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 ## What changed to get here
 
 * `d4d9cbd` - reverted the `APIC_BASE | BIT10` hack: it made the MP wakeup's

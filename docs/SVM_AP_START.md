@@ -1,10 +1,10 @@
 # Starting an OS's AP under SVM
 
-> **Status 2026-12-13.**  Implemented in `hw/svm/SvmAp.c`, `hw/svm/SvmApPark.nasm`
-> and the AP branch of `SvmExitDispatch()` (`hw/svm/Svm.c`).  Proved in Bochs
-> (`turion64_tyler`, 2 vCPUs, Linux 6.10.14 starting its own AP: the kernel
-> reports `smp: Brought up 1 node, 2 CPUs` and the guest `online=[0-1]`); no AMD
-> board has run it.  This completes the Phase B that
+> **Outcome:** the OS's own AP starts under SVM - two-CPU Linux 6.10.14 in Bochs
+> (`turion64_tyler`; the kernel reports `smp: Brought up 1 node, 2 CPUs` and the
+> guest `online=[0-1]`); no AMD board has run it.  Implemented in
+> `hw/svm/SvmAp.c`, `hw/svm/SvmApPark.nasm` and the AP branch of
+> `SvmExitDispatch()` (`hw/svm/Svm.c`); this completes the Phase B that
 > [`SVM_AP_PHASE_A.md`](SVM_AP_PHASE_A.md) described, and it is what the
 > `boot-linux-amd` / `boot-linux-amd-s3` arms assert.
 
@@ -259,3 +259,15 @@ WinPE AMD-V cell does three real resumes in winpe run **50714417951**
   the sender.
 * `EXPECT_CPUS` media, the `[AP-START]`/`[AP-EXIT]` markers and the `svm-linux`
   assertions are CI-side; see `docs/CI.md`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
+| 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-13 | 07f7b3f | docs/logs: the two-CPU AMD-V OS captures (start + S3), with the pre-fix counterfactual |
+| 2026-12-13 | ed734da | docs: record the two-CPU AMD-V OS evidence - D13/D14/D16, the S3 arm, SVM_AP_START |
+| 2026-12-13 | a7752a4 | hw/svm: rebuild the AP park VMCB on the S3 re-park - the OS's own AP comes back |
+| 2026-12-13 | a9d2568 | hw/svm: start the OS's AP as a VMRUN guest - two CPUs on the AMD-V arm |

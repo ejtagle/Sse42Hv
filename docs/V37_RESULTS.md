@@ -1,5 +1,8 @@
 # V37: rig and Windows evidence (Job 1 merge, then the levers)
 
+> **Historical record.** This document records the state of the project as of revision V37 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Every tag below is a real run; evidence is under `symbols\kd\<tag>\` and the
 rig's own `RESULT.json`/`RUN.txt`.  Wall times of pooled runs are CONTENDED and
 are not A/B-able; the guest-side markers are.

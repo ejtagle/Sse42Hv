@@ -1,5 +1,8 @@
 # Response to the v9 audit
 
+> **Historical record.** This document records the state of the project as of 2026-12-06 and is not a description of the current state.  For the current state see `README.md` (project status), `docs/CAPABILITIES.md` and `docs/CI.md`.
+
+
 Driver 153,728 bytes, HEAD `f1c18f6`.  Every item below was checked against the
 code (and, where it is a layout question, against edk2's own ACPICA structs).
 
