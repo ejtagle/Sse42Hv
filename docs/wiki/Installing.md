@@ -34,7 +34,7 @@ create a **FAT32 ESP**.
 
 ![Step 1: the boot menu at 1024x768 - logo, hypervisor status block, volume/entry table and key line](../screenshots/bootmenu-1024x768x32.png)
 
-*Step 1.*  The current menu at `23318bd`, captured through Bochs patch `0008`
+*Step 1.*  The menu at `23318bd`, captured through Bochs patch `0008`
 (the same `[A] Install` / `[C] Config` key line as the screens below).
 
 ![Step 1 bypass: the red HYPERVISOR BYPASSED band above the key line and the warning-red entry row](../screenshots/bypass-banner-1024x768x32.png)
@@ -93,15 +93,12 @@ screen) run two passes, in this order:
    driver frees the volume it cached, including the root directory it read when
    the volume was mounted, and starting it reads the medium again.
 
-The second pass is what changed the measured verdict.  A device that stays
-present while its **contents change** is now picked up: after a swap the volume
-label **and** the entry list follow the new medium, and the stale-entry case is
-gone.  Measured 2026-12-08 in Bochs with the harness's `usbswap` command, at
-commit `914ea23` (hosted `rig` run `47987774896`): in both directions the label
-and the entries follow the swapped-in image - forward the new
+The second pass is what lets a device that stays present while its **contents
+change** be picked up: after a swap the volume label **and** the entry list
+follow the new medium, and the stale-entry case is gone.  In both directions the
+label and the entries follow the swapped-in image - forward the new
 `\shellx64.efi` entry appears and `Enter` boots it through the re-mounted volume,
-reverse the old entry disappears.  The probe's verdict moved from `label-only`
-to `deep-rescan`, and its old `--expect label-only` now fails.
+reverse the old entry disappears.  The probe's verdict is `deep-rescan`.
 
 That is still **not a device hot-plug**, and the difference matters:
 
@@ -109,18 +106,17 @@ That is still **not a device hot-plug**, and the difference matters:
   backing file of an **already-enumerated** device and leaves the USB topology
   alone;
 * a **newly attached** device additionally needs the firmware's USB stack to
-  notice and bind the port after the connect-all.  The menu now asks every driver
+  notice and bind the port after the connect-all.  The menu asks every driver
   binding, so the menu side of that question is implemented, but whether the
   board's firmware re-enumerates a freshly plugged port is **unmeasured on the
   board** - no emulated arm can answer it.
 
-The practical guidance is therefore unchanged, for a reason that is now
-different:
+The practical guidance is:
 
 * **attach both media at power-on** - the hypervisor stick and the OS installer,
   on two ports or through a hub - then select the installer from the menu.
   Until a board session says otherwise this remains the reliable path: the
-  rescan mechanism is now in the image, but the firmware half of a real plug is
+  rescan mechanism is in the image, but the firmware half of a real plug is
   unverified;
 * the menu does not need the installer present at first paint, and a rescan can
   pick up a volume that has appeared in the firmware's handle database since the
@@ -272,3 +268,21 @@ chain itself is unaffected.  The exact wording and the install-time rules for
 [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* The second pass is what changed the measured verdict.
+* Measured 2026-12-08 in Bochs with the harness's `usbswap` command, at commit `914ea23` (hosted `rig` run `47987774896`): in both directions the label and the entries follow the swapped-in image.
+* The probe's verdict moved from `label-only` to `deep-rescan`, and its old `--expect label-only` now fails.
+* The practical guidance is therefore unchanged, for a reason that is now different: the rescan mechanism is now in the image, but the firmware half of a real plug is unverified.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-08 | b7eead9 | docs(screenshots): current menu and install-flow screens, captured through the fixed hook |
+| 2026-12-08 | 23318bd | feat(bootmenu): name the bypassed hypervisor, and keep settings on the media |
+| 2026-12-08 | 11ff91b | docs(wiki): the rescan is connect-all plus remount; the swap verdict is deep-rescan |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

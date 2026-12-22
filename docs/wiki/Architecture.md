@@ -367,14 +367,18 @@ completes too (`why=ebs total=155`, marker).  **The launch VMCB intercepts
 `POPCNT` is emulated rather than taking the firmware's X64 `#UD` dump, and the
 guest-side proof shows `enabled=1 of 2` MADT entries, `CPUID.1H:ECX[20]=0`,
 `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS`.
-The guest sees **one** CPU by design: the launch pins the MADT and the CPUID
-topology to the one virtualized BSP and refuses if it cannot prove it
-(`guest_visible_cpus <= virtualized_cpus`), which is a soundness property, not a
-limitation.  It is **Bochs-only and runtime-selected**: one image carries both back-ends and the CPU gate installs SVM on a usable AMD-V part; no OS has booted on the backend and no
-AMD board has run it.  A production OS honouring `Enabled=0` is **inferred**, not
-measured; NMI/SMI delivery, the VT-x LAPIC-base assumption and any board result
-remain unproven.  Full AP virtualization is designed and costed, not
-implemented.  The full parity list is §13.7 of the design document.
+`guest_visible_cpus <= virtualized_cpus` is the invariant: the launch
+advertises exactly the CPUs it pre-staged (the BSP and every parked AP) and
+refuses if it cannot prove it.  The OS's own INIT-SIPI-SIPI starts each parked
+AP as a `VMRUN` guest at the OS's vector; the required `boot-linux-amd` arm
+measures 2 CPUs online.  It is **Bochs-only and runtime-selected**: one image
+carries both back-ends and the CPU gate installs SVM on a usable AMD-V part.
+In Bochs the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux
+6.10.14 to `/init` with 2 CPUs and complete the full S3 cycle, and the WinPE S3
+/ AMD-V cell is required; no AMD board has run it.  A fourth suspend/resume
+cycle, NMI/SMI delivery beyond the measured timer path, the VT-x LAPIC-base
+assumption and any board result remain unproven.  The full parity list is §13.7
+of the design document.
 
 ## 12. The panic screen
 

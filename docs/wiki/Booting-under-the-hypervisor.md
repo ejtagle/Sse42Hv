@@ -264,7 +264,7 @@ screen (`PcdSse42HvPanicTest=3`); the graphics path itself is recorded in
 
 ---
 
-## Linux: pending, no capture exists
+## Linux: no visual capture exists
 
 **There is no Linux screenshot in this repository and none on this page.**
 Nothing below is a Linux boot image, and nothing here should be read as one.
@@ -272,42 +272,16 @@ Nothing below is a Linux boot image, and nothing here should be read as one.
 ### Why there is no image yet
 
 The Linux arms of the CI rig boot a raw ELF64 `vmlinux` built from
-`linux-6.10.14.tar.xz`.  That path failed before entering the real kernel:
-
-* `harness/SelfTest.c` subtracted the kernel-map base from an already
-  **physical** `e_entry`.  A Linux x86-64 vmlinux is linked with
-  `ENTRY(phys_startup_64)`, so `e_entry` is `0x10000000` for
-  `CONFIG_PHYSICAL_START=0x10000000`; the loader jumped to `0x90000000`, an
-  address outside the guest's RAM and covered by no `PT_LOAD` segment, so no
-  kernel instruction was ever fetched and the guest triple-faulted:
-  `*** GUEST TRIPLE FAULT *** rip=0x90000000 rsp=0x30FF0 ...`,
-  `FATAL-HALT: code=0xEE reason=2 field=0`.  This was a harness defect, not a
-  hypervisor or kernel defect: the guest executed exactly what it was told to
-  execute.  It is fixed in commit `e83edd7` (`ElfEntryToPhysical()`, a
-  `PT_LOAD` coverage check before the jump, the validated address used for both
-  the jump and `boot_params.code32_start`, a loader self-test on every boot, and
-  `tools/loader_entry_check.py` in the required `verify` gate).
-* **Since the fix, only synthetic images have run.**  They are ELF64 files built
-  to the CI kernel's metadata (physical `e_entry`, `phnum=5`, `PT_LOAD` segments
-  at their physical addresses) with a stub in place of the kernel:
-  `PHYSKERNEL` (an entry fetch at `0x10000000`) and `ABCDEFGH` (a
-  `startup_64`-shaped stub: `wrmsr MSR_GS_BASE`, its own CR3, a jump to the
-  kernel-map virtual alias, CR4, EFER, CR0 and a CPUID).  COM2 in both runs has
-  no `GUEST TRIPLE FAULT`, no `FATAL-HALT` and no `VM-entry failed`.  A marker
-  is not a kernel.
-* **The gating 2-CPU arm now boots the real 6.10.14 kernel.**  Run 48081617616
-  was the first green kernel-to-`/init` run, and the arm is green at `a555ded`
-  after the emulated ACPI PCI-window fix; its assertion checks the console text
-  in the run's captured frame (a CI artifact, not committed here).  The
-  x2APIC/S3 and boot-matrix Linux arms remain
-  `continue-on-error` / EXPERIMENTAL and are not part of the required gate
-  ([`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md),
-  "Still not verified").
+`linux-6.10.14.tar.xz`.  The gating 2-CPU arm boots the real 6.10.14 kernel: the
+arm is green at `a555ded`; its assertion checks the console text in the run's
+captured frame (a CI artifact, not committed here).  The x2APIC/S3 and
+boot-matrix Linux arms remain `continue-on-error` / EXPERIMENTAL and are not
+part of the required gate
+([`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md),
+"Still not verified").  There is no committed Linux frame from those runs.
 
 ### The verified Linux rows are serial, not visual
 
-For completeness, because leaving it out would make the paragraph above read as
-if Linux had never run at all:
 [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
 does record its Linux 6.10 guests reaching `/init` on the older local
 `fin`/`v57d` rigs (the OVMF and Clover 2-vCPU arms), booted as a **`bzImage`**
@@ -423,3 +397,46 @@ disagree, the image is right and the caption is the defect.
 [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+The Linux `vmlinux` path failed before entering the real kernel:
+
+* `harness/SelfTest.c` subtracted the kernel-map base from an already
+  **physical** `e_entry`.  A Linux x86-64 vmlinux is linked with
+  `ENTRY(phys_startup_64)`, so `e_entry` is `0x10000000` for
+  `CONFIG_PHYSICAL_START=0x10000000`; the loader jumped to `0x90000000`, an
+  address outside the guest's RAM and covered by no `PT_LOAD` segment, so no
+  kernel instruction was ever fetched and the guest triple-faulted:
+  `*** GUEST TRIPLE FAULT *** rip=0x90000000 rsp=0x30FF0 ...`,
+  `FATAL-HALT: code=0xEE reason=2 field=0`.  This was a harness defect, not a
+  hypervisor or kernel defect: the guest executed exactly what it was told to
+  execute.  It is fixed in commit `e83edd7` (`ElfEntryToPhysical()`, a
+  `PT_LOAD` coverage check before the jump, the validated address used for both
+  the jump and `boot_params.code32_start`, a loader self-test on every boot, and
+  `tools/loader_entry_check.py` in the required `verify` gate).
+* **Since the fix, only synthetic images have run.**  They are ELF64 files built
+  to the CI kernel's metadata (physical `e_entry`, `phnum=5`, `PT_LOAD` segments
+  at their physical addresses) with a stub in place of the kernel:
+  `PHYSKERNEL` (an entry fetch at `0x10000000`) and `ABCDEFGH` (a
+  `startup_64`-shaped stub: `wrmsr MSR_GS_BASE`, its own CR3, a jump to the
+  kernel-map virtual alias, CR4, EFER, CR0 and a CPUID).  COM2 in both runs has
+  no `GUEST TRIPLE FAULT`, no `FATAL-HALT` and no `VM-entry failed`.  A marker
+  is not a kernel.
+
+Run 48081617616 was the first green kernel-to-`/init` run, and the arm is green
+at `a555ded` after the emulated ACPI PCI-window fix.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-09 | c126c0b | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |
+| 2026-12-07 | 2b190ff | feat(banner): identity banner, graphical splash with the project logo, support page |
+| 2026-12-07 | 2f86a26 | docs(screenshots): version the boot captures and the wiki page with per-image claims |

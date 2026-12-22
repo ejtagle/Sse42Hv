@@ -69,17 +69,14 @@ canary and the AP-park KAT are listed as open in
 and the backend is Bochs-only and runtime-selected (one image; the gate installs it on AMD).  A green SVM
 bring-up run is not a KAT-parity claim.
 
-The **launched** guest is the one that matters, and it now exercises the
+The **launched** guest is the one that matters, and it exercises the
 emulator itself: the launch VMCB intercepts `#UD` (`BIT6`), so the proof
 launcher, running after `ExitBootServices`, reads `CPUID.1H:ECX[20]=0` (no
 SSE4.2) and still gets `popcnt(0x12345678)=13` and
 `crc32c(0x9ABCDEF0,0x11223344)=0x92A950E4` from the emulator, then prints
-`AP proof PASS`.  Before that fix the launch VMCB carried
-`InterceptExceptions=0`: a `POPCNT` went to the firmware's `X64 Exception Type -
-06(#UD)` dump, and **M3 demonstrated the launch, not emulation on the launched
-CPU**.  The same proof reads the pinned MADT (`enabled=1 of 2`): the guest sees
-one CPU by design, so there is no native CPU on which those instructions could
-behave differently.
+`AP proof PASS`.  In Bochs the required `boot-linux-amd` arm boots Linux
+6.10.14 to `/init` with 2 CPUs (the OS starts its own AP), so the emulation is
+exercised by a real OS-facing guest as well as by the synthetic proof.
 
 ## 2. POPCNT - 17 encodings, one table
 
@@ -300,7 +297,7 @@ and [`NOTICE`](https://github.com/ejtagle/Sse42Hv/blob/master/NOTICE).
 The gaps are the interesting part of an emulation claim, so they are listed
 rather than implied:
 
-* **The 65 nm `#UD` path now runs end to end in Bochs.**  The `boot-merom` arm
+* **The 65 nm `#UD` path runs end to end in Bochs.**  The `boot-merom` arm
   boots the launcher and the shipped image on `core2_duo_merom_t7700`, where
   SSE4.1 raises `#UD` and the emulator handles it: the measured difference is
   four extra exception exits at `ExitBootServices` (`r0=11` vs `7` on Penryn).
@@ -330,3 +327,21 @@ rather than implied:
 [`NOTICE`](https://github.com/ejtagle/Sse42Hv/blob/master/NOTICE).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* Before the launch VMCB intercepted `#UD`, it carried `InterceptExceptions=0`: a `POPCNT` went to the firmware's `X64 Exception Type - 06(#UD)` dump, and **M3 demonstrated the launch, not emulation on the launched CPU**.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-12 | 3f70745 | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-12 | 9d0e840 | kat: one vector per emulated form, and the #UD/#GP class XSAVE got wrong |
+| 2026-12-10 | 493c08e | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

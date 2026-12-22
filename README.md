@@ -25,11 +25,13 @@ CPU that looks newer than the silicon actually is.  There are **two backends in
 one image**: the **Intel VT-x** backend is the shipping one (Core 2, 45/65 nm,
 and the NetBurst family the gate admits); the **AMD-V (SVM)** backend for K8/K10
 is selected at runtime on an AuthenticAMD CPU (`hw/platform/Sse42HvBackend.h`; the CPU gate
-reads the CPUID vendor string and installs exactly one backend).  The AMD-V
-deferred launch reaches the payload marker on 1 and 2 CPUs in Bochs, and the
-launched guest intercepts `#UD`, so the emulator is active on the OS-facing CPU;
-the guest sees **one** CPU by design (the MADT and CPUID are pinned to the one
-virtualized BSP).  It has not booted an OS and has never run on a K8/K10 board.
+reads the CPUID vendor string and installs exactly one backend).  Under AMD-V
+the required `boot-linux-amd` arm boots Linux 6.10.14 to `/init` with 2 CPUs
+(the OS starts its own AP, `GUEST: online=[0-1]`), `boot-linux-amd-s3` completes
+the full S3 cycle, and the WinPE S3 / AMD-V cell is required; the launch reaches
+the payload marker on 1 and 2 CPUs in Bochs, and the launched guest intercepts
+`#UD`, so the emulator is active on the OS-facing CPU.  **No AMD board has run
+it**: the backend is Bochs-only.
 
 > The processor features this driver advertises are provided by **software
 > emulation, not by the hardware**.  `NOTICE` lists them one by one, and
@@ -110,7 +112,7 @@ done yet:
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | Intel VT-x backend | **yes** (all five profiles) | KAT `269/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and this round reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
-| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the guest sees one CPU by design (`guest_visible_cpus <= virtualized_cpus`, refused if unprovable); the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery, that a production OS honours `Enabled=0` (inferred, not measured), the VT-x LAPIC-base assumption, no OS boot, no K8/K10 board |
+| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (`SSE42HV_SVM_LAUNCH 1`; the redundant `SSE42HV_SVM_BACKEND` was deleted 2026-12-12); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required; the pre-pin 810/1164 counts moved to 809/1171, I/O only (§16.5.1) | NMI/SMI delivery beyond the measured timer path, a fourth suspend/resume cycle, the VT-x LAPIC-base assumption, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | **partly**: the KAT ran on the board and caught a bad vector (`XSAVE_LEGACY_FDP`, `V60`); the guest path's use on silicon is not independently captured |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, and the installer has not run on the board; the **menu** has, and the reported screen is analysed in `INT13_BOARD_PROBE.md` (its `[D]` page has not been photographed) |
 | VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
@@ -936,7 +938,9 @@ carries it and the CPU gate installs it on a usable AMD-V part; no K8/K10 board
 has run it (**not tested**).  The Bochs K8/K10
 arms use `turion64_tyler` and run the phases documented in
 [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md); the one-image, two-model arm is
-`rig.yml`'s `boot-amd`; no AMD board and no OS boot is claimed.
+`rig.yml`'s `boot-amd`.  The required `boot-linux-amd` / `boot-linux-amd-s3`
+arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle in
+Bochs; no AMD board has run it.
 
 **What is tested.**  Two Bochs CPU models run the driver:
 
@@ -1205,7 +1209,7 @@ required `boot-linux-2cpu` job boots a real Linux 6.10.14 guest on 2 vCPUs.
 | **VT-enable flow**, Bochs (CI run `48290850820`, job `148278215299`, commit `240d005`) | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
 | **BIOS analyser corpus**, local acceptance (`15c523a`, analysis version 5) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  Every common field is byte-identical to the version-4 baseline and the 19 new `tc_*` fields are zero on all 1288 Intel cores.  Version 5 adds Phoenix/TrustedCore: the three HP `sp48125` images decode to 34 modules (21 LZINT) each and are refused `REFUSED_TC_GATE_NOT_VM_CR` — the item token `0x0120` writes MSR `0xC0011000`, not `VM_CR`.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §15.1, `docs/TRUSTEDCORE_VTX_ANALYSIS.md` §9) |
 | **SPI reader**, Bochs `boot-spi` (`patch 0009`/`0010`) | the unmodified `VtxReadRom()` reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP); each 1 MiB dump is byte-identical to the synthetic flash (`sha256 41fc069c...fdddf`); a deliberate program opcode is refused (`docs/SPI_ROM_BACKENDS.md` §5) |
-| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, the OS-AP CPU-set pin, and the deferred launch/M3 marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; the pre-pin tree reproduced 810/1164, I/O-only boot-timing shift, §16.5.1; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)`); the launch VMCB intercepts `#UD`, so the launched guest's `POPCNT`/`CRC32` are emulated (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`) while the pinned guest-visible MADT/CPUID report one CPU; VT-x 2 CPUs also completes (`why=ebs total=155`, marker); the backend is **Bochs-only and runtime-selected** (one image, gate chooses SVM on an AuthenticAMD part), no OS booted, and no board ran it |
+| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, the OS-AP CPU-set pin, and the deferred launch/M3 marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; the pre-pin tree reproduced 810/1164, I/O-only boot-timing shift, §16.5.1; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)`); the launch VMCB intercepts `#UD`, so the launched guest's `POPCNT`/`CRC32` are emulated (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`) while the guest-visible MADT/CPUID advertise the CPUs the launch pre-staged; VT-x 2 CPUs also completes (`why=ebs total=155`, marker); the backend is **Bochs-only and runtime-selected** (one image, gate chooses SVM on an AuthenticAMD part); the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle in Bochs; no board ran it |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
 | Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |

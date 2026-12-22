@@ -20,18 +20,18 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `verify.yml` | every push + PR | the repository is internally consistent: the Bochs 18-patch and DUET 13-patch series still apply to their pinned upstream commits, `MANIFEST.sha256` parses with no duplicates, every KAT definition has a call site, every hand-written `.S` declares its x86-64 ABI, the loader does not offset a physical ELF entry again, SPDX headers and licence files are present, the pushed range has no whitespace defects | nothing is compiled or executed |
 | `verify.yml` `tools` | every push + PR | the GfxPack round trip (six faces, blob-exact and pixel-exact), the freestanding decoder, the logo aspect and the proportional layout | the colour/alpha containers, the antialiased container and the FreeType importers, which are not exercised |
 | `build.yml` | pushes to `master` + PRs | the driver compiles **warning-free** as five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`), the identity banner is present in every `.efi`, the ISA guard passes, and the DUET firmware volume rebuilds to the committed blob | the images are never booted; no PCD combination is exercised |
-| `svm-profiles.yml` | any push/PR touching `hw/svm/**` (and the files that wire it in) | the shipped (`SSE42HV_SVM_LAUNCH=0`) and launch (`=1`) profiles both compile warning-free; the shipped image contains **0** SVM instructions and the launch image exactly **8** (three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`); the guest-side SVM emulation proof is local Bochs evidence, not this job | nothing is booted; the emulator evidence is the local Bochs rig, not this job |
-| `rig.yml` | pushes to `master` + PRs | Bochs and OVMF build from pinned sources, the driver loads as a DXE driver, the KAT reports **0 failed**, the verbose guest self-test passes **in VMX non-root**, the deferred `VMLAUNCH` fires inside `ExitBootServices`, and a post-launch guest CPUID returns this hypervisor's own `Sse42HvDxe` signature, with no triple fault, VM-entry failure or reset; the GPT/ESP chain boots over ATA and OHCI USB, installs, reboots, uninstalls and refuses a FAT16 ESP, and the release image boots on the target board's PCI-VGA topology | real silicon, S3, a real OS, the DUET/CSM image, or a 2-vCPU launch |
-| `winpe.yml` | `workflow_dispatch` + nightly | a real Microsoft **WinPE** boots on an OVMF that embeds the driver and **no launcher**: OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, the Windows loader calls `ExitBootServices` under the hypervisor, and (budget permitting) WinPE user mode reports its processor count | a full Windows installation, S3, the legacy chain, or hardware |
-| `release.yml` | `workflow_run` of the three gates | the distribution gate: `gate -> image -> probe -> publish`, where `publish` needs a **passing probe**, and the probe boots the image over OHCI USB and ATA with the USB arm's ATA channels disabled | anything about a stick made from the image on a real machine |
+| `svm-profiles.yml` | any push/PR touching `hw/svm/**` (and the files that wire it in) | **one image, both back-ends**: the committed policy is `SSE42HV_SVM_LAUNCH 1` / `SSE42HV_SVM_SELFTEST 0`; the shipped image compiles warning-free and contains **exactly 8** SVM instructions (three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) plus `vmxon`/`vmlaunch`; the guest-side SVM emulation proof is local Bochs evidence, not this job | nothing is booted; the emulator evidence is the local Bochs rig, not this job |
+| `rig.yml` | pushes to `master` + PRs | Bochs and OVMF build from pinned sources, the driver loads as a DXE driver, the KAT reports **0 failed**, the verbose guest self-test passes **in VMX non-root**, the deferred `VMLAUNCH` fires inside `ExitBootServices`, and a post-launch guest CPUID returns this hypervisor's own `Sse42HvDxe` signature, with no triple fault, VM-entry failure or reset; the GPT/ESP chain boots over ATA and OHCI USB, installs, reboots, uninstalls and refuses a FAT16 ESP, and the release image boots on the target board's PCI-VGA topology | real silicon, WinPE, the release gate's own USB arms, or the DUET/CSM image |
+| `winpe.yml` | `workflow_dispatch`, nightly + push | a real Microsoft **WinPE** boots on an OVMF that embeds the driver and **no launcher**: OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, the Windows loader calls `ExitBootServices` under the hypervisor, and (budget permitting) WinPE user mode reports its processor count; the WinPE S3 cells run three suspend/resume cycles each (the flat cells complete the real SLP_EN/resume cycle) | a full Windows installation, the legacy chain, or hardware |
+| `release.yml` | `workflow_run` of the four gates | the distribution gate: `gate -> image -> probe -> publish`, where `publish` needs a **passing probe**, and the probe boots the image over OHCI USB and ATA with the USB arm's ATA channels disabled | anything about a stick made from the image on a real machine |
 | `rig.yml` `bootmenu-gpt` | per push, **required** | the GPT/ESP install path: the disk boots the chain with no stick (ATA and USB), the installer writes the committed bytes and reads them back, repair is a no-op, uninstall restores the code area, FAT16 is refused | a real Windows-created ESP, a 4K-native disk, BitLocker, or the board |
-| `rig.yml` `bootmenu-pcivga` | per push, **required** since 2026-12-08 | the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
+| `rig.yml` `bootmenu-pcivga` | per push, **required** since 2026-12-08 | the target board's **PCI-VGA** topology, where the DUET thunk triple-faulted at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
 | `rig.yml` `boot-spi` | per push, **required** | the unmodified `VtxReadRom()` reads a synthetic 1 MiB flash through ICH7, AMD SB and nVidia MCP; each dump is byte-identical and a program opcode is refused | real SPI silicon, ROM Armor, GPIO routing or part size |
 | `rig.yml` `bootmenu-vtx` | per push, **required** | the `[V]` flow in Bochs: offer, one-bit + checksum write, read-back, cold reset, both report branches and every refusal/restore arm | **no CMOS write and no `rdmsr` on a board** |
 | `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (928 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
 | `verify.yml` `vtx-enable-flow` | every push + PR | the pure decision/plan/text host test over a synthetic AMI image and a CMOS array | the adapter path on a real firmware |
-| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | a board, S3 or a real stick.  **Green at `a555ded`**: the earlier red step 11 (run 48311132498) was the emulated ACPI DSDT putting the PCI window at 3 GiB on a 1 GiB guest, not the capture path; Bochs patch `0015` fixed the model and `release` run 48332428067 published `usb-2026.12.09-a555ded` |
-| `rig.yml` x2APIC/S3 arms | per push, **EXPERIMENTAL** | the x2APIC and 2-vCPU S3 Linux boot arms | `continue-on-error`; they are not part of the required gate |
+| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | a board, S3 or a real stick.  **Green at `a555ded`** |
+| `rig.yml` x2APIC arms | per push, **EXPERIMENTAL** | the x2APIC Linux boot arm | `continue-on-error`; it is not part of the required gate |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
 green check cannot be mistaken for a board result.
@@ -117,23 +117,21 @@ blobs and the firmware's decoder still agree.  The format itself is
 [`docs/FORMAT_gfxpack.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/FORMAT_gfxpack.md);
 what is not exercised is listed in [Tools](Tools) §1.
 
-## 6. The PCI-VGA arm, and what it changed
+## 6. The PCI-VGA arm
 
 The target board's graphics is a **PCI** device (Intel G41 IGD), while every
-release-gate boot leaves the VGA on Bochs's ISA adapter - so for a long time no
-test ran the code path the board actually takes.  DUET's
+release-gate boot leaves the VGA on Bochs's ISA adapter.  DUET's
 `BiosVideoThunkDxe` binds only to a PCI VGA and calls the VGA BIOS `INT 10h`
 through a 16-bit thunk; with `slot1=pcivga` the thunk's return path popped an
-uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS.  The mechanism was
+uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS.  The mechanism is
 confirmed by instrumenting the word and by a seeding A/B (`0x0102` faults,
-`0x0202` does not), fixed in DUET patch 0007, and the same image that used to
-reset-loop now reaches the menu and boots a payload
+`0x0202` does not), fixed in DUET patch 0007, and the fixed image reaches the
+menu and boots a payload
 ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 
 `rig.yml` `bootmenu-pcivga` boots the release-candidate image in that topology
 and requires the menu/driver/KAT markers while forbidding `GUEST TRIPLE FAULT`.
-`docs/CI.md` labels it EXPERIMENTAL, and the ISA release gate remains the
-required coverage.  The arm proves the
+The arm is a required per-push gate.  It proves the
 **topology** is exercised, not that the board's own VGA BIOS returns the same
 way - that has never been observed.  See [Limitations](Limitations).
 
@@ -143,17 +141,19 @@ way - that has never been observed.  See [Limitations](Limitations).
   row in
   [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
   stays exactly as it is; CI adds emulated evidence only.
-* **A booted OS in the required gate.**  `verify` and `build` have no guest OS.
-  `rig` does include the gating `boot-linux-2cpu` arm, which is green at
-  `a555ded`; a real OS also appears in the experimental arms and in the
-  manual/nightly `winpe` arm.
+* **A booted OS outside the gated arms.**  `verify` and `build` have no guest
+  OS.  `rig` includes the gating `boot-linux-2cpu` arm, which is green at
+  `a555ded`, and the gating Linux S3 arms; `winpe` is a required gate.  The
+  x2APIC arm and the boot-matrix cells are experimental.
 * **The Linux arms.**  `boot-linux-2cpu` is **gating** and green at `a555ded`;
-  the x2APIC and S3 arms and the boot-matrix cells are `continue-on-error` and
-  still red or unproven.  A green `bootmenu-linux` cell would prove the *chain
-  and ordering*, not a kernel boot.
+  the Linux S3 arms are **gating** and green with three cycles each; the x2APIC
+  arm and the boot-matrix cells are `continue-on-error`.  The `bootmenu-linux`
+  cell is `continue-on-error` and green since run **50944103694**; it proves the
+  *chain and ordering* through `Run /init` and `GUEST: DONE`, not the required
+  gate.
 * **S3 on silicon**, and S3 in the boot-menu cells: the boot-menu image is a
   one-vCPU configuration, and the project's rule is that an S3 arm must be the
-  2-vCPU configuration, so S3 stays the (experimental) OVMF arm's business.
+  2-vCPU configuration, so S3 stays the OVMF arms' business.
 * **Clover as a CI boot environment.**  The Clover legacy-BIOS chain exists as
   local rig work only; no CI job boots Clover.
 * **USB transport on silicon.**  The release gate's USB arms and the required
@@ -238,3 +238,34 @@ flow's offer says it is best-effort
 [`.github/workflows/`](https://github.com/ejtagle/Sse42Hv/tree/master/.github/workflows).
 
 *Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
+
+## Document history
+
+Notes moved from the body:
+
+* the shipped (`SSE42HV_SVM_LAUNCH=0`) and launch (`=1`) profiles both compile warning-free; the shipped image contains **0** SVM instructions and the launch image exactly **8** (three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
+* the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS.
+* **Green at `a555ded`**: the earlier red step 11 (run 48311132498) was the emulated ACPI DSDT putting the PCI window at 3 GiB on a 1 GiB guest, not the capture path; Bochs patch `0015` fixed the model and `release` run 48332428067 published `usb-2026.12.09-a555ded`.
+* the x2APIC and 2-vCPU S3 Linux boot arms were `continue-on-error`; they were not part of the required gate.
+* For a long time no test ran the code path the board actually takes: every release-gate boot left the VGA on Bochs's ISA adapter.
+* The mechanism was confirmed by instrumenting the word and by a seeding A/B (`0x0102` faults, `0x0202` does not), fixed in DUET patch 0007, and the same image that used to reset-loop now reaches the menu and boots a payload.
+* `docs/CI.md` labelled the PCI-VGA arm EXPERIMENTAL, and the ISA release gate remained the required coverage.
+* **A booted OS in the required gate.**  `verify` and `build` have no guest OS.  `rig` did include the gating `boot-linux-2cpu` arm, which is green at `a555ded`; a real OS also appeared in the experimental arms and in the manual/nightly `winpe` arm.
+* **The Linux arms.**  `boot-linux-2cpu` is **gating** and green at `a555ded`; the x2APIC and S3 arms and the boot-matrix cells are `continue-on-error` and still red or unproven.  A green `bootmenu-linux` cell would prove the *chain and ordering*, not a kernel boot.
+* S3 stayed the (experimental) OVMF arm's business.
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-10 | 493c08e | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-10 | 1debd79 | docs(svm): record the post-merge 1164 fingerprint, its bisected cause and the SVM limits |
+| 2026-12-09 | c126c0b | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 243ddec | docs: record the measured CI result and correct the Linux arm status |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-07 | cc4e53f | docs(ci): count KAT rows from the code, and gate the GPT/ESP and PCI-VGA jobs |
+| 2026-12-07 | a35e401 | docs(wiki): the guided tour - Home, architecture, instructions, boot chain |

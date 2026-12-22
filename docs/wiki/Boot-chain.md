@@ -132,9 +132,9 @@ reaching the menu:
   controllers, USB mass storage, SATA/AHCI/ATA/SCSI and ISA floppy drivers are
   removed from the FV.  The standard `DiskIo -> Partition -> FAT` stack
   therefore mounts the volume the BIOS booted from through the only path the
-board has ever proved, with no native stack to disagree about it; 0003's
-single-drive `BiosBlockIoDxe` is retained in the series for provenance and is
-not in the FV;
+  board has ever proved, with no native stack to disagree about it; 0003's
+  single-drive `BiosBlockIoDxe` is retained in the series for provenance and is
+  not in the FV;
 * **0006**, the BDS EndOfDxe signal.  Without it `SecurityStubDxe`'s
   third-party-image deferral rejects every image outside the DUET firmware volume
   with `EFI_ACCESS_DENIED`, which includes `\Sse42HvDxe.efi` on the ESP - so the
