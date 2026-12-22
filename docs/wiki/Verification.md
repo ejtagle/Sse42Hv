@@ -31,7 +31,7 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (928 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
 | `verify.yml` `vtx-enable-flow` | every push + PR | the pure decision/plan/text host test over a synthetic AMI image and a CMOS array | the adapter path on a real firmware |
 | `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | a board, S3 or a real stick.  **Green** |
-| `rig.yml` x2APIC arms | per push, **EXPERIMENTAL** | the x2APIC Linux boot arm | `continue-on-error`; it is not part of the required gate |
+| `rig.yml` `boot-linux-x2apic`, `boot-linux-x2apic-s3` | per push, **required** | the Linux guest on the x2APIC profile: kernel `x2apic: enabled by BIOS`, type-9-only MADT, and three ACPI S3 cycles on the same profile | real hardware; x2APIC under Windows (it needs an IOMMU this machine has not) |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
 green check cannot be mistaken for a board result.
@@ -143,11 +143,11 @@ way - that has never been observed.  See [Limitations](Limitations).
   stays exactly as it is; CI adds emulated evidence only.
 * **A booted OS outside the gated arms.**  `verify` and `build` have no guest
   OS.  `rig` includes the gating `boot-linux-2cpu` arm, which is green, and the
-  gating Linux S3 arms; `winpe` is a required gate.  The
-  x2APIC arm and the boot-matrix cells are experimental.
+  gating Linux S3 arms; `winpe` is a required gate.  The boot-matrix cells are
+  experimental.
 * **The Linux arms.**  `boot-linux-2cpu` is **gating** and green;
-  the Linux S3 arms are **gating** and green with three cycles each; the x2APIC
-  arm and the boot-matrix cells are `continue-on-error`.  The `bootmenu-linux`
+  the Linux S3 arms are **gating** and green with three cycles each, and the
+  x2APIC Linux boot and x2APIC+S3 arms are gating too.  The `bootmenu-linux`
   cell is `continue-on-error` and green; it proves the
   *chain and ordering* through `Run /init` and `GUEST: DONE`, not the required
   gate.
@@ -261,6 +261,7 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |

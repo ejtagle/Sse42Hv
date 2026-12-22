@@ -502,7 +502,9 @@ CountMadtEntries (
 {
   long           Len;
   uint8_t        *Table = (uint8_t *)g_buf;
-  size_t         Pos    = 36;
+  // The MADT body starts after the 36-byte ACPI header plus its own 8-byte
+  // header (Local APIC Address + Flags): entry list offset is 44, not 36.
+  size_t         Pos    = 44;
   uint32_t       TableLen;
   unsigned int   Count0 = 0;
   unsigned int   Count9 = 0;
@@ -511,14 +513,14 @@ CountMadtEntries (
   *Type9 = -1;
 
   Len = ReadFile ("/sys/firmware/acpi/tables/APIC", g_buf, 65536);
-  if ((Len < 36) || (Table[0] != 'A') || (Table[1] != 'P') || (Table[2] != 'I') ||
+  if ((Len < 44) || (Table[0] != 'A') || (Table[1] != 'P') || (Table[2] != 'I') ||
       (Table[3] != 'C'))
   {
     return;
   }
 
   TableLen = *(uint32_t *)(Table + 4);
-  if ((TableLen < 36) || (TableLen > (uint32_t)Len)) {
+  if ((TableLen < 44) || (TableLen > (uint32_t)Len)) {
     return;
   }
 

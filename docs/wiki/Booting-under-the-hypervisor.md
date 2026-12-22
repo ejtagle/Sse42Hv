@@ -274,9 +274,9 @@ Nothing below is a Linux boot image, and nothing here should be read as one.
 The Linux arms of the CI rig boot a raw ELF64 `vmlinux` built from
 `linux-6.10.14.tar.xz`.  The gating 2-CPU arm boots the real 6.10.14 kernel: the
 arm is green; its assertion checks the console text in the run's
-captured frame (a CI artifact, not committed here).  The x2APIC/S3 and
-boot-matrix Linux arms remain `continue-on-error` / EXPERIMENTAL and are not
-part of the required gate
+captured frame (a CI artifact, not committed here).  The x2APIC Linux boot and
+x2APIC+S3 arms are gating; the boot-matrix Linux cell remains
+`continue-on-error` / EXPERIMENTAL and is not part of the required gate
 ([`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md),
 "Still not verified").  There is no committed Linux frame from those runs.
 
@@ -437,6 +437,7 @@ at `a555ded` after the emulated ACPI PCI-window fix.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |

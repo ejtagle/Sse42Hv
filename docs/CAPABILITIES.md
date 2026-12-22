@@ -16,8 +16,8 @@ instruction of the driver entry and the driver runs from it
 (`VmxHostRelocateSelfEarly` / `SvmHostAdoptImageCopy`).  **No row is upgraded
 to board evidence: there is still no AMD machine.**  The release gate requires
 **four** green per-push gates for the same commit (`verify`, `build`, `rig`,
-`winpe`); `boot-linux-x2apic` and the boot-menu Linux arm stay
-`continue-on-error` (the boot-menu Linux arm is green).  The hides are
+`winpe`); the boot-menu Linux arm stays `continue-on-error` (it is green); the
+Linux x2APIC boot and x2APIC+S3 arms are gating.  The hides are
 classified by the four-state taxonomy
 (publish / hide-for-performance / hide-for-conflict / absent), and board results
 that exist are labelled as such instead of being folded into the emulation
@@ -354,8 +354,9 @@ if any manifest label did not pass, and `tools/kat_form_coverage.py` fails the
   [`docs/SVM_DESIGN.md`](SVM_DESIGN.md) §15.12-§16.5.
 * **The gates:** the release gate requires **four** green per-push gates for the
   same commit - `verify`, `build`, `rig` and `winpe` (`docs/CI.md`, "The
-  four-gate release").  Still `continue-on-error`: `boot-linux-x2apic` and the
-  boot-menu Linux arm.  Source: `.github/workflows/`, `docs/CI.md`.
+  four-gate release").  Still `continue-on-error`: the boot-menu Linux arm.
+  The Linux x2APIC and x2APIC+S3 arms are gating.  Source: `.github/workflows/`,
+  `docs/CI.md`.
 
 ## 4. What "emulation-proven" does not mean
 
@@ -501,6 +502,7 @@ row is upgraded to board evidence: there is still no AMD machine.**
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |

@@ -172,10 +172,9 @@ final answer, not an open TODO.
 * **The native UEFI boot of an installed ESP** - a design consequence of the
   files the installer writes, not a measured arm; no UEFI firmware has been
   pointed at an installed disk.
-* **The CI Linux and WinPE boot arms** - the 2-CPU Linux arm is
-  gating and green.  The x2APIC arms remain EXPERIMENTAL
-  (`continue-on-error`) and red or unproven.  A green required gate is green on
-  the launcher arm while those are red.
+* **The CI Linux and WinPE boot arms** - the 2-CPU Linux arm, the Linux S3
+  arms and the x2APIC Linux boot and x2APIC+S3 arms are gating and green; the
+  boot-matrix cells remain `continue-on-error`.
 * **The VT-enable flow on a board** - no CMOS write and no `rdmsr(0x3A)` or
   `rdmsr(0xC0010114)` confirmation has been made.  The flow is best-effort by
   design: a firmware that rejects the bit reverts it, and the next boot says so.
@@ -226,6 +225,7 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

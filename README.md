@@ -1128,7 +1128,9 @@ tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
 from `hw/ci/guest/init.c`.  The 2-CPU arm is **gating**: the real kernel boots
 under VMX to `/init`, brings both vCPUs up and the guest prints `GUEST: DONE`;
 the arm asserts the console text is *in* the captured frame (`docs/CI.md`,
-"The Linux guest booted").  The x2APIC arms are `continue-on-error`/EXPERIMENTAL.
+"The Linux guest booted").  The x2APIC arms are gating too: `boot-linux-x2apic`
+(the kernel on the x2APIC profile with a type-9-only MADT) and
+`boot-linux-x2apic-s3` (three ACPI S3 cycles on that profile).
 
 The loader and rig that make the Linux guest boot are described in `docs/CI.md`
 ("The Linux guest booted").  In the current tree the kernel is built with
@@ -1548,6 +1550,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
