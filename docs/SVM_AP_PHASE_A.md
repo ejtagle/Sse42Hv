@@ -143,7 +143,8 @@ caller of the park changed.
 this branch tip (the tree that also carries the derived stub placement) with
 `prepare-ovmf.ps1 -Variant launcher -SvmLaunch` against edk2
 `556dcfb466e9f05affeaff881d738807f8156d3c`.  The
-staged `SvmBuildFlags.h` is `SSE42HV_SVM_LAUNCH=1`; the CI launcher was built
+build contains the AMD-V back-end (`SSE42HV_SVM_LAUNCH` is fixed at 1); the CI
+launcher was built
 with its test-only
 `CI_LAUNCHER_AP_PROOF=1` (committed default 0).  Bochs 3.1, local MSVC build,
 `BX_SUPPORT_SVM 1`, `cpu: count=2, model=turion64_tyler`.  The first validated
@@ -339,6 +340,7 @@ deliberately does not attempt it.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
 | 2026-12-10 | fae0b36 | docs(svm): correct the intercept-word numbering and record why there is no STARTUP exit |

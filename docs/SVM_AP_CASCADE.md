@@ -452,15 +452,10 @@ exits:
 
 ## 5. Profiles, invariants, blobs
 
-* Shipped `prod`: **632,736 B**, **0** SVM instructions, unchanged in bytes
-  from the pre-change baseline at this base (sha256
-  `9264DD34434F88073EB6D9592BE21778C7A6304C83E178F8F96E872610CFE354`) - the
-  cascade is compiled out with `SSE42HV_SVM_LAUNCH=0`.
-* Launch `prod` (`-SvmLaunch`): **720,800 B**, **exactly 8** SVM instructions
-  (3 `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) - the same
-  count as before the change.  The size grew by **+9,056 B** versus the
-  documented launch baseline (711,744 B at `docs/SVM_AP_PHASE_A.md` section 4;
-  the image embeds a build id, so the byte count is not a stable fingerprint).
+* Every profile builds the one image with `SSE42HV_SVM_LAUNCH` fixed at 1: the
+  shipped image contains **exactly 8** SVM instructions (3 `vmrun`, plus
+  `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).  The cascade is compiled in;
+  no build sets `SSE42HV_SVM_LAUNCH` to 0 or drops the AMD-V back-end.
 * `SvmApVerifyLaunchInvariant` and `SvmApFailClosed` are unchanged in meaning;
   no `STGI` was added to the AP park path; GIF/EFER.SVME semantics unchanged.
 * `hw/blobs` is untouched (the DUET volume is unaffected; the cascade is
@@ -541,6 +536,7 @@ COM2 stream is ~17 KB per run and is not committed).
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |

@@ -142,13 +142,13 @@ way - that has never been observed.  See [Limitations](Limitations).
   [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
   stays exactly as it is; CI adds emulated evidence only.
 * **A booted OS outside the gated arms.**  `verify` and `build` have no guest
-  OS.  `rig` includes the gating `boot-linux-2cpu` arm, which is green at
-  `a555ded`, and the gating Linux S3 arms; `winpe` is a required gate.  The
+  OS.  `rig` includes the gating `boot-linux-2cpu` arm, which is green, and the
+  gating Linux S3 arms; `winpe` is a required gate.  The
   x2APIC arm and the boot-matrix cells are experimental.
-* **The Linux arms.**  `boot-linux-2cpu` is **gating** and green at `a555ded`;
+* **The Linux arms.**  `boot-linux-2cpu` is **gating** and green;
   the Linux S3 arms are **gating** and green with three cycles each; the x2APIC
   arm and the boot-matrix cells are `continue-on-error`.  The `bootmenu-linux`
-  cell is `continue-on-error` and green since run **50944103694**; it proves the
+  cell is `continue-on-error` and green; it proves the
   *chain and ordering* through `Run /init` and `GUEST: DONE`, not the required
   gate.
 * **S3 on silicon**, and S3 in the boot-menu cells: the boot-menu image is a
@@ -243,7 +243,6 @@ flow's offer says it is best-effort
 
 Notes moved from the body:
 
-* the shipped (`SSE42HV_SVM_LAUNCH=0`) and launch (`=1`) profiles both compile warning-free; the shipped image contains **0** SVM instructions and the launch image exactly **8** (three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`).
 * the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS.
 * **Green at `a555ded`**: the earlier red step 11 (run 48311132498) was the emulated ACPI DSDT putting the PCI window at 3 GiB on a 1 GiB guest, not the capture path; Bochs patch `0015` fixed the model and `release` run 48332428067 published `usb-2026.12.09-a555ded`.
 * the x2APIC and 2-vCPU S3 Linux boot arms were `continue-on-error`; they were not part of the required gate.
@@ -256,9 +255,11 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
 | 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review; the shipped profile carries both back-ends and exactly 8 SVM instructions (three `vmrun` plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) |
 | 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
 | 2026-12-10 | 493c08e | docs: state the launch #UD fix, the OS-AP CPU pin, and the moved fingerprints |
 | 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |

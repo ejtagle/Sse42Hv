@@ -221,18 +221,13 @@ fallback design is PAUSE-only, which the measured post-SIPI loop supports
 
 ## 6. Profiles, invariants, and what a K8 board must confirm
 
-### Profiles (this tree, measured)
+### Profiles
 
-| profile | bytes | SVM instructions | vmrun |
-|---|---:|---:|---:|
-| shipped (`SSE42HV_SVM_LAUNCH=0`) | 632,000 | **0** | 0 |
-| launch (`-SvmLaunch`) | 712,480 | **8** | 3 |
-
-The launch image grew by **+1,504 B** over the Phase A park tip (710,976 B):
-the ICR state machine, its strings, the extended AP status record and the
-launcher test.  (This worktree built the SVM back-end out with
-`SSE42HV_SVM_LAUNCH`; the shipped image now carries both back-ends and 8 SVM
-instructions, `docs/CAPABILITIES.md`.)
+Every profile builds the one image with `SSE42HV_SVM_LAUNCH` fixed at 1; the
+shipped image contains **exactly 8** SVM instructions (three `vmrun`, plus
+`vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) and the VT-x instructions
+(`docs/CAPABILITIES.md`).  `-SvmSelftest` changes which tests run, not which
+back-end is built.
 
 ### Guest-visible CPU count
 
@@ -274,9 +269,10 @@ MSRPM path must be used instead.
 ## 7. Reproduction
 
 ```powershell
-# profiles (shipped 0 SVM, launch 8)
+# one image, both back-ends: every profile contains 8 SVM instructions
 .\.github\scripts\build-profiles.ps1 -EdkRoot <edk2> -RepoRoot . `
     -OutDir out\icr-prod -Profiles prod
+# the evidence build: same image, M1..M3c cascade enabled
 .\.github\scripts\build-profiles.ps1 -EdkRoot <edk2> -RepoRoot . `
     -OutDir out\icr-launch -Profiles prod -SvmLaunch
 
@@ -372,6 +368,7 @@ loop - a fraction of the run.  One clock exit was enough.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |

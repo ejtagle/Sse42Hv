@@ -47,26 +47,24 @@ than a lost round.
 
 - Tested board: **ASUS P5G41T-M LX, E7500 (Penryn core), G41 + ICH7, AMI legacy
   BIOS, no UEFI, no serial port. This is the Intel VT-x board.**
-- **One image, both back-ends** (2026-12-12). `hw/svm/SvmBuildFlags.h` sets
-  `SSE42HV_SVM_LAUNCH 1` (`SSE42HV_SVM_BACKEND` was deleted 2026-12-12: pinned
-  to 1 by the same `#error` and read only by a dead OR term and a `DEBUG()`
-  field) and `#error`s on a build that drops the back-end; the CPU gate
-  (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
+- **One image, both back-ends.**  `hw/svm/SvmBuildFlags.h` fixes
+  `SSE42HV_SVM_LAUNCH 1` (the header `#error`s on any build that sets it to 0)
+  and `SSE42HV_SVM_SELFTEST 0`; no supported build drops the AMD-V back-end.
+  The CPU gate (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
   `hw/platform/DxeMain.c`) picks the backend at runtime from the CPUID vendor string:
   GenuineIntel -> VT-x, AuthenticAMD -> SVM, anything else -> a named refusal.
-  The shipped profile is therefore **no longer "0 SVM instructions"**: it
-  contains **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`)
-  plus the VT-x instructions. That number is measured, not asserted from memory
-  (`docs/CI.md`, "the one-image gate").
+  The shipped profile contains **8** SVM instructions (three `vmrun`, `vmmcall`,
+  `vmload`, `vmsave`, `stgi`, `clgi`) plus the VT-x instructions. That number
+  is measured, not asserted from memory (`docs/CI.md`, "the one-image gate").
 - On the board the gate selects VT-x, so `SvmEnable()` is never reached and the
   SVM entry counter stays 0; on an AMD part `VmxInitializeForCpu()` is never
   reached and the VMX counter stays 0. Each back-end also refuses by name if it
   is entered when it is not the selected one. Both facts are measured in Bochs
   on `core2_penryn_t9600` and `turion64_tyler` (`docs/logs/two-model-*.txt`).
 - Therefore **a real defect in SVM code still cannot explain a symptom on that
-  board** - now because the runtime gate never selects the SVM path, not because
-  the code was compiled out. A whole round was lost to concluding the opposite
-  about `HLT` (`docs/SVM_HLT_RESUME.md` "Scope"; `docs/SVM_DESIGN.md` §18).
+  board**: the runtime gate never selects the SVM path.  The history of the
+  earlier misattribution and the `HLT` round is in `docs/SVM_HLT_RESUME.md`
+  "Scope" and `docs/SVM_DESIGN.md` section 18.
 - **Rule.** Before attributing a symptom to code, establish which backend ran on
   the machine that showed it: board vs rig, the gate's own
   `[Sse42Hv] backend: ... SELECTED=` line, and the refusal record. If the
@@ -328,6 +326,7 @@ the reader to reconstruct the state themselves; that is unacceptable.  Rules:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Added the documentation policy (§11); history table added. |
 | 2026-12-21 | `8fc59c5` | AGENTS.md: documentation policy - current state up front, history at the end |
 | 2026-12-21 | `8e166e8` | AGENTS.md: merge verified work into master - do not let it linger on a task branch |

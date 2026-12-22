@@ -85,9 +85,10 @@ Three consequences:
   instructions gated by `EFER.SVME` and the SVM CPUID bit. They are allowed
   by the guard for the same reason VMX instructions are allowed: the product
   is a hypervisor and the gate proves the CPU's virtualization extension is
-  present before the instruction can run. **One image, both back-ends**: since
-  2026-12-12 the shipped profile always assembles the SVM wrappers
-  (`SSE42HV_SVM_LAUNCH 1`), so a prod image contains the six SVM mnemonics
+  present before the instruction can run. **One image, both back-ends**: the
+  shipped profile always assembles the SVM wrappers
+  (`SSE42HV_SVM_LAUNCH` is fixed at 1; a build that sets it to 0 is a compile
+  error), so a prod image contains the six SVM mnemonics
   (measured: **8** instructions - three `vmrun`, `vmmcall`, `vmload`, `vmsave`,
   `stgi`, `clgi` - plus the VMX instructions).  What keeps them safe is the
   runtime selection, not their absence: on a GenuineIntel CPU the gate selects
@@ -404,6 +405,7 @@ exits 1 and prints all 13 guest probes, e.g.
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
 | 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
 | 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |

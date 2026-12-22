@@ -4,7 +4,8 @@
 proved in Bochs on both resume branches and gated into CI; every S3 test now
 runs three suspend/resume cycles (`fd88f7d`).  One image carries both back-ends
 and the CPU gate selects one at runtime from the CPUID vendor string
-(`SSE42HV_SVM_BACKEND` was deleted; it gated nothing).  Current status:
+(`SSE42HV_SVM_LAUNCH` is fixed at 1; no build can drop the AMD-V back-end).
+Current status:
 [`docs/CAPABILITIES.md`](CAPABILITIES.md).  The record below is dated
 2026-12-11 and describes the fix as first built.
 
@@ -351,6 +352,7 @@ Still Bochs-only: the synthetic arm's PI/legacy chains, the Linux guest and the
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
 | 2026-12-20 | 43c46a1 | winpe: require the flat S3 cells; assert the flat AMD-V cell in SVM mode |

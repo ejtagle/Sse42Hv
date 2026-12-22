@@ -3,8 +3,8 @@
 **Outcome (current state, 2026-12-21):** AMD-V S3 with every AP is proved in
 Bochs and gated into CI; every S3 test now runs three suspend/resume cycles
 (`fd88f7d`, run 50714417951).  One image carries both back-ends and the CPU
-gate selects one at runtime from the CPUID vendor string
-(`SSE42HV_SVM_BACKEND` was deleted; it gated nothing).  Current status:
+gate selects one at runtime from the CPUID vendor string (`SSE42HV_SVM_LAUNCH`
+is fixed at 1; no build can drop the AMD-V back-end).  Current status:
 [`docs/CAPABILITIES.md`](CAPABILITIES.md).  The record below is dated
 2026-12-11 and describes the fix as first built.
 
@@ -220,7 +220,8 @@ cannot disable the hook either.
 
 Rig (all artefacts under `work\Sse42HvDxe\tmp\s3aps`): OVMF/CLANGPDB built by
 `prepare-ovmf.ps1` with the private `s3launcher` variant (xAPIC, S3 PCDs TRUE,
-wake ports TRUE), the driver staged with `SSE42HV_SVM_LAUNCH=1`, the CI launcher extended with a test-only S3
+wake ports TRUE), the driver built with the always-on AMD-V back-end
+(`SSE42HV_SVM_LAUNCH` is fixed at 1), the CI launcher extended with a test-only S3
 block (`CI_LAUNCHER_S3`, default 0 in the committed image) and a real-mode
 resume blob (`hw/ci/launcher/CiS3Resume.nasm`).  Bochs 3.1.devel, locally
 patched harness series (patches 0001-0015; **no** patch 0016), `BX_SUPPORT_SVM
@@ -433,6 +434,7 @@ here.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-21 | c88ea48 | docs: three suspend/resume cycles in every S3 test - all four cells green on fd88f7d |
 | 2026-12-20 | 91440b3 | docs: flat WinPE AMD-V S3 passes on 10b8e22 - wake selector + host NMI gate on resume |

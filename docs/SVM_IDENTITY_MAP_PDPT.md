@@ -1,5 +1,9 @@
 # The SVM identity-map PDPT fix: a 3-GiB block in the wrong 1-GiB window (2026-12-16)
 
+> **Historical record (fixed defect).**  This page records the 2026-12-16
+> diagnosis and fix; for the current state see
+> [`CAPABILITIES.md`](CAPABILITIES.md) and [`CI.md`](CI.md).
+
 **Result in one line:** the WinPE AMD-V cell died at driver entry because
 `SvmM3aBuildPageTables()` mapped only `PDPT[0]`, while the per-CPU block sat at
 `0xBFB48000` - 1-GiB window **2** of the 32-bit PAE guest's own page tables.
@@ -504,6 +508,7 @@ through the normal refusal path.  This does not change the WinPE diagnosis
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
 | 2026-12-17 | 8d2a3e5 | docs: correct the WinPE VT-x regression boundary - it starts at edc9179 |
