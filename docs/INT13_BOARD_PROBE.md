@@ -1,5 +1,7 @@
 # The INT13 volume probe, and what the board's 99f0f05 screen actually said
 
+**Outcome: the board's INT13 enumeration did work.**  The `self-only` verdict on the 99f0f05 screen proves a drive was published, read and its FAT32 volume scanned; the empty table was a presentation defect (the generic timeout message overwriting the specific verdict, and the `INT13: disk ...` trace repainted away), now answered by the `[D]` page and the `VOLDIAG` handle counts.
+
 Round 2026-12-09.  This page answers the volume-enumeration report from the
 ASUS P5G41T-M LX, records what is proved and what is still inferred, and
 describes the `[D]` page that ends the guessing.
@@ -182,7 +184,7 @@ exposed.  The user-facing text therefore says so:
   inserted (R re-walks only)`;
 * the key legend and the key hint call it **Re-walk**, not Rescan;
 * the timeout keeps the headless marker `no bootable media - the timeout
-  expired` but no longer prints "No media found" when a volume was found.
+  expired` and does not print "No media found" when a volume was found.
 
 The probe is the measurement; the message is the honest instruction.
 
@@ -290,8 +292,17 @@ it.
 
 **What the volume list looks like:**
 
-| producers | list |
-|---|---|
-| INT13 only (**what ships**) | one volume per BIOS drive number; the boot stick and the internal disk each appear once |
-| native only | one volume per native driver; the BIOS drive-number mapping is irrelevant |
-| both | **duplicates unless the content match above runs first**; that configuration is why the guard exists and is not shipped |
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 2a56b09 | duet: publish a sane BlockSize for a no-media USB LUN |
+| 2026-12-10 | 3ba9799 | duet: publish no-media LUNs as empty, refuse short FAT BPB |
+| 2026-12-10 | 55f5618 | fix(duet): keep the diagnostic report visible after BDS leaves VGA text |
+| 2026-12-10 | 0072853 | duet: ship patch 0013 and rebuild the FV/loader blobs |
+| 2026-12-09 | bbc622f | docs(int13): cite the landed volume and the structural producer guard |
+| 2026-12-09 | 0a75c47 | diag(int13): never read a floppy-type drive; guard the FV's single block producer |
+| 2026-12-09 | 309e0a8 | diag(bootmenu): only the test build resets drives; shipped boot does the read-only first pass |
+| 2026-12-09 | f162061 | diag(bootmenu): probe INT13 before VMXON; [D] only displays the stored table |
+| 2026-12-09 | 70d24a7 | diag(bootmenu): name the four volume failures, probe INT13 live, stop promising a rescan can hotplug |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

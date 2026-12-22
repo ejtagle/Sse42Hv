@@ -25,7 +25,7 @@ measured here.
 | Does the analyser exist and answer? | **Yes.** Eleven ASUS/AMI images: all eleven answer *extended CMOS index `0x2A`, bit 7, mask `0x0080`, checksum `0x3E/0x3F` over `0x37–0xF5` (121 bytes summed, 76 exclusions)*. Ten are independently confirmed by `known-boards.json`; 1101 is not in the table and is labelled *derived, not confirmed* (§3). |
 | Is the C LH5 decoder a port or a re-implementation? | **A port, proved byte-identical**: 231 parts across the eleven images decode to identical bytes under `hw/bios/vtx_rom_analyse.c` and `tools/bios/lh5.py`, and both reject the same 5 chain entries (§4). |
 | Award/Phoenix: is the item derivable from the ROM alone? | **Yes, on two layouts.** The analyser decodes `_EN_CODE.BIN` (type `0x4029`) with its own LH5 decoder and turns the VT title into an `(index, group)` selector. It then finds the 25-byte records either in `_ITEM.BIN` (type `0x40B5`, the Dell layout) **or** in the F-segment half of the `0x5000` System BIOS member (the Gigabyte layout), following that image's own page table: the pointer is at member offset `0x1F85D` (F000:F85D). Both Dell images answer `cmosIndex 0x44`/mask `0x0010`/bit 4; the Gigabyte builds answer `0x1B`/`0x0004`/bit 2 from an embedded record whose covering loop is the logical `0x10–0x2D` window. An F-segment dump is still preferred when supplied (§5). |
-| Why is Award cheap and AMI expensive? | **Verified.** The 25-byte records are not in the raw ROM *as plain bytes* — they are inside the LH5 `_ITEM.BIN` member, whose label references are `(index, group)` selectors into the LH5 `_EN_CODE.BIN` pool — so Award needs the same C decoder AMI does, applied twice. The old "Award needs no expander" reading was wrong about where the records live. §2 and §5. |
+| Why is Award cheap and AMI expensive? | **Verified.** The 25-byte records are not in the raw ROM *as plain bytes* — they are inside the LH5 `_ITEM.BIN` member, whose label references are `(index, group)` selectors into the LH5 `_EN_CODE.BIN` pool — so Award needs the same C decoder AMI does, applied twice. §2 and §5. |
 | Can the reader be tested? | **The protocols can, the silicon cannot.** Rung 0-3 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; all three SPI rungs have also been executed in Bochs (patch 0009 for ICH7, patch 0010 for AMD SB and nVidia MCP) and the unmodified reader's 1 MiB dump hashes equal the backing flash.  The first execution on real hardware is still on the board (§6). |
 | What does CI cover? | The analyser's whole path on **generated fixtures**, every refusal, the C-vs-Python LH5 differential, and the read ladder against the mock. It cannot cover the real ROMs (not redistributable) or silicon (§7). |
 | Does it handle AMD-V (SVM) too? | **Yes, since version 4.** The second target is **`VM_CR`, MSR `0xC0010114`** (bit 4 `SVMDIS`, bit 3 `LOCK`), its setup gate and that item's CMOS byte/bit. Real K8/K10 images answer: M2A-VM 5001/2302 extended `0x18`/0, M3A32-MVP Deluxe `0x4D`/1, Crosshair 1207 `0x43`/0. A BIOS that never writes `VM_CR` is the positive **`NO_GATE`** answer, not a refusal. See [`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md). |
@@ -125,8 +125,8 @@ true in different ways for the two cores. It was checked, not assumed.
   `pointerToHeader`/`pointerToHelp` resolve *as offsets* — but the resolution
   test was the wrong one for this core: the fields are `(index, group)`
   selectors into the `_EN_CODE.BIN` string pool, so no offset test can pass.
-  **[corrected by §6.2 of the Award document; the table is 25 bytes and
-  resolves 308/308]**
+  **[proved — §6.2 of the Award document; the table is 25 bytes and resolves
+  308/308]**
 * **So the analyser decodes the member, then reads the records.** `_ITEM.BIN`
   (module id `0x40B5`) decodes to 7,840 / 7,872 bytes; the setup engine's own
   page-boundary table (`F000:0AB3` in the decoded `0x5000` component) gives the
@@ -318,9 +318,9 @@ The four 1 MiB-class Gigabyte builds answer this way, with the item byte
 (`giga_8i945gmbx`, `giga_945ps3`) were round-6 `REFUSED_AWARD_NO_CHECKSUM`;
 round 7 found that their loop reads CMOS through a `mov sp; jmp helper` thunk
 (helper at `0x6A144` contains `E6 70 … E4 71 … C3`), so the same derivation
-applies and both now answer from their embedded record.  §6.3 of the Award
-trace has the six original rows; the round-7 corpus report §12.2.1 has the
-corrected reading.
+applies and both answer from their embedded record.  §6.3 of the Award
+trace has the six rows; the round-7 corpus report §12.2.1 has the current
+reading.
 
 There can be **two** Award loops, and the item picks the one that covers its
 byte.  Many boards carry a second 0x40–0x7C window (raw 0xC0…0xFB, stored at
@@ -846,8 +846,8 @@ images and the vendor/forum corroboration are in
   gap-fix re-run against the pre-fix version-4 result has **0** summary-field,
   **0** common-value and **0** new-key differences on all 1288 cores.
 * **What it does not prove.**  No bit was flipped on hardware.  The HP
-  Phoenix/TrustedCore WPH used to be an unsupported core; version 5 decodes it,
-  and the bytes **falsify** the "HP sets `SVMDIS|LOCK`" claim: the image never
+  Phoenix/TrustedCore WPH; version 5 decodes it, and the bytes **falsify** the
+  "HP sets `SVMDIS|LOCK`" claim: the image never
   writes `VM_CR`, and its virtualization item writes MSR `0xC0011000` bit 12, so
   the answer is `REFUSED_TC_GATE_NOT_VM_CR` (§14).  On the `cmos-imm`/`cmos-inline`
   Award shapes the item-table map is `UNKNOWN`, so the collision check is
@@ -884,8 +884,24 @@ paragraph:
   **`REFUSED_TC_GATE_NOT_VM_CR`** with the structure and the MSR it found,
   rather than `UNKNOWN_CORE` or a guessed bit.
 
-The new refusals (`TC_NOT_PHOENIX`, `TC_NO_CHAIN`, `TC_BAD_MODULE`,
-`TC_COMPRESSION`, `TC_LZINT_FAILED`, `TC_NO_ITEM`, `TC_ITEM_NO_CONSUMER`,
-`TC_GATE_NOT_VM_CR`, `TC_GATE_SHAPE`, `TC_TOKEN_UNRESOLVED`) each name the
-structure that was decoded.  The Intel corpus is unchanged: the 1287-image
-archive still answers **1229 cores** with byte-identical derived fields.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | 58e24b2 | feat(bios): Phoenix/TrustedCore core, LZINT and the TEMPLAT gate |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-09 | 22419b6 | fix(bios): decode the fourth AMD gate shape (Award item record) |
+| 2026-12-09 | d03e50b | feat(bios): AMD SB and nVidia MCP SPI read backends, and Bochs models |
+| 2026-12-09 | c8df692 | fix(bios): close the two AMD gaps the K8/K10 batch named |
+| 2026-12-09 | 2988469 | docs: drop the trailing blank line at EOF |
+| 2026-12-09 | 4f62ecc | feat(bios): AMD SVM target (VM_CR) with token, direct and inline gates |
+| 2026-12-09 | aa486a0 | feat(bios): item-CMOS bit map, collision check, hidden items, labelled transfer |
+| 2026-12-09 | 3bb117a | feat(bios): 1287-image run - 1228 answer, taxonomy, two fixes |
+| 2026-12-09 | 3c68c98 | fix(bios): derive Award checksum/items by shape and scan containers |
+| 2026-12-08 | d51659f | feat(bios): find the Award item table in Gigabyte's System BIOS |
+| 2026-12-08 | 75299ec | feat(bios): answer the Award VT-x item from _ITEM.BIN, no F-segment needed |
+| 2026-12-08 | eadc920 | fix(bios): widen the AMI cross-check by its measured structure |
+| 2026-12-08 | 374d092 | fix(bios): close the five VT-x ROM analyser gaps the corpus exposed |
+| 2026-12-08 | f2599be | feat(bios): validate the VT-x ROM analyser on 26 real LGA775 ROMs |
+| 2026-12-08 | ef22a6d | feat(bios): derive the VT-x CMOS bit from the ROM itself, no database |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

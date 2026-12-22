@@ -22,14 +22,14 @@ Every claim is tagged **[proved]** or **[inferred]**.
 
 | Question | Answer |
 |---|---|
-| Does this BIOS program MSR 0x3Ah at all? | **Yes — it reads *and* writes it, and locks it.** Four sites, all in the decoded SLAB module (§14.5): `0x124B0` (read), **`0x12A9D` and `0x12DDD` (write)**, `0x35FCF` (read, setup-server cross-check). **[proved by decode — this corrects the first-pass answer, which was scoped to *uncompressed* code only]** |
+| Does this BIOS program MSR 0x3Ah at all? | **Yes — it reads *and* writes it, and locks it.** Four sites, all in the decoded SLAB module (§14.5): `0x124B0` (read), **`0x12A9D` and `0x12DDD` (write)**, `0x35FCF` (read, setup-server cross-check). **[proved by decode]** |
 | So what gates VT-x here? | **Setup question `0x1557`, "Intel(R) Virtualization Tech".** The POST gate clears the two `VMXON` enable bits, sets bit 2 only when question `0x1557` reads back non-zero, then sets `LOCK` and writes the MSR (§14.5). The setup item is real and wired, not decorative: its title and help text are in the Multilanguage part (`Intel(R) Virtualization Tech`, *"When enabled, a VMM can utilize the additional HW Caps. provided by Intel(R) Virtualization Tech. Note: A full reset is requried to change the setting."*), and the setup server at `0x35FCF` compares the live MSR against that question. **[proved]** |
 | Does `0040:0072 = 0x1234` skip the MSR programming? | **No — and it cannot.** The ROM contains **no reference to `0040:0072` in any of 9 instruction encodings**, no `mov ax,0x1234`, and **no read of CMOS `0x0F`**. Independently: MSRs are cleared by the reset that *causes* a warm boot, so no warm-boot path can "keep" MSR 0x3A programmed. **[proved]** |
 | Is there a ROM patch point for VT-x? | **Yes, and now a known one.** The gate is `and al,0xF9` + `or al,1` + `wrmsr` at `0x12AD4`/`0x12AD6` (and the twin at `0x12E05`/`0x12E07`): patching the `24 F9` (`and al,0xF9`) to `0C 04`/`0C 02`-style `or`, or the conditional `or al,4` at `0x12AD2`, enables VT-x while keeping the lock. The no-reflash route is the setup item `0x1557` itself (§14.6). |
-| Decompressor cracked? | **Yes — 2026-12-08, later pass (§14).** The region is not a 4 KiB block codec at all: `0x30`–`0x20838` is the AMI95 part `0x11` "P6 Microcode" (28 Intel microcode updates with the standard 48-byte header and a zero dword sum), and the modules are AMIBIOS8 parts compressed with **LH5** (LHA/LZH: 8 KiB LZSS + static Huffman). The Python decoder in `tools/bios/lh5.py` reproduces the bios_extract reference decode byte-for-byte for all 19 modules. **[proved]** |
+| Decompressor cracked? | **Yes (§14).** The region is not a 4 KiB block codec at all: `0x30`–`0x20838` is the AMI95 part `0x11` "P6 Microcode" (28 Intel microcode updates with the standard 48-byte header and a zero dword sum), and the modules are AMIBIOS8 parts compressed with **LH5** (LHA/LZH: 8 KiB LZSS + static Huffman). The Python decoder in `tools/bios/lh5.py` reproduces the bios_extract reference decode byte-for-byte for all 19 modules. **[proved]** |
 | Did MMTool 3.26 extract the modules? | **No — it never opened the ROM.** Its CLI is real (`/e`, `/ec`, `/i`, `/r`, `/d`; §13.2) but it dies with `STATUS_ACCESS_VIOLATION` at `MMTOOL326+0x112B5` before issuing a single file-open (§13.3). It does not matter any more: §14 decodes the modules without it. |
 
-**Practical consequence for the "hidden option" problem (corrected 2026-12-08, §14.6):**
+**Practical consequence for the "hidden option" problem (§14.6):**
 this board *does* have a VT-x setup item, it is question `0x1557`, and the BIOS **locks
 `IA32_FEATURE_CONTROL` on every boot** — with `VMXON outside SMX` already set when the item
 is enabled, and clear (and permanently locked) when it is not. So the runtime
@@ -46,7 +46,7 @@ if (fc & 1) {
 }
 ```
 
-See §6.3 for the corrected decision table and §9.5 for why reflashing is still the last
+See §6.3 for the decision table and §9.5 for why reflashing is still the last
 resort on this board.
 
 ---
@@ -266,13 +266,7 @@ are byte-identical over the full `0x8900` image so all offsets below are given f
 
 ---
 
-## 4. The container — **RECOVERED** 2026-12-08 (supersedes the first pass)
-
-> **Retraction.** This section used to say "the decompressor — honest status: not recovered",
-> and §13.7 used to model the region as a 4 KiB block codec. Both were wrong: the region is
-> **not compressed** in its first 133 KiB and the modules are compressed with a *standard*
-> codec. The measurements below are still correct; the conclusion drawn from them was not.
-> Full evidence and the decode tables are in **§14**.
+## 4. The container — **RECOVERED**
 
 What the region really is (details in §14.1–§14.3):
 
@@ -448,7 +442,7 @@ question it uses for the decision. The exact sites and routines are reproduced b
 
 ## 6. The gate — answer
 
-### 6.1 There **is** a gate on this board (corrected 2026-12-08, §14.5)
+### 6.1 There **is** a gate on this board (§14.5)
 
 `IA32_FEATURE_CONTROL` is **not** left at its reset value. The SLAB (POST) module runs a gate
 at `0x12A9D` / `0x12DDD` that:
@@ -640,9 +634,8 @@ behaviour, not specific to this ROM]**
 
 **Inferred (labelled):**
 * That the `F000:8F08` service called with `AX = 0x1557` is AMI's "read setup variable"
-  helper. The call site and the argument are proved; the callee itself sits in the boot
-  block's compressed body (`0xF7000`–) and was not decoded, so the semantics are inferred
-  from AMI convention (question id in `AX`, result flag in `ZF`).
+  helper. The call site and the argument are proved; the callee is in `RUN_CSEG` (load
+  `0xF0000`, §14.5.G) and is decoded: question id in `AX`, result flag in `ZF`.
 * That selector `0x28` is the flat/ROM code selector used to call the PE module, and that
   the PE module is relocatable and patched at load.
 * The "what a warm-boot flag may legitimately skip" list.
@@ -802,11 +795,11 @@ on it.
 3. **The `0x0B0000` header fields** (`0x60 / 0x08 / 0x10 / 0x18 / 0x47 / 0x18`) and the
    8-byte descriptor table at `0x0B0020` are not decoded. `0x60` is certainly the code
    offset; the rest is inferred to be entry-point/section metadata.
-4. **The 1101 setup menu's VT-x item — RESOLVED 2026-12-08 (§14.5).** The menu text exists
+4. **The 1101 setup menu's VT-x item — RESOLVED (§14.5).** The menu text exists
    ("Intel(R) Virtualization Tech", with a help text that ends *"Note: A full reset is
    requried to change the setting"*), it is setup question `0x1557`, and it is wired to the
    `wrmsr` at SLAB `0x12A9D`/`0x12DDD`. Whether the item is *visible* in a given setup menu
-   revision is still a per-image question (AMIBCP answers it), but it is no longer
+   revision is still a per-image question (AMIBCP answers it), but it is not
    "decorative or absent": the POST code reads it.
 5. **`0x0FC5CC`–`0x0FEFFF`, 10 804 zero bytes.** Presumed reserved/padding, unverified.
 6. **Runtime confirmation.** Everything about the MSR's actual value on real hardware is
@@ -1542,14 +1535,13 @@ data at `0x319D8`. The menu text is in the decoded **Multilanguage** part:
 ```
 
 So the option is real, it is question `0x1557`, and POST reads it before deciding the MSR —
-the first pass's "decorative or absent" conclusion is refuted.
+the item is neither decorative nor absent.
 
 **G. Where the value is stored — the question number *is* the address (2026-12-08, later
 still)**
 
-> **This subsection supersedes the first bullet of §14.7.** The `F000:8F08` callee is not in
-> the boot block's compressed body: it is in `RUN_CSEG` (load `0xF0000`), which is decoded
-> and was already in the part map. The call convention is therefore read out of the callee,
+> **The `F000:8F08` callee is in `RUN_CSEG` (load `0xF0000`), which is decoded
+> and was already in the part map.** The call convention is therefore read out of the callee,
 > not inferred.
 
 AMIBIOS8 does **not** keep a question→offset table: the question number is itself the
@@ -1656,14 +1648,14 @@ program) and the SMX variant at `0x12DF7` tests bit 1 (VMX+SMX ⇒ `or al,2`, el
 
 * ~~The `F000:8F08` callee.~~ **RESOLVED (§14.5.G).** The callee is in `RUN_CSEG`
   (load `0xF0000`), which is decoded; the question→address decode, the CMOS backend and
-  the `0x1E74` mirror are all read out of code, not inferred. The earlier "it lives in the
-  boot block's compressed body" note was wrong: `RUN_CSEG` *is* the `F0000` segment, and it
+  the `0x1E74` mirror are all read out of code, not inferred. It does not live in the
+  boot block's compressed body: `RUN_CSEG` *is* the `F0000` segment, and it
   is part 0x1B of the SLAB, not the boot-block blob.
 * ~~Which bit of `ES:[0x51BA]` gates the two variants.~~ **RESOLVED (§14.5.G).** It is not a
   BDA/CMOS location at all: it is a `RUN_CSEG` byte at `0xF51BA` (SLAB `0x5EF8`), template
   `0xFF`, cleared per `CPUID.1:ECX[5]`/`[6]` at `4000:0A4F`. Bit 0 = VMX capable, bit 1 =
   VMX **and** SMX.
-* ~~**The high-bank CMOS checksum.**~~ **RESOLVED (2026-12-08, later pass).** The BIOS
+* ~~**The high-bank CMOS checksum.**~~ **RESOLVED.** The BIOS
   keeps only two sums and both are in `RUN_CSEG`:
   `0x2E/0x2F` is a plain 16-bit sum of logical `0x10`–`0x2D`, and `0x3E/0x3F` is a plain
   16-bit sum of logical `0x37`–`0xF5` minus a 76-entry exclusion table at `F000:1DD8`
@@ -2069,3 +2061,14 @@ Multilanguage part; there is no UTF-16 duplicate.
 * This section — the human-readable table and the evidence.  The ROMs and decoded
   modules are **not** committed; only hashes, offsets and the derived table are.
 
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-08 | 2d387f4 | docs(bios): resolve the CMOS checksums that cover the VT-x toggle |
+| 2026-12-08 | 6c76388 | docs(bios): correct two details in the ten-version section |
+| 2026-12-08 | ced7ba3 | feat(bios): derive the VT-x CMOS bit for all ten P5G41T-M LX BIOS versions |
+| 2026-12-08 | b353cf6 | docs(bios): locate setup question 0x1557 in CMOS, and settle the warm-boot question |
+| 2026-12-08 | 2dc6a6e | docs(bios): two accuracy fixes in the new container section (byte count, MSR value on the SMX path) |
+| 2026-12-08 | c102ce3 | docs(bios): decode the container - Intel microcode + LH5 parts, and the real 0x3A gate |
+| 2026-12-08 | fec0fca | docs(bios): land the MSR-0x3A trace and the scripts that produced it |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

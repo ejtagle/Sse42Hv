@@ -1,15 +1,16 @@
 # The NMI doorbell: arming the ICR capture, and forwarding real NMIs
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome:** the NMI doorbell works and starts the AP at `VV << 12`, but it is
+not deterministic on K8/K10: a real NMI coalescing with the doorbell in the
+one-deep pending latch is indistinguishable from it.
 
-Date: 2026-12-10.  Worktree `tmp/nmi-doorbell/repo` (branch `task/nmi-doorbell`,
-base `task/icr-capture` `48084e0`, plus the `task/icr-doorbell` `54042f3`
-docs/test cherry-picked).  Scratch `G:\nmi-doorbell`.  Two models, both the
-local patched 16-patch Bochs with `BX_SUPPORT_SVM=1`, `turion64_tyler`:
+One image carries both back-ends and the CPU gate selects one at runtime from
+the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
+Scope: worktree `tmp/nmi-doorbell/repo` (branch `task/nmi-doorbell`, base
+`task/icr-capture` `48084e0`, plus the `task/icr-doorbell` `54042f3` docs/test
+cherry-picked), scratch `G:\nmi-doorbell`.  Two models, both the local patched
+16-patch Bochs with `BX_SUPPORT_SVM=1`, `turion64_tyler`:
 
 * standalone two-VMCB test: `G:\icr-readback\bochs-svm\bochs-svm.exe`, sha256
   `352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61`,
@@ -19,8 +20,7 @@ local patched 16-patch Bochs with `BX_SUPPORT_SVM=1`, `turion64_tyler`:
   2 CPUs, `ips=4e8`, OVMF `OVMF-ci-launcher.fd` 4,194,304 B sha256
   `77EEC03B4F0F27C0512CE517D6D1D2260E7D1868DF2129466F22B70A4D4886B9`.
 
-No K8/K10 board was used.  The product build, `SSE42HV_SVM_BACKEND=0`, the
-refusal, the shipped 0 / launch 8 SVM-instruction profiles and the 16-patch
+No K8/K10 board was used.  The product build, the refusal and the 16-patch
 Bochs series were not touched.
 
 **One-line answer.**  The NMI doorbell works: the `NMI` intercept is armed at
@@ -75,21 +75,19 @@ then stays armed for the guest's whole life: the capture window is the
 PAUSE/RDTSC part (`SvmApIcrDisarm()` clears only those), and the NMI intercept
 is never dropped.
 
-**2026-12-18: why the intercept is never dropped.**  The earlier design dropped
-`SVM_INTERCEPT_NMI` once every parked AP carried a `VV`
-(`SvmApVvDoorbellDisarm()`), on the theory that the doorbell had no work left.
-WinPE AMD-V run **50348414996** (`0bd941f`) showed the race: the capture
-resolved on the first ring while the AP was still ringing during the BSP's
-scan, the pending NMI sat latched at the sender, the old `[AP-VV-DB] drop`
-cleared the guard, and the guest took that NMI as a hardware one - Windows
-bugchecked `NMI_HARDWARE_FAILURE` (0x80) just before the console.  The
-intercept now stays armed: `SvmApVvDoorbellSettle()` only reports the resolved
-mask (`[AP-VV-DB] keep resolved=...`), and `SvmApHandleNmi()` consumes every
-in-flight/later ring by its `DoorbellSeq != DoorbellAck` flag.  A real NMI is
+**Why the intercept is never dropped** is a measured counterfactual, not a
+preference.  Drop `SVM_INTERCEPT_NMI` once every parked AP carries a `VV`
+(`SvmApVvDoorbellDisarm()`, on the theory that the doorbell has no work left)
+and WinPE AMD-V run **50348414996** (`0bd941f`) hits the race: the capture
+resolves on the first ring while the AP is still ringing during the BSP's scan,
+the pending NMI sits latched at the sender, the `[AP-VV-DB] drop` clears the
+guard, and the guest takes that NMI as a hardware one - Windows bugchecks
+`NMI_HARDWARE_FAILURE` (0x80) just before the console.  With the intercept left
+armed - `SvmApVvDoorbellSettle()` only reports the resolved mask
+(`[AP-VV-DB] keep resolved=...`) and `SvmApHandleNmi()` consumes every
+in-flight/later ring by its `DoorbellSeq != DoorbellAck` flag - a real NMI is
 still forwarded exactly once through the host-take + EVENTINJ path, which is
-also how KVM runs (`INTERCEPT_NMI` left set in `init_vmcb()`).  The
-`[AP-VV-DB] drop` lines in captures elsewhere in `docs/` are the pre-change
-behaviour.
+also how KVM runs (`INTERCEPT_NMI` left set in `init_vmcb()`).
 
 ## 2. The AP rings the sender from its INIT handler
 
@@ -175,10 +173,8 @@ On `#VMEXIT(0x61)` (`SvmApHandleNmi`, `hw/svm/SvmAp.c`):
    `SVM_EVENTINJ_VALID | SVM_EVENTINJ_TYPE_NMI` after the host-take and
    `VMRUN`s; that is the guest's single copy.
 
-This is the KVM shape (host-take, then `svm_inject_nmi`), and it is why the
-prior round's "SVM has no NMI EVENTINJ" sentence was wrong: there is no
-NMI-specific field, but `EVENTINJ` type 2 is exactly the architectural NMI
-injection.
+This is the KVM shape (host-take, then `svm_inject_nmi`).  `EVENTINJ` has no
+NMI-specific field, but type 2 is exactly the architectural NMI injection.
 
 ### The negative control that proves the host-take is load-bearing
 
@@ -364,9 +360,9 @@ of host time per AP bring-up, plus the host-take handler.
 | launch (`-SvmLaunch`) | 715,136 | **8** (three `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) |
 
 The launch image grew ~2.7 KB over the capture tip (712,480 B) for the doorbell
-state machine, the host gate and the stub's ring code.  `SSE42HV_SVM_BACKEND`
-stays **0**; the shipped profile is byte-for-byte at the previous size and
-contains no SVM instruction.
+state machine, the host gate and the stub's ring code.  (This worktree built the
+SVM back-end out with `SSE42HV_SVM_LAUNCH`; the shipped image now carries both
+back-ends and 8 SVM instructions, `docs/CAPABILITIES.md`.)
 
 ## 6. Proved vs inferred, model vs silicon
 
@@ -470,3 +466,14 @@ python hw\svm\gen_ap_park_blob.py --nasm <copy>\nasm.exe `
   stale injection must never ride a later `VMRUN`.
 * **The NMI latch is one bit.**  `COALESCE` is a real architectural case, not
   a test bug; the run above reproduces it deterministically in the model.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-10 | 88e0463 | docs: correct the Table C-1 page citation and the standalone wall range |
+| 2026-12-10 | baf9db4 | svm: arm the ICR capture with an NMI doorbell and forward real NMIs once |

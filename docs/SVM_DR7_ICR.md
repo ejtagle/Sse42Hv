@@ -1,7 +1,12 @@
 # The SIPI vector from a DR7 data breakpoint on the ICR
 
-Date: 2026-12-10.  Worktree `tmp/dr7-icr/repo` (branch `task/dr7-icr`, from
-`task/icr-capture` `48084e0`).  Scratch `G:\dr7-icr`.  Everything below is a
+> **Outcome.** The DR7 route is dead: the breakpoint compares the guest's linear
+> address, so it can never see a production OS's ICR store (§1.1, §2.3).  The
+> live triggers are the NMI doorbell and the one-CPU pin; the full VV cascade
+> is in [`docs/SVM_AP_CASCADE.md`](SVM_AP_CASCADE.md).
+
+Rig: worktree `tmp/dr7-icr/repo` (branch `task/dr7-icr`, from
+`task/icr-capture` `48084e0`), scratch `G:\dr7-icr`.  Everything below is a
 local patched Bochs 3.1.devel (`BX_SUPPORT_SVM=1`, `BX_X86_DEBUGGER=1`),
 `turion64_tyler`, 2 CPUs, `ips=1e9`; no K8/K10 board was used.
 
@@ -422,3 +427,11 @@ alive; it does not rescue this target.
 The evidence files are `docs/logs/svm-dr7-icr-chain.txt` (stdout) and
 `docs/logs/svm-dr7-icr-bochs.log` (full model log), with the SIPI/INIT
 timeline extracted to `docs/logs/svm-dr7-icr-bochs-timeline.txt`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-10 | 77a867f | svm: the DR7 ICR breakpoint fires at the write, but only at the guest linear address |

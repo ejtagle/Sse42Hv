@@ -1,15 +1,15 @@
 # The AP trampoline address: per-boot constant, and findable at the INIT exit?
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+> **Outcome:** both operating systems keep one trampoline per boot at a constant
+> address, it is discoverable at the `#VMEXIT(INIT)` by inspection, and the
+> product mechanism is the one-capture cache inside the cascade
+> **scan -> cache -> capture -> pin** ([`docs/SVM_AP_CASCADE.md`](SVM_AP_CASCADE.md)),
+> proved in Bochs (three CPUs, one ICR read and one capture in the whole run).
+> One image carries both back-ends and the CPU gate selects one at runtime from
+> the CPUID vendor string; current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Date: 2026-12-10, revised after the 18-build Windows survey in §4 and a
-second, independent Windows/Linux survey (which re-decoded the offset-0 jump
-as a 16-bit `rel16`, corrected the Linux `trampoline_start64`/`VV` semantics,
-and added the self-referential Linux prologue).  Branch
+Date: 2026-12-10, with the 18-build Windows survey in §4 and a second,
+independent Windows/Linux survey.  Branch
 `task/ap-trampoline` at `7b78d5b` (base `origin/master` `624ded3`, the merge of
 `task/ap-park-phase-a`).  Linux source: kernel 6.10.14 files fetched from
 `gregkh/linux v6.10.14` into `G:\ap-trampoline\linux`.
@@ -23,9 +23,7 @@ the repo, or retained as an asset — only hashes and conclusions are recorded
 16-patch local build `G:\dr7-icr\bochs-build\bochs-src\bochs\obj-release\bochs.exe`,
 2,686,464 B, SHA256 `2A2B63534AE9B41FECEEA608D77AD40F3A1D6E0391BF8530B14D0741B53C3264`,
 `BX_SUPPORT_SVM=1`, `turion64_tyler`, 3 CPUs, `ips=1e9`.  No product code was
-changed; `SSE42HV_SVM_BACKEND` remains 0, the refusal is untouched, the shipped
-image remains 0 SVM instructions and the launch image 8 (the merged baseline,
-`docs/SVM_AP_PHASE_A.md` §4), and the Bochs series was then the 16 patches (17 since patch 0017, 2026-12-12).
+changed; the refusal is untouched, and the Bochs series was then the 16 patches (17 since patch 0017, 2026-12-12).
 
 **One-line answer.**  Both operating systems keep **one** trampoline in
 reserved physical memory per boot (normally below 1 MiB) and never move it:
@@ -49,14 +47,13 @@ disagreement, and never guess.  The Bochs proof below is that cache design
 (three CPUs, one ICR read and one capture in the whole run; AP1 and AP2 both
 start at `VV<<12`, AP2 from the cache).
 
-**Status 2026-12-11.**  Both mechanisms are now in the product:
+**Status.**  Both mechanisms are in the product:
 [`docs/SVM_AP_CASCADE.md`](SVM_AP_CASCADE.md) implements the cascade
 **scan -> cache -> capture -> pin** (the scan is the gated fast path described
 here, the cache is the version-independent tier it falls back to), the OS
 build gate, the S3/resume invalidation, the `[AP-VV] source=Scan|Cache` /
 `[AP-ICR-CAPTURE] source=Icr` markers, and the four Bochs proofs.  The product
-change is `hw/svm/` only; `SSE42HV_SVM_BACKEND` remains 0, the shipped profile
-still assembles 0 SVM instructions and the launch profile 8, and `hw/blobs`
+change is `hw/svm/` only and `hw/blobs`
 is untouched.  This document's surveys and caveats remain the evidence behind
 the predicates; the residual "layout drift / forged page" risk of §4.6 is
 unchanged and is why the scan refuses on anything but exactly one match.
@@ -67,7 +64,7 @@ unchanged and is why the scan refuses on anything but exactly one match.
 
 ### 1.1 Names, in 6.10.14
 
-`trampoline_base` no longer exists as a kernel variable in 6.10.  The per-boot
+In 6.10 `trampoline_base` is not a kernel variable.  The per-boot
 object is the **real-mode blob**, and the one global pointer to it is
 `real_mode_header`:
 
@@ -920,3 +917,16 @@ G:\ri2\bochs-svm\bochs\obj-release\bochs.exe -q -f tools\ap-trampoline\apcache.b
 The rig's own source is `tools/ap-trampoline/apcache.asm`; the log is
 `docs/logs/svm-ap-trampoline-cache.txt`; the Bochs timeline is
 `docs/logs/svm-ap-trampoline-timeline.txt`.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 4ba351b | svm: resolve a parked AP's VV by scan, then cache, then capture, then pin |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-10 | b1e12ad | docs(svm): correct three factual errors in AP trampoline analysis |
+| 2026-12-10 | 7b78d5b | docs(svm): the AP trampoline is a per-boot constant; cache VV once |

@@ -597,12 +597,12 @@ absence; the image is the evidence.
 
 * **No bit is confirmed.** Not one source gives a CMOS bank/index/bit for any of
   these boards. Everything in section 3 is item-level corroboration only.
-* **The HP dv6000/dv9000 AMD-V lock (external research, now falsified).**  The
+* **The HP dv6000/dv9000 AMD-V lock (external research, falsified).**  The
   brief carried "HP locks AMD-V with `SVMDIS|LOCK`", sourced from external
   research and never corroborated by an HP document.  The decoded `sp48125`
   TrustedCore images falsify it: no `VM_CR` (`0xC0010114`) access exists, and
   their `Virtualization Technology` item (token `0x0120`) writes MSR
-  `0xC0011000` bit 12 instead.  It is kept here as a correction, not deleted;
+  `0xC0011000` bit 12 instead.  That belief is recorded here as falsified;
   what was believed, what the bytes show and the analyser's
   `REFUSED_TC_GATE_NOT_VM_CR` are in
   [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md) §6 and
@@ -760,7 +760,7 @@ visible item lands on the bit v3.4 derives.  **`A7512IMS.351` could not be
 obtained.**  It is not in the downloaded archive (only `.340` is), MSI's
 download CDN returns 404 for every `7512v*` name tried — including
 `7512v34.zip`, so it is the path that is gone, not the file — and the two
-mirrors the search turned up (`msi-forum.de` and `user0870.ohost.de`) no longer
+mirrors the search turned up (`msi-forum.de` and `user0870.ohost.de`) do not
 resolve.  No result is claimed for the Neo2.
 
 The same MS-7512 product family has a second line whose beta **is** in the
@@ -780,14 +780,10 @@ hidden.  For the Neo2, `.340`'s `0x16EE` → ext `0x5D`/6 is the candidate a
 
 ### 9.3 Section 3's bit-stability warning stands, and it is why transfer is labelled
 
-The P5KC table in §3 (0903 → `0x4E`/6, 1001 → bit 4, 1105+ → bit 5) is the
-reason a revision transfer may never be recorded as a derivation.  Round 9
-implements it as `inferred_from_revision` only, under three conditions
-(`docs/VTX_ROM_CORPUS_VALIDATION.md` §14.5), and the condition that keeps the
-width-gate group out is that those images **have** a VT item: 28 of the 39
-skipped revision pairs in the corpus are skipped for exactly that reason, P5KC
-0903 among them.  For 0903 the analyser's own result says `presence=unknown`
-(that image refuses before the title search runs) rather than `visible`, but the
-image's 0x21 part does carry `Vanderpool` at decoded offset `28972`, and the
-transfer tool treats `unknown` as "do not transfer" for the same reason it
-treats `visible` that way.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-09 | ffa4d29 | docs: the fourth firmware family, the HP correction, and the 15-patch wiki |
+| 2026-12-09 | aa486a0 | feat(bios): item-CMOS bit map, collision check, hidden items, labelled transfer |
+| 2026-12-09 | 1b306d9 | docs(bios): community research on the five refusal families |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

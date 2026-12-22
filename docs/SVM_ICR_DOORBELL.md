@@ -1,18 +1,17 @@
 # The ICR doorbell: a fixed IPI to force a sender exit
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome:** the INTR intercept fires for a cross-CPU fixed IPI and the guest
+never sees it, but the doorbell cannot be armed at the moment it is needed, so
+the fixed-IPI/INTR doorbell is not deterministic on this target.
 
-Date: 2026-12-10.  Worktree `tmp/icr-doorbell/repo` (branch base `task/icr-window-clock`,
-`29992ed`).  Scratch `G:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
+One image carries both back-ends and the CPU gate selects one at runtime from
+the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
+Scope: worktree `tmp/icr-doorbell/repo` (branch base `task/icr-window-clock`,
+`29992ed`), scratch `G:\icr-doorbell`.  Model: local patched Bochs 3.1.devel,
 `BX_SUPPORT_SVM=1`, `bochs-svm.exe` sha256
 `352FEFB52B46A97FA4D8307969A0A26F737519020804D35F607BBEA7833B8C61`,
-`turion64_tyler`, 2 CPUs, `ips=1e9`.  No K8/K10 board was used.  The product
-build, the refusal, `SSE42HV_SVM_BACKEND=0`, the 16-patch Bochs series and the
-shipped 0 / launch-8 SVM-instruction profiles were not touched.
+`turion64_tyler`, 2 CPUs, `ips=1e9`.  No K8/K10 board was used.
 
 **One-line answer.**  The INTR intercept exists and does fire for a fixed IPI
 from the other CPU: in the model the chain is
@@ -32,16 +31,14 @@ deterministic**; the NMI variant (`0x61`, proved below even with `IF=0`) is the
 strongest surviving candidate but still needs a real-NMI policy and silicon.
 The deterministic source remains x2APIC/MSRPM.
 
-**Follow-up (same day).**  The NMI variant is implemented and measured in
+**Follow-up.**  The NMI variant is implemented and measured in
 [`SVM_ICR_NMI.md`](SVM_ICR_NMI.md): the NMI intercept (vector 3 bit 1, exit
 `0x61`) is armed at launch, the AP rings from its INIT `#VMEXIT` with an xAPIC
 NMI, the sender host-takes the latched NMI, forwards a real one through
-`EVENTINJ` type 2 (there *is* an NMI injection type; the "SVM has no NMI
-EVENTINJ" sentence in section 5 below is wrong), and the chain reaches
-`VV<<12` in the product rig.  That round's verdict is still not deterministic:
-a real NMI that coalesces with the doorbell in the one-deep pending latch is
-indistinguishable from it on K8/K10.  The x2APIC/MSRPM fallback therefore
-stands unchanged.
+`EVENTINJ` type 2, and the chain reaches `VV<<12` in the product rig.  That
+verdict is still not deterministic: a real NMI that coalesces with the
+doorbell in the one-deep pending latch is indistinguishable from it on
+K8/K10.  The x2APIC/MSRPM fallback therefore stands.
 
 ---
 
@@ -430,18 +427,17 @@ the model with `IF=0`, it has no vector and no EOI, and it cannot be consumed
 by the timer stream.  But it too must be armed at launch (the same VMRUN
 argument), so it intercepts *real* NMIs during the launch-to-doorbell window;
 swallowing a machine-check NMI is a correctness bug, and forwarding an NMI to
-the guest is not designed here (SVM has no NMI EVENTINJ; a self-NMI after
-disarming is untested).  It needs a real-NMI policy and a K8/K10 measurement
-before it can be called deterministic.  It is a follow-up, not a shipping
-answer.
+the guest is implemented through `EVENTINJ` type 2 (`SVM_ICR_NMI.md`) but a
+self-NMI after disarming is untested.  It needs a real-NMI policy and a
+K8/K10 measurement before it can be called deterministic.  It is a follow-up,
+not a shipping answer.
 
 **Therefore the deterministic version of the proposed fixed-IPI/INTR doorbell
 is closed.**  The x2APIC/MSRPM platform remains the deterministic source for
 `VV`; the ICR clock/capture remains an opportunistic accelerator, exactly as
-`docs/SVM_ICR_CLOCK.md` and `docs/SVM_ICR_READBACK.md` concluded.  The
-product build, the refusal, `SSE42HV_SVM_BACKEND=0`, the shipped 0 / launch-8
-SVM instruction profile and the 16-patch Bochs series are untouched; this
-work adds only a test under `tools/` and this document.
+`docs/SVM_ICR_CLOCK.md` and `docs/SVM_ICR_READBACK.md` concluded.  The product
+build, the refusal and the 16-patch Bochs series are untouched; this work adds
+only a test under `tools/` and this document.
 
 ---
 
@@ -506,3 +502,16 @@ The variants are the `-D` defines on `doorbell.asm`:
 * The VMCB segment `Attrib` word, the `prev_rip` PAUSE RIP and the
   `HSAVE_PA` behaviour are the same model caveats recorded in
   `docs/SVM_ICR_CLOCK.md` §9.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 2c28355 | docs: correct the eight stale claims AGENTS.md points a new agent at |
+| 2026-12-11 | acebc51 | chore: strip the trailing blanks and doubled CRs the pushed-range gate rejects |
+| 2026-12-10 | baf9db4 | svm: arm the ICR capture with an NMI doorbell and forward real NMIs once |
+| 2026-12-10 | 7a9dbde | svm: the INTR doorbell rings, but cannot be armed at the AP's moment; the NMI variant survives |
+| 2026-12-10 | 54042f3 | svm: the INTR doorbell rings, but cannot be armed at the AP's moment; the NMI variant survives |

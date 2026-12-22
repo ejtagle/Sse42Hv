@@ -1,22 +1,19 @@
 # Guest `HLT` is an idle, not a stop: the section-18 fix
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
-
-**Status.** Implemented in `hw/svm/Svm.c` (`SvmExitDispatch`, the `0x78` case),
-`hw/svm/Svm.h` (`SVM_VCPU.HltResumable`) and `hw/svm/SvmHost.c`
-(`SvmLaunchGuestPrepare`); proved in Bochs/OVMF with the CI launcher's
-idle-and-wake payload.  No board result.  `SSE42HV_SVM_BACKEND` is still 0 and
-the shipped profile still executes zero SVM instructions.
+> **Outcome:** a guest `HLT` on the AMD-V path is an idle, not a stop: the
+> dispatcher takes the `0x78` exit and lets the guest execute the `HLT` for
+> real, resuming at the next interrupt.  Implemented in `hw/svm/Svm.c`
+> (`SvmExitDispatch`, the `0x78` case), `hw/svm/Svm.h` (`SVM_VCPU.HltResumable`)
+> and `hw/svm/SvmHost.c` (`SvmLaunchGuestPrepare`); proved in Bochs/OVMF with
+> the CI launcher's idle-and-wake payload; no board result.  One image carries
+> both back-ends and the CPU gate selects one at runtime from the CPUID vendor
+> string; current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
 **Scope: which machine this can change.**  This is the AMD-V (`SVM`) launch
-path.  `SvmExitDispatch` is installed only by the AMD-V bring-up build
-(`SSE42HV_SVM_LAUNCH=1`) and only after `ShouldRunHereAmd()` returns TRUE
-(`DxeMain.c`); the shipped profile compiles the backend out
-(`SSE42HV_SVM_LAUNCH=0`, zero SVM instructions).  The ASUS **P5G41T-M LX**
+path.  `SvmExitDispatch` is installed only when the CPU gate selects the AMD-V
+back-end (`ShouldRunHereAmd()` returns TRUE, `DxeMain.c`); the shipped profile
+carries both back-ends and the gate selects one at runtime from the CPUID
+vendor string.  The ASUS **P5G41T-M LX**
 with an **E7500** is the Intel rig: it runs the VT-x backend, whose `HandleHlt()`
 (`VmxExit.c`) already treats a guest `HLT` as an idle - deliver a queued
 interrupt first, then `GUEST_ACTIVITY_STATE = HLT`, with RIP left on the `HLT`
@@ -80,8 +77,7 @@ caused the resume: the timer fires again while the line is printing, so the
 number would be nonzero even if the guest had resumed with nothing pending.
 The payload now reads the counter **immediately after** the `HLT`, before any
 output, and fails if it is zero (section 4.1).  The run in section 4 is the
-stronger one; the earlier capture survives only in the previous commit's
-history and is superseded by the logs committed with this change.
+stronger one.
 
 ## 2. The mechanism, and why it is the architecture's own HLT
 
@@ -156,8 +152,8 @@ into `#VMEXIT(INIT)`).
   still exactly 8 (three `vmrun`, plus `vmmcall`, `vmload`, `vmsave`, `stgi`,
   `clgi`).  Measured again for this commit with
   `.github/scripts/build-profiles.ps1` and `llvm-objdump` (section 4.4).
-* `SSE42HV_SVM_BACKEND` stays 0; no Bochs patch is added (the series stays at
-  16); the DUET series is untouched (13).
+* No Bochs patch is added (the series stays at 16); the DUET series is
+  untouched (13).
 
 ## 4. The Bochs proof
 
@@ -324,7 +320,7 @@ payload is not part of the driver module at all).
 ## 5. What the board should do differently
 
 **On an AMD-V (K8/K10) machine running this bring-up backend**, a guest `HLT`
-no longer ends the launch: the CPU halts until the next interrupt and the guest
+does not end the launch: the CPU halts until the next interrupt and the guest
 continues at the instruction after the `HLT`.  A frozen frame caused by this
 defect should be replaced by forward progress past the point where it appeared
 (disk activity, then the next boot phase), with `HLT idle` lines in the driver's
@@ -348,3 +344,12 @@ this branch.
 * A `HLT` with `IF=0` and no NMI/INIT source legitimately halts that CPU
   forever; a single-CPU guest that does that is stuck by architecture, not by
   the VMM.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-11 | 22876f4 | fix(svm): resume a guest HLT instead of ending the launch |
+| 2026-12-11 | bb108b4 | wip(svm): guest HLT resumable - partial work recovered after sandbox restart |

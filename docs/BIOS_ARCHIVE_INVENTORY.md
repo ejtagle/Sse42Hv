@@ -134,3 +134,10 @@ python tmp/bios_all/tools/build_inventory.py     # re-hashes, writes the manifes
 
 No credential store, cookie jar or proxy is read or written.  The only committed change is this document; `tmp/` is git-ignored.
 
+
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-09 | a44c7cc | docs(bios): inventory the complete 637-link LGA775 archive |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

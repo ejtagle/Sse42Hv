@@ -1,7 +1,10 @@
 # Emulated POPCNT: the encodings, and the KAT that pins each one
 
-Status: implementation and boot-KAT record.  Applies to `hw/emu/Emulator.c`
-(`Decode`, `EmuPopcnt`) and to the per-encoding table in
+**Outcome:** every POPCNT encoding the driver accepts or deliberately rejects is
+pinned in one table, replayed by a boot KAT that refuses the launch on mismatch.
+
+This file is the implementation and boot-KAT record for `hw/emu/Emulator.c`
+(`Decode`, `EmuPopcnt`) and for the per-encoding table in
 `hw/emu/EmulatorKATPopcnt.h`, replayed by `KatPopcntEncodings()` in
 `hw/emu/EmulatorKAT.c` on every boot.
 
@@ -165,3 +168,11 @@ then fails `POPCNT_ENCODINGS`, so the launch is refused.  The row labels in
 §2 are diagnostics, not separate `KAT_PASS` sites; the measured KAT total
 therefore moves by one, and `docs/CI.md` records the measured number and
 the static floor.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-07 | ec84569 | test(kat): pin every POPCNT encoding at boot |

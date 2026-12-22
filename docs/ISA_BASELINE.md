@@ -401,22 +401,17 @@ exits 1 and prints all 13 guest probes, e.g.
 
 ## 8. References
 
-* [ark-e8400]: Intel ARK, *Intel Core 2 Duo Processor E8400 specifications*,
-  <https://www.intel.com/content/www/us/en/products/sku/33910/intel-core-2-duo-processor-e8400-6m-cache-3-00-ghz-1333-mhz-fsb/specifications.html>
-* [sdm-popcnt]: *Intel 64 and IA-32 Architectures Software Developer's Manual*,
-  Vol. 2A, `POPCNT` - Return the Count of Number of Bits Set to 1.
-* [sdm-movbe]: SDM Vol. 2A, `MOVBE` - Move Data After Swapping Bytes.
-* [sdm-crc32]: SDM Vol. 2A, `CRC32` - Accumulate CRC32 Value.
-* [sdm-pcmpstr]: SDM Vol. 2A, `PCMPESTRI`/`PCMPESTRM`/`PCMPISTRI`/
-  `PCMPISTRM` - Packed Compare Explicit/Implicit Length Strings.
-* [sdm-xsave]: SDM Vol. 2A, `XSAVE`, `XRSTOR`, `XGETBV`, `XSETBV`.
-* [sdm-aes]: SDM Vol. 2A, `AESENC`/`AESDEC`/... and `PCLMULQDQ`.
-* [sdm-cmpxchg16b]: SDM Vol. 2A, `CMPXCHG8B`/`CMPXCHG16B` - Compare and
-  Exchange.
-* [sdm-cpuid]: SDM Vol. 2A, `CPUID` - CPU Identification (leaf 1 ECX feature
-  bits 0, 1, 3, 9, 12, 13, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30;
-  leaf 7 EBX bits 3, 5, 8, 10, 18, 29; extended leaf `80000001H` EDX bit 27).
-* [sdm-les]: SDM Vol. 2B, `LES`/`LDS` - Load Far Pointer ("not supported in
-  64-bit mode").
-* [sdm-flags]: SDM Vol. 1, "Advanced Vector Extensions (AVX)" - the XSAVE/
-  XCR0/OSXSAVE requirement for VEX-encoded instructions.
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | a4a850b | build: move CPUID/APIC and ACPI/S3 into hw/cpuid/ and hw/s3/ (source-tree step 3/4) |
+| 2026-12-12 | 81c8884 | build: move the instruction emulator into hw/emu/ (source-tree step 2/4) |
+| 2026-12-12 | 2b1746e | build: move the VT-x backend into hw/vmx/ (source-tree step 1/4) |
+| 2026-12-12 | 3f70745 | one image, both back-ends: runtime CPUID selection, refused per vendor |
+| 2026-12-11 | 1448e04 | docs: the tier-2 rationale is arithmetic, and #UD is not a contract |
+| 2026-12-08 | ca5e011 | feat(svm): AMD-V backend scaffold - VMCB, fail-closed gate, first VMRUN |
+| 2026-12-08 | a68d72e | test(bochs): add a Merom model and boot the driver on it |
+| 2026-12-07 | ec84569 | test(kat): pin every POPCNT encoding at boot |
+| 2026-12-07 | 936db4f | build(isa): pin the Wolfdale baseline, audit the shipped PEs, add a CI guard |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

@@ -1,8 +1,13 @@
 # The sender's ICR as a source of `VV`: measured answer
 
-Date: 2026-12-10.  Worktree `tmp/icr-readback/repo` (branch `task/icr-readback`,
-from `origin/master` `39944cc`).  Scratch `G:\icr-readback`.  Everything below
-is measured in the local patched Bochs; no K8/K10 board was used.
+**Outcome:** the xAPIC ICR at `0xFEE00300` reads back the last-written vector
+and delivery mode in the model, but it is a per-CPU last-write snapshot that no
+exit is guaranteed to report, so a poll is a sampling race rather than a
+deterministic capture.
+
+Scope: worktree `tmp/icr-readback/repo` (branch `task/icr-readback`, from
+`origin/master` `39944cc`), scratch `G:\icr-readback`.  Everything below is
+measured in the local patched Bochs; no K8/K10 board was used.
 
 **One-line answer.**  The xAPIC ICR at `0xFEE00300` *does* read back the
 last-written vector and delivery mode in the model, STARTUP (`110b`) is
@@ -339,3 +344,12 @@ Both tests print on Bochs port `0xE9` (`port_e9_hack: enabled=1`) and quit
 through port `0x8900`.  The SVM test used the local patched tree rebuilt with
 `BX_SUPPORT_SVM=1`; the build script is `tools/icr-readback/build-svm.ps1`
 (scratch copy only - the shared tree is not modified).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-10 | 48084e0 | svm: capture VV from the sender's ICR on a PAUSE/RDTSC clock, start the parked AP at VV<<12 |
+| 2026-12-10 | c480aa7 | svm: the sender's ICR as a VV source - read-back, race window, end-to-end chain |

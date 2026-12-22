@@ -1,22 +1,23 @@
 # Phase A: every AP under SVM before the OS runs
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+> **Outcome:** Phase A is implemented and proved in Bochs/OVMF (no K8/K10 board
+> has run it): every AP is pre-staged into SVM at driver init and parked in its
+> own VMCB after the firmware's EBS AP handshake.  Phase B - starting the guest's
+> APs at `VV << 12` - is implemented in [`SVM_AP_START.md`](SVM_AP_START.md).
+> One image carries both back-ends and the CPU gate selects one at runtime from
+> the CPUID vendor string; current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-**Status.** Implemented in `hw/svm/SvmAp.c`, staged by
+Implemented in `hw/svm/SvmAp.c`, staged by
 `SvmApPrepareLaunch()` from `SvmArmDeferredLaunch()` and run from the driver's
 `gBS->ExitBootServices` wrapper, after the original `ExitBootServices`
-returns.  The proof is Bochs/OVMF only; no K8/K10 board has run it.
+returns.
 
 This is Phase A of the OS-facing AP path.  Phase B - learning the guest's
 SIPI vector so guest APs can be *started* at `VV << 12` and the guest can see
-N CPUs - is **not** implemented.  No APIC page is trapped, no ICR write is
-intercepted, and no x2APIC platform is faked.  The guest still sees one CPU
-(the virtualized BSP) through the MADT pin; that is already sound and already
-shipped.
+N CPUs - is implemented in [`SVM_AP_START.md`](SVM_AP_START.md).  Within Phase
+A no APIC page is trapped, no ICR write is intercepted, and no x2APIC platform
+is faked.  Within Phase A the guest sees one CPU (the virtualized BSP) through
+the MADT pin; that is already sound and already shipped.
 
 ## 1. The property, and why it needs no ICR trap
 
@@ -61,10 +62,7 @@ pre-staging at driver init is deliberately reversible: the AP's EFER is
 restored and `VM_HSAVE_PA` is cleared, so the firmware keeps running that AP
 natively until the park.  That part is unchanged and correct.
 
-**Correction: the EBS event queue is LIFO (newest first), not FIFO.**  The
-previous revision of this document said a park notification registered after
-CpuDxe's would run after it because "edk2 queues same-TPL notifications FIFO".
-That is wrong, and it is the exact bug this revision fixes.  `CoreCreateEventEx`
+**The EBS event queue is LIFO (newest first), not FIFO.**  `CoreCreateEventEx`
 -> `CoreCreateEventInternal` inserts an `EVT_SIGNAL_EXIT_BOOT_SERVICES` event
 into `gEventSignalQueue` with `InsertHeadList (&gEventSignalQueue,
 &IEvent->SignalLink)` (`MdeModulePkg/Core/Dxe/Event/Event.c:506`), and
@@ -73,7 +71,7 @@ into `gEventSignalQueue` with `InsertHeadList (&gEventSignalQueue,
 notification created after CpuDxe's
 therefore runs **before** CpuDxe's handshake, parks the APs, and then the
 firmware's INIT is intercepted (`#VMEXIT(INIT 0x63)`) and its SIPI dropped,
-so `MpInitChangeApLoopCallback` waits forever.  That was the observed hang.
+so `MpInitChangeApLoopCallback` waits forever - that was the observed hang.
 No ordering of same-TPL registrations in the same event group can put a
 notification after CpuDxe's: registering later moves it *earlier*.
 
@@ -145,8 +143,8 @@ caller of the park changed.
 this branch tip (the tree that also carries the derived stub placement) with
 `prepare-ovmf.ps1 -Variant launcher -SvmLaunch` against edk2
 `556dcfb466e9f05affeaff881d738807f8156d3c`.  The
-staged `SvmBuildFlags.h` is `SSE42HV_SVM_LAUNCH=1`,
-`SSE42HV_SVM_BACKEND=0`; the CI launcher was built with its test-only
+staged `SvmBuildFlags.h` is `SSE42HV_SVM_LAUNCH=1`; the CI launcher was built
+with its test-only
 `CI_LAUNCHER_AP_PROOF=1` (committed default 0).  Bochs 3.1, local MSVC build,
 `BX_SUPPORT_SVM 1`, `cpu: count=2, model=turion64_tyler`.  The first validated
 post-fix run (`fd` `3E1120FE...834759`, branch tip `867a446`, stub still at
@@ -207,10 +205,9 @@ no `X64 Exception Type`.  The `4377` is a new baseline: it includes the park's
 COM2 marker I/O and the raw `[AP-PARKED]` COM1 marker written before returning
 to the loader, so it is not comparable with the pre-park `1171 (20/1142/9)`.
 
-**Stub placement: the EBDA measurement, and the rule now used.**  The two pages
-used to be hard-coded at `0x9D000`/`0x9E000` (two pages ending just below
-`0x9F000`).  The task's first hypothesis was that they overlapped the Extended
-BIOS Data Area, so the firmware's own BDA was measured in the run:
+**Stub placement: the EBDA measurement, and the rule used.**  The two pages are
+derived from the EBDA and the memory map, never hard-coded.  The firmware's own
+BDA was measured in the run:
 `BDA[0x40E] = 0x0000` and `BDA[0x413] = 0`, i.e. this OVMF publishes **no EBDA**
 at all - and even the conventional `0x9FC00` base would not have overlapped
 `0x9D000..0x9EFFF`.  The shipped loader's low-memory image and its boot page
@@ -220,7 +217,7 @@ from the COM1 `AP Vector` lines) do not overlap the old or the new pages.  So
 the EBDA was **not** the cause of the post-park stop; the EBS event-queue order
 was (§2).
 
-The placement is nevertheless derived now, never hard-coded:
+The placement rule is:
 
 * the SIPI vector is `page >> 12`, so both pages stay below `0xA0000` (the
   VGA/ROM hole) and the stub page is real-mode reachable;
@@ -292,8 +289,7 @@ stub never executed STGI, so it was not taken later either.
 growth over the shipped image for the AP park path and the derived placement.
 The previous revision recorded 710,880 B for the launch image; the build embeds
 a generated build id, so the byte count is not a stable fingerprint while the
-SVM-instruction count is.  `SSE42HV_SVM_BACKEND` is 0 in both (the CPU gate
-line in the run says so).  The blob is `const` data, so `llvm-objdump -d` does
+SVM-instruction count is.  The blob is `const` data, so `llvm-objdump -d` does
 not count its embedded VMRUN bytes; the 8 are the assembled wrappers.
 
 ## 5. Proved vs inferred, model vs silicon
@@ -327,15 +323,27 @@ path here.  The LIFO event-queue order is a property of the pinned EDK2 tree
   waiting after the park (or `[AP-OK]` never printing).
 * `BDA[0x40E]` really names that board's EBDA (or is 0), and the pages the
   UEFI memory map calls free below it are free on that board too; the derived
-  placement rule replaces the hard-coded `0x9D000`/`0x9E000` and assumes no
-  other low-memory owner outside the map.
+   placement rule assumes no other low-memory owner outside the map.
 * The board firmware is not EDK2 here (it is a legacy BIOS on the K8 target):
-  the LIFO correction explains the EDK2 rig, not the board's boot path.
+  the LIFO ordering explains the EDK2 rig, not the board's boot path.
 
-## 6. What remains for Phase B
+## 6. Phase B: what it adds
 
 Phase B is the sender side: a virtual x2APIC platform, MSRPM interception of
 `WRMSR 0x830`, INIT/SIPI decode, withholding the physical ICR write, and a
 real-mode launch at `VV << 12` so the guest can see and start N CPUs.  §17
 established that `VV` is not recoverable without that trap, and Phase A
 deliberately does not attempt it.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-10 | fae0b36 | docs(svm): correct the intercept-word numbering and record why there is no STARTUP exit |
+| 2026-12-10 | 9730062 | svm: derive the AP park stub pages from the EBDA and the memory map |
+| 2026-12-10 | 2008ea7 | docs(svm): cite the exact EDK2 lines for the LIFO and TPL claims |
+| 2026-12-10 | 9a0586d | docs(svm): correct the EBS ordering claim; record the Phase A park run |
+| 2026-12-10 | 01ad070 | docs(svm): record the Phase A proof and the post-park gap |
+| 2026-12-10 | f22f710 | svm: pre-stage every AP into SVM and park it before OS code |

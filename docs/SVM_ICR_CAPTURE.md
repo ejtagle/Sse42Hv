@@ -1,15 +1,15 @@
 # ICR capture with a real clock: PAUSE/RDTSC armed between the AP's INIT and the STARTUP sample
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome:** the sender's ICR yields `VV` when a `PAUSE`/`RDTSC` exit lands
+inside the STARTUP-to-next-ICR-write window, and the AP then starts at `VV << 12`.
 
-Date: 2026-12-10.  Worktree `tmp/icr-capture/repo` (branch `task/icr-capture`,
-from `task/ap-park-phase-a` `867a446`: the EBS-wrapper park).  Scratch
-`G:\icr-capture`.  Every number below is Bochs/Bochs-SVM, `turion64_tyler`,
-`ips=1e9`; no K8/K10 board was used.
+One image carries both back-ends and the CPU gate selects one at runtime from
+the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
+Scope: worktree `tmp/icr-capture/repo` (branch `task/icr-capture`, from
+`task/ap-park-phase-a` `867a446`: the EBS-wrapper park), scratch `G:\icr-capture`.
+Every number below is Bochs/Bochs-SVM, `turion64_tyler`, `ips=1e9`; no K8/K10
+board was used.
 
 **One-line answer.**  The sender's ICR is a usable clock only if the VMM gets
 an exit *inside* the STARTUP-to-next-ICR-write window.  This round implements
@@ -230,8 +230,9 @@ fallback design is PAUSE-only, which the measured post-SIPI loop supports
 
 The launch image grew by **+1,504 B** over the Phase A park tip (710,976 B):
 the ICR state machine, its strings, the extended AP status record and the
-launcher test.  `SSE42HV_SVM_BACKEND` stays **0** and the shipped profile
-contains no SVM instruction.
+launcher test.  (This worktree built the SVM back-end out with
+`SSE42HV_SVM_LAUNCH`; the shipped image now carries both back-ends and 8 SVM
+instructions, `docs/CAPABILITIES.md`.)
 
 ### Guest-visible CPU count
 
@@ -366,3 +367,13 @@ a product dependency; a real OS would use whatever ID its APIC page uses.
 on the launcher's completion marker).  The capture window itself is the
 launcher's 10 ms INIT delay plus the 200 us deassert delay and the POST-SIPI
 loop - a fraction of the run.  One clock exit was enough.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-10 | baf9db4 | svm: arm the ICR capture with an NMI doorbell and forward real NMIs once |
+| 2026-12-10 | 48084e0 | svm: capture VV from the sender's ICR on a PAUSE/RDTSC clock, start the parked AP at VV<<12 |

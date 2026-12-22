@@ -1,23 +1,21 @@
 # The VV resolution cascade in the product: scan -> cache -> capture -> pin
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+> **Outcome:** a parked AP's `VV` is resolved in one fixed order - scan -> cache
+> -> capture -> pin - and every resolution names its tier.  Proved in Bochs/OVMF
+> (turion64_tyler, 3 CPUs); no K8/K10 board has run it.  One image carries both
+> back-ends and the CPU gate selects one at runtime from the CPUID vendor string;
+> current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
-Date: 2026-12-11.  Base: `origin/master` `4667135` when the runs below were
-made; the branch was then rebased onto `00caa39` (the boot-menu/USB merge
-window) with the `hw/svm` sources byte-identical, and the decoy+capture+cache
-proof (mode 2) was re-run on the rebased tree: firmware sha256
+Rig for the runs below: branch `task/ap-vv-cascade`, base `origin/master`
+`4667135`, rebased onto `00caa39` (the boot-menu/USB merge window) with the
+`hw/svm` sources byte-identical; the decoy+capture+cache proof (mode 2) was
+re-run on the rebased tree: firmware sha256
 `F5A57F82BC7665341E32B12B42F0CEE0E1CC668F13206E65E6D1F5BB382B5607`, same PASS
-lines and the same `[AP-VV]` sequence.  Branch `task/ap-vv-cascade`.
+lines and the same `[AP-VV]` sequence.
 Product change: `hw/svm/Svm.c`, `hw/svm/Svm.h`, `hw/svm/SvmAp.c`.  Rig-only:
 `hw/ci/launcher/CiLauncher.c` (the `CI_LAUNCHER_VV_CASCADE` block, default 0 -
 a stock image is byte-identical).  Docs: this file.  `hw/blobs` is untouched
-by this branch (the base moved it in another task); `SSE42HV_SVM_BACKEND` stays
-0; the shipped profile still assembles **0** SVM instructions and the launch
-profile **8**.
+by this branch (the base moved it in another task).
 
 **One-line answer.**  A parked AP's `VV` is now resolved in a fixed order -
 **scan** (once per boot, gated on a positively identified OS and requiring
@@ -463,7 +461,6 @@ exits:
   count as before the change.  The size grew by **+9,056 B** versus the
   documented launch baseline (711,744 B at `docs/SVM_AP_PHASE_A.md` section 4;
   the image embeds a build id, so the byte count is not a stable fingerprint).
-* `SSE42HV_SVM_BACKEND` is 0 in both profiles.
 * `SvmApVerifyLaunchInvariant` and `SvmApFailClosed` are unchanged in meaning;
   no `STGI` was added to the AP park path; GIF/EFER.SVME semantics unchanged.
 * `hw/blobs` is untouched (the DUET volume is unaffected; the cascade is
@@ -539,3 +536,14 @@ powershell -File tools\icr-capture\run.ps1 -Bochs <bochs-svm.exe> `
 The four evidence logs in `docs/logs/svm-ap-cascade-*.txt` are excerpts of
 those runs (the launcher's COM1 lines and the driver's AP lines only; the full
 COM2 stream is ~17 KB per run and is not committed).
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-18 | bf7baf8 | docs: the four-cell S3 matrix is green on 8c1df88; record the two AMD-V fixes |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-11 | 4ba351b | svm: resolve a parked AP's VV by scan, then cache, then capture, then pin |

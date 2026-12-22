@@ -1,5 +1,7 @@
 # AMD SVM on a K8/K10 batch: 33 packages, 34 ROMs, and the two parser gaps closed
 
+**Outcome: 16 of the 34 ROMs answer after the two gap fixes (§0.1).**  The first run's 9 answers and 25 refusals are the counterfactual that motivated the fixes; the "operand drift" of §4.2-4.3 is record-offset drift (the item-table is re-laid-out between releases), not a changing bit (§9.1).
+
 **Status:** first run on branch **`bios/amd-v-enable`** at `2988469` (feature
 commit `4f62ecc`); **re-run after the two gap fixes** on the same branch (the
 commit that carries this file, parent `2487d1c`), analyser result version 4,
@@ -295,12 +297,14 @@ offsets and operands below are **[inferred]**: they come from decoding the
 | F9b | 2 (`0x4571`, `0x4596`) | `mov si,0x1163` | same |
 
 The operand is not stable across revisions: `0x1246 -> 0x11C9 -> 0x11CD ->
-0x11E1 -> 0x1163`.  It is a 16-bit setup operand whose encoding has not been
-decoded here (it is neither a plain `(mask<<8)|index` pair — `0x12/0x46` and
-`0x46/0x12` both have multi-bit masks — nor the AMI token arithmetic).  Whatever
-the encoding, **the value the gate reads changes between releases**, so a bit
-derived from one revision must not be transferred to another.  The same routine
-shape (two `VM_CR` writes, `btr`/`bts` on bits 4 and 3) is present in all seven.
+0x11E1 -> 0x1163`.  It is a 16-bit setup operand — §9.1 decodes it as the byte
+offset of the 25-byte `sysbiosMenuStruct` record for the AMD item inside the
+image's own F-segment item table (neither a plain `(mask<<8)|index` pair —
+`0x12/0x46` and `0x46/0x12` both have multi-bit masks — nor the AMI token
+arithmetic).  The table is re-laid-out between releases, so **the value the
+gate reads changes between releases**, and a bit derived from one revision must
+not be transferred to another.  The same routine shape (two `VM_CR` writes,
+`btr`/`bts` on bits 4 and 3) is present in all seven.
 
 ### 4.3 Gigabyte GA-MA78GM-S2H: operand drift and a gate-shape change
 
@@ -672,9 +676,8 @@ from `tmp/amd_batch/roms/`.
 
 ### 9.1 The operand is not a token. It is a record offset.
 
-§4.2/§4.3 called the operand a "16-bit setup operand whose encoding has not been
-decoded". It is decoded now, and the reading in those sections was wrong in one
-respect: **the operand drift is not operand drift at all.** The operand is the
+§4.2/§4.3 record the operand values per revision.  The decoding: **the operand
+drift is not operand drift at all.** The operand is the
 **byte offset of the 25-byte `sysbiosMenuStruct` record** for the AMD item
 inside the image's own F-segment item table, and it moves between releases
 because the table is re-laid-out, not because the item or its bit changed.
@@ -1003,3 +1006,11 @@ column above.  The ASRock 880GM ROMs are the `@ROM` EFI section after
 decompression; the UCP module table (offsets, declared sizes, checksums) is in
 `tmp/amd_batch/extract_report.json`.  No archive, ROM, decoded module or
 F-segment dump is committed.
+
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-09 | 22419b6 | fix(bios): decode the fourth AMD gate shape (Award item record) |
+| 2026-12-09 | c8df692 | fix(bios): close the two AMD gaps the K8/K10 batch named |
+| 2026-12-09 | 2487d1c | docs(bios): K8/K10 batch - 34 ROMs, 9 answers, two named AMD gaps |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

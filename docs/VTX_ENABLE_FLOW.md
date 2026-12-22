@@ -277,13 +277,17 @@ and two Award images are a local acceptance run, like the analyser's.
 
 ## 7. Evidence
 
-| what | where |
-|---|---|
-| decision/plan/text host test | `tools/bios/test_vtx_enable.py` (CI job `vtx-enable-flow`) |
-| the ICH7 controller, byte-for-byte | `hw/bochs/spi_probe.py --mode raw` (`boot-spi`) |
-| the unmodified `VtxReadRom()` over ICH7, byte-for-byte | `hw/bochs/spi_probe.py --mode reader` (`boot-spi`) |
-| the seventeen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
-| the previous round's build and controller/reader arms | `docs/logs/vtx-enable-bochs-12patch.txt` |
-| the earlier menu log (pre-0009 tree) | `docs/logs/vtx-enable-bochs.txt` |
-| the driver's self-enable branch | **not exercised by any committed log.**  The branch-A write is in `hw/platform/DxeMain.c` (preserve `IA32_FEATURE_CONTROL`, set `VMXON-outside-SMX` + `LOCK`, require the read-back), and the model exists (`hw/bochs/patches/0012`, `BX_FEATURE_CONTROL=unlocked`), but **no rig sets it**: every committed run reads `IA32_FEATURE_CONTROL=0x5` ("already enabled by firmware") and no committed log contains `VT-x SELF-ENABLED` (`docs/logs/two-model-penryn-com2.txt`, `docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`, `docs/logs/svm-k8-osap-vtx-2cpu-com2.txt`) |
-| the design it implements | `docs/CMOS_TOGGLE_DESIGN.md`, `docs/ROM_SELF_ANALYSIS.md`, `docs/VTX_ROM_ANALYSER.md` |
+## Document history
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-14 | 0b7393b | hw/bochs: patch 0018 - the virtio-gpu 2D device (viogpudo binding + D3/S3) |
+| 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |
+| 2026-12-12 | 97dac2c | docs: the Bochs series is seventeen patches everywhere, and NVMe is proved in the model |
+| 2026-12-12 | c1899dc | docs: close the matrix contradictions; add the installer operator rig |
+| 2026-12-09 | c126c0b | feat(svm): phase 5b - the IOPM at every CPL, the I/O exit proved, and the next blocker |
+| 2026-12-09 | 071d015 | fix(ci,docs): usbswap idle queue, wiki republish, capabilities refresh |
+| 2026-12-09 | 72422a1 | feat(vtx): reach the menu with the ICH7 SPI controller and drive the enable flow |
+| 2026-12-09 | ab84e50 | docs(vtx): correct the no-SPI control observation in the Bochs log |
+| 2026-12-09 | f8bfa43 | fix(bootmenu): compare the confirm plan with the dry run; add VTX autotest modes |
+| 2026-12-09 | 51696bd | feat(bootmenu,driver): self-enable virtualization, and the verified NVRAM fallback |
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

@@ -1,18 +1,17 @@
 # The OS's post-SIPI wait as a clock for the ICR capture
 
-> **2026-12-12 status:** one image carries both back-ends and the CPU gate selects
-> one at runtime from the CPUID vendor string; `SSE42HV_SVM_BACKEND` was deleted
-> (it gated nothing).  Statements below such as "`SSE42HV_SVM_BACKEND` stays 0"
-> or "0 SVM instructions" are *this round's record*, not the current tree.
-> Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+**Outcome:** the sender's post-SIPI delay loop contains interceptable
+`PAUSE`/`RDTSC`, and the first `PAUSE` after the STARTUP store is a usable
+clock once it is armed on the sender.
 
-Date: 2026-12-10.  Worktree `tmp/icr-window-clock/repo` (branch
-`task/icr-readback`, `c480aa7`).  Scratch `G:\icr-window-clock`.  Everything
-below is measured in the local `BX_SUPPORT_SVM=1` Bochs
-(`G:\icr-readback\bochs-svm\bochs-svm.exe`, sha256
-`352FEFB5...3B8C61`, `turion64_tyler`, 2 CPUs, `ips=1e9`); no K8/K10 board
-was used.  The product build, the refusal, `SSE42HV_SVM_BACKEND=0` and the
-16-patch series were not touched.
+One image carries both back-ends and the CPU gate selects one at runtime from
+the CPUID vendor string.  Current status: [`docs/CAPABILITIES.md`](CAPABILITIES.md).
+
+Scope: worktree `tmp/icr-window-clock/repo` (branch `task/icr-readback`,
+`c480aa7`), scratch `G:\icr-window-clock`.  Everything below is measured in the
+local `BX_SUPPORT_SVM=1` Bochs (`G:\icr-readback\bochs-svm\bochs-svm.exe`,
+sha256 `352FEFB5...3B8C61`, `turion64_tyler`, 2 CPUs, `ips=1e9`); no K8/K10
+board was used.
 
 **One-line answer.**  Yes: the sender's post-SIPI delay loop contains
 `PAUSE` (and `RDTSC`), both of which K8 SVM can intercept per instruction.
@@ -343,3 +342,12 @@ real-mode VMCBs used `0x0092`/`0x009A` and that is why they worked.  With
 `0xC092` the guest runs as a 16-bit segment and silently misbehaves.  The
 driver's `SVM_SEG_ATTR_DATA32` (`0x0C93`) and `SVM_SEG_ATTR_CODE32`
 (`0x0C9B`) are correct.
+
+## Document history
+
+| Date | Revision | What changed |
+|---|---|---|
+| 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
+| 2026-12-12 | 7dfb2b1 | docs: one-image truth review, and delete the flags that gated nothing |
+| 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |
+| 2026-12-10 | 29992ed | svm: the post-SIPI delay as an interceptable clock for the ICR capture |
