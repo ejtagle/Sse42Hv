@@ -11,10 +11,9 @@
 #    VmcbPhys     %rcx                 %rdi
 #    return       none (VOID)
 #
-#  This file is compiled only when VmxAsmAbi.h selects the Microsoft x64 ABI,
-#  and only when SSE42HV_SVM_LAUNCH is 1: the release profiles must not
-#  contain a single SVM instruction.  The twin file, SvmAsm_sysv.S, is the
-#  other branch; both are listed in the INF and exactly one emits symbols.
+#  This file is compiled only when VmxAsmAbi.h selects the Microsoft x64 ABI.
+#  The twin file, SvmAsm_sysv.S, is the other branch; both are listed in the
+#  INF and exactly one emits symbols.
 #/
 #
 #  HOST STATE AND THE EXIT PATH
@@ -38,7 +37,6 @@
 #  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
 #/
 
-#if SSE42HV_SVM_LAUNCH
 
 .text
 
@@ -107,5 +105,4 @@ ASM_PFX(AsmSvmClgi):
     clgi
     ret
 
-#endif // SSE42HV_SVM_LAUNCH
 #endif // SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_MS

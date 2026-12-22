@@ -32,9 +32,9 @@
     * SVM has no NRIP and no decode assists on K8/K10.  The VMM must decode
       the intercepted instruction to advance RIP; there is no architectural
       "instruction length" field to read (the VT-x path reads one).
-    * The release profiles compile this in: SSE42HV_SVM_LAUNCH is 1 (the
-      header #errors on 0); the CPU gate selects SVM on an AuthenticAMD CPU and
-      the shipped image carries 8 SVM instructions.
+    * The AMD-V backend is compiled into every profile; the CPU gate selects
+      SVM on an AuthenticAMD CPU and the shipped image carries 8 SVM
+      instructions.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -57,10 +57,11 @@
 #include "Sse42HvRefusal.h"
 
 //
-// Build policy (SSE42HV_SVM_LAUNCH) lives in one small header so the bring-up
-// scripts can rewrite the staged copy instead of
-// passing a global -D that would warn in every translation unit that does not
-// use it.  See SvmBuildFlags.h.
+// The diagnostic build switches (self-test, GIF probe, I/O histogram, control
+// no-rearm) live in one small header so the evidence scripts can rewrite the
+// staged copy instead of passing a global -D that would warn in every
+// translation unit that does not use it.  See SvmBuildFlags.h.  The AMD-V
+// backend itself is unconditional and has no switch.
 //
 #include "SvmBuildFlags.h"
 
@@ -734,9 +735,9 @@ typedef enum {
 } SVM_SUPPORT_VERDICT;
 
 //
-// Result of the minimal VMRUN bring-up test (SSE42HV_SVM_LAUNCH only).  It is
-// deliberately a value record: the caller logs it and the refusal record can
-// carry the same numbers.
+// Result of the minimal VMRUN bring-up test.  It is deliberately a value
+// record: the caller logs it and the refusal record can carry the same
+// numbers.
 //
 typedef struct {
   BOOLEAN       Attempted;
@@ -1553,7 +1554,6 @@ typedef struct {
   UINT32      IoInterceptedPorts;
 } SVM_MSR_IO_POLICY_RESULT;
 
-#if SSE42HV_SVM_LAUNCH
 /**
   Classify one MSR the way the VT-x bitmap does, and say where its two bits go
   in the SVM map.  Pure: no VMCB, no MSR access, no allocation - which is what
@@ -1703,13 +1703,10 @@ EFI_STATUS
 SvmRunIdentityMapTest (
   OUT SVM_IDMAP_RESULT  *Result
   );
-#endif // SSE42HV_SVM_LAUNCH
 
 //
-// The deferred launch (phase 5, task 2).  All of it is bring-up code: a shipped
-// image has no relocation, no identity map and no SVM instruction.
+// The deferred launch (phase 5, task 2).
 //
-#if SSE42HV_SVM_LAUNCH
 /**
   Build this backend's identity page tables (0..4 GiB, 2 MiB pages, the top
   512 MiB of that as UC) from EfiReservedMemoryType and publish the PML4
@@ -2429,10 +2426,8 @@ SvmLaunchEvidence (
   OUT UINT64  *HostIdentityCr3,
   OUT UINT64  *Exits
   );
-#endif // SSE42HV_SVM_LAUNCH
 
 
-#if SSE42HV_SVM_LAUNCH
 /**
   Classify a guest `mov cr0` for the SVM backend.  Pure: no memory access, no
   VMCB, no side effects, so the boot KAT can pin every row without a launch.
@@ -2520,7 +2515,6 @@ SvmRunPagingGuestTestAllCpus (
   OUT SVM_M3B_RESULT  *Results,
   OUT UINTN           *CpuCount
   );
-#endif // SSE42HV_SVM_LAUNCH
 
 /**
   Publish this CPU's absolute physical addresses into the relocated image copy.
@@ -2533,7 +2527,6 @@ SvmPublishVcpu (
   IN UINTN  CpuIndex
   );
 
-#if SSE42HV_SVM_LAUNCH
 /**
   M2: run the POPCNT/CRC32 guest on this CPU, take its #UD exits, hand the
   instruction bytes to the existing EmulatorEmulateStream(), write the result
@@ -2668,7 +2661,6 @@ extern UINT8  AsmSvmVmrunReturnPc[];
 //
 extern UINT8  AsmSvmHostNmiGate[];
 extern UINT8  AsmSvmHostUnexpectedGate[];
-#endif // SSE42HV_SVM_LAUNCH
 
 /**
   Probe the host CPU for AMD-V.  Never writes architectural state and never
@@ -2732,9 +2724,8 @@ typedef enum {
   @param[in,out] Info        A completed SvmProbeHost() result; the VM_CR and
                              EFER fields are refreshed after a write.
   @param[in]     AllowWrite  FALSE runs the decision without touching an MSR
-                             (the shipped build has no backend to use SVM, so
-                             it reports SvmSelfEnableUnlockable instead of
-                             changing a machine it will refuse anyway).
+                             (it reports SvmSelfEnableUnlockable instead of
+                             changing the machine).
 
   @return the outcome; see SVM_SELF_ENABLE.
 **/
@@ -2793,7 +2784,7 @@ SvmDisable (
   IN UINT64  SavedEfer
   );
 
-#if SSE42HV_SVM_GIF_SELFTEST && SSE42HV_SVM_LAUNCH
+#if SSE42HV_SVM_GIF_SELFTEST
 /**
   Diagnostic-only (SSE42HV_SVM_GIF_SELFTEST): prove event delivery after the
   last SVM test by timing an EFI timer event with GIF set, with GIF deliberately
@@ -2814,7 +2805,6 @@ SvmGifEbsProbe (
   );
 #endif
 
-#if SSE42HV_SVM_LAUNCH
 /**
   Minimal bring-up test: build a VMCB whose guest is a flat 32-bit protected
   mode context that executes `mov eax, imm32; cpuid; hlt`, intercept CPUID and
@@ -2833,13 +2823,11 @@ EFI_STATUS
 SvmRunMinimalLaunchTest (
   OUT SVM_LAUNCH_RESULT  *Result
   );
-#endif
 
 //
 // Assembly wrappers (hw/svm/SvmAsm_sysv.S and SvmAsm_ms.S, exactly one emits
 // symbols per build; see VmxAsmAbi.h for the ABI selection).
 //
-#if SSE42HV_SVM_LAUNCH
 VOID
 AsmSvmVmrun (
   IN UINT64  VmcbPhys
@@ -2869,6 +2857,5 @@ VOID
 AsmSvmClgi (
   VOID
   );
-#endif
 
 #endif // __SSE42HV_SVM_H__

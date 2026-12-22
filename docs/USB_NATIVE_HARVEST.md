@@ -4,8 +4,8 @@
 `[D]`/`[U]` instruments; the DUET FV is built and static-verified, the menu
 builds and boots in Bochs, and Bochs does not yet show a native USB volume
 (section 9).  One image carries both back-ends and the CPU gate selects one at
-runtime from the CPUID vendor string (`SSE42HV_SVM_LAUNCH` is fixed at 1; no
-build can drop the AMD-V back-end).  Current status:
+runtime from the CPUID vendor string (the AMD-V back-end is compiled in
+unconditionally; no build can drop it).  Current status:
 [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
 The question this page answers: the DUET firmware volume can see a medium
@@ -660,6 +660,7 @@ change, not a rewrite.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

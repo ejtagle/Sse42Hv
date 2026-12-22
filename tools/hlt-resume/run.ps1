@@ -2,11 +2,11 @@
 # -> progress, six times, in the launched guest, and then the guest keeps
 # running to its normal completion marker.
 #
-# The firmware must be built from this tree with the driver staged at
-# SSE42HV_SVM_LAUNCH=1 and the CiLauncher's CI_LAUNCHER_HLT_IDLE block enabled
-# (see the round's notes: the staged copy is flipped, the committed default
-# stays 0).  The rig is the 2-CPU OVMF/CiLauncher one the other SVM rounds use,
-# turion64_tyler (K8 rev G, SVM, no NPT), 1024 MiB.
+# The firmware must be built from this tree (the AMD-V backend is compiled in
+# unconditionally) with the CiLauncher's CI_LAUNCHER_HLT_IDLE block enabled
+# (the staged copy is flipped, the committed default stays 0).  The rig is the
+# 2-CPU OVMF/CiLauncher one the other SVM rounds use, turion64_tyler (K8 rev G,
+# SVM, no NPT), 1024 MiB.
 #
 #   powershell -File tools\hlt-resume\run.ps1 -Firmware out\rig\OVMF-ci-launcher.fd
 #

@@ -143,7 +143,7 @@ and the caller of the park changed.
 this branch tip (the tree that also carries the derived stub placement) with
 `prepare-ovmf.ps1 -Variant launcher -SvmLaunch` against edk2
 at the pinned revision (recorded in History notes).  The
-build contains the AMD-V back-end (`SSE42HV_SVM_LAUNCH` is fixed at 1); the CI
+build contains the AMD-V back-end (compiled in unconditionally); the CI
 launcher was built
 with its test-only
 `CI_LAUNCHER_AP_PROOF=1` (committed default 0).  Bochs 3.1, local MSVC build,
@@ -353,6 +353,7 @@ deliberately does not attempt it.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

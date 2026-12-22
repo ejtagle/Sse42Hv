@@ -145,14 +145,14 @@ $dscPath = Join-Path $pkg "Sse42HvDxe\Sse42HvDxe.dsc"
 $dscPristine = [System.IO.File]::ReadAllText($dscPath)
 
 #
-# ONE IMAGE, BOTH BACK-ENDS.  SvmBuildFlags.h carries the committed policy
-# (SSE42HV_SVM_LAUNCH 1; SSE42HV_SVM_BACKEND was deleted 2026-12-12): every
-# profile - including the
-# five shipped ones - contains the VT-x path and the AMD-V/SVM path, and the CPU
-# gate picks one at runtime from the CPUID vendor string (hw/platform/Sse42HvBackend.h).
-# There is nothing to rewrite for a normal build.  The evidence build only turns
-# on the M1..M3c cascade that proves the backend on a Bochs K8 before it
-# installs; that is a diagnostic, not a profile.
+# ONE IMAGE, BOTH BACK-ENDS.  The AMD-V backend is compiled in unconditionally
+# (no build switch exists), so every profile - including the five shipped ones
+# - contains the VT-x path and the AMD-V/SVM path, and the CPU gate picks one
+# at runtime from the CPUID vendor string (hw/platform/Sse42HvBackend.h).
+# There is nothing to rewrite for a normal build.  SvmBuildFlags.h holds only
+# the diagnostic switches: the evidence build turns on the M1..M3c cascade that
+# proves the backend on a Bochs K8 before it installs; that is a diagnostic,
+# not a profile.
 #
 $svmFlags = Join-Path $pkg "Sse42HvDxe\SvmBuildFlags.h"
 $svmSelftest = ($SvmSelftest -or $SvmLaunch)

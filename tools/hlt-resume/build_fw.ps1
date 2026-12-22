@@ -12,9 +12,9 @@
 #
 # The staged EDK II package is <EdkRoot>\Sse42Hv; this script rewrites the
 # staged files only.  The committed default of CI_LAUNCHER_HLT_IDLE stays 0 and
-# `hw/svm/SvmBuildFlags.h` stays at SSE42HV_SVM_LAUNCH 0: the rig build flips
-# the staged copy of the launcher, exactly like build-profiles.ps1 -SvmLaunch
-# flips the staged SvmBuildFlags.h.
+# `hw/svm/SvmBuildFlags.h` stays at SSE42HV_SVM_SELFTEST 0: the rig build flips
+# the staged copy of the launcher, exactly like build-profiles.ps1 -SvmSelftest
+# flips the staged SvmBuildFlags.h.  The AMD-V backend itself is unconditional.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\hlt-resume\build_fw.ps1
 #   powershell -ExecutionPolicy Bypass -File tools\hlt-resume\build_fw.ps1 -Variant prefix
@@ -83,21 +83,20 @@ if ($Variant -eq 'fixed') {
 
 # ---------------------------------------------------------------------------
 # 2) The launcher payload, knob flipped in the staged copy only, and the
-#    driver's bring-up build switch.  The committed sources keep both at 0
-#    (the shipped profile); only the staged copies of the rig build are 1.
+#    driver's evidence switch.  The committed sources keep both at 0 (the
+#    shipped profile); only the staged copies of the rig build are 1.
 # ---------------------------------------------------------------------------
 $flagsPath = Join-Path $stageDxe 'SvmBuildFlags.h'
 $flags = [IO.File]::ReadAllText($flagsPath)
 #
-# ONE IMAGE, BOTH BACK-ENDS: the committed header already carries
-# SSE42HV_SVM_LAUNCH 1 (SSE42HV_SVM_BACKEND was deleted 2026-12-12).  This
-# evidence build only turns on the M1..M3c cascade, exactly like
-# build-profiles.ps1 -SvmSelftest.
+# ONE IMAGE, BOTH BACK-ENDS: the AMD-V backend is compiled in unconditionally
+# (the old SSE42HV_SVM_LAUNCH flag is removed).  This evidence build only turns
+# on the M1..M3c cascade, exactly like build-profiles.ps1 -SvmSelftest.
 #
 $flags = $flags.Replace('#define SSE42HV_SVM_SELFTEST 0', '#define SSE42HV_SVM_SELFTEST 1')
 [IO.File]::WriteAllText($flagsPath, $flags)
-if ((Select-String -Path $flagsPath -Pattern '^#define SSE42HV_SVM_LAUNCH   1').Count -ne 1) {
-    throw 'staged SvmBuildFlags.h does not read SSE42HV_SVM_LAUNCH 1'
+if ((Select-String -Path $flagsPath -Pattern 'SSE42HV_SVM_LAUNCH').Count -ne 0) {
+    throw 'staged SvmBuildFlags.h re-introduced SSE42HV_SVM_LAUNCH; the AMD-V backend is unconditional'
 }
 if ((Select-String -Path $flagsPath -Pattern '^#define SSE42HV_SVM_BACKEND').Count -ne 0) {
     throw 'staged SvmBuildFlags.h re-introduced SSE42HV_SVM_BACKEND; it gated nothing and was deleted'

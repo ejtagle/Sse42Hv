@@ -75,12 +75,10 @@
   # AMD-V (SVM) backend.  The repository keeps these under hw/svm/;
   # .github/scripts/build-profiles.ps1 and prepare-ovmf.ps1 flatten that
   # directory into this module directory at staging time, exactly as they
-  # flatten the repository root.  ONE IMAGE, BOTH BACK-ENDS: SvmBuildFlags.h
-  # defaults SSE42HV_SVM_LAUNCH to 1 (SSE42HV_SVM_BACKEND was deleted
-  # 2026-12-12 - it gated nothing), so every image carries both back-ends and
-  # the CPU gate selects one at runtime from the CPUID vendor string
-  # (Sse42HvBackend.h).  A build that drops the AMD-V back-end is a
-  # compile-time error, not a profile.
+  # flatten the repository root.  ONE IMAGE, BOTH BACK-ENDS: the AMD-V backend
+  # is compiled in unconditionally (there is no build switch for it), so every
+  # image carries both back-ends and the CPU gate selects one at runtime from
+  # the CPUID vendor string (Sse42HvBackend.h).
   #
   Svm.c
   SvmHost.c

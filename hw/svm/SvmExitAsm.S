@@ -84,7 +84,6 @@
 #error "SvmExitAsm.S assumes EDK II EFIAPI is the Microsoft x64 convention, which is false for this toolchain."
 #endif
 
-#if SSE42HV_SVM_LAUNCH
 
 .text
 
@@ -512,5 +511,3 @@ ASM_PFX(AsmSvmHostUnexpectedGate):
 1:
     hlt
     jmp    1b
-
-#endif // SSE42HV_SVM_LAUNCH

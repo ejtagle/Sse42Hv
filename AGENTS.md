@@ -47,9 +47,10 @@ than a lost round.
 
 - Tested board: **ASUS P5G41T-M LX, E7500 (Penryn core), G41 + ICH7, AMI legacy
   BIOS, no UEFI, no serial port. This is the Intel VT-x board.**
-- **One image, both back-ends.**  `hw/svm/SvmBuildFlags.h` fixes
-  `SSE42HV_SVM_LAUNCH 1` (the header `#error`s on any build that sets it to 0)
-  and `SSE42HV_SVM_SELFTEST 0`; no supported build drops the AMD-V back-end.
+- **One image, both back-ends.**  The AMD-V back-end is compiled into every
+  profile unconditionally — there is no build switch for it (the old
+  `SSE42HV_SVM_LAUNCH` flag is removed); `SSE42HV_SVM_SELFTEST` defaults to 0
+  and no supported build drops the AMD-V back-end.
   The CPU gate (`hw/platform/Sse42HvBackend.h`, `ShouldRunHere()` in
   `hw/platform/DxeMain.c`) picks the backend at runtime from the CPUID vendor string:
   GenuineIntel -> VT-x, AuthenticAMD -> SVM, anything else -> a named refusal.
@@ -203,9 +204,9 @@ are history, and a moved file's name alone identifies it.
   `python3 tools/fv_block_producers.py hw/blobs/duet/fv/DUETEFIMAINFV.Fv`, and
   `git -c core.whitespace=cr-at-eol diff --check <base>..HEAD` (CRLF is the repo
   convention; `*.patch` files are exempt).
-- **Profiles — one image, both back-ends.** The committed policy is
-  `SSE42HV_SVM_LAUNCH 1`, `SSE42HV_SVM_SELFTEST 0`, and `SvmBuildFlags.h`
-  `#error`s on a build that drops the AMD-V back-end. The
+- **Profiles — one image, both back-ends.** The AMD-V back-end is compiled in
+  unconditionally (no build switch); `SSE42HV_SVM_SELFTEST` defaults to 0, and
+  `SvmBuildFlags.h` holds only the diagnostic switches. The
   shipped prod image therefore contains **8** SVM instructions — three `vmrun`
   plus `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi` — and 2 `vmxon` + 3
   `vmlaunch`. `.github/workflows/svm-profiles.yml` asserts exactly 8, the
@@ -334,6 +335,7 @@ the reader to reconstruct the state themselves; that is unacceptable.  Rules:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Stricter body rule: no project dates, commit hashes, run IDs or "first/since" milestone prose in the body — they belong only in the history section (or a milestone record). Policy examples made generic; the "(2026-12-12)" stamp removed from the body. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-21 | docs/current-state-policy | Added the documentation policy (§11); history table added. |

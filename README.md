@@ -112,7 +112,7 @@ done yet:
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
 | Intel VT-x backend | **yes** (all five profiles) | KAT `269/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
-| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (`hw/svm/SvmBuildFlags.h` fixes `SSE42HV_SVM_LAUNCH 1`; no supported build omits the AMD-V back-end); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required | NMI/SMI delivery beyond the measured timer path, a fourth suspend/resume cycle, the VT-x LAPIC-base assumption, no K8/K10 board |
+| AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (the AMD-V back-end is compiled in unconditionally; no supported build omits it); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required | NMI/SMI delivery beyond the measured timer path, a fourth suspend/resume cycle, the VT-x LAPIC-base assumption, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | **partly**: the KAT ran on the board and caught a bad vector (`XSAVE_LEGACY_FDP`, `V60`); the guest path's use on silicon is not independently captured |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, and the installer has not run on the board; the **menu** has, and the reported screen is analysed in `INT13_BOARD_PROBE.md` (its `[D]` page has not been photographed) |
 | VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
@@ -170,8 +170,8 @@ the host.  There are two containers:
   decoder, the CR intercept policy, the MSR/I/O permission maps, the deferred
   launch and the OS-AP CPU-set pin (`docs/SVM_DESIGN.md` §15.12-§16).  The work
   is merged on `master` and the **one image carries both back-ends**
-  (`hw/svm/SvmBuildFlags.h` fixes `SSE42HV_SVM_LAUNCH 1`; no supported build
-  omits the AMD-V backend): the CPU gate selects the AMD-V backend on a usable
+  (the AMD-V backend is compiled in unconditionally; no supported build
+  omits it): the CPU gate selects the AMD-V backend on a usable
   AuthenticAMD part and installs it.  The `SSE42HV_SVM_SELFTEST=1` evidence
   build runs the M1..M3c cascade on the Bochs K8/K10 models and reaches the
   payload marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs
@@ -1548,6 +1548,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
 | 2026-12-22 | docs/current-state-cleanup | Moved the flag-deletion, first-green and first-Windows-guest notes out of the current-state text into this table; no behaviour change. |

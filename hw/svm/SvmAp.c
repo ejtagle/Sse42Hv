@@ -83,7 +83,6 @@
 //
 #include "Emulator.h"
 
-#if SSE42HV_SVM_LAUNCH
 
 //
 // Phase B (this round): the parked AP is left halted *inside* its VMCB with the
@@ -4040,5 +4039,3 @@ SvmApIcrSenderHalted (
     SvmApIcrMiss (Vmcb, "sender-hlt");
   }
 }
-
-#endif // SSE42HV_SVM_LAUNCH
