@@ -554,14 +554,17 @@ the VM entry is invalid or the guest runs on the wrong page tables.
 
 Once the launch has happened, code that clears `CR0.PE` and expects real mode —
 Clover's BIOS video/disk thunks, DUET's CSM block I/O — runs as a VM86 guest with
-the long-mode state snapshotted and restored on return.  With
-`PcdSse42HvThunkNestedPm=TRUE` the driver also models a thunk that leaves VM86
-for 32-bit protected mode with paging off (SeaBIOS's USB `INT 13h` handler does)
-and comes back, and refuses loudly with POST `0xE4` and the panic screen if the
-thunk turns paging on (`hw/vmx/VmxExit.c`).  *Why:* the firmware executes real-mode
-transitions that a guest without Unrestricted Guest cannot make; the alternative
-is to keep the firmware in VMX root until it has finished its I/O, which is why
-the default launch point is ExitBootServices.
+the long-mode state snapshotted and restored on return.  The thunk guest is a
+small emulated machine that may switch modes at any point: VM86 real mode,
+32-bit protected mode with paging off (SeaBIOS's USB `INT 13h` handler does,
+through `LIDT`/`LGDT`/`mov cr0`), 32-bit protected mode with paging on (the
+guest's own CR3/CR4.PAE are committed; a `PG=0` write re-arms the `PG=0`
+illusion) and back; the caller's own `CR0` with `PG=1` ends the thunk.  The
+transition table is pure and pinned by the `VmxThunkNestedPmSelfTest` KAT; a
+thunk `PG=1` from VM86 (unmodelled) is refused loudly with POST `0xE4` and the
+panic screen (`hw/vmx/VmxExit.c`).  *Why:* the firmware executes real-mode
+transitions that a guest without Unrestricted Guest cannot make, and the
+firmware's real-mode INT 10h/INT 13h thunks switch modes themselves.
 
 ### The known-answer-test gate
 
@@ -704,30 +707,30 @@ to the crash); the working rule is to check the WinPE-arm image's
 `SizeOfImage` after a change and bisect before calling a crossing a regression.
 See `docs/CI.md`.
 
-### 4.4 The deferred launch at ExitBootServices
+### 4.4 Launch point: driver entry (entry-time launch)
 
 UEFI boot time is full of real-mode BIOS callbacks: CloverEFI's video/disk
 thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
 issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
-transitions cannot be represented in a VMX guest, so once `VMLAUNCH` has
-happened they must be turned into VM86 guests — and the VM86 model can only
-express the thunk shapes it was written for.  The driver therefore keeps the
-BSP in VMX root through the entire firmware boot and launches when the OS loader
-calls `ExitBootServices` (the shipped default,
-`PcdSse42HvLaunchAtEntry=FALSE`).
+transitions cannot be represented in a VMX guest, so the driver emulates the
+thunk guest's modes itself (see "Firmware thunks" above): VM86 real mode, 32-bit
+protected mode with paging off and on, and long mode.  With that in place the
+BSP is launched at driver entry — the shipped default,
+`PcdSse42HvLaunchAtEntry=TRUE` — and the DUET+CSM boot reaches the boot menu and
+`bootmgfw.efi` (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`).
 
-The standard ExitBootServices notification is not sufficient: EDK2 queues it
-and dispatches it only when the TPL unwinds below `TPL_CALLBACK`, which does not
-happen on every firmware/loader combination.  The driver installs a thin
-wrapper in the `gBS->ExitBootServices` pointer, runs the deferred launch first —
-it is VMX instructions only, with no allocation, protocol call or memory-map
-key change — and then calls the firmware's own implementation.  The APs are
-brought up and parked in VMX non-root at driver entry; the BSP joins them at
-this point (`hw/platform/DxeMain.c`).
-
-The edge this leaves open is discussed in [Project status](#8-project-status):
-if a loader never calls `ExitBootServices`, the BSP stays native while the APs
-are already virtualized.
+`PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design: the BSP stays in VMX
+root through the firmware boot and launches when the OS loader calls
+`ExitBootServices`.  The standard ExitBootServices notification is not
+sufficient: EDK2 queues it and dispatches it only when the TPL unwinds below
+`TPL_CALLBACK`, which does not happen on every firmware/loader combination.
+The driver installs a thin wrapper in the `gBS->ExitBootServices` pointer, runs
+the deferred launch first — it is VMX instructions only, with no allocation,
+protocol call or memory-map key change — and then calls the firmware's own
+implementation.  The APs are brought up and parked in VMX non-root at driver
+entry; the BSP joins them at this point (`hw/platform/DxeMain.c`).  The EBS
+wrapper is installed in both modes and is one-shot: it never launches a second
+time.
 
 ### 4.5 Boot chain
 
@@ -745,7 +748,8 @@ BIOS POST
                       CPU gate, KAT, VmxHostPrepare, AP bring-up, MADT
                       truncation, S3 arming, wrapper on gBS->ExitBootServices
   ->                bootmgfw.efi -> winload -> ntoskrnl
-                      VMLAUNCH happens inside the ExitBootServices wrapper;
+                      VMLAUNCH happens at driver entry (or inside the
+                      ExitBootServices wrapper with LaunchAtEntry=FALSE);
                       everything from here on runs in VMX non-root
 ```
 
@@ -765,7 +769,8 @@ BIOS POST
   -> the ESP's boot sector   DUET's patched FAT32 VBR + this ESP's own BPB
   -> \EFILDR20               DUET firmware volume
   -> DUET BDS -> \EFI\BOOT\BOOTX64.EFI (the boot manager) -> \Sse42HvDxe.efi
-  -> the loader you select -> its ExitBootServices -> deferred VMLAUNCH
+  -> the loader you select -> its ExitBootServices
+  -> VMLAUNCH (entry-time by default; here at ExitBootServices with LaunchAtEntry=FALSE)
 ```
 
 The same image boots the same way as an ATA disk and as a USB disk; stage 1 and
