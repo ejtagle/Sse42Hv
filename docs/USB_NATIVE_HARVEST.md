@@ -1,10 +1,14 @@
 # Native USB on 2008-era boards: what Clover and OpenDuetPkg solved, and what we ported
 
-**Outcome:** patch `0009` ports the native USB stack and the boot menu's
-`[D]`/`[U]` instruments; the DUET FV is built and static-verified, the menu
-builds and boots in Bochs, and Bochs does not yet show a native USB volume
-(section 9).  One image carries both back-ends and the CPU gate selects one at
-runtime from the CPUID vendor string (the AMD-V back-end is compiled in
+**Outcome:** the native USB stack and the boot menu's `[D]`/`[U]` instruments
+are in the shipped DUET volume: five drivers depex-gated on the `[U]` policy
+protocol, so nothing native binds at boot.  In Bochs the `[U]` claim
+enumerates a stick and mounts a 100 MiB FAT32 volume through the native
+stack, and the no-media `BlockSize=0` defect that the board's `[U]` exposed is
+fixed.  On the board `[U]` produced block devices (`blk 11 -> 13`) but no file
+system; the board re-test of the fix is the open step (section 9.4).  One
+image carries both back-ends and the CPU gate selects
+one at runtime from the CPUID vendor string (the AMD-V back-end is compiled in
 unconditionally; no build can drop it).  Current status:
 [`docs/CAPABILITIES.md`](CAPABILITIES.md).
 
@@ -20,18 +24,23 @@ what board-specific code they carry, what we had, and what was ported.
 > measured on this host (Bochs or a build hash); "inferred" means read from
 > code and not executed here.  Section 9 is the measurement log.
 
-> **Status of this branch.**  The DUET side is built and static-verified
-> (patch `0009`: gated drivers, Clover-grade EHCI handoff, policy protocol).
-> The default boot path is unchanged: the BIOS keeps the controllers and
-> serves INT 13h; nothing native binds at startup.  The boot menu's `[D]`
-> probe and `[U]` action are source-complete and compile-clean; the menu builds
-> and boots in Bochs (section 9.3), and the `[U]` connect-until-stable loop is
-> exercised by the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test build, not by
-> the shipped image.
-> Bochs does not yet show a native USB volume: UHCI binds and reaches `UsbIo`,
-> but `UsbMassStorageDxe` publishes no mountable volume on that model, and the
-> Bochs EHCI model reports no port connection (section 9.2).  Do not ship this
-> as a proven native path; it is the port plus the instruments to prove it.
+> **Status.**  The DUET side is built and static-verified (the full
+> thirteen-patch series: gated drivers, Clover-grade EHCI handoff, policy
+> protocol, OHCI, ATA/SCSI/NVMe, the block dedup rule and the PCI function-0
+> fix).  The default boot path is unchanged: the BIOS keeps the controllers
+> and serves INT 13h; nothing native binds at startup.  The boot menu's `[D]`
+> probe and `[U]` action are in the shipped menu; `[U]` runs the claim, the
+> connect-until-stable loop and the rescan in the shipped image.
+>
+> Bochs proves the volume path through the `[U]` claim: a claim-only fixture
+> over a READ CAPACITY(16) no-media LUN reports `512B` with `DiskIo` bound,
+> and a 100 MiB FAT32 stick mounts as `FAT32 "USBTARGET" 100MiB`
+> (section 9.4).  On the board `[U]` published two block devices
+> (`blk 11 -> 13`) and no `SimpleFileSystem`; that result exposed the
+> `BlockSize=0` defect, which is fixed.  The board re-test is pending, so the
+> native path is not yet a proven board-native boot.  The Bochs EHCI model
+> still reports no port connection (the volume proof is on the UHCI model),
+> the USB BOT model stalls the deep rescan, and UAS sticks are not supported.
 
 ## 1. Sources, pinned
 
@@ -51,10 +60,12 @@ board is the ASUS P5G41T-M LX (G41/ICH7) named in `INT13_BOARD_PROBE.md`.
 
 Legend for "ours": **pre-0008** is the tree before
 `0008-duetpkg-int13-blockio-single-path.patch` removed the native stacks;
-**0008** is `origin/master` (what the board ran); **0009** is the native
-on-request port this branch adds.
+**0008** is the tree that removed the native stacks; **0009+** is the native
+on-request port and the later additions (0010-0013).  The table is the harvest
+comparison for 0009; the current volume is the unified thirteen-patch series
+(`docs/CI.md`, "Current status: the unified DUET volume").
 
-| driver | OpenDuetPkg FV | Clover `CloverEFI` FV | ours pre-0008 | ours 0008 (current) | ours 0009 |
+| driver | OpenDuetPkg FV | Clover `CloverEFI` FV | ours pre-0008 | ours 0008 | ours 0009+ |
 |---|---|---|---|---|---|
 | `MdeModulePkg/Bus/Pci/UhciDxe` | **yes** (1st USB driver) | **yes** (MdeModulePkg, 1st USB driver) | **yes** | **no** (removed) | **yes**, depex-gated |
 | `MdeModulePkg/Bus/Pci/OhciDxe` | **no** | **yes** (`Drivers/OhciDxe`, Clover fork) | **no** (never was) | no | no (ICH7 has no OHCI) |
@@ -433,12 +444,13 @@ protocol state:
   error - the emulated device rejected the USB stack's first control
   transfer.
 
-So the Bochs proof of "the volume appears" is **not achieved**.  This does
-not invalidate the port - it locates the remaining failure after the host
-controller: with UHCI the bus and the device are reached, but the
-mass-storage class driver does not publish a mountable volume on this model.
-That is the next thing to fix or to attribute to the emulator, and the board
-is where the `[D]` page and `[U]` action have to answer it.
+The volume path is proved in Bochs through the `[U]` claim (section 9.4):
+once the connect-until-stable loop runs, the mass-storage driver publishes the
+volume on the UHCI model - a no-media LUN reports `512B` with `DiskIo` bound,
+and a 100 MiB FAT32 stick mounts as `FAT32 "USBTARGET" 100MiB`.  The Bochs
+EHCI model still reports no port connection and the USB BOT model stalls the
+deep rescan, so the volume proof is on the UHCI model.  The diagnostic
+`WORLD 5` above is the no-menu volume, which never runs the `[U]` action.
 
 #### The `[USBMSD]` line is a warning, not the failure
 
@@ -570,11 +582,55 @@ probe fix.  The bootstrap block is the menu, not the volume.
   The menu builds with `tools/build_bootmenu_local.ps1` against the local
   `edkenv` EDK II tree and boots in Bochs: `begin`, both KATs, `int13 probe
   done=1`, `driver ACTIVE`, `entries=0` and `no bootable media - the timeout
-  expired`.  The `[U]` path is source-complete; the connect-until-stable loop
-  is exercised by the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test build (see
-  section 9.2), not by the shipped image, because the shipped drivers stay
-  gated.
+  expired`.  The shipped menu runs the `[U]` action and its
+  connect-until-stable loop; the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test
+  build exercises the same loop without a keyboard (see section 9.2).
 
+
+### 9.4 The native USB path today: the board result, the BlockSize fix and open items
+
+**The board result.** On the target board (P5G41T-M LX, G41 + ICH7) the `[U]`
+action publishes two new block devices and no volume:
+
+```
+blk 11 -> 13              (two new BlockIo handles)
+part unchanged, no SimpleFileSystem
+```
+
+That is a recorded board observation (no capture); `[D]` before/after photos
+are part of the pending board test.
+
+**The fix.** The mass-storage driver published a no-media LUN with
+`BlockSize = 0` (`UsbBootReadCapacity16` pre-zeroes it; `UsbMassInitMedia`'s
+no-media branch passed that state through).  `DiskIoDxe` sizes its shared
+buffer as `64 * BlockSize`, so `AllocateAlignedPages(0)` returns NULL and
+`DiskIo` never binds; `PartitionDxe` requires `EFI_DISK_IO_PROTOCOL` on the
+same handle, so Partition and FAT cannot bind either.  The driver now publishes
+the class default while no capacity has been read (512 for direct access, 2048
+for optical), publishes no-media LUNs as empty and refuses a short FAT BPB.
+
+Bochs A/B (`docs/out/USBMASS_BLOCKSIZE_AB.md`): the pre-fix fixture publishes
+`0B` / `dio=0`; the fixed build publishes `512B` / `dio=1` with `read: No
+Media`, and a 100 MiB FAT32 stick mounts through the native claim
+(`FAT32 "USBTARGET" 100MiB`, 104,857,600 B, `DiskIo=5 Partition=2`).
+
+**Still open.**
+
+* **Board re-test.**  The recorded board `[U]` result is `blk 11 -> 13`, no
+  `SimpleFileSystem`; re-running `[U]` on the current release image with `[D]`
+  before/after photos is the test of the `BlockSize` fix
+  (`docs/HARDWARE_RUN.md` Stage 6).  Until it runs, the current-state rows in
+  `README.md` and `docs/CAPABILITIES.md` say "no file system yet" - the last
+  recorded board result.
+* **Recovery after `[U]`** (a reboot restoring the BIOS INT 13h view) has no
+  test: no rig does `[U]` then reboot and asserts the volume is back, and no
+  board result exists.  `[U]` stays a one-way door for the boot.
+* **UAS** (interface protocol `0x62`) is unsupported: the 201808
+  `UsbMassStorageDxe` handles BOT (`0x50`) and CBI only, so a UAS stick binds
+  no volume (`docs/USB_DIAG_BOARD.md`, "Is UAS support feasible here?").
+* **Bochs EHCI** reports no port connection, so the volume proof is on the
+  UHCI model only; the board's SMM ownership is real and only a board run
+  exercises it.
 
 ## 10. BIOS settings to test the SMM hypothesis cheaply
 
@@ -639,6 +695,10 @@ change, not a rewrite.
 
 ### Provenance moved out of the body
 
+* 2026-12-11: the board's `[U]` result (`blk 11 -> 13`, no `SimpleFileSystem`)
+  exposed the no-media `BlockSize=0` defect; fixed in `2a56b09` and `3ba9799`
+  (Bochs A/B in `docs/out/USBMASS_BLOCKSIZE_AB.md`).  The board re-test has not
+  been recorded.
 * 2026-12-09: the harvest was made on branch `feat/usb-native-harvest`, based on
   `volumes/int13-board-probe` at `309e0a8`.
 * Pinned source revisions at harvest: OpenCorePkg
@@ -660,6 +720,7 @@ change, not a rewrite.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/usb-native-current | Status brought current: current thirteen-patch volume and shipped `[U]` path, Bochs volume proof and the board `[U]` result + `BlockSize=0` fix (section 9.4), board re-test pending. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |
