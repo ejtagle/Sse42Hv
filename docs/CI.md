@@ -213,7 +213,7 @@ loader's `ExitBootServices`?**
 |---|---|---|
 | **OVMF (UEFI)** | **status: green for `boot-linux-2cpu`, `boot-linux-x2apic`, `boot-linux-x2apic-s3` and `boot-linux-s3`.**  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-x2apic-s3` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  `linux-2cpu` reaches `GUEST: DONE`, `linux-s3` completes the S3 cycle, and `linux-x2apic` / `linux-x2apic-s3` prove the x2APIC profile and its S3 cycles; all are required (see "The Linux guest arms" below).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 4** (`workflow_dispatch`, nightly and push).  `winpe.yml` `winpe`.  Asserted on every gate run: driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk, the **Windows OS loader** calls `ExitBootServices` under the hypervisor, and WinPE user mode is on the **corrected framebuffer** (the WinPE desktop + console window at the real VBE BAR `0xC0000000`) with the guest's own **disk marker** in the boot image.  See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
-| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: green** (EXPERIMENTAL, continue-on-error; history below).  `rig.yml` `bootmenu-linux`.  The image builds (the `bootusb-image` artifact); SeaBIOS boots it; the menu loads `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerates the second volume** (`volume 2 label=LINPAY`), `entries=1`; the 10 s timeout selects entry 1; `LoadImage`+`StartImage` starts `harness/SelfTest.efi` from that disk; the loader calls `ExitBootServices`; and the driver's `exit-summary why=ebs total=52` proves the deferred VMLAUNCH fired inside it.  The prod profile also prints the backend gate, KAT summary, `initialising VMX` and `launching BSP guest` milestone lines, and this arm asserts them.  The **real 6.10.14 kernel is entered** at its physical entry `0x10000000` and reaches `Run /init as init process` at 2.34 s and `GUEST: DONE` (75.4 s wall, `RESULT_linux.json` pass=true, zero assertion errors).  The loader's handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The CSM shrink in patch 0008 is the fix, not `SelfTest.c`: the INT13 bounce 17 -> 4 pages freed 13 NVS pages below 1 MiB, and the handoff e820 carries a 10-page usable window at `0x86000` plus `0x93000`, enough for `reserve_real_mode()`.  The INT 13h path still works (DEDUP suppressed=2 exposed=0).  The arm stays EXPERIMENTAL (continue-on-error, not required). | **status: green for the handoff** (required `winpe` job; history below).  `winpe.yml` `winpe`, the boot-menu cell.  The release image's menu enumerates the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), lists **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selects entry 1 and starts the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows prints its own `Loading files...` progress.  COM2 records the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The boot-menu chain is required: the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI`, and the driver's `ExitBootServices` handoff (`exit-summary why=ebs`, which is also the stop marker, so the cell reports the handoff instead of burning its budget on a dead guest).  The WinPE console is **not** reached: the guest writes the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ends there; the guest dies after the handoff on this legacy DUET chain (see "The boot-menu chain's guest dies after the handoff").  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The console observations - the framebuffer signature and the guest's disk marker - are captured as **evidence only**, never required: a required console would be a red control that can never go green.  The probe still watches the framebuffer live (`--console-settled`), so a console that ever appears stops the run early; making the console required on this cell is a one-line flag once the post-EBS death is fixed.  The OVMF cell above keeps the required console (stage 4 under `REQUIRE_CONSOLE`); the dead `REQUIRE_BOOTMENU_CONSOLE` dispatch input stays gone. |
+| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: green** (EXPERIMENTAL, continue-on-error; history below).  `rig.yml` `bootmenu-linux`.  The image builds (the `bootusb-image` artifact); SeaBIOS boots it; the menu loads `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerates the second volume** (`volume 2 label=LINPAY`), `entries=1`; the 10 s timeout selects entry 1; `LoadImage`+`StartImage` starts `harness/SelfTest.efi` from that disk; the loader calls `ExitBootServices`; and the driver's `exit-summary why=ebs total=52` proves the deferred VMLAUNCH fired inside it.  The prod profile also prints the backend gate, KAT summary, `initialising VMX` and `launching BSP guest` milestone lines, and this arm asserts them.  The **real 6.10.14 kernel is entered** at its physical entry `0x10000000` and reaches `Run /init as init process` at 2.34 s and `GUEST: DONE` (75.4 s wall, `RESULT_linux.json` pass=true, zero assertion errors).  The loader's handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The CSM shrink in patch 0008 is the fix, not `SelfTest.c`: the INT13 bounce 17 -> 4 pages freed 13 NVS pages below 1 MiB, and the handoff e820 carries a 10-page usable window at `0x86000` plus `0x93000`, enough for `reserve_real_mode()`.  The INT 13h path still works (DEDUP suppressed=2 exposed=0).  The arm stays EXPERIMENTAL (continue-on-error, not required). | **status: green for the handoff** (required `winpe` job; history below).  `winpe.yml` `winpe`, the boot-menu cell.  The release image's menu enumerates the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), lists **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selects entry 1 and starts the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows prints its own `Loading files...` progress.  COM2 records the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The boot-menu chain is required: the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI`, and the driver's `ExitBootServices` handoff (`exit-summary why=ebs`, which is also the stop marker, so the cell reports the handoff instead of burning its budget on a dead guest).  The WinPE console is **not** reached: the guest writes the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ends there; the guest dies after the handoff on this legacy DUET chain (see "The boot-menu chain's guest dies after the handoff").  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The console observations - the framebuffer signature and the guest's disk marker - are captured as **evidence only**, never required: a required console would be a red control that can never go green.  The probe still watches the framebuffer live (`--console-settled`), so a console that ever appears stops the run early; making the console required on this cell is a one-line flag once the post-EBS death is fixed.  The OVMF cell above keeps the required console (stage 4 under `REQUIRE_CONSOLE`); the dead `REQUIRE_BOOTMENU_CONSOLE` dispatch input stays gone.  **Updated 2026-12-22 (retraction):** the guest **does reach WinPE user mode** past the handoff - the cell now runs past `exit-summary why=ebs` and requires the guest's own disk marker (`WINPE-CONSOLE-REACHED-...`, run 51171561174); the earlier "dies after the handoff" reading was a print-cap/ACPI/OOM artefact (see "The boot-menu chain's WinPE guest reaches user mode"). The framebuffer console frame stays evidence only (this chain has no GOP framebuffer). |
 
 **Why the second disk is on ATA, not USB.**  The release image's USB path is
 already the release gate's `usb-release`/`usb-payload` arms.  In the boot-menu
@@ -272,18 +272,20 @@ it refuses a boot file that is not an x86-64 EFI PE image.
 cache; the boot itself measured **117 s** on the development host at 1 GIPS
 (menu + timeout + loader + the loader's 5 s ReadyToBoot fallback).  The job cap
 is 20 min, the probe's hard cap 600 s, and the run stops as soon as the guest
-prints `GUEST: DONE`/`Kernel panic`.  The boot-menu cell is the third Windows
-boot in the `winpe` job (the two WinPE S3 cells run first), and the cap is
-120 min; its own budget defaults to
-25 min.  It runs on push together with the OVMF cells and asserts the boot-menu
-chain - the menu markers, the boot of `\EFI\BOOT\BOOTX64.EFI` and the driver's
-`ExitBootServices` handoff (`exit-summary why=ebs`, now also the stop marker so
-the cell does not burn its budget on a guest that dies after the handoff).  The
-WinPE console on this cell is captured as **evidence only**: the guest dies
-after the handoff on this legacy DUET chain (see "The boot-menu chain's guest
-dies after the handoff" below), so a required console here would assert
-something reality cannot support; the OVMF cell keeps the required console
-(stage 4, `REQUIRE_CONSOLE`).
+prints `GUEST: DONE`/`Kernel panic`.  The boot-menu cell is the last Windows
+boot in the `winpe` job (the four WinPE S3 cells run first), and the cap is
+120 min; its own budget defaults to 25 min.  It runs on push together with the
+OVMF cells and asserts the boot-menu chain - the menu markers, the boot of
+`\EFI\BOOT\BOOTX64.EFI`, the driver's `ExitBootServices` handoff
+(`exit-summary why=ebs`) and then the guest's own disk marker
+(`WINPE-CONSOLE-REACHED-...`), which proves the guest reaches **WinPE user
+mode** on this legacy DUET chain.  The framebuffer console frame is **evidence
+only** here: the chain has no GOP framebuffer (VGA text console), so the
+1280x800 frame score cannot be met; the OVMF cell keeps the required console
+(stage 4, `REQUIRE_CONSOLE`).  The assertion proves user mode from the marker
+the guest itself wrote to its disk.  The earlier "guest dies after the handoff"
+finding is retracted - see "The boot-menu chain's WinPE guest reaches user
+mode" below.
 
 **What is published, and where.**
 
@@ -293,7 +295,7 @@ something reality cannot support; the OVMF cell keeps the required console
 | COM1 capture (`com1_bootmenu.out`) | `bootmenu-linux-output` artifact | the menu marker stream, the loader's progress, the kernel console (`console=ttyS0`) |
 | COM2 capture (`com2_bootmenu.out`) | `bootmenu-linux-output` artifact | DUET's console echo and the driver's `exit-summary why=ebs` |
 | `RESULT_linux.json`, `bochsrc_linux.txt`, `bochs_linux.log` | `bootmenu-linux-output` artifact | the invocation, timings, stop reason and the image/loader/BIOS hashes |
-| console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the boot-menu chain's screen, converted with `tools/raw2png.py`.  On the boot-menu cell it is **evidence, not a gate**: today the guest dies after the handoff and the frame shows no console (see "The boot-menu chain's guest dies after the handoff"); the OVMF cell's `console.png` is the gated one |
+| console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the boot-menu chain's screen, converted with `tools/raw2png.py`.  On the boot-menu cell it is **evidence, not a gate**: this legacy chain has no GOP linear framebuffer (VGA text console), so the frame score cannot be met there; the user-mode proof is the guest's own disk marker (`WINPE-MARK.TXT`) |
 | small text logs + provenance | [`docs/logs/`](logs/README.md) | the local validation run that tuned the assertions **and** the CI COM1/COM2 extracts, indexed for the wiki |
 
 **There is no Linux PNG, and that is a measurement, not an
@@ -1916,12 +1918,13 @@ The OVMF cells are graded in five stages: the four in the table below, plus
 stage 5, the guest's own S3-ladder journal (see "The WinPE S3 cells" below).  The `winpe` job requires all five on both
 the VT-x and the AMD-V cell.  Every stage that is observed is asserted; the
 dispatch inputs `require_loader` / `require_console` (both default `true`) exist
-to run a budget-limited diagnostic, not to weaken the gate.  The job's third
-Windows boot - the boot-menu cell on the release-candidate image, after the two
-S3 cells - requires the equivalents of stages 1-3 (menu markers + the handoff,
-`exit-summary why=ebs`); its stage-4 observations are captured as evidence only,
-because that guest dies after the handoff on the legacy DUET chain (see "The
-boot-menu chain's guest dies after the handoff" below).
+to run a budget-limited diagnostic, not to weaken the gate.  The job's last
+Windows boot - the boot-menu cell on the release-candidate image, after the
+four S3 cells - requires the menu markers, the handoff (`exit-summary why=ebs`)
+and the guest's own disk marker (`WINPE-CONSOLE-REACHED-...`: WinPE user mode
+on the legacy DUET chain).  Its framebuffer console frame stays evidence only -
+the chain has no GOP framebuffer (see "The boot-menu chain's WinPE guest
+reaches user mode" below).
 
 | stage | channel | evidence | what it establishes |
 |---|---|---|---|
@@ -2216,38 +2219,60 @@ The three "cheap" candidates, each with the saving it would really produce:
   `bochsrc.txt` has `display_library: nogui`, Bochs' cheapest display.  There is
   no window to suppress.
 
-So the arm cannot be made cheap by these levers.  The substantial one was the
-boot-menu cell's **1503 s**, and it turned out to be a dead guest, not slack:
-the cell ends with `stop_reason=timeout` because the probe ran its whole budget
-on a guest that had already died after the handoff (every marker it could ever
-print arrived inside the first ~500 s - `exit-summary why=ebs` at 491.5 s).
-The cell's stop-marker set includes `why=ebs`, so it stops at the handoff
-instead of burning the budget.  "Run Windows once per push instead of twice" is
-not the lever and not the right frame: both cells boot Windows by design - the
-OVMF cell is the required-console gate (stage 4), the boot-menu cell proves the
-release-candidate chain and hands off - and the second cell's budget is bounded
-by its own evidence rather than by a timeout.
+So the arm cannot be made cheap by these levers.  The boot-menu cell's cost is
+its run to WinPE user mode: the cell no longer stops at `exit-summary why=ebs`
+(676.9 s in run 51171561174) - it runs its budget so the guest can write its
+disk marker, which is the user-mode gate.  The old "1503 s dead guest" reading
+(run 49076427712, `07f7b3f`) is retracted: see "The boot-menu chain's WinPE
+guest reaches user mode".  "Run Windows once per push instead of twice" is not
+the lever and not the right frame: both cells boot Windows by design - the OVMF
+cell is the required-console frame gate (stage 4), the boot-menu cell proves
+the release-candidate chain, the handoff and WinPE user mode - and the second
+cell's cost is bounded by its own evidence.
 
 `prepare-winpe-firmware.ps1` stages `hw/{vmx,emu,cpuid,s3,guest,platform,gfx,svm}`
 like its siblings and refuses to build if any source named by the staged INF is
 missing, listing every missing name.
 
-### The boot-menu chain's guest dies after the handoff
+### The boot-menu chain's WinPE guest reaches user mode
 
-The boot-menu cell's WinPE guest **reaches the handoff and then dies**.  This
-is measured and reproducible, and it is the reason the cell's console is
-evidence-only.  The cell asserts the handoff and stops at it (`exit-summary
-why=ebs` is both the stop marker and the handoff marker); the fail-closed S3
-trust gate is deliberate and must not be weakened.  The evidence chain, the
-consolidation regression and the resolution are in the history section ("The
-boot-menu chain's guest dies after the handoff - evidence chain").
+The boot-menu cell's WinPE guest **reaches the handoff and continues into WinPE
+user mode**.  The cell asserts the menu chain, the driver's `ExitBootServices`
+handoff and then the guest's own disk marker (`WINPE-CONSOLE-REACHED-...` in
+`WINPE-MARK.TXT`, written by the workflow's `startnet.cmd`).  The marker is
+attributed against the earlier cells' assertion files, so it can only be the
+boot-menu guest's.  That is the user-mode proof on this chain: the legacy DUET
+chain has no GOP linear framebuffer (its console is VGA text, so the 1280x800
+frame score cannot be met) and COM1/COM2 carry no guest text.
 
-One caveat the evidence capture handles explicitly: **both cells share
-`winpe.img`** and the OVMF cell runs first, so the disk already carries the
-OVMF cell's guest marker; a bare "marker found" is not evidence of the
-boot-menu guest.  The step attributes every marker found on the disk against
-the OVMF cell's own assertion record and reports only what the OVMF cell did
-not write.
+The earlier "guest dies after the handoff" finding (run 49076427712, commit
+`07f7b3f`) is **retracted**.  Each of its supports was an artefact:
+
+* the 96-line `MODE` trace was the `SSE42HV_MODE_EVT_PRINTS` print cap (94 CR3w
+  + 2 EFER = 96; the constant is in the 07f7b3f tree), not the guest stopping;
+* the `access_read_linear(): canonical failure` / `XGETBV` lines also occur in
+  the healthy OVMF WinPE cells (125 canonical failures there and here);
+* `armed=0 ... facs=0x0` was the sub-1-MiB allocation OOM fixed in commit
+  `19ed47d` (gfx thunk shrunk to 2 pages): the boot-menu chain now reports
+  `S3 wake: page 0x90000 ALLOCATED` and `S3 ARMED (wake chain)`, and the PM1a
+  write classifies `class=0` (SLP_EN clear - forwarded, never fail-closed);
+* `console_settled_s=null` is structural: the frame score needs a 1280x800
+  framebuffer, which this chain does not have.
+
+Re-measured in run **51171561174** (the cell's `why=ebs` stop removed, 45-min
+budget, the four S3 cells skipped): after `exit-summary why=ebs` at 676.9 s the
+guest wrote `WINPE-CONSOLE-REACHED-51171561174-21512-23912` to the WinPE disk
+(`boot-menu disk evidence: boot-menu guest marker(s): ...`).  The first full
+`winpe` run with the marker required is **51183879770**: all four S3 cells green,
+the boot-menu cell ran its 25-min budget (1,504.9 s) and the attributable marker
+was `WINPE-CONSOLE-REACHED-51183879770-13706-2587`.  The evidence chain is in
+the history section ("The boot-menu chain's guest dies after the handoff -
+evidence chain and retraction").
+
+One caveat the marker scan handles explicitly: **the cells share `winpe.img`**
+and the four S3 cells run first, so the disk already carries their markers;
+the step reads every earlier cell's assertion file and reports only what they
+do not account for.
 
 ### The exact commands (a future runner image will need them)
 
@@ -2940,14 +2965,14 @@ gates and the release waits for it.  **What each Windows cell gates.**  The OVMF
 Boot Manager, the Windows OS loader's `ExitBootServices`, and the WinPE console
 on the corrected framebuffer with the guest's disk marker.  A red WinPE
 *console* on that cell blocks a release.  The boot-menu cell asserts the
-boot-menu chain on the release-candidate image - the menu markers and the
-handoff (`exit-summary why=ebs`, also its stop marker) - and captures the
-console observations as evidence only: its guest dies after the handoff on the
-legacy DUET chain (see "The boot-menu chain's guest dies after the handoff"),
-so a required console there would be a gate that can never go green.  The
+boot-menu chain on the release-candidate image: the menu markers, the handoff
+(`exit-summary why=ebs`) and the guest's own disk marker (`WINPE-CONSOLE-...`
+in `WINPE-MARK.TXT`), i.e. WinPE user mode reached past the handoff on the
+legacy DUET chain.  Its framebuffer console frame is evidence only (the chain
+has no GOP framebuffer, so the 1280x800 frame score cannot be met there).  The
 separate `REQUIRE_BOOTMENU_CONSOLE` dispatch input stays gone; `REQUIRE_CONSOLE`
 governs the OVMF cell's stage 4.  The boot-menu cell's gate on the
-release-candidate image is the menu chain plus the handoff.
+release-candidate image is the menu chain, the handoff and the guest marker.
 
 **Image sourcing is unchanged and still legal.**  The Linux guest is built from
 the pinned kernel.org tarball `v6.10.14` (SHA256 in `rig.yml`) with a config
@@ -4399,63 +4424,68 @@ The OVMF cells are graded in five stages: the four in the table below (the
 2026-12-13 cell counted four), plus stage 5, the guest's own S3-ladder journal
 (see "The WinPE S3 cells" below).
 
-### The boot-menu chain's guest dies after the handoff - evidence chain
+### The boot-menu chain's guest dies after the handoff - evidence chain and retraction
 
-Moved from the body; the current state is in "The boot-menu chain's guest dies after the handoff" above.
+**The finding (run 49076427712, commit `07f7b3f`, 2026-12-13) - retracted.**
+The boot-menu cell's WinPE guest was recorded as dying after the handoff:
+`exit-summary why=ebs total=2` at 491.5 s, `MODE CR3w` alternating between two
+kernel RIPs, a PM1a write at port `0xB004` with `armed=0 facs=0x0`, then
+`access_read_linear(): canonical failure` lines and `console_settled_s=null`
+at the 1500.6 s timeout.  The conclusion drawn then - "the DUET chain publishes
+no ACPI tables, the S3 trust gate never arms and fail-closes, the guest is
+dead, not slow" - was wrong.
 
-### The boot-menu chain's guest dies after the handoff
+**Why it was wrong** (each checked against the captures and the tree):
 
-The boot-menu cell's WinPE guest **reaches the handoff and then dies**.  This
-is measured, reproducible, and the reason the cell's console is evidence-only
-today.  The evidence chain, in run order:
+* The `MODE` trace stops after **96** printed events: `SSE42HV_MODE_EVT_PRINTS`
+  is 96 (also in the `07f7b3f` tree), and the capture holds exactly 94 CR3w +
+  2 EFER = 96.  The print budget ran out; the guest did not stop.  (Since
+  `9de21e0` the print is behind `PcdSse42HvHotPathTrace`, FALSE in prod.)
+* `access_read_linear(): canonical failure` and `XGETBV: OSXSAVE feature is not
+  enabled in CR4!` are normal Windows activity: the healthy OVMF WinPE cells
+  produce the same (125 canonical failures; 47-53 XGETBV warnings).
+* `armed=0` was not the S3 trust gate failing: the same capture carries
+  `S3 wake: no free page below 1 MiB (Out of Resources) - wake chain NOT armed`
+  and `S3: wake chain could not be prepared (Out of Resources)`.  The sub-1-MiB
+  window had exactly three free pages and the 3-page Gfx thunk took all of
+  them.  Commit `19ed47d` (2026-12-16) shrank the thunk to 2 pages; the current
+  boot-menu capture says `S3 wake: page 0x90000 ALLOCATED ... the Gfx thunk
+  shrink to 2 pages left room for it` and `S3 ARMED (wake chain)`.  The PM1a
+  write is `SLP_TYP=0 SLP_EN=0` -> `class=0` (forwarded); the classifier never
+  refuses a write with SLP_EN clear, so nothing fail-closed happened there.
+* `console_settled_s=null` cannot mean a dead guest: the console frame score
+  (`--console-settled`, `--vga-geom 1280x800x32,0xC0000000`) needs a
+  1280x800 framebuffer, and this legacy DUET chain has none (VGA text only;
+  `[Gfx] VBE 4F03 refused`).
 
-* **Run 49076427712** (commit `07f7b3f`, the pre-consolidation configuration:
-  1024 MB, no `--pci`, no `--fw-cfg`) booted the menu chain **fully**: the menu
-  markers at 30.7 / 35.7 / 38.2 / 50.2 s, and `exit-summary why=ebs total=2` at
-  **491.5 s** - the deferred VMLAUNCH fired inside the Windows loader's
-  `ExitBootServices`, exactly what the cell exists to prove.  Then the guest
-  died: `MODE CR3w` thrash between two kernel RIPs, a write to the ACPI PM1a
-  control port `0xB004` (SLP_TYP=0) with the driver reporting `armed=0
-  facs=0x0`, and then ~1000 s of Bochs `access_read_linear(): canonical
-  failure` loop.  `console_settled_s=null` at the 1500.6 s timeout.  This is a
-  dead guest, not a slow one: no budget increase can reach the console.
-* **The same run's OVMF cell is the contrast.**  Same driver, same WinPE disk,
-  OVMF firmware: `exit-summary why=ebs total=239` (239 VM exits after the EBS),
-  the driver reports `armed=1 trusted=1 _S3 found=1`, the guest's PM1a writes
-  are handled and it recovers - console reached, stage 4 PASS.  The death is
-  therefore **guest/loader-side on the DUET chain**, not driver code: the
-  boot-menu chain publishes no ACPI tables (DUET has none), so the S3 trust
-  gate never arms and fail-closes by design when the guest pokes PM1a.  The
-  fix belongs to the loader/handoff side (`hw/`), which is out of scope for
-  this change; the fail-closed gate itself is deliberate and must not be
-  weakened to make the symptom go away.
-* **The consolidation regression** (commit `d534e2b`): three OVMF-cell-only
-  flags were added to the boot-menu cell's probe invocation (`--mem-mb 3072`,
-  `--pci 'pci: enabled=1, chipset=i440fx, slot1=pcivga'`, `--fw-cfg`).  The
-  guest went **completely silent** after the SeaBIOS PAM register writes:
-  `RESULT_bootmenu.json` `wall_s=240.8, stop_reason="no-boot-marker",
-  com1_bytes=0, com2_bytes=0`.  Reproduced on three runs - 49155944900
-  (`6e53218`), 49146819668 (`b4a6c11`) and the scheduled 49156442782 - while
-  the OVMF cell in the **same runs** passed stage 4.  The flags are
-  OVMF-only for documented reasons (winpe.yml records them): `pcivga` is for
-  OVMF's QemuVideoDxe GOP, and `fw_cfg` because this Bochs build generates the
-  ACPI tables into fw_cfg (`etc/acpi/tables`, `etc/acpi/rsdp`) which OVMF
-  installs from there - without `fw_cfg` the S3 trust gate fail-closes before
-  Windows is even reached (measured in run 47764243400).  The legacy DUET chain
-  does not want any of them; `rig.yml`'s `bootmenu-linux` arm boots to Linux
-  with the probe's plain configuration.
+**Re-measurement (run 51171561174, diagnostic branch `diag/bootmenu-postebs`,
+2026-12-22).**  The boot-menu cell was run with `why=ebs` removed from its
+stop markers and a 45-minute budget (the four S3 cells skipped so the run
+finished in one job): EBS at 676.9 s, then the same PM1a exchange, and the
+guest wrote its marker to the WinPE disk
+(`boot-menu disk evidence: boot-menu guest marker(s):
+WINPE-CONSOLE-REACHED-51171561174-21512-23912`).  The cell's assertion stayed
+green and the workflow run succeeded.  The first full `winpe` run with the
+marker required (51183879770, 2026-12-22) was green: four S3 cells green, the
+boot-menu cell ran 1,504.9 s and the attributable marker was
+`WINPE-CONSOLE-REACHED-51183879770-13706-2587` (the flat cells' markers were
+excluded).  The guest reaches WinPE user mode; the
+post-EBS trace is the same as the healthy OVMF cells (S3 `armed=1 chain=1`,
+PM1a `class=0`).  A local Windows-host run of the same release image and a
+WinPE 25H2 media (`1800 s`, no `why=ebs` stop) showed the same post-EBS trace
+and the guest still executing at the end (Bochs log activity, 149 canonical
+failures, no halt/triple fault).
 
-**The resolution:** the boot-menu cell is back to the proven-green `07f7b3f`
-configuration (menu-chain assertions required, console observations captured
-as evidence only), the stop-marker set includes `why=ebs` so the cell reports
-the handoff instead of burning its budget, and the post-EBS death above is
-recorded here as the open finding.  When it is fixed, making the console
-required on this cell is a one-line flag flip.  One caveat the evidence capture
-handles explicitly: **both cells share `winpe.img`** and the OVMF cell runs
-first, so the disk already carries the OVMF cell's guest marker; a bare "marker
-found" is not evidence of the boot-menu guest.  The step attributes every
-marker found on the disk against the OVMF cell's own assertion record and
-reports only what the OVMF cell did not write.
+**What changed in the cell.**  The stop marker is the console marker only
+(`WINPE-CONSOLE-REACHED|WINPE-WPEINIT-START`, which cannot fire on this chain),
+so the cell runs its budget and then the disk scan is **required**: no
+attributable marker fails the step.  Attribution now reads all five earlier
+assertion files (`assertion.txt`, `assertion_vtx2.txt`, `assertion_amd2.txt`,
+`assertion_flat.txt`, `assertion_flatamd.txt`) - before, the flat cells'
+markers were not excluded.  The framebuffer console frame remains evidence
+only (no framebuffer on this chain).  The earlier consolidation-regression
+history (the three OVMF-only flags that silenced the chain, and the return to
+the plain configuration) is unchanged and is in the previous revisions.
 
 ### How far the Windows guest actually gets - dated records
 
