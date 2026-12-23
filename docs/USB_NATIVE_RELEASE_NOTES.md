@@ -4,6 +4,12 @@ This is the operator-facing text for the release that carries patch `0009`.
 The engineering record is [`USB_NATIVE_HARVEST.md`](USB_NATIVE_HARVEST.md);
 the diagnostic image is described in [`USB_DIAG_BOARD.md`](USB_DIAG_BOARD.md).
 
+> **Measured on the board:** `[U]` publishes two new block devices
+> (`blk 11 -> 13`) and no file system (`part` unchanged, no `SimpleFileSystem`).
+> The cause is the no-media `BlockSize=0` defect, fixed in the driver; the
+> board re-test is pending (`USB_NATIVE_HARVEST.md` section 9.4,
+> `docs/HARDWARE_RUN.md` Stage 6).
+
 ## What `[D]` prints
 
 `[D]` is read-only.  It touches PCI config space and the EHCI capability
@@ -112,5 +118,6 @@ failure from a UHCI-only one.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/usb-native-current | Added the measured board `[U]` result and the pending board re-test. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |

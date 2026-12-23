@@ -242,9 +242,21 @@ Not in this pass, and it is not a build flag.
   three pages (`t=25.0s`, `PCI MAP 2/3` and `3/3`, three COM1 screen dumps,
   zero APIC panics); the log lines are in `hw/duet/diag/FINDINGS.md` §v3.
 
-**Inferred / to be settled by the board photograph:** which world the user's
-machine is in, whether its stick is BOT or UAS, and which BIOS toggle moves
-it.  No board result is available.
+**Board result (the v2 early-frame photograph):** `1d fn0-7=PPPP---P
+with-pciio=5`, `00:1d.7 8086:27cc b0=FE9F7C00`, `00:1d.0 8086:27c8 b4=0000C401`
+- all five ICH7 USB functions answer the firmware's own config cycle and are
+published as `PciIo` handles, BARs assigned.  The PCI-visibility question (the
+`WORLD 1` reading) is answered: the hidden-function-0 hypothesis does **not**
+apply to this board; patch 0013 is a real in-tree fix, not what the board
+reported (`docs/PCI_USB_ENUMERATION.md`).  The shipped menu's `[U]` on the
+board produces block devices (`blk 11 -> 13`) but no file system; the cause is
+the no-media `BlockSize=0` defect, fixed in the driver
+(`docs/USB_NATIVE_HARVEST.md` section 9.4).
+
+**Still inferred / to be settled on the board:** which USB world the board is
+in below the PCI layer, whether its stick is BOT or UAS, and which BIOS toggle
+moves it.  No full world verdict from this diagnostic image has been recorded;
+the `[U]` result above is from the menu, not this image.
 
 ## Build it yourself
 
@@ -319,6 +331,7 @@ GenFds + PostBuild when the compiled modules have not changed.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/usb-native-current | Recorded the board's v2 result and the menu `[U]` result in "What is proved": all five ICH7 functions are PciIo-bound; the `[U]` run produced block devices, no file system. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 7b01247 | docs: re-derive the KAT counts and clear the queued defect list |

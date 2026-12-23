@@ -38,9 +38,11 @@ The short version:
 
 ## Current status: the unified DUET volume and one BlockIo per medium
 
-The DUET patch series is **one contiguous thirteen-patch series**: master's
-`0001-0009` unchanged, then `0010` native USB on request and `0011`
-ATA/SCSI/NVMe plus the dedup rule.  The rebuilt volume is
+The DUET patch series is **one contiguous thirteen-patch series**: `0001-0007`
+unchanged, `0008` the INT13 single path plus the CSM low-memory shrink, `0009`
+the legacy-USB handoff PCD, `0010` native USB on request, `0011` ATA/SCSI/NVMe
+plus the dedup rule, `0012` the OHCI controller and `0013` the PCI function-0
+fix.  The rebuilt volume is
 `745AD0476CEFAD627F1729CE938E8C9F1CDAC6CE499BA9F3097470FBBC3130D3`
 (**1,048,576 B, 16 x 64 KiB blocks**, 1,033,920 B used by the 54 FFS files
 plus the volume header, 14,656 B free) and the committed `Efildr20` is
@@ -126,8 +128,9 @@ compare with the root bridge's `Configuration()` descriptors) is still the
 not claimed.  The `[U]` native USB
 board test is **done, partial**: the board's `[U]` enumerated the stick
 (`blk 11 -> 13`) and exposed the no-media `BlockSize=0` bug, which is fixed;
-no `SimpleFileSystem` bound, so no file system was reached
-(`docs/USB_NATIVE_HARVEST.md`).
+no `SimpleFileSystem` bound in the recorded board run, so no file system was
+reached.  The board re-test of the fixed driver is pending
+(`docs/HARDWARE_RUN.md` Stage 6; `docs/USB_NATIVE_HARVEST.md`).
 
 ### The USB boot arm in CI
 
