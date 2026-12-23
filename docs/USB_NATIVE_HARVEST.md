@@ -624,7 +624,10 @@ Media`, and a 100 MiB FAT32 stick mounts through the native claim
 * **Board boot to an OS.**  The entry selected from the native USB stick shows
   the Windows logo and then hangs - the frozen-logo symptom
   (`docs/HARDWARE_RUN.md` §4.1); the menu reports the hypervisor active.
-  A UEFI memtest86 stick booted normally.  No completed OS boot.
+  A UEFI memtest86 stick launched through the menu (hypervisor active) booted
+  normally; whether it called `ExitBootServices` and so fired the deferred
+  `VMLAUNCH` depends on the image (`docs/HARDWARE_RUN.md` §4.1).  No completed
+  OS boot.
 * **Recovery after `[U]`** (a reboot restoring the BIOS INT 13h view) has no
   test: no rig does `[U]` then reboot and asserts the volume is back, and no
   board result exists.  `[U]` stays a one-way door for the boot.
@@ -705,7 +708,9 @@ change, not a rewrite.
 * 2026-12-23: the board re-test after the fix: `[U]` mounts the stick - the
   volume is listed, a WinPE 25H2 stick swapped in enumerates and lists its two
   bootable entries; the selected entry shows the Windows logo and then hangs.
-  A UEFI memtest86 stick booted normally.  Operator report (`†`).
+  A UEFI memtest86 stick booted through the menu with the hypervisor active
+  (whether it calls `ExitBootServices` is not recorded).  Operator report
+  (`†`).
 * 2026-12-09: the harvest was made on branch `feat/usb-native-harvest`, based on
   `volumes/int13-board-probe` at `309e0a8`.
 * Pinned source revisions at harvest: OpenCorePkg
@@ -727,6 +732,7 @@ change, not a rewrite.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-memtest-note | Memtest86 booted through the menu with the hypervisor active; the `ExitBootServices` caveat recorded. |
 | 2026-12-23 | docs/board-native-usb-result | Board re-test after the `BlockSize=0` fix: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries, the selected entry reaches the Windows logo and hangs; the slow enumeration is recorded. |
 | 2026-12-22 | docs/usb-native-current | Status brought current: current thirteen-patch volume and shipped `[U]` path, Bochs volume proof and the board `[U]` result + `BlockSize=0` fix (section 9.4), board re-test pending. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |

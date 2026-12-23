@@ -145,7 +145,7 @@ lands.  It is not a release claim.
 |---|---|
 | the published legacy-BIOS image ran on the board; the CPU gate passed and the KAT refused 1 of 174 checks (`XSAVE_LEGACY_FDP`) because the vector was architecturally invalid | `docs/V60_KAT_XSAVE_LEGACY_FDP.md` |
 | the board's `CPUID.1:ECX` is `0x0408E3BD` (host word; decodes to `VMX ... PDCM ... SSE4.1 XSAVE`, with SSE4.2 and POPCNT clear) | `hw/release/bootmenu/Sse42HvBootMenu.c` |
-| native USB `[U]` mounts the stick on the board: the volume is listed after the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its two bootable entries - the board re-test of the `BlockSize=0` fix; a UEFI memtest86 stick booted normally | `docs/USB_NATIVE_HARVEST.md` |
+| native USB `[U]` mounts the stick on the board: the volume is listed after the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its two bootable entries - the board re-test of the `BlockSize=0` fix; a UEFI memtest86 stick booted through the menu with the hypervisor active | `docs/USB_NATIVE_HARVEST.md` |
 | the board's INT13 driver published a drive - the reported board screen is analysed here, and the quote itself is the evidence (the drive number is inferred) | `docs/INT13_BOARD_PROBE.md` §1-§2 |
 | all five ICH7 USB functions answer and are published as `PciIo` handles (`1d fn0-7=PPPP---P`, BARs assigned) | `docs/PCI_USB_ENUMERATION.md`, "Board result" |
 
@@ -502,6 +502,8 @@ row is upgraded to board evidence: there is still no AMD machine.**
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |
+| 2026-12-23 | docs/board-native-usb-result | Native USB board re-test: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries; the selected entry reaches the Windows logo and hangs. |
 | 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |

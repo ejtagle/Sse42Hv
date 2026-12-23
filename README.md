@@ -1043,7 +1043,7 @@ recorded follow, and a cell becomes board-verified when a capture lands.
 |---|---|
 | the published legacy-BIOS image ran on the board; the CPU gate passed and the KAT refused 1 of 174 checks (`XSAVE_LEGACY_FDP`) because the vector was architecturally invalid | [`docs/V60_KAT_XSAVE_LEGACY_FDP.md`](docs/V60_KAT_XSAVE_LEGACY_FDP.md) |
 | the board's `CPUID.1:ECX` is `0x0408E3BD` (the host word: `VMX`, `PDCM`, `SSE4.1`, `XSAVE` set; SSE4.2 and POPCNT clear) | `hw/release/bootmenu/Sse42HvBootMenu.c` |
-| native USB `[U]` mounts the stick on the board: the volume is listed after the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its two bootable entries - the board re-test of the `BlockSize=0` fix; a UEFI memtest86 stick booted normally | [`docs/USB_NATIVE_HARVEST.md`](docs/USB_NATIVE_HARVEST.md) |
+| native USB `[U]` mounts the stick on the board: the volume is listed after the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its two bootable entries - the board re-test of the `BlockSize=0` fix; a UEFI memtest86 stick booted through the menu with the hypervisor active | [`docs/USB_NATIVE_HARVEST.md`](docs/USB_NATIVE_HARVEST.md) |
 | the board's INT13 driver published a drive (the reported board screen, analysed in [`docs/INT13_BOARD_PROBE.md`](docs/INT13_BOARD_PROBE.md) §1-§2; the quote itself is the evidence, so the drive number is inferred) | [`docs/INT13_BOARD_PROBE.md`](docs/INT13_BOARD_PROBE.md) |
 | all five ICH7 USB functions answer and are published as `PciIo` handles (`1d fn0-7=PPPP---P`, BARs assigned) | [`docs/PCI_USB_ENUMERATION.md`](docs/PCI_USB_ENUMERATION.md), "Board result" |
 
@@ -1550,6 +1550,8 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |
+| 2026-12-23 | docs/board-native-usb-result | Native USB board re-test: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries; the selected entry reaches the Windows logo and hangs. |
 | 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
