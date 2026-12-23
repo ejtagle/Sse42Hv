@@ -3058,7 +3058,7 @@ HandleVm86Privileged (
     UINT64  SsBase  = 0;
     UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
     UINT32  Popped  = 0;
-    UINT64  Keep    = (UINT64)(BIT9 | BIT12 | BIT13 | BIT17 | BIT19 | BIT20);
+    UINT64  Keep    = (UINT64)(BIT9 | BIT12 | BIT13 | BIT17 | BIT20);
     UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 |
                                BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
 
@@ -3069,6 +3069,23 @@ HandleVm86Privileged (
     gGuestCurrent->OrigRflags =
       (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed);
     //
+    // VME: CR4.VME is set for the VM86 thunk guest and IOPL is 0, so a
+    // POPF/POPFD in virtual-8086 mode must not change IF, but writes the
+    // popped IF image into VIF (SDM Vol. 2B POPF: "If the IOPL is less than
+    // 3, ... VIF is set to the value of IF in the stack image").  The old
+    // code kept IF *and* VIF unchanged, so EDK2 Thunk16's `pushfd 0x202 ...
+    // popfd` (the _ToUserCode -> user-code handoff) left IF=0/VIF=0: no
+    // interrupt could be delivered through the IVT for the whole thunk and
+    // external-interrupt exits queued the vector instead.  After the thunk
+    // returned, the queued vector was injected in the middle of the return
+    // transition (SS/DS still the thunk GDT's 0x10, GDTR already the
+    // firmware GDT) -> guest #GP at CpuDxe DoIret, ExceptionData 8.
+    //
+    gGuestCurrent->OrigRflags &= ~(UINT64)BIT19;
+    if (((UINT64)Popped & BIT9) != 0) {
+      gGuestCurrent->OrigRflags |= BIT19;
+    }
+    //
     // RFLAGS[1] is reserved and always reads as 1 (SDM Vol. 1 -3.4.3): it is
     // neither in Keep nor in Allowed, so the popped value - whatever the
     // real-mode stub happened to push - decided it.  If the guest resumes
@@ -3078,6 +3095,12 @@ HandleVm86Privileged (
     // IOPL (bits 12:13) are in Keep, so they still cannot be changed here.
     //
     gGuestCurrent->OrigRflags |= BIT1;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VM86: POPF%a popped=0x%x (IF=%u) -> flags=0x%lx (VIF=%u)\n",
+            IsPopfd ? "D" : "", (UINT32)Popped,
+            (UINT32)(((UINT64)Popped >> 9) & 1),
+            (UINT64)gGuestCurrent->OrigRflags,
+            (UINT32)((gGuestCurrent->OrigRflags >> 19) & 1)));
     gGuestCurrent->OrigRsp =
       (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
@@ -7825,7 +7848,29 @@ VmxThunkNestedPmSelfTest (
   }
   Cases++;
   if (VmxThunkCr0Action (BIT31 | BIT0, CallerPaged, FALSE, TRUE) !=
-      VmxThunkCr0RejectPaging) {
+      VmxThunkCr0ToPaged) {
+    //
+    // From the nested 32-bit PM phase, turning paging on is the thunk's own
+    // transition to paged 32-bit protected mode (the PG=1 commit).
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT16 | BIT5 | BIT0, CallerPaged,
+                         FALSE, TRUE) != VmxThunkCr0ToPaged) {
+    //
+    // Any non-caller CR0 with PG=1 from the PM phase is the same transition;
+    // the caller's own CR0 is the only value that ends the thunk.
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT0, CallerUnpaged, FALSE, TRUE) !=
+      VmxThunkCr0EndPaging) {
+    //
+    // An unpaged caller re-enabling paging is still ITS commit, not a thunk
+    // paged phase (the pre-thunk CR0 has PG=0).
+    //
     Fails++;
   }
 
@@ -7867,8 +7912,8 @@ VmxThunkNestedPmSelfTest (
   }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] KAT thunk nested PM: PASS (%lu/%lu: PE=1/PG=0 enters PM, "
-          "PE=0 returns to VM86, the caller's own CR0 ends the thunk, paging "
-          "inside the thunk is refused)\n",
+          "PG=1 from PM enters paged 32-bit, PE=0 returns to VM86, the caller's "
+          "own CR0 ends the thunk, PG=1 from VM86 is refused)\n",
           (UINT64)Cases, (UINT64)Cases));
   return TRUE;
 }
@@ -11468,6 +11513,16 @@ VmxThunkCr0Action (
   }
 
   //
+  // PE=1, PG=1 from the nested protected-mode phase, and not the caller's CR0:
+  // the thunk's own 32-bit code turned paging on.  Model it by leaving the
+  // PG=0 illusion - the guest's deferred CR3 (ShadowCr3) and its CR4.PAE
+  // become live - which the normal paging commit in HandleCrAccess performs.
+  //
+  if (!FromVm86 && PrePg) {
+    return VmxThunkCr0ToPaged;
+  }
+
+  //
   // Not the caller's CR0.  If the caller entered the thunk UNPAGED it has to
   // re-enable paging itself on the way back to its own (32- or 64-bit) code -
   // that is the architectural 32->64-bit transition the PG=0 illusion exists
@@ -11945,6 +12000,17 @@ VmxThunkReturnToCaller (
   )
 {
   VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+  UINT64            ExitRflags;
+
+  //
+  // RFLAGS at the return is the flags the guest had when it executed this
+  // `mov cr0` - captured BEFORE VmxLeaveVm86RealMode restores the pre-thunk
+  // snapshot (which carries Vm86SavedRflags = the callers IF=1, 0x202).  The
+  // thunk's epilogue runs with `cli` (EDK2 Thunk16: `pushfd; cli` in
+  // _BackFromUserCode), so the current flags are IF=0 (measured 0x30046 for
+  // the VM86 guest, i.e. 0x10046 once VM is cleared).
+  //
+  ExitRflags = gGuestCurrent->OrigRflags;
 
   VmxLeaveVm86RealMode (CpuIndex, RequestedCr0);
 
@@ -11974,7 +12040,21 @@ VmxThunkReturnToCaller (
 
   gGuestCurrent->OrigRip    = RipAfterMov;
   gGuestCurrent->OrigRsp    = Ctx->Vm86SavedRsp;
-  gGuestCurrent->OrigRflags = Ctx->Vm86SavedRflags;
+  //
+  // RFLAGS at the return must be the flags the guest actually had when it
+  // executed this `mov cr0` - NOT the pre-thunk snapshot Vm86SavedRflags.
+  // The thunk's epilogue runs with `cli` (EDK2 Thunk16: `pushfd; cli` in
+  // _BackFromUserCode), so the current flags are IF=0 (measured 0x30046 for
+  // the VM86 guest, i.e. 0x10046 once VM is cleared).  Restoring the
+  // snapshot's IF=1 here re-enabled interrupts in the middle of the return
+  // sequence, and a vector queued during the VM86 phase (external-interrupt
+  // exiting, ACKed on exit) was then injected by the interrupt-window exit
+  // while SS/DS were still the thunk's 16-bit selectors (0x10, valid only in
+  // the thunk GDT) and GDTR was already the firmware GDT -> iretq #GP.
+  // Measured: guest #GP at CpuDxe DoIret (RIP 0x3FAB57E4), ExceptionData 8,
+  // RFLAGS 0x10046; clearing IF at the return makes the menu continue.
+  //
+  gGuestCurrent->OrigRflags = ExitRflags & ~(UINT64)BIT17;
   (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)gGuestCurrent->OrigRip);
   (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
   (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
@@ -11986,6 +12066,46 @@ VmxThunkReturnToCaller (
   Ctx->ShadowPaging = Ctx->ThunkSavedShadowPaging;
   Ctx->ShadowCr3    = Ctx->ThunkSavedShadowCr3;
   VmxRefreshEferMsrList (Ctx);
+
+  //
+  // The epilogue after this `mov cr0` is EDK2 Thunk16's:
+  //   <rip>:   jmp far <caller CS>:<low-mem .X64JmpEnd>
+  //   .X64JmpEnd:  nop; mov rsp, imm64; nop; ret     -> .RetFromRealMode
+  //   .RetFromRealMode: popfq; lgdt [rsp+60h]; lidt [rsp+50h]; ...; mov ss,...
+  //
+  // The popfq restores IF=1 while SS/DS are still the thunk GDT's 16-bit
+  // selectors (0x10, which the firmware GDT at GDTR=0x91130 describes as a
+  // code descriptor) and GDTR is already the firmware GDT.  An interrupt
+  // delivered in that ~10-instruction window can only be iret'ed back with a
+  // #GP: measured guest #GP at CpuDxe DoIret (RIP 0x3FAB57E4), ExceptionData
+  // 8, RFLAGS 0x10046.  Natively the window is a handful of instructions and
+  // the thunk is short; under VMX the VM86 phase takes far longer (#GP exits
+  // for every privileged instruction), so a timer vector is pending exactly
+  // then and is delivered right after the popfq.
+  //
+  // Keep the window interrupt-disabled: clear IF in the pushed flags image the
+  // epilogue's popfq reads (the guest's own RFLAGS stays at the current value
+  // - IF=0 at the mov cr0, the thunk's cli - up to that point).  The resume
+  // bytes are checked first so a different epilogue shape is left alone.
+  //
+  {
+    CONST UINT8  *Resume = (CONST UINT8 *)(UINTN)(Ctx->Vm86SavedCsBase + RipAfterMov);
+
+    if ((Resume[8] == 0x90) && (Resume[9] == 0x48) && (Resume[10] == 0xBC)) {
+      UINT64  Sp = *(CONST UINT64 *)(UINTN)(Resume + 11);
+
+      if ((Sp != 0) && (Sp < 0x100000000ULL)) {
+        UINT64  *FlagsSlot = (UINT64 *)(UINTN)(Sp + 8);
+        UINT64  Fl = *FlagsSlot;
+
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] thunk: epilogue rsp=0x%lx pushed flags=0x%lx (IF=%u) "
+                "- IF cleared across the return window\n",
+                Sp, Fl, (UINT32)((Fl >> 9) & 1)));
+        *FlagsSlot = Fl & ~(UINT64)0x200;
+      }
+    }
+  }
 
   Ctx->GuestVm86Mode = FALSE;
   Ctx->ThunkPm       = FALSE;
@@ -12848,6 +12968,16 @@ HandleCrAccess (
           ThunkCtx->ThunkGuest       = FALSE;
           ThunkCtx->ThunkPm          = FALSE;
           ThunkCtx->ThunkReturnCount++;
+          break;
+        case VmxThunkCr0ToPaged:
+          //
+          // The thunk's own 32-bit protected-mode code turned paging on: fall
+          // through to the normal CR0 merge, whose PG=1 commit (the SPof block
+          // below) installs the guest's ShadowCr3 and gives CR4.PAE back from
+          // the guest's shadow.  The thunk continues in paged 32-bit mode on
+          // its own page tables; a later PG=0 write re-arms the PG=0 illusion
+          // (the SPon block), and PE=0 still goes back to VM86.
+          //
           break;
         case VmxThunkCr0ToPm:
           //

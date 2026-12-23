@@ -153,30 +153,26 @@ faulting instruction, reads the saved GPR/XMM state, emulates it and resumes.  A
 memory operand is translated through `hw/guest/GuestMemory.c` (§2).  Everything in root
 runs from the copy, so `ExitBootServices` cannot free it.
 
-## 5. The deferred `VMLAUNCH` at `ExitBootServices`
+## 5. Launch point: driver entry (entry-time launch)
 
 UEFI boot time is full of real-mode BIOS callbacks: CloverEFI's video/disk
 thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
 issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
-transitions cannot be represented in a VMX guest, so once `VMLAUNCH` has happened
-they must be turned into VM86 guests - and the VM86 model can only express the
-thunk shapes it was written for.  In particular DUET's `AsmThunk16` runs its
-16-bit transition code through a flat base-0 descriptor with a 32-bit EIP inside
-the below-1 MiB real-mode buffer, which VM86 cannot represent; the first
-`INT 13h` after a launch dies on the transition
-([`hw/platform/DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/platform/DxeMain.c),
-"WHY THE LAUNCH IS DEFERRED").
+transitions cannot be represented in a VMX guest, so the driver emulates the
+thunk guest's modes itself (§6).  With `PcdSse42HvLaunchAtEntry=TRUE` the BSP is launched at driver entry and the DUET+CSM boot reaches the boot menu and `bootmgfw.efi`; the default stays `FALSE` (deferred launch) until the SVM backend and the S3 wake path support entry-time launch
 
-So the BSP stays in VMX root through the entire firmware boot and is launched
-when the OS loader calls `ExitBootServices` - the shipped default is
-`PcdSse42HvLaunchAtEntry=FALSE`.  The standard ExitBootServices *notification*
-is not sufficient: EDK2 queues it at `TPL_CALLBACK` and dispatches it only when
-the TPL unwinds below that level, which does not happen on every
+
+`PcdSse42HvLaunchAtEntry=FALSE` keeps the earlier design: the BSP stays in VMX
+root through the firmware boot and is launched when the OS loader calls
+`ExitBootServices`.  The standard ExitBootServices *notification* is not
+sufficient: EDK2 queues it at `TPL_CALLBACK` and dispatches it only when the
+TPL unwinds below that level, which does not happen on every
 firmware/loader combination.  The driver instead installs a thin wrapper in the
 `gBS->ExitBootServices` pointer: it runs the deferred launch first (VMX
 instructions only - no allocation, no protocol call, no memory-map key change)
 and then calls the firmware's own implementation.  The APs are brought up and
-parked in VMX non-root at driver entry; the BSP joins them at this point.
+parked in VMX non-root at driver entry; the BSP joins them at this point.  The
+wrapper is installed in both modes and is one-shot.
 
 The edge this leaves open is named in
 [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status):
@@ -185,7 +181,7 @@ BSP, virtualized APs.  If a launch is *refused* after APs are already in
 non-root, `Sse42HvRefuseOrFailStop` tears them down and POST-halts (0xE3) rather
 than returning a split machine.
 
-## 6. Firmware thunks: VM86 and the nested 32-bit protected-mode phase
+## 6. Firmware thunks: VM86 and the nested 32-bit protected-mode phases
 
 Once the launch has happened, code that clears `CR0.PE` and expects real mode -
 Clover's BIOS video/disk thunks, DUET's CSM block I/O - runs as a **VM86
@@ -194,10 +190,11 @@ completion.  Completion is the guest returning to its caller, not a `mov cr0`:
 either the thunk's own epilogue restores the CR0 value it saved, or the caller
 re-enables paging after an unpaged excursion.
 
-With `PcdSse42HvThunkNestedPm=TRUE` the model also handles a thunk that leaves
-VM86 for **32-bit protected mode with paging off** and comes back - SeaBIOS's
-USB `INT 13h` handler does exactly that.  Every `mov cr0` inside a thunk is
-classified by one pure function, `VmxThunkCr0Action()`
+The thunk guest is a small emulated machine that may leave VM86 for **32-bit
+protected mode** and come back - SeaBIOS's USB `INT 13h` handler does exactly
+that through `LIDT`/`LGDT`/`mov cr0`, and may also turn paging on there.  Every
+`mov cr0` inside a thunk is classified by one pure function,
+`VmxThunkCr0Action()`
 ([`hw/vmx/VmxExit.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/vmx/VmxExit.c)):
 
 | Guest writes | From | Meaning |
@@ -205,18 +202,23 @@ classified by one pure function, `VmxThunkCr0Action()`
 | no thunk active | - | the caller's normal path |
 | `PE=0` | VM86 | already real mode; retire |
 | `PE=1`, `PG=0` | VM86 | enter the nested 32-bit PM phase (its GDT/IDT go live) |
-| `PG=1`, equal to the caller's CR0 (CD/NW aside) | VM86 | the thunk's own `Thunk16` epilogue: completion |
+| `PG=1`, equal to the caller's CR0 (CD/NW aside) | any | the thunk's own `Thunk16` epilogue: completion |
 | `PG=1`, caller was unpaged | PM | the caller's own 32->64-bit paging commit (the §3 illusion) |
-| `PG=1`, anything else | any | **refused**: POST `0xE4` and the panic screen, never guessed at |
+| `PG=1` from the PM phase, other CR0 | PM | the thunk's own paged 32-bit phase: leave the `PG=0` illusion, commit `ShadowCr3`/CR4.PAE; `PG=0` again re-arms it |
+| `PG=1`, anything else | VM86 | **refused**: POST `0xE4` and the panic screen, never guessed at |
 | `PE=0` | PM | back to VM86 (architectural re-entry rule: paragraph-aligned CS base below 1 MiB, 16-bit RIP) |
 
-`VmxThunkNestedPmSelfTest()` pins the whole table at boot: **17 cases** - eleven
+`VmxThunkNestedPmSelfTest()` pins the whole table at boot: **19 cases** - the
 `VmxThunkCr0Action` transitions plus six VM86 re-entry representability cases.
 A wrong answer refuses the launch.  The transitions are counted and logged, so a
 board that never does this reports zero and a board that does shows the counts.
 
-The paging-on case is not hypothetical: SeaBIOS issues `PE=1/PG=0`, which is why
-the nested phase exists and why the refusal is loud.
+Two more pieces of the thunk return were fixed for the entry-time path: the
+RFLAGS at completion are the flags the guest had at the `mov cr0` (the thunk's
+`cli` -> IF=0), captured before the snapshot restore; and the window inside
+EDK2's `_BackFromRealMode` where `popfq` would set IF=1 while SS/DS are still
+the thunk's 16-bit selectors is kept interrupt-disabled.  A VM86 `POPF/POPFD`
+under VME writes the popped IF image into VIF.
 
 ## 7. Interrupts, APs and the park VMCSs
 
