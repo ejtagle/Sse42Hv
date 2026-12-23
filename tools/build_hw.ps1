@@ -134,11 +134,9 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdFixedDebugPrintErrorLevel\|)0x[0-9A-Fa-f]+", "`${1}$dbgVal")
     $txt = [regex]::Replace($txt, "(PcdDebugPropertyMask\|)0x[0-9A-Fa-f]+", "`${1}$propVal")
     $txt = [regex]::Replace($txt, "(PcdSse42HvVm86GpHalt\|)(TRUE|FALSE)", '${1}FALSE')
-    # 2026-12-06: nested protected mode inside the thunk / entry-time launch.
-    $npmVal = $(if ($NestedPm) { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvThunkNestedPm\|)(TRUE|FALSE)", "`${1}$npmVal")
-    $entryVal = $(if ($EntryLaunch) { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvLaunchAtEntry\|)(TRUE|FALSE)", "`${1}$entryVal")
+    # Nested PM inside the thunk and the entry-time launch are the shipped
+    # defaults now (the DSC says TRUE).  -NestedPm / -EntryLaunch are accepted
+    # for compatibility; they no longer change the PCDs.
     $x2Val = $(if ($Profile -eq "x2") { "TRUE" } else { "FALSE" })
     $txt = [regex]::Replace($txt, "(PcdSse42HvForceX2ApicPlatform\|)(TRUE|FALSE)", "`${1}$x2Val")
     $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE')
