@@ -252,13 +252,16 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE
 
   #
-  # Launch point: TRUE = launch at driver entry (default; the thunk mode
-  # emulation handles the firmware's own mode switches, entry-time boot reaches
-  # the boot menu and bootmgfw).  FALSE = defer the launch to ExitBootServices
-  # (v57-ebs).  The EBS wrapper is installed in both modes.
+  # Launch point (2026-12-06).  FALSE (default) = defer the BSP launch to the
+  # OS loader's ExitBootServices (v57-ebs; allocation-free EBS path, works on
+  # firmware whose real-mode thunks do their own protected-mode switch).
+  # TRUE = launch at driver entry (experimental; the VM86 HLT no-op fix is in,
+  # but the DUET+CSM SeaBIOS INT 13h handler then performs LIDT/LGDT/mov cr0 and
+  # the VM86 thunk model treats that as the thunk exit - it does not complete
+  # bootmgfw on that firmware).  The EBS wrapper is installed in both modes.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|TRUE
-  gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|TRUE
+  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE
   #
   # Graphics-mode panic screen.  Always compiled in and enabled: it is
   # last-resort code and the text screen is still painted first.  The "active

@@ -229,24 +229,24 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE|BOOLEAN|0x00000028
 
   #
-  # LAUNCH POINT.  TRUE (default): launch the BSP at driver entry - the
-  # historical arming model.  The firmware's real-mode INT 10h/INT 13h thunks
-  # that switch modes themselves are handled by the thunk mode emulation
-  # (real-mode VM86, 32-bit protected unpaged/paged, long mode), so the
-  # DUET+CSM SeaBIOS INT 13h path runs from the start: entry-time boot reaches
-  # the boot menu and bootmgfw.
+  # LAUNCH POINT (2026-12-06).  FALSE (default): defer the BSP launch to the OS
+  # loader's ExitBootServices call - the v57-ebs design.  Its EBS path is
+  # allocation-free (no memory-map/key change; boot-services audit) and it is
+  # the only design that works on firmware whose real-mode BIOS thunks perform
+  # their own protected-mode switch (SeaBIOS's USB INT 13h: after the HLT it
+  # executes LIDT/LGDT/mov cr0, which the VM86 thunk model cannot express).
   #
-  # FALSE: defer the BSP launch to the OS loader's ExitBootServices call (the
-  # v57-ebs design; allocation-free EBS path).  Kept as an option.
+  # TRUE: launch at driver entry - the historical arming model, kept for
+  # firmware whose thunks are VM86-clean.  The VM86 HLT no-op fix is in and
+  # makes the first post-VMLAUNCH INT 13h retire, but on the DUET+CSM SeaBIOS
+  # path the handler then enters its own protected mode and the VM86 thunk
+  # model treats the `mov cr0` as the thunk exit (measured: Bochs panic at
+  # pAddr=0xAAFA1 after "thunk: left VM86, long-mode state restored").  So
+  # entry-time launch does NOT complete bootmgfw on this firmware; it is an
+  # experiment, not the shipped default.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|TRUE|BOOLEAN|0x0000002A
-  #
-  # Nested protected mode inside a firmware thunk: the thunk guest may leave
-  # VM86 for its own 32-bit protected mode (PE=1, PG=0, then paged), with the
-  # caller's own CR0 ending the thunk.  TRUE (default); required for the
-  # entry-time launch on DUET+CSM (SeaBIOS transition32 / LIDT / LGDT / mov cr0).
-  #
-  gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|TRUE|BOOLEAN|0x0000002B
+  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE|BOOLEAN|0x0000002A
+  gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE|BOOLEAN|0x0000002B
   #
   # Graphics-mode panic screen (audit N-2): the VBE/GOP framebuffer blitter in
   # the panic path is always compiled in and enabled.  PcdSse42HvPanicGfx (token
