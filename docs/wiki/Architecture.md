@@ -159,8 +159,11 @@ UEFI boot time is full of real-mode BIOS callbacks: CloverEFI's video/disk
 thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
 issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
 transitions cannot be represented in a VMX guest, so the driver emulates the
-thunk guest's modes itself (§6).  With `PcdSse42HvLaunchAtEntry=TRUE` the BSP is launched at driver entry and the DUET+CSM boot reaches the boot menu and `bootmgfw.efi`; the default stays `FALSE` (deferred launch) until the SVM backend and the S3 wake path support entry-time launch
-
+thunk guest's modes itself (§6).  With `PcdSse42HvLaunchAtEntry=TRUE` (the
+default) and `PcdSse42HvThunkNestedPm=TRUE` the BSP is launched at driver entry;
+the DUET+CSM boot reaches the boot menu and `bootmgfw.efi`.  Entry-time launch
+is a VT-x path: the AMD-V backend always uses the ExitBootServices capture
+below, so on an AuthenticAMD CPU the same image keeps the deferred launch.
 
 `PcdSse42HvLaunchAtEntry=FALSE` keeps the earlier design: the BSP stays in VMX
 root through the firmware boot and is launched when the OS loader calls

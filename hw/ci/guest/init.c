@@ -51,6 +51,11 @@
 #define SYS_NANOSLEEP 35
 #define SYS_SYSLOG   103
 #define SYS_MOUNT    165
+#define SYS_IOCTL    16
+
+// tty ioctl that drains the output queue when its argument is non-zero
+// (the glibc tcdrain() implementation): x86-64 Linux TCSBRK.
+#define TCSBRK       0x5409
 
 #define O_RDONLY  0
 #define O_WRONLY  1
@@ -250,6 +255,28 @@ Puts (
   )
 {
   WriteAll (g_out, S, StrLen (S));
+}
+
+/**
+  Wait until the console has transmitted everything written so far.
+
+  The banner and the per-cycle markers go to /dev/console, the serial tty the
+  kernel's printk console also uses.  A suspend can start while the tty's
+  transmit queue still holds our lines: on resume the firmware's own serial
+  output and the resumed tty drain together, and the guest's bytes can be
+  split or dropped (measured on the entry-time-launch rig: the "GU" of
+  "GUEST: cpuinfo processors=2" was lost and the rest landed inside OVMF's
+  resume log, failing the assertion although the guest had printed it).
+  TCSBRK with a non-zero argument is tcdrain(3): it returns when the tty has
+  transmitted the queued bytes, so our markers are on the wire before the
+  machine enters S3 and the firmware speaks again.
+**/
+static void
+DrainConsole (
+  void
+  )
+{
+  Sys3 (SYS_IOCTL, (long)g_out, TCSBRK, 1);
 }
 
 static void
@@ -696,6 +723,10 @@ S3Arm (
     PutUint ((uint64_t)S3_CYCLES);
     Puts (": writing 'mem' to /sys/power/state (deep = ACPI S3)\n");
 
+    //
+    // Flush the console before suspending: see DrainConsole().
+    //
+    DrainConsole ();
     Ret = WriteFile ("/sys/power/state", "mem\n");
 
     /*

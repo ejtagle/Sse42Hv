@@ -251,9 +251,8 @@ function Get-ProfileDsc {
     $txt = [regex]::Replace($txt, "(PcdSse42HvHwConsoleHoldMs\|)[0-9]+", '${1}0')
     $txt = [regex]::Replace($txt, "(PcdSse42HvPanicTest\|)[0-9]+", '${1}0')
     $txt = [regex]::Replace($txt, "(PcdSse42HvDebugTransport\|)[0-9]+", '${1}0')
-    # Deferred launch is the shipped path; entry launch is experimental.
-    $txt = [regex]::Replace($txt, "(PcdSse42HvLaunchAtEntry\|)(TRUE|FALSE)", '${1}FALSE')
-    $txt = [regex]::Replace($txt, "(PcdSse42HvThunkNestedPm\|)(TRUE|FALSE)", '${1}FALSE')
+    # Entry-time launch and nested PM inside the thunk are the shipped
+    # defaults (the DSC says TRUE) - no override here.
 
     return $txt
 }

@@ -149,9 +149,10 @@ if ($volumes.Count -lt 2) {
 # depend on the diagnostic profile.
 #
 # The ExitBootServices exit summary is the ordering proof: the CPU was in VMX
-# non-root when the *payload* called ExitBootServices, and the deferred
-# VMLAUNCH had already happened (PcdSse42HvLaunchAtEntry=FALSE in every CI
-# profile).
+# non-root when the *payload* called ExitBootServices, so the VMLAUNCH had
+# already happened - at driver entry for a VT-x build with the shipped default
+# (PcdSse42HvLaunchAtEntry=TRUE), or at the ExitBootServices wrapper with the
+# PCD FALSE, which is also the AMD-V backend's launch point.
 # ---------------------------------------------------------------------------
 Need "the shipped backend attribution line"    $com2 '\[Sse42Hv\] backend: .*SELECTED=VMX'
 Need "the shipped KAT summary"                 $com2 '\[KAT\] === Summary: [0-9]+ passed, 0 failed ==='
