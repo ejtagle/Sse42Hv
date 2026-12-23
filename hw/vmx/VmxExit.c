@@ -7825,7 +7825,29 @@ VmxThunkNestedPmSelfTest (
   }
   Cases++;
   if (VmxThunkCr0Action (BIT31 | BIT0, CallerPaged, FALSE, TRUE) !=
-      VmxThunkCr0RejectPaging) {
+      VmxThunkCr0ToPaged) {
+    //
+    // From the nested 32-bit PM phase, turning paging on is the thunk's own
+    // transition to paged 32-bit protected mode (the PG=1 commit).
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT16 | BIT5 | BIT0, CallerPaged,
+                         FALSE, TRUE) != VmxThunkCr0ToPaged) {
+    //
+    // Any non-caller CR0 with PG=1 from the PM phase is the same transition;
+    // the caller's own CR0 is the only value that ends the thunk.
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT0, CallerUnpaged, FALSE, TRUE) !=
+      VmxThunkCr0EndPaging) {
+    //
+    // An unpaged caller re-enabling paging is still ITS commit, not a thunk
+    // paged phase (the pre-thunk CR0 has PG=0).
+    //
     Fails++;
   }
 
@@ -7867,8 +7889,8 @@ VmxThunkNestedPmSelfTest (
   }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] KAT thunk nested PM: PASS (%lu/%lu: PE=1/PG=0 enters PM, "
-          "PE=0 returns to VM86, the caller's own CR0 ends the thunk, paging "
-          "inside the thunk is refused)\n",
+          "PG=1 from PM enters paged 32-bit, PE=0 returns to VM86, the caller's "
+          "own CR0 ends the thunk, PG=1 from VM86 is refused)\n",
           (UINT64)Cases, (UINT64)Cases));
   return TRUE;
 }
@@ -11468,6 +11490,16 @@ VmxThunkCr0Action (
   }
 
   //
+  // PE=1, PG=1 from the nested protected-mode phase, and not the caller's CR0:
+  // the thunk's own 32-bit code turned paging on.  Model it by leaving the
+  // PG=0 illusion - the guest's deferred CR3 (ShadowCr3) and its CR4.PAE
+  // become live - which the normal paging commit in HandleCrAccess performs.
+  //
+  if (!FromVm86 && PrePg) {
+    return VmxThunkCr0ToPaged;
+  }
+
+  //
   // Not the caller's CR0.  If the caller entered the thunk UNPAGED it has to
   // re-enable paging itself on the way back to its own (32- or 64-bit) code -
   // that is the architectural 32->64-bit transition the PG=0 illusion exists
@@ -12848,6 +12880,16 @@ HandleCrAccess (
           ThunkCtx->ThunkGuest       = FALSE;
           ThunkCtx->ThunkPm          = FALSE;
           ThunkCtx->ThunkReturnCount++;
+          break;
+        case VmxThunkCr0ToPaged:
+          //
+          // The thunk's own 32-bit protected-mode code turned paging on: fall
+          // through to the normal CR0 merge, whose PG=1 commit (the SPof block
+          // below) installs the guest's ShadowCr3 and gives CR4.PAE back from
+          // the guest's shadow.  The thunk continues in paged 32-bit mode on
+          // its own page tables; a later PG=0 write re-arms the PG=0 illusion
+          // (the SPon block), and PE=0 still goes back to VM86.
+          //
           break;
         case VmxThunkCr0ToPm:
           //

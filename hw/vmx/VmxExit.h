@@ -169,7 +169,8 @@ typedef enum {
   VmxThunkCr0ToVm86,         ///< PE=0 from the nested PM phase: re-enter VM86
   VmxThunkCr0Return,         ///< PG=1 and the caller's own CR0: the thunk returns
   VmxThunkCr0EndPaging,      ///< PG=1 after an unpaged caller: its paging commit
-  VmxThunkCr0RejectPaging    ///< PG=1 and not the caller's CR0: not modelled
+  VmxThunkCr0ToPaged,        ///< PE=1, PG=1 from the PM phase: leave the PG=0 view
+  VmxThunkCr0RejectPaging    ///< PG=1 from VM86, or another unmodelled transition
 } VMX_THUNK_CR0_ACTION;
 
 VMX_THUNK_CR0_ACTION
