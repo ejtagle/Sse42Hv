@@ -128,13 +128,12 @@ reaching the menu:
 
 * **0008**, `Int13BlockIoDxe`: every drive the firmware reports is exposed as a
   read-write `EFI_BLOCK_IO_PROTOCOL` through `INT 13h` (EDD `AH=41h`/`48h`/
-  `42h`/`43h`, CHS `AH=08h`/`02h`/`03h` fallback), and the native USB host
-  controllers, USB mass storage, SATA/AHCI/ATA/SCSI and ISA floppy drivers are
-  removed from the FV.  The standard `DiskIo -> Partition -> FAT` stack
-  therefore mounts the volume the BIOS booted from through the only path the
-  board has ever proved, with no native stack to disagree about it; 0003's
-  single-drive `BiosBlockIoDxe` is retained in the series for provenance and is
-  not in the FV;
+  `42h`/`43h`, CHS `AH=08h`/`02h`/`03h` fallback), and the standard
+  `DiskIo -> Partition -> FAT` stack mounts the volume the BIOS booted from -
+  the path the board's BIOS has proved.  It also carries the CSM low-memory
+  shrink (INT13 bounce 17 -> 4 pages, transfer cap `0xFE00` -> `0x3E00`).
+  0003's single-drive `BiosBlockIoDxe` is retained in the series for provenance
+  and is not in the FV;
 * **0006**, the BDS EndOfDxe signal.  Without it `SecurityStubDxe`'s
   third-party-image deferral rejects every image outside the DUET firmware volume
   with `EFI_ACCESS_DENIED`, which includes `\Sse42HvDxe.efi` on the ESP - so the
@@ -147,28 +146,54 @@ reaching the menu:
   then went black" symptom, and the mechanism is confirmed
   ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
 
-The other four are about persistence and build shape rather than reaching the
-menu: the runtime NV flush and its reset hook (0001, 0002), the launcher and the
-build configuration (0004, 0005).
+The storage-side patches add the second producer only on request: **0009**
+restores the legacy-USB handoff PCD (without it `EhciDxe`/`UhciDxe` reset a
+controller the BIOS still owns and fail silently); **0010** re-adds the five
+USB drivers, each `[Depex]`-gated on the `[U]` policy protocol, and the
+Clover-grade ownership handoff; **0011** re-adds the ATA/SCSI/NVMe drivers and
+the one-BlockIo-per-medium dedup rule; **0012** adds the OHCI host controller;
+**0013** fixes the PCI scan of a multi-function device whose function 0 does
+not answer.  The remaining four are about persistence and build shape: the
+runtime NV flush and its reset hook (0001, 0002), the launcher and the build
+configuration (0004, 0005).
 
 `WELCOME TO EFI WORLD!` is the **high-water mark** on the board.  The board has
 run two bootloader stacks and neither reached an OS
 ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
 "Not verified").
 
-### 4.1 The single INT 13h path
+### 4.1 The INT 13h path, and native USB on request
 
-DUET has exactly **one** BIOS disk path: patch 0008's `Int13BlockIoDxe`
-enumerates every drive the BIOS reports and exposes it as a read-write
+The default disk path is patch 0008's `Int13BlockIoDxe`: it enumerates every
+drive the BIOS reports and exposes it as a read-write
 `EFI_BLOCK_IO_PROTOCOL` through `INT 13h` (`AH=42h/43h` EDD, `AH=02h/03h` CHS,
 geometry from `AH=08h`), and the standard `DiskIo -> Partition -> FAT` stack
-mounts it.  The native USB host controllers, USB mass storage, SATA/AHCI/ATA/
-SCSI and ISA floppy stacks are **not in the firmware volume**, so there is no
-second producer and no per-controller path.  The menu, the installer, the
-configuration file and the selected loader all read and write through that one
-path.  That is deliberate on this board: the AMI legacy-USB support owns the
-controller before DXE starts, so a native DUET USB stack would not see the
-stick anyway.
+mounts it.  The menu, the installer, the configuration file and the selected
+loader read and write through that path on the default boot.  It is the path
+the board's BIOS has proved: the AMI legacy-USB support owns the controller
+before DXE starts.
+
+Native USB is the second producer, and only on request.  The host controllers
+(`UhciDxe`, `EhciDxe` and the OHCI driver from 0012), `UsbBusDxe`, `UsbKbDxe`
+and `UsbMassStorageDxe` are in the volume but `[Depex]`-gated on
+`gSse42HvUsbNativePolicyProtocolGuid`, which only the menu's `[U]` action
+installs - DXE Core leaves them undispatched and nothing native binds at boot.
+`[U]` runs the claim (the Clover-grade EHCI/UHCI ownership handoff), the
+connect-until-stable loop and a rescan/remount, and the menu then lists the
+volume the native stack publishes.  It is a one-way door for the boot: the
+BIOS's legacy USB emulation (INT 13h USB and PS/2 keyboard emulation) stops
+until a reboot.  ATA/SCSI/NVMe (0011) are added alongside, and the dedup rule
+keeps one BlockIo per physical medium.
+
+The native path's state is in
+[`docs/CAPABILITIES.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CAPABILITIES.md):
+in Bochs the claim mounts a 100 MiB FAT32 stick and a no-media LUN publishes
+`512B` with `DiskIo` bound; on the board `[U]` produced two block devices
+(`blk 11 -> 13`) and no file system - the recorded result that exposed the
+no-media `BlockSize=0` defect.  The fix is in the driver; the board re-test is
+pending.  UAS sticks are not supported (`UsbMassStorageDxe` handles BOT and CBI
+only).  The full record is
+[`docs/USB_NATIVE_HARVEST.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/USB_NATIVE_HARVEST.md).
 
 That driver is read-write from the start, latches `Media.ReadOnly` only when
 the BIOS itself reports write protection, and resets the drive after a write
@@ -291,6 +316,7 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/wiki-native-usb | Section 4/4.1 brought current: the INT 13h path is the default, native USB comes only from the `[U]` claim, and 0009-0013 plus the native-USB state are described. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-12 | 3a757f0 | build: move the guest/platform/gfx modules into hw/ (source-tree step 4/4) |

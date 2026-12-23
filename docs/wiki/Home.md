@@ -92,7 +92,7 @@ decide it; none of them is a hardware result.
 | [Booting under the hypervisor](Booting-under-the-hypervisor) | the boot screenshots, each with its rig, run tag and a "what this proves" caption |
 | [Architecture](Architecture) | how the hypervisor works: first-gen VT-x, shadow paging, the two images, the deferred launch, the thunk model, the KAT gates, and the SVM/VMCB contrast |
 | [Emulated instructions](Emulated-instructions) | the instruction set as a table by encoding, what the KAT pins, and the KAT parity status per backend |
-| [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, the single INT 13h path and the SPI reader rungs |
+| [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, the INT 13h path, native USB on request and the SPI reader rungs |
 | [Installing](Installing) | the install flow summarised, with a link to the authoritative procedure |
 | [Tools](Tools) | `gfxpack`/`gfxdecode`, the 18-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
 | [Verification](Verification) | what CI proves, which job covers which risk, the corpus and SPI results, and the known gaps |
@@ -124,6 +124,7 @@ stated with the commit it was measured at; a statement the repository marks
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-22 | docs/wiki-native-usb | Boot chain link description now says "the INT 13h path, native USB on request". |
 | 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
