@@ -42,9 +42,9 @@ the provenance section at the end of this document.
 | | |
 |---|---|
 | backend the gate selects | **Intel VT-x**.  `ShouldRunHere()` reads the CPUID vendor string; `GenuineIntel` -> VT-x, `AuthenticAMD` -> SVM (`hw/platform/Sse42HvBackend.h`, `hw/platform/DxeMain.c`).  Both back-ends are in the image; the SVM entry counter stays 0 here. |
-| proved on the board | driver entry, the KAT gate, a VT-x launch attempt (`†`), the `[D]`/`[U]` screens (`†`), the INT13 volume read (recorded, `docs/INT13_BOARD_PROBE.md` §1-§2) |
-| never run on the board | a completed OS boot, `[A]` install, S3, a CMOS write, an `rdmsr` confirmation, a real flash read, native USB **with a file system** |
-| the unsolved symptom | the Windows logo freezes **after the loader hands off** (`†`, no capture) |
+| proved on the board | driver entry, the KAT gate, a VT-x launch attempt (`†`), the `[D]`/`[U]` screens (`†`), the INT13 volume read (recorded, `docs/INT13_BOARD_PROBE.md` §1-§2), native USB `[U]` mounting a stick and listing its entries (`†`) |
+| never run on the board | a completed OS boot, `[A]` install, S3, a CMOS write, an `rdmsr` confirmation, a real flash read |
+| the unsolved symptom | the Windows logo freezes **after the loader hands off** (`†`, no capture), also with the WinPE 25H2 stick mounted through native USB and the hypervisor active |
 | **not a reproducer** | the emulator now reaches the Windows console (`README.md` §8, WinPE 25H2 at `X:\Windows\System32>`), so the board's freeze does **not** reproduce in Bochs.  The difference is in the firmware/chipset layer or above, not in the emulated model. |
 
 A defect in `hw/svm/**` cannot explain a symptom on this board: the gate never
@@ -608,11 +608,12 @@ volume. REBOOT to restore the BIOS USB emulation.`
 
 **The claim being tested:** the native stack publishes `BlockIo` -> `DiskIo` ->
 `Partition` -> `SimpleFileSystem` and the menu lists a volume the BIOS did not
-give it.  The recorded board result was **two new `BlockIo` handles and no file
-system** (`blk 11 -> 13`, `part` unchanged, no `SimpleFileSystem`); the
-`BlockSize = 0` defect that caused it is fixed in the driver
-(`hw/duet/README.md` "The zero `BlockSize` that stopped DiskIo from binding").
-**This stage is the board test of that fix.**
+give it.  The board result: `[U]` mounts the stick - the volume is listed after
+the claim, and a WinPE 25H2 stick swapped in is enumerated and its two bootable
+entries appear (`†`, no capture).  The `BlockSize = 0` defect that had stopped
+DiskIo from binding is fixed in the driver (`hw/duet/README.md` "The zero
+`BlockSize` that stopped DiskIo from binding"); **this stage's board re-test of
+that fix is done**.
 
 **Then `[D]` again** (the "after" photo): the media page shows the new blocks,
 the two-line rows per block, each `sfs%d` row, and the pre-`[U]` INT13 rows
@@ -730,10 +731,13 @@ sampler crashes `bochs.exe` (`0xc0000005`, RVA `0x115f63`) under this guest at
 and were stable to the console.  A Bochs crash is an instrument failure, never
 a guest observation.
 
-### 4.2 `[U]` publishes block devices but no file system
+### 4.2 `[U]` mounts the stick
 
-The board's recorded result: `blk 11 -> 13` (two new `BlockIo` handles), `part`
-unchanged, **no `SimpleFileSystem`**.
+The board's recorded result: `[U]` mounts the USB stick - the volume is listed
+after the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its
+two bootable entries.  That is the board re-test of the `BlockSize = 0` fix,
+which the earlier board run (`blk 11 -> 13`, `part` unchanged, no
+`SimpleFileSystem`) had exposed.
 
 The chain, all stock EDK II (`hw/duet/README.md` "The zero `BlockSize`"): a
 no-media LUN was published with `BlockSize = 0`; `DiskIoDxe` sizes its buffer
@@ -746,12 +750,12 @@ cannot bind; FAT cannot bind either.  The fix publishes the class default
 **On the release image, look at the `[D]` row for the new block.**  Its two
 lines are `blkNN/MM <n>B last=.. id=.. mbr=.. pt=.. same=..` and
 `ro=.. rm=.. mp=.. sfs=.. lp=.. dio=.. s0=........ <producer>`; the
-`BlockSize` is the `<n>B` on the first line.  Expected for a no-media LUN after
-the fix: `512B`, `mp=0`, `dio=1`, `read: No Media`, `part=0` and no
-`SimpleFileSystem`.  A `0B` there means the image predates the fix - re-check
-section 1.  If the size is sane and `dio=1` but no volume appears, the failure
-is further up the stack (the mass-storage protocol/class, the partition table or
-FAT), not the zero block size.
+`BlockSize` is the `<n>B` on the first line.  A no-media LUN after the fix is
+`512B`, `mp=0`, `dio=1`, `read: No Media`, `part=0` and no `SimpleFileSystem`.
+A `0B` there means the image predates the fix - re-check section 1.  If the
+size is sane and `dio=1` but no volume appears, the failure is further up the
+stack (the mass-storage protocol/class, the partition table or FAT), not the
+zero block size.
 
 ### 4.3 The AMD `VM_CR` refusal (not this board, but it is in the image)
 
@@ -794,6 +798,17 @@ stage name from `[D]` - it is the only place the sentence survives on this
 board.
 
 ---
+
+### 4.7 The menu's enumeration blocks the board
+
+Board-observed: the graphical menu can take tens of seconds to appear (a long
+wait after the firmware banner; about 30 s after a stick swap), and key presses
+are ignored until the enumeration finishes.  The `scanning media` page is what
+the menu paints while it runs.  The code times each stage (`time int13probe`,
+`time hypervisor`, `time vtx-prepare`, `time acpi-scan`, `time splash`,
+`time enumerate`, `time bypass-scan`, `time total-to-menu`), but those lines go
+to COM1, which the board does not have; no stage number is recorded yet, so
+the stage that owns the wait is not diagnosed.
 
 ## 5. Recovery and safety
 
@@ -972,7 +987,8 @@ the current-state statements above; they belong here and not in the body.
   assert the milestone rows 3, 4, 6 and 9.
 * **`BlockSize = 0` defect**: commit `2a56b09` fixed the defect that caused the
   recorded board result (`blk 11 -> 13`, no `SimpleFileSystem`); the recorded
-  `[U]` observation predates that fix.
+  `[U]` observation predates that fix, and the board re-test after it mounts
+  the WinPE 25H2 stick and lists its two bootable entries.
 * **The S3-disabled A/B experiment (removed from §4.1.1).**  One candidate for
   the frozen logo was that the test image had a boot-critical feature
   disabled.  The documented case was the old `PcdSse42HvS3Enable=FALSE`

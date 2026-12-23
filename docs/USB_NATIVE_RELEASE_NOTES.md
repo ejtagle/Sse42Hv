@@ -4,11 +4,11 @@ This is the operator-facing text for the release that carries patch `0009`.
 The engineering record is [`USB_NATIVE_HARVEST.md`](USB_NATIVE_HARVEST.md);
 the diagnostic image is described in [`USB_DIAG_BOARD.md`](USB_DIAG_BOARD.md).
 
-> **Measured on the board:** `[U]` publishes two new block devices
-> (`blk 11 -> 13`) and no file system (`part` unchanged, no `SimpleFileSystem`).
-> The cause is the no-media `BlockSize=0` defect, fixed in the driver; the
-> board re-test is pending (`USB_NATIVE_HARVEST.md` section 9.4,
-> `docs/HARDWARE_RUN.md` Stage 6).
+> **Measured on the board:** `[U]` mounts the stick - the volume is listed after
+> the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its two
+> bootable entries (the `BlockSize=0` fix's board re-test).  The selected entry
+> shows the Windows logo and then hangs (the known logo freeze); the menu
+> reports the hypervisor active (`USB_NATIVE_HARVEST.md` section 9.4).
 
 ## What `[D]` prints
 
@@ -118,6 +118,7 @@ failure from a UHCI-only one.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-native-usb-result | Board re-test: `[U]` mounts the stick and lists its entries; the selected entry reaches the Windows logo and hangs. |
 | 2026-12-22 | docs/usb-native-current | Added the measured board `[U]` result and the pending board re-test. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
 | 2026-12-09 | caa1d41 | feat(duet): ship OHCI, one BlockIo per medium, and the measured [U] path |

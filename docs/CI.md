@@ -126,11 +126,12 @@ and in the worktree this paragraph was measured from.)
 compare with the root bridge's `Configuration()` descriptors) is still the
 **board follow-up**; until it runs on the board, "NVMe works on the board" is
 not claimed.  The `[U]` native USB
-board test is **done, partial**: the board's `[U]` enumerated the stick
-(`blk 11 -> 13`) and exposed the no-media `BlockSize=0` bug, which is fixed;
-no `SimpleFileSystem` bound in the recorded board run, so no file system was
-reached.  The board re-test of the fixed driver is pending
-(`docs/HARDWARE_RUN.md` Stage 6; `docs/USB_NATIVE_HARVEST.md`).
+board test is **done**: the board's `[U]` mounts the stick - the volume is
+listed after the claim, and a WinPE 25H2 stick swapped in is enumerated and
+lists its two bootable entries.  That is the board re-test of the no-media
+`BlockSize=0` bug the first board run exposed (`docs/USB_NATIVE_HARVEST.md`;
+`docs/HARDWARE_RUN.md` Stage 6).  The selected entry reaches the Windows logo
+and then hangs (the logo freeze, `docs/HARDWARE_RUN.md` §4.1).
 
 ### The USB boot arm in CI
 

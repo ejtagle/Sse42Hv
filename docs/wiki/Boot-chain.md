@@ -188,11 +188,11 @@ keeps one BlockIo per physical medium.
 The native path's state is in
 [`docs/CAPABILITIES.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CAPABILITIES.md):
 in Bochs the claim mounts a 100 MiB FAT32 stick and a no-media LUN publishes
-`512B` with `DiskIo` bound; on the board `[U]` produced two block devices
-(`blk 11 -> 13`) and no file system - the recorded result that exposed the
-no-media `BlockSize=0` defect.  The fix is in the driver; the board re-test is
-pending.  UAS sticks are not supported (`UsbMassStorageDxe` handles BOT and CBI
-only).  The full record is
+`512B` with `DiskIo` bound; on the board `[U]` mounts the stick - the volume is
+listed after the claim, and a WinPE 25H2 stick swapped in is enumerated and
+lists its two bootable entries.  The selected entry shows the Windows logo and
+then hangs (the known logo freeze).  UAS sticks are not supported
+(`UsbMassStorageDxe` handles BOT and CBI only).  The full record is
 [`docs/USB_NATIVE_HARVEST.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/USB_NATIVE_HARVEST.md).
 
 That driver is read-write from the start, latches `Media.ReadOnly` only when
@@ -316,6 +316,7 @@ Notes moved from the body:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-native-usb-result | Board re-test: `[U]` mounts the stick and lists its entries; the selected entry reaches the Windows logo and hangs. |
 | 2026-12-22 | docs/wiki-native-usb | Section 4/4.1 brought current: the INT 13h path is the default, native USB comes only from the `[U]` claim, and 0009-0013 plus the native-USB state are described. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |
