@@ -1555,7 +1555,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
-| 2026-12-23 | feature/entry-time-launch | Entry-time launch is the shipped default (`PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`): the thunk guest models VM86 real mode, 32-bit protected unpaged/paged and long mode (paged-32-bit `PG=1` transition added); the thunk-return RFLAGS is the guest own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`. |
+| 2026-12-23 | feature/entry-time-launch | Entry-time launch (behind `PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`; shipped default unchanged: FALSE pending SVM/S3 support): the thunk guest models VM86 real mode, 32-bit protected unpaged/paged and long mode (paged-32-bit `PG=1` transition added); the thunk-return RFLAGS is the guest own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`. |
 | 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |
 | 2026-12-23 | docs/board-native-usb-result | Native USB board re-test: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries; the selected entry reaches the Windows logo and hangs. |
 | 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
