@@ -714,10 +714,10 @@ thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
 issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
 transitions cannot be represented in a VMX guest, so the driver emulates the
 thunk guest's modes itself (see "Firmware thunks" above): VM86 real mode, 32-bit
-protected mode with paging off and on, and long mode.  With that in place the
-BSP is launched at driver entry — the shipped default,
-`PcdSse42HvLaunchAtEntry=TRUE` — and the DUET+CSM boot reaches the boot menu and
-`bootmgfw.efi` (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`).
+protected mode with paging off and on, and long mode.  With PcdSse42HvLaunchAtEntry=TRUE the
+BSP is launched at driver entry and the DUET+CSM boot reaches the boot menu and
+ootmgfw.efi (hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md); the shipped default stays FALSE
+until the SVM backend and the S3 wake path support entry-time launch.
 
 `PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design: the BSP stays in VMX
 root through the firmware boot and launches when the OS loader calls
