@@ -6650,15 +6650,22 @@ Sse42HvDxeEntryFromCopy (
     // including the Clover table repair); Sse42HvDeferredLaunch is one-shot,
     // so the wrapper cannot launch a second time.
     //
-    (VOID)Sse42HvDeferredLaunch (TRUE);
     //
     // Boot menu evidence, not launch state: record the CPUID.01H:ECX a guest
     // reads so the menu's [D] page can print the measured guest word instead of
     // leaving its own (host) word unlabelled.  Read-only CPUID/CR4 plus one
-    // volatile variable; the launch above is untouched.  First call wins - the
-    // ReadyToBoot/ExitBootServices call sites then become no-ops.
+    // volatile variable.  First call wins - the ReadyToBoot/ExitBootServices
+    // call sites then become no-ops.
+    //
+    // It MUST run before the launch: after VMLAUNCH this code is in VMX
+    // non-root, where the VMREAD inside VmxGetGuestCr4View() is an invalid
+    // instruction.  Measured on the entry-time boot: EDK2 X64 exception #UD at
+    // the `vmreadq` (relocated image RVA 0xC5E0), registers RAX=RCX=0x6006,
+    // before the evidence line could print.  CPUID would also answer with the
+    // guest word, not the host word this function computes the overlay from.
     //
     CpuidLogGuestLeaf1 ();
+    (VOID)Sse42HvDeferredLaunch (TRUE);
     return EFI_SUCCESS;
   }
 
