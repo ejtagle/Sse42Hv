@@ -12019,6 +12019,20 @@ VmxThunkReturnToCaller (
   Ctx->ShadowCr3    = Ctx->ThunkSavedShadowCr3;
   VmxRefreshEferMsrList (Ctx);
 
+  {
+    CONST UINT8  *Resume = (CONST UINT8 *)(UINTN)(Ctx->Vm86SavedCsBase + RipAfterMov);
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] thunk: resume linear=0x%lx cs.base=0x%lx rip=0x%lx "
+            "bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+            (UINT64)(Ctx->Vm86SavedCsBase + RipAfterMov),
+            (UINT64)Ctx->Vm86SavedCsBase, (UINT64)RipAfterMov,
+            (UINT32)Resume[0], (UINT32)Resume[1], (UINT32)Resume[2],
+            (UINT32)Resume[3], (UINT32)Resume[4], (UINT32)Resume[5],
+            (UINT32)Resume[6], (UINT32)Resume[7], (UINT32)Resume[8],
+            (UINT32)Resume[9], (UINT32)Resume[10], (UINT32)Resume[11]));
+  }
+
   Ctx->GuestVm86Mode = FALSE;
   Ctx->ThunkPm       = FALSE;
   Ctx->ThunkGuest    = FALSE;
