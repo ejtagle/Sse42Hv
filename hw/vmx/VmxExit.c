@@ -3058,7 +3058,7 @@ HandleVm86Privileged (
     UINT64  SsBase  = 0;
     UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
     UINT32  Popped  = 0;
-    UINT64  Keep    = (UINT64)(BIT9 | BIT12 | BIT13 | BIT17 | BIT19 | BIT20);
+    UINT64  Keep    = (UINT64)(BIT9 | BIT12 | BIT13 | BIT17 | BIT20);
     UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 |
                                BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
 
@@ -3069,6 +3069,23 @@ HandleVm86Privileged (
     gGuestCurrent->OrigRflags =
       (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed);
     //
+    // VME: CR4.VME is set for the VM86 thunk guest and IOPL is 0, so a
+    // POPF/POPFD in virtual-8086 mode must not change IF, but writes the
+    // popped IF image into VIF (SDM Vol. 2B POPF: "If the IOPL is less than
+    // 3, ... VIF is set to the value of IF in the stack image").  The old
+    // code kept IF *and* VIF unchanged, so EDK2 Thunk16's `pushfd 0x202 ...
+    // popfd` (the _ToUserCode -> user-code handoff) left IF=0/VIF=0: no
+    // interrupt could be delivered through the IVT for the whole thunk and
+    // external-interrupt exits queued the vector instead.  After the thunk
+    // returned, the queued vector was injected in the middle of the return
+    // transition (SS/DS still the thunk GDT's 0x10, GDTR already the
+    // firmware GDT) -> guest #GP at CpuDxe DoIret, ExceptionData 8.
+    //
+    gGuestCurrent->OrigRflags &= ~(UINT64)BIT19;
+    if (((UINT64)Popped & BIT9) != 0) {
+      gGuestCurrent->OrigRflags |= BIT19;
+    }
+    //
     // RFLAGS[1] is reserved and always reads as 1 (SDM Vol. 1 -3.4.3): it is
     // neither in Keep nor in Allowed, so the popped value - whatever the
     // real-mode stub happened to push - decided it.  If the guest resumes
@@ -3078,6 +3095,12 @@ HandleVm86Privileged (
     // IOPL (bits 12:13) are in Keep, so they still cannot be changed here.
     //
     gGuestCurrent->OrigRflags |= BIT1;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VM86: POPF%a popped=0x%x (IF=%u) -> flags=0x%lx (VIF=%u)\n",
+            IsPopfd ? "D" : "", (UINT32)Popped,
+            (UINT32)(((UINT64)Popped >> 9) & 1),
+            (UINT64)gGuestCurrent->OrigRflags,
+            (UINT32)((gGuestCurrent->OrigRflags >> 19) & 1)));
     gGuestCurrent->OrigRsp =
       (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
@@ -12006,7 +12029,26 @@ VmxThunkReturnToCaller (
 
   gGuestCurrent->OrigRip    = RipAfterMov;
   gGuestCurrent->OrigRsp    = Ctx->Vm86SavedRsp;
-  gGuestCurrent->OrigRflags = Ctx->Vm86SavedRflags;
+  //
+  // RFLAGS at the return must be the flags the guest actually had when it
+  // executed this `mov cr0` - NOT the pre-thunk snapshot Vm86SavedRflags.
+  // The thunk's epilogue runs with `cli` (EDK2 Thunk16: `pushfd; cli` in
+  // _BackFromUserCode), so the current flags are IF=0 (measured 0x30046 for
+  // the VM86 guest, i.e. 0x10046 once VM is cleared).  Restoring the
+  // snapshot's IF=1 here re-enabled interrupts in the middle of the return
+  // sequence, and a vector queued during the VM86 phase (external-interrupt
+  // exiting, ACKed on exit) was then injected by the interrupt-window exit
+  // while SS/DS were still the thunk's 16-bit selectors (0x10, valid only in
+  // the thunk GDT) and GDTR was already the firmware GDT -> iretq #GP.
+  // Measured: guest #GP at CpuDxe DoIret (RIP 0x3FAB57E4), ExceptionData 8,
+  // RFLAGS 0x10046; clearing IF at the return makes the menu continue.
+  //
+  {
+    UINTN  CurFlags = 0;
+
+    (VOID)VmxRead (VMCS_GUEST_RFLAGS, &CurFlags);
+    gGuestCurrent->OrigRflags = (UINT64)CurFlags & ~(UINT64)BIT17;
+  }
   (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)gGuestCurrent->OrigRip);
   (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
   (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
@@ -12020,6 +12062,56 @@ VmxThunkReturnToCaller (
   VmxRefreshEferMsrList (Ctx);
 
   {
+    UINTN  IdtBase = 0;
+    UINTN  IdtLimit = 0;
+    UINTN  GdtBase = 0;
+    UINTN  GdtLimit = 0;
+    UINTN  V;
+    //
+    // Diagnostic (entry-time probe): what IDT will a native interrupt use, and
+    // what is in the GDT the thunk's `lgdt` installed?  A gate selector that
+    // names a data descriptor (0x08 is LINEAR_SEL in the firmware GDT) would
+    // explain a #GP(8) on delivery.
+    //
+    {
+      UINT32  QueuedInfo = 0;
+
+      if (VmxPeekInterrupt ((UINT32)CpuIndex, &QueuedInfo)) {
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] thunk: QUEUED interrupt at return: vector=0x%x info=0x%lx\n",
+                (UINT32)(QueuedInfo & 0xFF), (UINT64)QueuedInfo));
+      }
+    }
+    (VOID)VmxRead (VMCS_GUEST_IDTR_BASE, &IdtBase);
+    (VOID)VmxRead (VMCS_GUEST_IDTR_LIMIT, &IdtLimit);
+    (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &GdtBase);
+    (VOID)VmxRead (VMCS_GUEST_GDTR_LIMIT, &GdtLimit);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] thunk: RFLAGS.orig=0x%lx idt=0x%lx/0x%lx gdt=0x%lx/0x%lx\n",
+            (UINT64)Ctx->Vm86SavedRflags, (UINT64)IdtBase, (UINT64)IdtLimit,
+            (UINT64)GdtBase, (UINT64)GdtLimit));
+    for (V = 0; V * 8 + 8 <= GdtLimit + 1; V++) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] thunk: GDT[%lu]=0x%016lx\n", (UINT64)V,
+              *(CONST UINT64 *)(UINTN)(GdtBase + V * 8)));
+    }
+    if ((IdtBase != 0) && (IdtLimit >= 0xFF)) {
+      for (V = 0; V < 256; V++) {
+        CONST UINT8  *D = (CONST UINT8 *)(UINTN)(IdtBase + V * 16);
+        UINT32  Off;
+        UINT16  Sel;
+
+        if ((D[0] | D[1] | D[2] | D[3] | D[5] | D[6] | D[7]) == 0) {
+          continue;
+        }
+        Off = (UINT32)D[0] | ((UINT32)D[1] << 8) | ((UINT32)D[6] << 16) |
+              ((UINT32)D[7] << 24);
+        Sel = (UINT16)(D[2] | (D[3] << 8));
+        DEBUG ((DEBUG_INFO, "[Sse42Hv] thunk: IDT[%02lx] sel=0x%04x off=0x%08x attr=0x%02x\n",
+                (UINT64)V, (UINT32)Sel, Off, (UINT32)D[5]));
+      }
+    }
+
+    {
     CONST UINT8  *Resume = (CONST UINT8 *)(UINTN)(Ctx->Vm86SavedCsBase + RipAfterMov);
 
     DEBUG ((DEBUG_INFO,
@@ -12031,6 +12123,34 @@ VmxThunkReturnToCaller (
             (UINT32)Resume[3], (UINT32)Resume[4], (UINT32)Resume[5],
             (UINT32)Resume[6], (UINT32)Resume[7], (UINT32)Resume[8],
             (UINT32)Resume[9], (UINT32)Resume[10], (UINT32)Resume[11]));
+      {
+        UINT64  Sp = *(CONST UINT64 *)(UINTN)(Resume + 11);
+        UINT64  Top = 0;
+
+        if ((Sp != 0) && (Sp < 0x100000000ULL)) {
+          Top = *(CONST UINT64 *)(UINTN)Sp;
+        }
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] thunk: epilogue rsp=0x%lx top=0x%lx bytes=%02x %02x %02x "
+                "%02x %02x %02x %02x %02x\n",
+                Sp, Top, (UINT32)Resume[11], (UINT32)Resume[12],
+                (UINT32)Resume[13], (UINT32)Resume[14], (UINT32)Resume[15],
+                (UINT32)Resume[16], (UINT32)Resume[17], (UINT32)Resume[18]));
+        if ((Sp != 0) && (Sp < 0x100000000ULL)) {
+          //
+          // DIAGNOSTIC: .RetFromRealMode does `popfq` (IF=1) BEFORE `lgdt`,
+          // so a timer interrupt can be delivered while GDTR is still the
+          // shadow GDT copy.  Clear IF in the pushed flags to test whether
+          // that interrupt is what crashes the guest.
+          //
+          UINT64  Fl = *(UINT64 *)(UINTN)(Sp + 8);
+
+          DEBUG ((DEBUG_INFO, "[Sse42Hv] thunk: pushed flags=0x%lx (IF=%u)\n",
+                  Fl, (UINT32)((Fl >> 9) & 1)));
+          *(UINT64 *)(UINTN)(Sp + 8) = Fl & ~(UINT64)0x200;
+        }
+      }
+    }
   }
 
   Ctx->GuestVm86Mode = FALSE;
