@@ -42,7 +42,7 @@ the provenance section at the end of this document.
 | | |
 |---|---|
 | backend the gate selects | **Intel VT-x**.  `ShouldRunHere()` reads the CPUID vendor string; `GenuineIntel` -> VT-x, `AuthenticAMD` -> SVM (`hw/platform/Sse42HvBackend.h`, `hw/platform/DxeMain.c`).  Both back-ends are in the image; the SVM entry counter stays 0 here. |
-| proved on the board | driver entry, the KAT gate, a VT-x launch attempt (`†`), the `[D]`/`[U]` screens (`†`), the INT13 volume read (recorded, `docs/INT13_BOARD_PROBE.md` §1-§2), native USB `[U]` mounting a stick and listing its entries (`†`) |
+| proved on the board | driver entry, the KAT gate, a VT-x launch attempt (`†`), the `[D]`/`[U]` screens (`†`), the INT13 volume read (recorded, `docs/INT13_BOARD_PROBE.md` §1-§2), native USB `[U]` mounting a stick and listing its entries (`†`), a UEFI memtest86 payload booting from the menu (`†`) |
 | never run on the board | a completed OS boot, `[A]` install, S3, a CMOS write, an `rdmsr` confirmation, a real flash read |
 | the unsolved symptom | the Windows logo freezes **after the loader hands off** (`†`, no capture), also with the WinPE 25H2 stick mounted through native USB and the hypervisor active |
 | **not a reproducer** | the emulator now reaches the Windows console (`README.md` §8, WinPE 25H2 at `X:\Windows\System32>`), so the board's freeze does **not** reproduce in Bochs.  The difference is in the firmware/chipset layer or above, not in the emulated model. |
@@ -692,6 +692,16 @@ current high-water mark and it is `†` - seen, never captured (`README.md` §8;
   console (`X:\Windows\System32>` on the OVMF rig, `README.md` §8), so nothing
   reproduces the freeze in Bochs.  A Bochs-green run does not say the board is
   fine, and a new Bochs fix cannot be claimed to address this.
+* **A non-Windows payload boots from the same menu.**  A UEFI memtest86 stick
+  launched through the menu (after `[U]`, the menu reporting the hypervisor
+  active) booted normally.  Whether that exercises the deferred `VMLAUNCH`
+  depends on the payload: the launch fires inside the selected loader's
+  `ExitBootServices` (the driver wraps it).  Memtest86+ calls
+  `ExitBootServices` unconditionally; PassMark's Memtest86 may stay in the
+  UEFI environment (BSP native, APs parked) and never trigger it.  Confirm
+  which image was used before reading this as a guest boot; with one that
+  calls `ExitBootServices` it would show that a real payload runs on the board
+  as a VMX guest.
 * **What to do:** get the last COM2 milestone (stage 4's table).  A freeze
   **after** `exit-summary why=ebs` + `MODE CR3w` is a guest/emulation/platform
   symptom; a freeze **before** `exit-summary why=ebs` is above the hypervisor.
@@ -1022,6 +1032,8 @@ the current-state statements above; they belong here and not in the body.
 ## Document history
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-memtest-note | Memtest86 booted through the menu with the hypervisor active; the `ExitBootServices` caveat added to 4.1. |
+| 2026-12-23 | docs/board-native-usb-result | Board re-test: `[U]` mounts the stick and lists its entries; the selected entry reaches the Windows logo and hangs; the enumeration blocks the board (4.7). |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | <date> | 8b65229 | docs(hardware): the old S3-disarmed image is not the frozen-logo reproducer |
 | <date> | 4645055 | hardware-run: release identity on the text menu and [S]; ship the milestone log |
