@@ -249,9 +249,10 @@ published as `PciIo` handles, BARs assigned.  The PCI-visibility question (the
 `WORLD 1` reading) is answered: the hidden-function-0 hypothesis does **not**
 apply to this board; patch 0013 is a real in-tree fix, not what the board
 reported (`docs/PCI_USB_ENUMERATION.md`).  The shipped menu's `[U]` on the
-board produces block devices (`blk 11 -> 13`) but no file system; the cause is
-the no-media `BlockSize=0` defect, fixed in the driver
-(`docs/USB_NATIVE_HARVEST.md` section 9.4).
+board mounts the stick: the volume is listed after the claim, and a WinPE 25H2
+stick swapped in is enumerated and lists its two bootable entries - the board
+re-test of the no-media `BlockSize=0` fix (`docs/USB_NATIVE_HARVEST.md`
+section 9.4).
 
 **Still inferred / to be settled on the board:** which USB world the board is
 in below the PCI layer, whether its stick is BOT or UAS, and which BIOS toggle
@@ -331,6 +332,7 @@ GenFds + PostBuild when the compiled modules have not changed.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-native-usb-result | Board re-test: the menu `[U]` mounts the stick and lists its entries. |
 | 2026-12-22 | docs/usb-native-current | Recorded the board's v2 result and the menu `[U]` result in "What is proved": all five ICH7 functions are PciIo-bound; the `[U]` run produced block devices, no file system. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
 | 2026-12-21 | docs/current-state-policy | Restructured to current-state-first per AGENTS.md §11. |

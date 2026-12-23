@@ -4,10 +4,10 @@
 are in the shipped DUET volume: five drivers depex-gated on the `[U]` policy
 protocol, so nothing native binds at boot.  In Bochs the `[U]` claim
 enumerates a stick and mounts a 100 MiB FAT32 volume through the native
-stack, and the no-media `BlockSize=0` defect that the board's `[U]` exposed is
-fixed.  On the board `[U]` produced block devices (`blk 11 -> 13`) but no file
-system; the board re-test of the fix is the open step (section 9.4).  One
-image carries both back-ends and the CPU gate selects
+stack.  On the board `[U]` mounts the stick too: the volume is listed after
+the claim, and a WinPE 25H2 stick swapped in is enumerated and lists its two
+bootable entries - the board re-test of the no-media `BlockSize=0` fix
+(section 9.4).  One image carries both back-ends and the CPU gate selects
 one at runtime from the CPUID vendor string (the AMD-V back-end is compiled in
 unconditionally; no build can drop it).  Current status:
 [`docs/CAPABILITIES.md`](CAPABILITIES.md).
@@ -35,12 +35,14 @@ what board-specific code they carry, what we had, and what was ported.
 > Bochs proves the volume path through the `[U]` claim: a claim-only fixture
 > over a READ CAPACITY(16) no-media LUN reports `512B` with `DiskIo` bound,
 > and a 100 MiB FAT32 stick mounts as `FAT32 "USBTARGET" 100MiB`
-> (section 9.4).  On the board `[U]` published two block devices
-> (`blk 11 -> 13`) and no `SimpleFileSystem`; that result exposed the
-> `BlockSize=0` defect, which is fixed.  The board re-test is pending, so the
-> native path is not yet a proven board-native boot.  The Bochs EHCI model
-> still reports no port connection (the volume proof is on the UHCI model),
-> the USB BOT model stalls the deep rescan, and UAS sticks are not supported.
+> (section 9.4).  On the board `[U]` mounts the stick: the volume is listed
+> after the claim, and a WinPE 25H2 stick swapped in is enumerated and lists
+> its two bootable entries - the `BlockSize=0` fix, whose first board result
+> had been two block devices and no file system.  The selected entry shows the
+> Windows logo and then hangs (the known logo freeze), so a board-native boot
+> to an OS is not complete.  The Bochs EHCI model still reports no port
+> connection (the volume proof is on the UHCI model), the USB BOT model stalls
+> the deep rescan, and UAS sticks are not supported.
 
 ## 1. Sources, pinned
 
@@ -589,16 +591,19 @@ probe fix.  The bootstrap block is the menu, not the volume.
 
 ### 9.4 The native USB path today: the board result, the BlockSize fix and open items
 
-**The board result.** On the target board (P5G41T-M LX, G41 + ICH7) the `[U]`
-action publishes two new block devices and no volume:
+**The board result.** On the target board (P5G41T-M LX, G41 + ICH7) `[U]`
+mounts the USB stick: the volume is listed after the claim, and a WinPE 25H2
+stick swapped in is enumerated (hot-plug) and lists its two bootable entries.
+The earlier board run had produced two new block devices and no file system:
 
 ```
 blk 11 -> 13              (two new BlockIo handles)
 part unchanged, no SimpleFileSystem
 ```
 
-That is a recorded board observation (no capture); `[D]` before/after photos
-are part of the pending board test.
+That exposed the no-media `BlockSize=0` defect; the re-test after the fix is
+the result above.  The board evidence is an operator report (`†`, no capture);
+`[D]` before/after photos remain to be taken.
 
 **The fix.** The mass-storage driver published a no-media LUN with
 `BlockSize = 0` (`UsbBootReadCapacity16` pre-zeroes it; `UsbMassInitMedia`'s
@@ -616,21 +621,20 @@ Media`, and a 100 MiB FAT32 stick mounts through the native claim
 
 **Still open.**
 
-* **Board re-test.**  The recorded board `[U]` result is `blk 11 -> 13`, no
-  `SimpleFileSystem`; re-running `[U]` on the current release image with `[D]`
-  before/after photos is the test of the `BlockSize` fix
-  (`docs/HARDWARE_RUN.md` Stage 6).  Until it runs, the current-state rows in
-  `README.md` and `docs/CAPABILITIES.md` say "no file system yet" - the last
-  recorded board result.
+* **Board boot to an OS.**  The entry selected from the native USB stick shows
+  the Windows logo and then hangs - the frozen-logo symptom
+  (`docs/HARDWARE_RUN.md` §4.1); the menu reports the hypervisor active.
+  A UEFI memtest86 stick booted normally.  No completed OS boot.
 * **Recovery after `[U]`** (a reboot restoring the BIOS INT 13h view) has no
   test: no rig does `[U]` then reboot and asserts the volume is back, and no
   board result exists.  `[U]` stays a one-way door for the boot.
+* **The slow enumeration on the board** (`docs/HARDWARE_RUN.md` §4.7): the
+  menu blocks for tens of seconds and ignores keys while it scans.
 * **UAS** (interface protocol `0x62`) is unsupported: the 201808
   `UsbMassStorageDxe` handles BOT (`0x50`) and CBI only, so a UAS stick binds
   no volume (`docs/USB_DIAG_BOARD.md`, "Is UAS support feasible here?").
 * **Bochs EHCI** reports no port connection, so the volume proof is on the
-  UHCI model only; the board's SMM ownership is real and only a board run
-  exercises it.
+  UHCI model only.
 
 ## 10. BIOS settings to test the SMM hypothesis cheaply
 
@@ -697,8 +701,11 @@ change, not a rewrite.
 
 * 2026-12-11: the board's `[U]` result (`blk 11 -> 13`, no `SimpleFileSystem`)
   exposed the no-media `BlockSize=0` defect; fixed in `2a56b09` and `3ba9799`
-  (Bochs A/B in `docs/out/USBMASS_BLOCKSIZE_AB.md`).  The board re-test has not
-  been recorded.
+  (Bochs A/B in `docs/out/USBMASS_BLOCKSIZE_AB.md`).
+* 2026-12-23: the board re-test after the fix: `[U]` mounts the stick - the
+  volume is listed, a WinPE 25H2 stick swapped in enumerates and lists its two
+  bootable entries; the selected entry shows the Windows logo and then hangs.
+  A UEFI memtest86 stick booted normally.  Operator report (`†`).
 * 2026-12-09: the harvest was made on branch `feat/usb-native-harvest`, based on
   `volumes/int13-board-probe` at `309e0a8`.
 * Pinned source revisions at harvest: OpenCorePkg
@@ -720,6 +727,7 @@ change, not a rewrite.
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-23 | docs/board-native-usb-result | Board re-test after the `BlockSize=0` fix: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries, the selected entry reaches the Windows logo and hangs; the slow enumeration is recorded. |
 | 2026-12-22 | docs/usb-native-current | Status brought current: current thirteen-patch volume and shipped `[U]` path, Bochs volume proof and the board `[U]` result + `BlockSize=0` fix (section 9.4), board re-test pending. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Body stripped of project dates, commit hashes, run IDs and milestone prose; the provenance moved to the history section. |
