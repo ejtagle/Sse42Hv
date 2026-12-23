@@ -13,12 +13,12 @@ legacy BIOS (the target board)
     -> \EFILDR20                  the patched DUET firmware volume
     -> DUET BDS                   \EFI\BOOT\BOOTX64.EFI
     -> the boot manager           loads \Sse42HvDxe.efi FIRST, checks its status
-    -> the loader you select      its ExitBootServices -> deferred VMLAUNCH
+    -> the loader you select      VMLAUNCH at driver entry (entry-time default)
     -> the OS loader and kernel   running in VMX non-root
 
 native UEFI (OVMF, Clover in UEFI mode, a modern board)
   firmware -> \EFI\BOOT\BOOTX64.EFI -> the boot manager -> \Sse42HvDxe.efi
-           -> the loader you select -> its ExitBootServices -> deferred VMLAUNCH
+           -> the loader you select -> VMLAUNCH at driver entry (entry-time default)
 ```
 
 The two paths are not two installers.  The install feature writes the four files
