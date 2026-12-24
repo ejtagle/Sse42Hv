@@ -34,10 +34,9 @@ param(
     [string]$Repo = "C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\Sse42HvDxe_hw",
     [switch]$SkipBusyCheck,
     #
-    # 2026-12-06: nested protected mode inside the firmware thunk
-    # (PcdSse42HvThunkNestedPm) and the entry-time launch it is meant to make
-    # possible.  Both default FALSE so every existing profile builds exactly
-    # what it built before; the DUET+CSM entry probe passes both.
+    # Compatibility switches from the 2026-12-06 bring-up.  PcdSse42HvThunkNestedPm
+    # and PcdSse42HvLaunchAtEntry are TRUE in the shipped defaults now (entry-time
+    # launch on the VT-x backend), so these switches no longer change the PCDs.
     #
     [switch]$NestedPm,
     [switch]$EntryLaunch
@@ -134,11 +133,9 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdFixedDebugPrintErrorLevel\|)0x[0-9A-Fa-f]+", "`${1}$dbgVal")
     $txt = [regex]::Replace($txt, "(PcdDebugPropertyMask\|)0x[0-9A-Fa-f]+", "`${1}$propVal")
     $txt = [regex]::Replace($txt, "(PcdSse42HvVm86GpHalt\|)(TRUE|FALSE)", '${1}FALSE')
-    # 2026-12-06: nested protected mode inside the thunk / entry-time launch.
-    $npmVal = $(if ($NestedPm) { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvThunkNestedPm\|)(TRUE|FALSE)", "`${1}$npmVal")
-    $entryVal = $(if ($EntryLaunch) { "TRUE" } else { "FALSE" })
-    $txt = [regex]::Replace($txt, "(PcdSse42HvLaunchAtEntry\|)(TRUE|FALSE)", "`${1}$entryVal")
+    # Nested PM inside the thunk and the entry-time launch are the shipped
+    # defaults now (the DSC says TRUE).  -NestedPm / -EntryLaunch are accepted
+    # for compatibility; they no longer change the PCDs.
     $x2Val = $(if ($Profile -eq "x2") { "TRUE" } else { "FALSE" })
     $txt = [regex]::Replace($txt, "(PcdSse42HvForceX2ApicPlatform\|)(TRUE|FALSE)", "`${1}$x2Val")
     $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE')

@@ -6630,20 +6630,22 @@ Sse42HvDxeEntryFromCopy (
   mLaunchNumCpus   = NumCpus;
   mLaunchNumFwCpus = NumFwCpus;
 
-  if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+  if (FeaturePcdGet (PcdSse42HvLaunchAtEntry) &&
+      gSse42HvBackend == Sse42HvBackendVmx) {
     //
-    // EXPERIMENTAL ENTRY-TIME LAUNCH (PcdSse42HvLaunchAtEntry=TRUE; the shipped
-    // default is FALSE/EBS).
+    // ENTRY-TIME LAUNCH (PcdSse42HvLaunchAtEntry=TRUE, the default): VT-x ONLY.
     //
-    // The VM86 HLT no-op fix (VmxExit.c) makes the firmware's first
-    // post-VMLAUNCH real-mode BIOS HLT retire instead of parking forever.  On
-    // firmware whose thunk is VM86-clean this is the historical arming model
-    // and has no dependency on ExitBootServices.  It is NOT sufficient for the
-    // DUET+CSM SeaBIOS path, measured: after the HLT the INT 13h handler
-    // executes LIDT/LGDT and its own `mov cr0` protected-mode switch, which the
-    // VM86 thunk model treats as the thunk exit ("thunk: left VM86, long-mode
-    // state restored") and Bochs panics on the mismatched 32-bit context.  So
-    // this branch is kept for comparison/future firmware, not shipped on.
+    // The BSP is launched here, at driver entry, so the firmware's real-mode
+    // BIOS thunks (DUET+CSM INT 10h / INT 13h / ...) run as guests.  Their own
+    // mode switches - LGDT/LIDT, `mov cr0` to 32-bit protected mode, paging on,
+    // back to real mode - are handled by the thunk mode model in VmxExit.c (see
+    // the README's "Firmware thunks" section).
+    //
+    // The AMD-V backend is deliberately excluded: its launch is the
+    // ExitBootServices capture (SvmDeferredLaunch) whose S3/SIPI state is built
+    // for that handoff, and its guest does not virtualise the firmware's own
+    // protected-mode thunk phases.  An AMD part therefore falls through to the
+    // deferred path below and keeps the proven launch point.
     //
     // The gBS->ExitBootServices wrapper installed above stays in place only to
     // record the handoff (mExitBootServicesSeen + boot-services bookkeeping,
@@ -6820,13 +6822,12 @@ Sse42HvDeferredLaunch (
     // and drain pending notifications in root mode BEFORE raising TPL: the
     // terminal driver's 20 ms TimerEvent otherwise dispatches as the guest, and
     // an I/O intercept path slower than that period keeps CoreRestoreTpl()'s
-    // pending-event loop fed forever (section 15.12).  The entry-time launch
-    // profile must not do this: it runs before the firmware is done, not at the
-    // OS handoff.
+    // pending-event loop fed forever (section 15.12).  The AMD-V launch is
+    // always the ExitBootServices capture (entry-time launch is VT-x only), so
+    // this quiesce always runs on the AMD-V path; BootServicesIntact tells
+    // whether boot services are usable (the notification fallback is not).
     //
-    if (!FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
-      SvmLaunchQuiesceTimer (BootServicesIntact);
-    }
+    SvmLaunchQuiesceTimer (BootServicesIntact);
     OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
     Status = LaunchFn (BootServicesIntact);
     gBS->RestoreTPL (OldTpl);

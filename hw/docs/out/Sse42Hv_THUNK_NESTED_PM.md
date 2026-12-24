@@ -1,5 +1,14 @@
 # Nested 32-bit protected mode inside the firmware thunk - implementation and evidence
 
+> **Status update (2026-12-23).**  `PcdSse42HvThunkNestedPm` and
+> `PcdSse42HvLaunchAtEntry` are now both **TRUE** in the shipped defaults (VT-x
+> backend; the AMD-V backend keeps the ExitBootServices launch).  The transition
+> table has since gained the paged 32-bit phase (`VmxThunkCr0ToPaged`; a `PG=0`
+> write re-arms the illusion) and the KAT now pins **19** cases.  The statements
+> below describing the 2026-12-06 state - default FALSE, 17 cases, paging
+> refused - are the report of that date.  Current state: `README.md` "Firmware
+> thunks" and section 4.4.
+
 Date: 2026-12-06.  Worktree `work\Sse42HvDxe_hw`.  PCD
 `PcdSse42HvThunkNestedPm` (BOOLEAN, token 0x2B, DEC/DSC default **FALSE**).
 

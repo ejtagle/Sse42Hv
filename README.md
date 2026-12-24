@@ -713,11 +713,29 @@ UEFI boot time is full of real-mode BIOS callbacks: CloverEFI's video/disk
 thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
 issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
 transitions cannot be represented in a VMX guest, so the driver emulates the
-thunk guest's modes itself (see "Firmware thunks" above): VM86 real mode, 32-bit
-protected mode with paging off and on, and long mode.  With PcdSse42HvLaunchAtEntry=TRUE the
-BSP is launched at driver entry and the DUET+CSM boot reaches the boot menu and
-ootmgfw.efi (hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md); the shipped default stays FALSE
-until the SVM backend and the S3 wake path support entry-time launch.
+thunk guest's modes itself (see "Firmware thunks" above): VM86 real mode, then
+32-bit protected mode with paging off and on, and back; the caller's own CR0
+restores its long-mode state.  `PcdSse42HvLaunchAtEntry=TRUE` (default) and
+`PcdSse42HvThunkNestedPm=TRUE` (default) launch the BSP at driver entry; the
+DUET+CSM boot reaches the boot menu and `bootmgfw.efi`
+(`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`).
+
+Entry-time launch is a **VT-x** path.  The AMD-V backend always launches from
+the ExitBootServices wrapper below (`SvmDeferredLaunch`): its launch, S3 and
+SIPI state is built for that handoff.  On an AuthenticAMD CPU the same image
+therefore keeps the deferred launch even with the PCD TRUE.
+
+On real silicon an SMI taken in VMX non-root is handled by SMM and RSM returns
+to the guest.  **Bochs cannot model that**: its RSM restore for an SMM entered
+from a VMX guest enables "VMX host mode" and then panics on its own CR0 check
+(`attempt to clear CR0.NE in vmx mode`).  SeaBIOS's USB-legacy INT 13h path
+takes SMIs, so the Bochs OHCI-USB rig arms (one `phase0-usb` probe and the two
+USB backing-file swap probes of the GPT/ESP job) boot a prod build with the
+launch deferred (`build-profiles.ps1 -DeferredLaunch`), while every ATA arm,
+the S3 arms and the local entry-time probes boot the shipped default.  Entry-
+time launch **over a USB disk is therefore not exercised in Bochs**; it is
+unproven until the board run (the emulator limitation is listed under "Known
+limitations" in section 8).
 
 `PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design: the BSP stays in VMX
 root through the firmware boot and launches when the OS loader calls
@@ -748,9 +766,10 @@ BIOS POST
                       CPU gate, KAT, VmxHostPrepare, AP bring-up, MADT
                       truncation, S3 arming, wrapper on gBS->ExitBootServices
   ->                bootmgfw.efi -> winload -> ntoskrnl
-                      VMLAUNCH happens at driver entry (or inside the
-                      ExitBootServices wrapper with LaunchAtEntry=FALSE);
-                      everything from here on runs in VMX non-root
+                      VMLAUNCH happens at driver entry on VT-x (or inside the
+                      ExitBootServices wrapper with LaunchAtEntry=FALSE, which
+                      is also the AMD-V backend's launch point); everything
+                      from here on runs in VMX non-root
 ```
 
 The DUET variant replaces the Clover stages with the DUET firmware volume and a
@@ -770,7 +789,8 @@ BIOS POST
   -> \EFILDR20               DUET firmware volume
   -> DUET BDS -> \EFI\BOOT\BOOTX64.EFI (the boot manager) -> \Sse42HvDxe.efi
   -> the loader you select -> its ExitBootServices
-  -> VMLAUNCH (entry-time by default; here at ExitBootServices with LaunchAtEntry=FALSE)
+  -> VMLAUNCH (entry-time by default on VT-x; at ExitBootServices with
+     LaunchAtEntry=FALSE and on the AMD-V backend)
 ```
 
 The same image boots the same way as an ATA disk and as a USB disk; stage 1 and
@@ -1168,7 +1188,7 @@ required `boot-linux-2cpu` job boots a real Linux 6.10.14 guest on 2 vCPUs.
 | **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion, MSR/I/O policy, the OS-AP CPU-set pin, and the deferred launch/M3 marker on 1 CPU (`launch exits=809 = 9/796/4`) and 2 CPUs (`=1171 = 20/1142/9`; `MpInitChangeApLoopCallback() done!`, `M2: PASS on 2 CPU(s)`); the launch VMCB intercepts `#UD`, so the launched guest's `POPCNT`/`CRC32` are emulated (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`) while the guest-visible MADT/CPUID advertise the CPUs the launch pre-staged; VT-x 2 CPUs also completes (`why=ebs total=155`, marker); the backend is **Bochs-only and runtime-selected** (one image, gate chooses SVM on an AuthenticAMD part); the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle in Bochs; no board ran it |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
 | Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
-| DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
+| DUET+CSM ATA probe, entry-time launch (the default) | the boot menu runs the BIOS INT 10h/INT 13h thunks as guests; `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
 | CPU-gate fault injection (`PcdSse42HvCpuGateFault` = 1..4) | each refusal/degrade branch executes; refusals show no VMXON, no VMCS, no KAT, no launch |
 | Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
 | Deferred-gate failtest (`PcdSse42HvTestForceRefuse=TRUE`, OVMF 2-vCPU) | the deferred final gate runs the fail-stop: `FAIL-CLOSED (deferred launch gate refused (final machine description))`, AP1 `leaving VMX operation (VMXOFF)`, `every launched AP left VMX`, BSP `POST 0xE3`; the launcher never gets control back (audit N-3) |
@@ -1297,11 +1317,22 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   exposure in `hw/guest/Msr.c` and accepted on this CPU class.
 * **No VPID.**  Guest translations are not tagged; CR3 load/store exiting is
   requested, so every address-space switch is a VM exit (`hw/vmx/Vmx.c`).
-* **The half-armed edge if `ExitBootServices` is never called.**  The APs are
-  already in VMX non-root at driver entry, while the BSP is still native.  A
-  loader that never calls `ExitBootServices` leaves a split machine: native BSP,
-  virtualized APs.  This is fail-open and cannot be detected by a timer; it is
-  documented in `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
+* **The half-armed edge if `ExitBootServices` is never called** (the
+  `PcdSse42HvLaunchAtEntry=FALSE` path only: with the shipped entry-time
+  default the BSP is already a guest).  The APs are already in VMX non-root at
+  driver entry, while the BSP is still native.  A loader that never calls
+  `ExitBootServices` leaves a split machine: native BSP, virtualized APs.  This
+  is fail-open and cannot be detected by a timer; it is documented in
+  `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
+* **Bochs cannot model SMM/RSM from a VMX guest.**  An SMI taken in VMX non-root
+  enters SMM and RSM restores the guest on silicon; Bochs's RSM enables "VMX
+  host mode" and then fails its own CR0 consistency check.  SeaBIOS's USB-legacy
+  INT 13h path takes SMIs, so a USB-disk boot with the entry-time launch wedges
+  in Bochs (the first SMM after VMLAUNCH; measured on the GPT/ESP swap probe).
+  The Bochs OHCI-USB rig arms therefore boot a prod build with the launch
+  deferred (`-DeferredLaunch`, `PcdSse42HvLaunchAtEntry=FALSE`); the shipped
+  default is unchanged and **entry-time launch + USB is unproven until the
+  board** (`README.md` §4.4).
 * **A refused/failed deferred launch is not the same edge.**  If the launch
   fails (or a gate refuses) and any AP is already virtualized,
   `Sse42HvRefuseOrFailStop` tears the APs down and POST-halts (0xE3) rather than
@@ -1555,7 +1586,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
-| 2026-12-23 | feature/entry-time-launch | Entry-time launch (behind `PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`; shipped default unchanged: FALSE pending SVM/S3 support): the thunk guest models VM86 real mode, 32-bit protected unpaged/paged and long mode (paged-32-bit `PG=1` transition added); the thunk-return RFLAGS is the guest own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`. |
+| 2026-12-23 | feature/entry-time-launch | Entry-time launch is the shipped default (`PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`, VT-x backend; the AMD-V backend keeps the ExitBootServices launch): the thunk guest models VM86 real mode and nested 32-bit protected mode, unpaged then paged (a `PG=1` transition commits the guest's own CR3 and CR4.PAE, and `PG=0` re-arms the illusion); the thunk-return RFLAGS is the guest's own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; the DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`.  The S3 PI resume and SVM rig arms stay green with the flip (guest init drains its console before S3; the S3 assertion takes the per-cycle ring-0 far-jump handover as the FACS-transfer evidence, because the 16-bit marker can interleave with the AP's UART output). |
 | 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |
 | 2026-12-23 | docs/board-native-usb-result | Native USB board re-test: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries; the selected entry reaches the Windows logo and hangs. |
 | 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |

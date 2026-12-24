@@ -260,7 +260,12 @@ are history, and a moved file's name alone identifies it.
 - Bochs' USB BOT model stalls, so the full `[U]` deep rescan cannot run there
   (`hw/duet/README.md`; `docs/CAPABILITIES.md`, "the `usbswap` race").
 - Bochs' SMM/RSM VMX-restore path kills the USB boot path with an entry-time
-  launch; the same driver/image pass with an ATA disk (`README.md` §8).
+  launch (the RSM restore enables "VMX host mode" and then fails its CR0
+  check); the same driver/image pass with an ATA disk (`README.md` §8).  The
+  CI OHCI-USB arms (`phase0-usb`, `swap-forward`, `swap-reverse` of
+  `bootmenu-gpt`) therefore boot the prod driver built with
+  `build-profiles.ps1 -DeferredLaunch` (`PcdSse42HvLaunchAtEntry=FALSE`); every
+  ATA and OVMF arm keeps the shipped entry-time default.
 - Bochs stores reserved ICR bits where silicon reads them as zero
   (`docs/SVM_ICR_READBACK.md`); mask before comparing.
 - Bochs 3.1 has no NVMe model upstream; **patch 0017** adds a small one and
