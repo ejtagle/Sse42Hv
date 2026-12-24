@@ -5355,6 +5355,17 @@ Sse42HvDxeEntryFromCopy (
       // the ExitBootServices wrapper stays installed and, inside the guest,
       // runs the post-handoff work (MADT CPU pin, AP park, S3 finalize).
       //
+      //
+      // Boot-menu evidence, before the launch: record the CPUID.01H:ECX a
+      // guest reads for the menu's [D] page.  Must run in host mode (the
+      // guest word is computed from the host CPUID plus the overlay; the
+      // helper's VmxGetGuestCr4View() path is guarded off outside VT-x), and
+      // it must be the FIRST call: after VMRUN the bookkeeping at
+      // ExitBootServices would otherwise call the runtime SetVariable from the
+      // guest (measured: #UD in the firmware runtime service).  VT-x's
+      // entry-time branch does the same before its VMLAUNCH.
+      //
+      CpuidLogGuestLeaf1 ();
       Sse42HvHwConsole (
         L"Sse42Hv: SVM guest launch at driver entry\r\n");
       (VOID)Sse42HvDeferredLaunch (TRUE);
