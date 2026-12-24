@@ -57,6 +57,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/PrintLib.h>
+#include <Library/PcdLib.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/Timer.h>
 
@@ -991,9 +992,26 @@ SvmLaunchGuestPrepare (
   AsmReadGdtr (&Descriptor);
   Vmcb->Save.Gdtr.Limit = Descriptor.Limit;
   Vmcb->Save.Gdtr.Base  = Descriptor.Base;
-  AsmReadIdtr (&Descriptor);
-  Vmcb->Save.Idtr.Limit = Descriptor.Limit;
-  Vmcb->Save.Idtr.Base  = Descriptor.Base;
+  //
+  // The guest IDTR is the IDT the caller was running on - NOT the host NMI
+  // gate table SvmHostInstallNmiGate() loaded into the live IDTR just before
+  // this capture.  The gate table is the HOST IDT (HSAVE.IDTR at VMRUN) and
+  // every vector in it but NMI is the fail-closed halt gate, so a guest that
+  // took an interrupt on it would execute cli; hlt at
+  // AsmSvmHostUnexpectedGate instead of the firmware's handler (measured on
+  // the entry-time AMD launch: the first #VMEXIT was an HLT at the unexpected
+  // gate, right after the firmware's first timer interrupt).  Restore the
+  // pre-gate IDTR SvmHostInstallNmiGate() saved.  When the gate could not be
+  // installed the live IDTR is the caller's and is used as it is.
+  //
+  if (mSvmHostNmiReady) {
+    Vmcb->Save.Idtr.Limit = mSvmHostNmiSavedIdtr.Limit;
+    Vmcb->Save.Idtr.Base  = mSvmHostNmiSavedIdtr.Base;
+  } else {
+    AsmReadIdtr (&Descriptor);
+    Vmcb->Save.Idtr.Limit = Descriptor.Limit;
+    Vmcb->Save.Idtr.Base  = Descriptor.Base;
+  }
 
   TrSelector = AsmReadTr ();
   {
@@ -1309,9 +1327,46 @@ SvmPinGuestCpuSet (
 }
 
 /**
-  The deferred launch.  Called from the gBS->ExitBootServices wrapper with boot
-  services still usable, or from the notification fallback after they are not:
-  nothing here allocates, opens a protocol or calls a boot service.
+  Entry-time launch: pin the guest-visible CPU set at ExitBootServices.
+
+  With PcdSse42HvLaunchAtEntry=TRUE the BSP is already the SVM guest when the
+  ExitBootServices wrapper runs.  The MADT did not exist at driver entry (the
+  firmware publishes the ACPI tables during BDS), so the CPU-set pin and the
+  AP invariant that SvmDeferredLaunch() does for the deferred launch run here
+  instead - in the guest, before the original ExitBootServices hands control
+  to the OS loader.  Idempotent: SvmPinGuestCpuSet() checks
+  mSvmGuestCpuPinDone.
+
+  @retval EFI_SUCCESS  the MADT advertises exactly the CPUs this backend runs.
+  @retval other        the pin/invariant refused; the caller fails closed.
+**/
+EFI_STATUS
+SvmEntryLaunchPinGuestCpuSet (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT32      Count;
+
+  Count  = 0;
+  Status = SvmPinGuestCpuSet (&Count);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  return SvmApVerifyLaunchInvariant (Count);
+}
+
+/**
+  The SVM capture-and-launch.  Called from the gBS->ExitBootServices wrapper
+  with boot services still usable, or from the notification fallback after they
+  are not: nothing here allocates, opens a protocol or calls a boot service.
+
+  With the shipped default (PcdSse42HvLaunchAtEntry=TRUE) it is called at
+  driver entry instead, from the AMD-V gate, so the guest starts at the
+  instruction after the call and the firmware (and the OS loader) runs under
+  SVM from the first instruction.  The MADT CPU-set pin and the AP invariant
+  then cannot run here (the ACPI tables are published later by BDS): they run
+  at ExitBootServices, in the guest (SvmEntryLaunchPinGuestCpuSet).
 **/
 EFI_STATUS
 SvmDeferredLaunch (
@@ -1383,37 +1438,50 @@ SvmDeferredLaunch (
   mSvmLaunchLastExit  = 0;
 
   //
-  // The OS-facing CPU set.  The guest must see exactly the CPUs this backend
-  // runs under SVM (CPU0), or an AP it sees would be started natively.  A
-  // failure refuses the launch: this is a safety property, not a warning.
-  // Runs after SvmEnable (so a failed enable leaves the MADT untouched) and
-  // before the VMRUN.
+  // The OS-facing CPU set and the AP invariant.
   //
-  Status = SvmPinGuestCpuSet (&mSvmGuestCpuCount);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: guest CPU pin failed (%r) - refusing the deferred "
-            "launch; the OS continues natively on the real CPU\n", Status));
-    SvmDisable (SavedEfer);
-    AsmWriteCr3 ((UINTN)HostCr3);
-    return Status;
-  }
+  // For the EBS-deferred launch (PCD FALSE) they run HERE, after SvmEnable (a
+  // failed enable leaves the MADT untouched) and before the VMRUN; a failure
+  // refuses the launch.  This is a safety property, not a warning: the guest
+  // must see exactly the CPUs this backend runs.
+  //
+  // For the entry-time launch (PCD TRUE, the default) the firmware publishes
+  // the ACPI tables only during BDS, after driver entry, so the pin cannot
+  // run at the launch: SvmEntryLaunchPinGuestCpuSet() runs it in the launch
+  // guest at ExitBootServices instead, before the handoff.
+  //
+  if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: entry-time launch - the guest CPU-set pin and the "
+            "AP invariant run at ExitBootServices (the MADT does not exist "
+            "yet)\n"));
+  } else {
+    Status = SvmPinGuestCpuSet (&mSvmGuestCpuCount);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: guest CPU pin failed (%r) - refusing the deferred "
+              "launch; the OS continues natively on the real CPU\n", Status));
+      SvmDisable (SavedEfer);
+      AsmWriteCr3 ((UINTN)HostCr3);
+      return Status;
+    }
 
-  //
-  // Phase A enforcement at the launch point: the guest's visible set is the
-  // BSP, and every other machine CPU must have been pre-staged into SVM.  The
-  // park itself is the EBS notification's job (the firmware's AP handshake
-  // must complete first); if it fails there, that notification halts the
-  // guest rather than letting the OS run beside a native AP.
-  //
-  Status = SvmApVerifyLaunchInvariant (mSvmGuestCpuCount);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: AP invariant failed (%r) - refusing the deferred "
-            "launch\n", Status));
-    SvmDisable (SavedEfer);
-    AsmWriteCr3 ((UINTN)HostCr3);
-    return Status;
+    //
+    // Phase A enforcement at the launch point: every CPU the guest can see is
+    // the BSP or a pre-staged AP.  The park itself is the EBS notification's
+    // job (the firmware's AP handshake must complete first); if it fails
+    // there, that notification halts the guest rather than letting the OS run
+    // beside a native AP.
+    //
+    Status = SvmApVerifyLaunchInvariant (mSvmGuestCpuCount);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: AP invariant failed (%r) - refusing the deferred "
+              "launch\n", Status));
+      SvmDisable (SavedEfer);
+      AsmWriteCr3 ((UINTN)HostCr3);
+      return Status;
+    }
   }
 
   mSvmLaunchEntered   = TRUE;

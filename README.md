@@ -720,10 +720,16 @@ restores its long-mode state.  `PcdSse42HvLaunchAtEntry=TRUE` (default) and
 DUET+CSM boot reaches the boot menu and `bootmgfw.efi`
 (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`).
 
-Entry-time launch is a **VT-x** path.  The AMD-V backend always launches from
-the ExitBootServices wrapper below (`SvmDeferredLaunch`): its launch, S3 and
-SIPI state is built for that handoff.  On an AuthenticAMD CPU the same image
-therefore keeps the deferred launch even with the PCD TRUE.
+Entry-time launch is the default for **both** back-ends.  On VT-x the BSP's
+`VMLAUNCH` runs at driver entry; on AMD-V the same launch point is the SVM
+capture (`SvmDeferredLaunch`, `VMRUN`) called from the AMD gate at driver
+entry.  The AMD-V guest runs the firmware's real-mode and protected-mode phases
+natively (AMD-V has no Unrestricted Guest restriction), so the VT-x
+VM86/nested-PM thunk model has no AMD-V counterpart; the shared emulator
+(SSE4.1/SSE4.2/POPCNT/XSAVE) is active from the first guest instruction.  The
+AMD-V-specific handoff work stays at ExitBootServices, inside the guest: the
+MADT CPU-set pin (`SvmEntryLaunchPinGuestCpuSet` - the ACPI tables do not exist
+at driver entry), the AP park and the S3 finalize.
 
 On real silicon an SMI taken in VMX non-root is handled by SMM and RSM returns
 to the guest.  **Bochs cannot model that**: its RSM restore for an SMM entered
@@ -737,18 +743,18 @@ time launch **over a USB disk is therefore not exercised in Bochs**; it is
 unproven until the board run (the emulator limitation is listed under "Known
 limitations" in section 8).
 
-`PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design: the BSP stays in VMX
-root through the firmware boot and launches when the OS loader calls
-`ExitBootServices`.  The standard ExitBootServices notification is not
-sufficient: EDK2 queues it and dispatches it only when the TPL unwinds below
-`TPL_CALLBACK`, which does not happen on every firmware/loader combination.
-The driver installs a thin wrapper in the `gBS->ExitBootServices` pointer, runs
-the deferred launch first — it is VMX instructions only, with no allocation,
-protocol call or memory-map key change — and then calls the firmware's own
-implementation.  The APs are brought up and parked in VMX non-root at driver
-entry; the BSP joins them at this point (`hw/platform/DxeMain.c`).  The EBS
-wrapper is installed in both modes and is one-shot: it never launches a second
-time.
+`PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design for both back-ends:
+the BSP stays in VMX root (or SVM host) through the firmware boot and launches
+when the OS loader calls `ExitBootServices`.  The standard ExitBootServices
+notification is not sufficient: EDK2 queues it and dispatches it only when the
+TPL unwinds below `TPL_CALLBACK`, which does not happen on every
+firmware/loader combination.  The driver installs a thin wrapper in the
+`gBS->ExitBootServices` pointer, runs the deferred launch first — it is VMX
+instructions or the SVM capture, with no allocation, protocol call or
+memory-map key change — and then calls the firmware's own implementation.  The
+APs are brought up and parked in VMX non-root at driver entry; the BSP joins
+them at this point (`hw/platform/DxeMain.c`).  The EBS wrapper is installed in
+both modes and is one-shot: it never launches a second time.
 
 ### 4.5 Boot chain
 
@@ -766,10 +772,10 @@ BIOS POST
                       CPU gate, KAT, VmxHostPrepare, AP bring-up, MADT
                       truncation, S3 arming, wrapper on gBS->ExitBootServices
   ->                bootmgfw.efi -> winload -> ntoskrnl
-                      VMLAUNCH happens at driver entry on VT-x (or inside the
-                      ExitBootServices wrapper with LaunchAtEntry=FALSE, which
-                      is also the AMD-V backend's launch point); everything
-                      from here on runs in VMX non-root
+                      VMLAUNCH / VMRUN happens at driver entry on both
+                      back-ends (or inside the ExitBootServices wrapper with
+                      LaunchAtEntry=FALSE); everything from here on runs as a
+                      guest
 ```
 
 The DUET variant replaces the Clover stages with the DUET firmware volume and a
@@ -789,8 +795,8 @@ BIOS POST
   -> \EFILDR20               DUET firmware volume
   -> DUET BDS -> \EFI\BOOT\BOOTX64.EFI (the boot manager) -> \Sse42HvDxe.efi
   -> the loader you select -> its ExitBootServices
-  -> VMLAUNCH (entry-time by default on VT-x; at ExitBootServices with
-     LaunchAtEntry=FALSE and on the AMD-V backend)
+  -> VMLAUNCH / VMRUN (entry-time by default on both back-ends; at
+     ExitBootServices with LaunchAtEntry=FALSE)
 ```
 
 The same image boots the same way as an ATA disk and as a USB disk; stage 1 and
@@ -1586,6 +1592,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-24 | task/svm-entry | AMD-V entry-time launch: the SVM backend launches the BSP at driver entry like VT-x (`PcdSse42HvLaunchAtEntry=TRUE`), so the firmware and the Windows boot loader run as SVM guests with the emulator active from the first instruction - no Windows code in host mode.  The SVM launch VMCB takes the caller's own IDTR (`mSvmHostNmiSavedIdtr`), not the host NMI-gate table (which is the HOST IDT; the first guest timer interrupt had hit its `cli; hlt`).  The MADT CPU-set pin and the AP invariant run at ExitBootServices in the guest (`SvmEntryLaunchPinGuestCpuSet`; the MADT does not exist at driver entry), `SvmLaunchQuiesceTimer` only for the deferred (PCD FALSE) launch, and the guest-CPUID evidence is logged before the launch (so the EBS bookkeeping does not call the runtime SetVariable from the guest).  The AMD-V rig arms (Linux, Linux S3, two-model) are green; VT-x unchanged. |
 | 2026-12-23 | feature/entry-time-launch | Entry-time launch is the shipped default (`PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`, VT-x backend; the AMD-V backend keeps the ExitBootServices launch): the thunk guest models VM86 real mode and nested 32-bit protected mode, unpaged then paged (a `PG=1` transition commits the guest's own CR3 and CR4.PAE, and `PG=0` re-arms the illusion); the thunk-return RFLAGS is the guest's own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; the DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`.  The S3 PI resume and SVM rig arms stay green with the flip (guest init drains its console before S3; the S3 assertion takes the per-cycle ring-0 far-jump handover as the FACS-transfer evidence, because the 16-bit marker can interleave with the AP's UART output). |
 | 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |
 | 2026-12-23 | docs/board-native-usb-result | Native USB board re-test: `[U]` mounts the stick, a WinPE 25H2 stick swapped in lists its two bootable entries; the selected entry reaches the Windows logo and hangs. |

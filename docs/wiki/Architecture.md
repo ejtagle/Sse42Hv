@@ -161,13 +161,18 @@ issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
 transitions cannot be represented in a VMX guest, so the driver emulates the
 thunk guest's modes itself (§6).  With `PcdSse42HvLaunchAtEntry=TRUE` (the
 default) and `PcdSse42HvThunkNestedPm=TRUE` the BSP is launched at driver entry;
-the DUET+CSM boot reaches the boot menu and `bootmgfw.efi`.  Entry-time launch
-is a VT-x path: the AMD-V backend always uses the ExitBootServices capture
-below, so on an AuthenticAMD CPU the same image keeps the deferred launch.
+the DUET+CSM boot reaches the boot menu and `bootmgfw.efi`.  The AMD-V backend
+uses the same launch point: its gate calls the SVM capture at driver entry and
+`VMRUN`s there.  The AMD-V guest runs the firmware's real-mode and
+protected-mode phases natively (AMD-V has no Unrestricted Guest restriction),
+so the VM86/nested-PM model is the VT-x counterpart only; the shared emulator
+is active from the first guest instruction.  On AMD-V the MADT CPU-set pin and
+the AP invariant run at ExitBootServices, in the guest, because the ACPI
+tables do not exist at driver entry.
 
-`PcdSse42HvLaunchAtEntry=FALSE` keeps the earlier design: the BSP stays in VMX
-root through the firmware boot and is launched when the OS loader calls
-`ExitBootServices`.  The standard ExitBootServices *notification* is not
+`PcdSse42HvLaunchAtEntry=FALSE` keeps the earlier design for both back-ends:
+the BSP stays in VMX root (or SVM host) through the firmware boot and is
+launched when the OS loader calls `ExitBootServices`.  The standard ExitBootServices *notification* is not
 sufficient: EDK2 queues it at `TPL_CALLBACK` and dispatches it only when the
 TPL unwinds below that level, which does not happen on every
 firmware/loader combination.  The driver instead installs a thin wrapper in the

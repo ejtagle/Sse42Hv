@@ -30,9 +30,14 @@ than a lost round.
   and has never run on a K8/K10 board.  The emulator, KAT battery, CPUID/MSR
   overlays, APIC/MADT/S3 policy and toolchain are shared; only the container
   changes (`docs/SVM_DESIGN.md` §3).
-- The BSP stays native through the firmware boot. The guest is launched at the
-  loader's `ExitBootServices` through a wrapper on `gBS->ExitBootServices`
-  (`hw/platform/DxeMain.c`); the APs are virtualized at driver entry.
+- The BSP is launched at driver entry on both back-ends: VT-x with `VMLAUNCH`,
+  AMD-V with `VMRUN` (`PcdSse42HvLaunchAtEntry=TRUE`, the shipped default), so
+  the firmware and the Windows boot loader run as guests with the emulator
+  active from the first instruction.  `PcdSse42HvLaunchAtEntry=FALSE` keeps the
+  older design: native through the firmware boot, launched at the loader's
+  `ExitBootServices` through a wrapper on `gBS->ExitBootServices`
+  (`hw/platform/DxeMain.c`).  The APs are virtualized at driver entry either
+  way.
 - **Three different things, and they are named separately:** what *ships* (in the
   image), what is *proved in Bochs* (the model is named), and what has *actually
   run on the board*.  The board has run the driver entry, the KAT gate and the

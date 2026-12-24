@@ -1848,6 +1848,16 @@ SvmHostGuestCpuCount (
   );
 
 /**
+  Entry-time launch (PcdSse42HvLaunchAtEntry=TRUE): pin the guest-visible CPU
+  set and enforce the AP invariant at ExitBootServices, in the launch guest,
+  because the MADT does not exist yet at driver entry.  Idempotent.
+**/
+EFI_STATUS
+SvmEntryLaunchPinGuestCpuSet (
+  VOID
+  );
+
+/**
   Arm the deferred launch: prepare the BSP's VMCB/HSAVE/bitmaps and remember
   that ExitBootServices must launch.  Allocation happens HERE (at driver entry),
   never at ExitBootServices.
