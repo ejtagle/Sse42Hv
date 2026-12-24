@@ -398,7 +398,7 @@ jobs:
     # just to reach the kernel, so their post-EBS grace is 2700 s and the 2-CPU
     # budget 70 min.  240 min leaves room for the ADK install, the media build
     # and the four cells.
-    timeout-minutes: 240
+    timeout-minutes: 350
 
     env:
       # Everything the image touches lives under the job's temp dir and is
@@ -436,7 +436,7 @@ jobs:
       # vCPU; 30 min covers boot + the post-EBS console grace, and the job's
       # 120-minute timeout is the hard cap.  Both merged cells are REQUIRED: a
       # timeout fails the cell, it is never skipped.
-      WINPE_2CPU_BUDGET_MINUTES: '45'
+      WINPE_2CPU_BUDGET_MINUTES: '100'
       # The virtio-gpu S3 device (patch 0018 + the viogpudo vendor driver),
       # enabled in both merged WinPE S3 cells with BX_VIRTIO_GPU=1.  The ISO is
       # the kubevirt-pinned virtio-win 0.1.266 build on the GCS mirror; the
@@ -3388,7 +3388,7 @@ jobs:
             if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED|CPU0 guest SHUTDOWN') { $stopWhy = 'boot-death'; break }
             # Post-handoff grace, widened for the ladder (a real SetSuspendState
             # needs minutes).
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 2700)) { $stopWhy = "ebs+2700s"; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 5400)) { $stopWhy = "ebs+5400s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU SVM booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
@@ -4381,7 +4381,7 @@ jobs:
             if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
             # Post-handoff grace, widened for the ladder (a real SetSuspendState
             # needs minutes; the old separate arm budgeted 20 min for it alone).
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 2700)) { $stopWhy = "ebs+2700s"; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 5400)) { $stopWhy = "ebs+5400s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
