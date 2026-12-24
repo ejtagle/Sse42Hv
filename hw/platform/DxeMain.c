@@ -3973,6 +3973,27 @@ Sse42HvExitBootServicesHook (
     // "the SVM path does not execute on Intel" true for this hook.
     //
     if ((gSse42HvBackend == Sse42HvBackendSvm) && mDeferredLaunchSucceeded) {
+      if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+        //
+        // Entry-time launch: the MADT CPU-set pin could not run at driver
+        // entry - the firmware publishes the ACPI tables only during BDS - so
+        // it runs here, in the launch guest, before the original
+        // ExitBootServices hands the machine to the OS loader.  The AP
+        // invariant follows it.  A failure halts: the guest already runs
+        // under the CPUID overlay, and a MADT naming a CPU this VMM does not
+        // run would be a split machine.
+        //
+        Status = SvmEntryLaunchPinGuestCpuSet ();
+        if (EFI_ERROR (Status)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] SVM: entry-time CPU-set pin FAILED (%r) at "
+                  "ExitBootServices - halting (fail closed)\n", Status));
+          DisableInterrupts ();
+          for ( ; ; ) {
+            CpuDeadLoop ();
+          }
+        }
+      }
       SvmApParkAfterEbs ();
       //
       // S3 on the AMD-V backend: the PI-path policy application at the bottom
@@ -5322,6 +5343,23 @@ Sse42HvDxeEntryFromCopy (
     }
     Sse42HvHwConsole (
       L"Sse42Hv: AMD-V (SVM) backend selected - driver installed\r\n");
+    if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+      //
+      // ENTRY-TIME LAUNCH on the AMD-V backend: the same launch point as
+      // VT-x, and the shipped default.  No Windows code (the boot manager,
+      // winload) may execute in host mode, where no instruction emulation is
+      // active, so the BSP becomes an SVM guest here, at driver entry.  SVM
+      // runs the firmware's real-mode and protected-mode phases natively as a
+      // guest (unlike VT-x, no VM86 thunk model is needed).  The launch is the
+      // shared Sse42HvDeferredLaunch() SVM branch (capture context, VMRUN);
+      // the ExitBootServices wrapper stays installed and, inside the guest,
+      // runs the post-handoff work (MADT CPU pin, AP park, S3 finalize).
+      //
+      Sse42HvHwConsole (
+        L"Sse42Hv: SVM guest launch at driver entry\r\n");
+      (VOID)Sse42HvDeferredLaunch (TRUE);
+      return EFI_SUCCESS;
+    }
     Sse42HvHwConsole (
       L"Sse42Hv: SVM guest launch deferred to ExitBootServices\r\n");
     return EFI_SUCCESS;
@@ -6822,12 +6860,17 @@ Sse42HvDeferredLaunch (
     // and drain pending notifications in root mode BEFORE raising TPL: the
     // terminal driver's 20 ms TimerEvent otherwise dispatches as the guest, and
     // an I/O intercept path slower than that period keeps CoreRestoreTpl()'s
-    // pending-event loop fed forever (section 15.12).  The AMD-V launch is
-    // always the ExitBootServices capture (entry-time launch is VT-x only), so
-    // this quiesce always runs on the AMD-V path; BootServicesIntact tells
-    // whether boot services are usable (the notification fallback is not).
+    // pending-event loop fed forever (section 15.12).  It belongs to the
+    // ExitBootServices handoff: with the entry-time launch
+    // (PcdSse42HvLaunchAtEntry=TRUE, the default) the guest already runs the
+    // firmware from driver entry with the firmware's timer still active, so
+    // this must NOT quiesce it.  It runs only for the EBS launch (PCD FALSE,
+    // or the notification fallback); BootServicesIntact tells whether boot
+    // services are usable.
     //
-    SvmLaunchQuiesceTimer (BootServicesIntact);
+    if (!FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+      SvmLaunchQuiesceTimer (BootServicesIntact);
+    }
     OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
     Status = LaunchFn (BootServicesIntact);
     gBS->RestoreTPL (OldTpl);
