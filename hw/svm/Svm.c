@@ -2440,6 +2440,12 @@ typedef struct {
   UINT64      SecondUdRip;
   UINT64      OtherExitCode;
   UINT64      LastUdRip;
+  //
+  // The most recent distinct #UD RIPs, newest first: the entry-time WinPE
+  // AMD-V cell ends in a #UD storm whose instruction the first-two lines do
+  // not name; the storm sample below prints this ring.
+  //
+  UINT64      UdRecentRip[6];
   BOOLEAN     Faulted;
   UINT64      FaultVector;
   UINT64      FaultCr2;
@@ -4946,6 +4952,36 @@ SvmExitDispatch (
     //
     Stats->UdExits++;
     Stats->LastUdRip = Guest->OrigRip;
+    if (Stats->UdRecentRip[0] != Guest->OrigRip) {
+      UINTN  UdSlot;
+
+      for (UdSlot = 5; UdSlot > 0; UdSlot--) {
+        Stats->UdRecentRip[UdSlot] = Stats->UdRecentRip[UdSlot - 1];
+      }
+      Stats->UdRecentRip[0] = Guest->OrigRip;
+    }
+    //
+    // Bounded #UD-storm sample (2026-12-24).  A Windows guest runs thousands
+    // of emulated instructions a second, so the first-#UD lines above name
+    // only the first of them.  Every 250 000 #UD exits print where the storm
+    // is, and the counter state tells whether its emulation is injecting
+    // page faults (the entry-time WinPE AMD-V cell ends in a page-by-page
+    // scan of kernel VAs whose emulated reads the walker cannot map:
+    // "emu: guest-memory read failed No mapping at 0xFFFFFD0C...").
+    //
+    if ((Stats->UdExits % 250000) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u #UD storm exits=%lu emulated=%lu "
+              "injected=%lu faulted=%u vec=%u cr2=0x%Lx recent=%Lx %Lx %Lx "
+              "%Lx %Lx %Lx\n",
+              (UINT64)CpuIndex, (UINT64)Stats->UdExits,
+              (UINT64)Stats->Emulated, (UINT64)Stats->Injected,
+              (UINT32)Stats->Faulted, (UINT32)Stats->FaultVector,
+              (UINT64)Stats->FaultCr2, (UINT64)Stats->UdRecentRip[0],
+              (UINT64)Stats->UdRecentRip[1], (UINT64)Stats->UdRecentRip[2],
+              (UINT64)Stats->UdRecentRip[3], (UINT64)Stats->UdRecentRip[4],
+              (UINT64)Stats->UdRecentRip[5]));
+    }
     if (Stats->UdExits == 1) {
       UINT8   UdBytes[4];
       UINT64  UdLinear;
@@ -5000,6 +5036,13 @@ SvmExitDispatch (
               "[Sse42Hv] SVM: CPU%u #UD emulation failed status=0x%Lx at "
               "rip=0x%Lx (first #UD)\n",
               (UINT64)CpuIndex, (UINT64)Status, Guest->OrigRip));
+    }
+    if ((Status == EFI_NO_MAPPING) && (Stats->UdExits <= 3)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u #UD NO_MAPPING at rip=0x%Lx fault=0x%Lx "
+              "(ud exit %lu, emulated=%lu)\n",
+              (UINT64)CpuIndex, Guest->OrigRip, FaultLinear,
+              (UINT64)Stats->UdExits, (UINT64)Stats->Emulated));
     }
 
     //
