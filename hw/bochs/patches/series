@@ -21,4 +21,3 @@
 0016-svm-iopm-all-cpl.patch
 0017-simple-nvme-controller.patch
 0018-virtio-gpu-2d-device.patch
-0019-smm-rsm-vmx-cr0-pe-ne-pg.patch

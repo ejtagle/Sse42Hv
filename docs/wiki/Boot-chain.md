@@ -257,9 +257,8 @@ done, the logical CPU count from the MADT, and whether S3 is armed.  The
 graphical page is drawn only after `StartHypervisor()` returned success, so a
 failed driver cannot be followed by a menu.
 
-The manager never calls `ExitBootServices`; the hypervisor was already launched
-when the driver loaded, so the *selected loader's* `ExitBootServices` only
-records the handoff
+The manager never calls `ExitBootServices`, so the hypervisor's deferred launch
+happens inside the *selected loader's* `ExitBootServices`
 ([`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md)).
 
 ## 6. The driver, and the handoff
@@ -267,9 +266,10 @@ records the handoff
 The driver entry point runs, in order: the CPU gate, the KAT battery, the
 relocated image and per-CPU arena, AP bring-up and parking, MADT truncation, the
 S3 policy, and the wrapper installed in `gBS->ExitBootServices`
-([Architecture](Architecture) §5 and §10).  The `VMLAUNCH` happens at driver
-entry, so the firmware, the loader and the OS all run in VMX non-root, with
-`#UD`, CPUID, MSR, CR, I/O and INIT/SIPI exits coming back into root.
+([Architecture](Architecture) §5 and §10).  Nothing after that is boot-time: the
+`VMLAUNCH` is deferred to the loader's `ExitBootServices`, and from then on the
+loader and the OS run in VMX non-root, with `#UD`, CPUID, MSR, CR, I/O and
+INIT/SIPI exits coming back into root.
 
 ## 7. Failure codes, by stage
 

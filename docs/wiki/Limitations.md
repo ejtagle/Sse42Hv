@@ -126,11 +126,12 @@ final answer, not an open TODO.
 * **No AVX.**  XSAVE is limited to x87+SSE; `XSETBV` of XCR0 bit 2 or 3 raises
   `#GP`.  Software that requires AVX will not run.
 * **X64 firmware only.**  A 32-bit UEFI firmware cannot load the module.
-* **A refused or failed launch.**  The BSP and the APs are virtualized at driver
-  entry, so a launch that is refused after any AP is already in non-root is
-  handled: `Sse42HvRefuseOrFailStop` tears the APs down and the machine
-  POST-halts (`0xE3`) instead of returning a split machine.  A machine with no
-  AP launched continues natively.
+* **The half-armed edge if `ExitBootServices` is never called.**  The APs are in
+  VMX non-root from driver entry while the BSP is still native, so a loader that
+  never calls `ExitBootServices` leaves a split machine.  This is fail-open and
+  cannot be detected by a timer.  A *refused or failed* deferred launch is a
+  different edge and is handled: the APs are torn down and the machine POST-halts
+  (`0xE3`) instead of returning split.
 * **Graphics-mode panic is best effort.**  The VBE query describes the OS's mode
   only when the firmware's real-mode BIOS is still callable; the GOP cache can be
   stale if the loader changes geometry later; the active framebuffer probe is off

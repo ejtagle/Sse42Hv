@@ -5,7 +5,7 @@
 # all.  The firmware embeds the driver and nothing else, so:
 #
 #   stage 1 driver    the driver loads, the KAT battery runs to 0 failures and
-#                     the entry path launches the guest at driver entry.
+#                     the entry path reaches the deferred launch gate.
 #   stage 2 bootmgr   the firmware's BDS finds the WinPE disk this arm built
 #                     and starts the Windows Boot Manager from it.  This is
 #                     OVMF's own console text on COM2 (the BDS boot-option
@@ -236,15 +236,16 @@ if (-not $stage2) {
 # ---------------------------------------------------------------------------
 # stage 3: the Windows OS loader called ExitBootServices.
 #
-# In SVM mode the "launch" evidence is the SVM backend's own: the launch
-# ARMED line (driver entry), the identity-map test, the ExitBootServices
+# In SVM mode the "launch" evidence is the SVM backend's own: the deferred
+# launch ARMED line (driver entry), the identity-map test, the ExitBootServices
 # handoff line, the launch invariant and the first #VMEXIT - the same positive
-# proof assert-rig.ps1's svm-linux mode uses.  The VT-x line ("launching BSP
-# guest (VMLAUNCH)") is absent on an AMD boot by design.
+# proof assert-rig.ps1's svm-linux mode uses.  The VT-x lines ("launching BSP
+# guest (VMLAUNCH, deferred)", "exit-summary why=ebs" - the exit dispatcher is
+# VmxExit.c) are absent on an AMD boot by design.
 # ---------------------------------------------------------------------------
 $ebsLine  = $com2 -match '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
 $ebsWhy   = $com2 -match 'exit-summary why=ebs'
-$launchOk = $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH\)'
+$launchOk = $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
 if ($SvmMode) {
     # Selection evidence.  The gate logs once on accept ("backend: gate
     # SELECTED=SVM ...") and again at the launch ("backend: launch
@@ -264,7 +265,7 @@ if ($SvmMode) {
     # "INSTALLED" wording rig.yml's older arm used.
     Need "AMD: the backend installed"      $com2 'installing the AMD-V backend' | Out-Null
     Need "AMD: deferred launch armed"      $com2 'SVM: deferred launch ARMED' | Out-Null
-    Need "AMD: ExitBootServices handoff"   $com2 'exit-summary why=ebs' | Out-Null
+    Need "AMD: ExitBootServices handoff"   $com2 'SVM: ExitBootServices handoff' | Out-Null
     # The two-CPU proof: the launch guest CPU pin (the MADT the guest parses)
     # and the first #VMEXIT of the launch.  Both measured present.
     Need "AMD: guest CPU pin line"         $com2 'SVM: guest CPU pin - MADT enabled=2 of 2' | Out-Null
@@ -296,15 +297,14 @@ if ($SvmMode) {
     Forbid "AMD: no VmxInitialize"         $com2 'VmxInitialize'
     Forbid "AMD: no AP-invariant failure"  $com2 'AP invariant FAILED'
     $launchOk = $com2 -match "SVM: launch guest's first #VMEXIT code=0x[0-9A-Fa-f]+"
-    $ebsWhy   = $com2 -match 'exit-summary why=ebs'
+    $ebsWhy   = $com2 -match 'SVM: ExitBootServices handoff'
 }
 # Stage 3 EBS evidence, per back-end.  VT-x: the exit-summary ("why=ebs") AND
-# the reserved-memory bookkeeping line both print.  SVM: the exit-summary
-# ("why=ebs") prints from the ExitBootServices wrapper's bookkeeping (the same
-# line the rig's AMD arm asserts) - with the launch at driver entry there is no
-# launch-time "EBS handoff" line; the VT-x reserved-memory line is NOT printed
-# on the SVM path, so requiring it here would be wrong.  Neither back-end's
-# evidence is dropped; each is matched to its own path.
+# the reserved-memory bookkeeping line both print.  SVM: the launch path prints
+# "SVM: ExitBootServices handoff" (hw/platform/DxeMain.c, the armed-launch
+# branch) - the same line the rig's AMD arm asserts - and the VT-x bookkeeping
+# line is NOT printed on the SVM launch, so requiring it here would be wrong.
+# Neither back-end's evidence is dropped; each is matched to its own path.
 $stage3 = $stage1 -and $stage2 -and $launchOk -and `
           $(if ($SvmMode) { $ebsWhy } else { $ebsLine -and $ebsWhy })
 
@@ -737,13 +737,13 @@ $boots = ([regex]::Matches($log, 'Booting from')).Count
 $gateFailed = ($errors.Count -gt 0) -or ($forbidden.Count -gt 0)
 if ($RequireLoader -and -not $stage3) {
     $why = if ($SvmMode) {
-        if (-not $ebsWhy) { "no 'exit-summary why=ebs'" }
+        if (-not $ebsWhy) { "no 'SVM: ExitBootServices handoff'" }
         elseif (-not $launchOk) { "no SVM first-#VMEXIT line" }
         else { "stage 1 or 2 failed" }
     } else {
         if (-not $ebsLine) { "no '[Sse42Hv] ExitBootServices: host state is in reserved memory'" }
         elseif (-not $ebsWhy) { "no 'exit-summary why=ebs'" }
-        elseif (-not $launchOk) { "no VMLAUNCH line" }
+        elseif (-not $launchOk) { "no deferred-launch line" }
         else { "stage 1 or 2 failed" }
     }
     $errors.Add("MISSING: stage 3 (Windows loader ExitBootServices) - -RequireLoader was passed, $why")

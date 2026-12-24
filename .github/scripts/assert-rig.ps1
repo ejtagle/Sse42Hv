@@ -232,7 +232,7 @@ if ($svmMode) {
     #
     # The AMD-V launch path.  It has no VMCS and no VMLAUNCH, so asserting the
     # VT-x lines here would fail on a correct AMD boot; the positive proof is
-    # the SVM install, the identity-map test, the launch arm and the
+    # the SVM install, the identity-map test, the deferred launch arm and the
     # handoff line, plus the guest itself in the Linux section below.
     #
     Need "AMD: the gate selected SVM"      $com2 '\[Sse42Hv\] backend: gate SELECTED=SVM'
@@ -240,7 +240,7 @@ if ($svmMode) {
     Need "AMD: the backend installed"      $com2 'the SVM backend is INSTALLED'
     Need "AMD: identity map proved"        $com2 'SVM identity map: PASS'
     Need "AMD: deferred launch armed"      $com2 'SVM: deferred launch ARMED'
-    Need "AMD: ExitBootServices handoff"   $com2 'exit-summary why=ebs'
+    Need "AMD: ExitBootServices handoff"   $com2 'SVM: ExitBootServices handoff'
     # The pin line carries the count the MADT rewrite actually published; the
     # 2-CPU SVM arms (and the two-model arm) advertise 2 of 2 since a9d2568.
     # Assert the line's shape, not a fixed count: the exact number is asserted
@@ -254,7 +254,7 @@ if ($svmMode) {
     Forbid "AMD: no VmxInitialize"         $com2 'VmxInitialize'
 } else {
     Need "driver VMX initialisation"    $com2 '\[Sse42Hv\] initialising VMX'
-    Need "launch at driver entry"       $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH\)'
+    Need "deferred launch decision"     $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
     Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
 }
 Forbid "deferred launch failure"    $com2 'deferred launch FAILED'
