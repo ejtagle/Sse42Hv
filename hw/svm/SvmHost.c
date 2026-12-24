@@ -1116,74 +1116,6 @@ SvmLaunchGuestPrepare (
 }
 
 /**
-  Quiesce the firmware's periodic timer and drain its pending notifications
-  before a capture launch.
-
-  This is not optional politeness.  The launch is performed from inside the
-  ExitBootServices wrapper while the TPL is raised to TPL_HIGH_LEVEL, so the
-  FIRST instruction the guest executes after `SvmDeferredLaunch` returns is
-  DxeMain's `gBS->RestoreTPL (OldTpl)`.  Restoring below HIGH_LEVEL re-enables
-  interrupts and runs CoreDispatchEventNotifies(), which is correct firmware
-  behaviour: the terminal driver's periodic TimerEvent is pending and its
-  notification polls the serial ports.  On silicon that poll costs microseconds
-  and the queue drains.  Under an SVM whose I/O intercept path costs more than
-  the terminal timer's 20 ms period, the handler is still running when the next
-  tick signals the event again, so CoreRestoreTpl()'s `while (gEventPending)`
-  loop never empties and the guest never returns to ExitBootServices.  The same
-  loop can then reappear at the event-lock release inside CoreExitBootServices
-  (`CoreNotifySignalList(&gEfiEventExitBootServicesGuid)`).
-
-  Stopping the periodic timer makes the queue finite; draining it HERE runs the
-  terminal notification in root mode (native serial I/O, no VM exits), so the
-  guest's own RestoreTPL finds an empty queue and continues.  The EBS
-  implementation disables the same timer a few instructions later, so this does
-  not change the machine state ExitBootServices is about to establish.
-
-  @param[in] BootServicesIntact  TRUE when the call comes from the
-                                 ExitBootServices wrapper (boot services are
-                                 still usable).  The notification fallback runs
-                                 after the memory map may be gone and must not
-                                 touch them.
-**/
-VOID
-SvmLaunchQuiesceTimer (
-  IN BOOLEAN  BootServicesIntact
-  )
-{
-  EFI_TIMER_ARCH_PROTOCOL  *Timer;
-  EFI_STATUS               Status;
-
-  if (!BootServicesIntact) {
-    return;
-  }
-
-  Timer  = NULL;
-  Status = gBS->LocateProtocol (&gEfiTimerArchProtocolGuid, NULL,
-                                (VOID **)&Timer);
-  if (EFI_ERROR (Status) || (Timer == NULL) || (Timer->SetTimerPeriod == NULL)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] SVM: launch quiesce - no TimerArch (%r); the guest's "
-            "first TPL restore may dispatch a pending timer notification\n",
-            Status));
-    return;
-  }
-
-  Status = Timer->SetTimerPeriod (Timer, 0);
-  DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
-          "[Sse42Hv] SVM: launch quiesce - firmware timer period=0 (%r), "
-          "draining pending notifications in root mode\n", Status));
-
-  //
-  // Drain the notifications already queued.  The caller is at
-  // TPL_APPLICATION (the EBS wrapper); if it is not, this lowers to it and
-  // DxeMain raises back to HIGH_LEVEL immediately before VMRUN.  Every event
-  // dispatched here runs in root mode, where the serial driver's I/O is native
-  // and the notification finishes well inside the timer period.
-  //
-  gBS->RestoreTPL (TPL_APPLICATION);
-}
-
-/**
   Number of CPUs the guest is told it has, or 0 before the launch pin ran.
   Svm.c's CPUID handler uses it to keep the topology leaves consistent with the
   pinned MADT; every earlier SVM test guest runs with 0 and sees the hardware
@@ -1327,15 +1259,13 @@ SvmPinGuestCpuSet (
 }
 
 /**
-  Entry-time launch: pin the guest-visible CPU set at ExitBootServices.
+  Pin the guest-visible CPU set at ExitBootServices.
 
-  With PcdSse42HvLaunchAtEntry=TRUE the BSP is already the SVM guest when the
-  ExitBootServices wrapper runs.  The MADT did not exist at driver entry (the
-  firmware publishes the ACPI tables during BDS), so the CPU-set pin and the
-  AP invariant that SvmDeferredLaunch() does for the deferred launch run here
-  instead - in the guest, before the original ExitBootServices hands control
-  to the OS loader.  Idempotent: SvmPinGuestCpuSet() checks
-  mSvmGuestCpuPinDone.
+  The BSP was launched at driver entry, so the ExitBootServices wrapper runs in
+  the guest.  The MADT did not exist at driver entry (the firmware publishes
+  the ACPI tables during BDS), so the CPU-set pin and the AP invariant run
+  here, in the guest, before the original ExitBootServices hands control to
+  the OS loader.  Idempotent: SvmPinGuestCpuSet() checks mSvmGuestCpuPinDone.
 
   @retval EFI_SUCCESS  the MADT advertises exactly the CPUs this backend runs.
   @retval other        the pin/invariant refused; the caller fails closed.
@@ -1357,16 +1287,13 @@ SvmEntryLaunchPinGuestCpuSet (
 }
 
 /**
-  The SVM capture-and-launch.  Called from the gBS->ExitBootServices wrapper
-  with boot services still usable, or from the notification fallback after they
-  are not: nothing here allocates, opens a protocol or calls a boot service.
-
-  With the shipped default (PcdSse42HvLaunchAtEntry=TRUE) it is called at
-  driver entry instead, from the AMD-V gate, so the guest starts at the
-  instruction after the call and the firmware (and the OS loader) runs under
-  SVM from the first instruction.  The MADT CPU-set pin and the AP invariant
-  then cannot run here (the ACPI tables are published later by BDS): they run
-  at ExitBootServices, in the guest (SvmEntryLaunchPinGuestCpuSet).
+  The SVM capture-and-launch.  Called at driver entry from the AMD-V gate, so
+  the guest starts at the instruction after the call and the firmware (and the
+  OS loader) runs under SVM from the first instruction: nothing here allocates,
+  opens a protocol or calls a boot service.  The MADT CPU-set pin and the AP
+  invariant cannot run here (the ACPI tables are published later by BDS):
+  they run at ExitBootServices, in the guest (SvmEntryLaunchPinGuestCpuSet).
+  There is no EBS-deferred launch path.
 **/
 EFI_STATUS
 SvmDeferredLaunch (
@@ -1440,49 +1367,16 @@ SvmDeferredLaunch (
   //
   // The OS-facing CPU set and the AP invariant.
   //
-  // For the EBS-deferred launch (PCD FALSE) they run HERE, after SvmEnable (a
-  // failed enable leaves the MADT untouched) and before the VMRUN; a failure
-  // refuses the launch.  This is a safety property, not a warning: the guest
-  // must see exactly the CPUs this backend runs.
+  // The firmware publishes the ACPI tables only during BDS, after driver
+  // entry, so the pin cannot run at the launch: SvmEntryLaunchPinGuestCpuSet()
+  // runs it in the launch guest at ExitBootServices instead, before the
+  // handoff.  This is a safety property, not a warning: the guest must see
+  // exactly the CPUs this backend runs.
   //
-  // For the entry-time launch (PCD TRUE, the default) the firmware publishes
-  // the ACPI tables only during BDS, after driver entry, so the pin cannot
-  // run at the launch: SvmEntryLaunchPinGuestCpuSet() runs it in the launch
-  // guest at ExitBootServices instead, before the handoff.
-  //
-  if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] SVM: entry-time launch - the guest CPU-set pin and the "
-            "AP invariant run at ExitBootServices (the MADT does not exist "
-            "yet)\n"));
-  } else {
-    Status = SvmPinGuestCpuSet (&mSvmGuestCpuCount);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: guest CPU pin failed (%r) - refusing the deferred "
-              "launch; the OS continues natively on the real CPU\n", Status));
-      SvmDisable (SavedEfer);
-      AsmWriteCr3 ((UINTN)HostCr3);
-      return Status;
-    }
-
-    //
-    // Phase A enforcement at the launch point: every CPU the guest can see is
-    // the BSP or a pre-staged AP.  The park itself is the EBS notification's
-    // job (the firmware's AP handshake must complete first); if it fails
-    // there, that notification halts the guest rather than letting the OS run
-    // beside a native AP.
-    //
-    Status = SvmApVerifyLaunchInvariant (mSvmGuestCpuCount);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] SVM: AP invariant failed (%r) - refusing the deferred "
-              "launch\n", Status));
-      SvmDisable (SavedEfer);
-      AsmWriteCr3 ((UINTN)HostCr3);
-      return Status;
-    }
-  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: entry-time launch - the guest CPU-set pin and the "
+          "AP invariant run at ExitBootServices (the MADT does not exist "
+          "yet)\n"));
 
   mSvmLaunchEntered   = TRUE;
   mSvmLaunchExitCount = 0;

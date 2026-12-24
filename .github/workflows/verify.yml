@@ -44,14 +44,15 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other sixteen patches are guest I/O ports, firmware state, a CPU-model
+      # other seventeen patches are guest I/O ports, firmware state, a CPU-model
       # table, a debugger command, plain C++, the ICH7 SPI controller model,
       # the AMD SB/nVidia MCP SPI models, the SVM host-state/intercept fix,
-      # the FEATURE_CONTROL POST model, the CMOS/NVRAM persistence model and
-      # the usbswap idle-queue fix.
-      # Applying the same eighteen patch files on Linux therefore proves the POSIX
+      # the FEATURE_CONTROL POST model, the CMOS/NVRAM persistence model,
+      # the usbswap idle-queue fix, the virtio-gpu device and the SMM/RSM
+      # VMX restore fix.
+      # Applying the same nineteen patch files on Linux therefore proves the POSIX
       # branch of the series as well as the Win32 one.
-      - name: Bochs patches (18 of 18) apply to the pinned baseline 8012eb41a
+      - name: Bochs patches (19 of 19) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -68,15 +69,15 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 18 || { echo "expected 18 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 19 || { echo "expected 19 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
             git -C "$work/bochs" -c core.autocrlf=false apply -p1 "$repo_root/hw/bochs/patches/$patch"
           done
 
-          # hw/bochs/README.md section 2 documents the whole series as 47
-          # files: 40 existing files modified and 7 files added.  The first
+          # hw/bochs/README.md section 2 documents the whole series as 48
+          # files: 41 existing files modified and 7 files added.  The first
           # five patches touch 10 modified files and add nothing.  Patch 0006
           # adds the Merom model (three new files: .cc/.h/.txt) and edits four
           # existing files (cpudb.h, cpu/cpudb/Makefile.in, both MSVC project
@@ -100,7 +101,11 @@ jobs:
           # virtio-gpu 2D model (two new files: iodev/virtio_gpu.cc,
           # iodev/virtio_gpu.h) and edits four existing files (iodev/devices.cc,
           # iodev/Makefile.in, plugin.h, the MSVC iodev project), so it
-          # contributes two (devices.cc, Makefile.in) and adds two.  The two
+          # contributes two (devices.cc, Makefile.in) and adds two; patch
+          # 0019 changes cpu/smm.cc (31/2: a guest-mode RSM restores the
+          # SMM save state as the handler left it - SeaBIOS's call32 via SMI)
+          # and cpu/vmx.cc (20/4: the VMENTER guest-state checks accept that
+          # PE=0 restart state).  The two
           # counts
           # are asserted separately because `git diff`
           # does not list untracked files: a patch that silently stops adding,
@@ -108,9 +113,9 @@ jobs:
           # minutes later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
-          test "$changed" -eq 40 || { echo "patched tree changes $changed files, expected 40"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$changed" -eq 41 || { echo "patched tree changes $changed files, expected 41"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 7 || { echo "patched tree adds $added files, expected 7"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 18/18 applied, 40 source files changed, 7 added (47 files, README section 2)"
+          echo "Bochs patch series: 19/19 applied, 41 source files changed, 7 added (48 files, README section 2)"
 
       - name: DUET patches (13 of 13) apply to edk2-stable201808 cb5f4f45
         run: |
@@ -279,7 +284,7 @@ jobs:
           {
             echo "### verify (no build, no emulator)"
             echo ""
-            echo "- Bochs 18-patch series and DUET 13-patch series apply to their pinned upstream commits."
+            echo "- Bochs 19-patch series and DUET 13-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
             echo "- Every generated KAT table has exactly the row count its macro advertises, and README.md, SSE41.md and the EmulatorKAT.c header quote that same number."

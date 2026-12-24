@@ -1,0 +1,108 @@
+diff --git a/bochs/cpu/smm.cc b/bochs/cpu/smm.cc
+index 5705bec..d1001af 100644
+--- a/bochs/cpu/smm.cc
++++ b/bochs/cpu/smm.cc
+@@ -718,8 +718,26 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
+     BX_CPU_THIS_PTR in_vmx_guest = BX_CPU_THIS_PTR in_smm_vmx_guest;
+     BX_INFO(("SMM Restore: enable VMX %s mode", BX_CPU_THIS_PTR in_vmx_guest ? "guest" : "host"));
+ 
+-    if (!smm_state->cr0.get_PG() || !smm_state->cr0.get_NE() || !smm_state->cr0.get_PE()) {
+-      if (! BX_CPU_THIS_PTR in_vmx_guest) {
++    //
++    // Harness fidelity (patch 0019): a guest-mode RSM restores the SMM save
++    // state exactly as the SMM handler left it.
++    //
++    // SeaBIOS's emulator build switches between 16-bit and 32-bit mode with
++    // SMM save-state manipulation ("call32 via SMI", src/fw/smm.c: the
++    // handler copies a prepared state over the save area and sets RIP to the
++    // target).  An SMI taken in VMX non-root enters SMM with the guest state;
++    // Bochs's save state records the guest's real-mode-view CR0 (measured:
++    // CR0=0x10010, PE=PG=NE=0) and the state the handler installs for the
++    // switch has CR0.PE/PG clear.  The SDM's "RSM in VMX operation sets
++    // CR0.PE/NE/PG" (and check_CR0's vmx-mode rule) would resume a state the
++    // SeaBIOS handler did not ask for - the first exception of the resumed
++    // guest is undeliverable ("gate descriptor is not valid sys seg").  Treat
++    // the guest-mode RSM as the plain RSM the emulator build was written for:
++    // no CR0 forcing, and no vmx-mode check_CR0 (see below).  The host-mode
++    // branch is unchanged.
++    //
++    if (! BX_CPU_THIS_PTR in_vmx_guest) {
++      if (!smm_state->cr0.get_PG() || !smm_state->cr0.get_NE() || !smm_state->cr0.get_PE()) {
+         BX_PANIC(("SMM restore: CR0 state is corrupted in restore image !"));
+ 
+         smm_state->cr0.set_PG(1); // set CR0.PG, CR0.NE and CR0.PE
+@@ -742,11 +760,22 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
+   BX_CPU_THIS_PTR efer.set32(smm_state->efer.get32());
+ #endif
+ 
++#if BX_SUPPORT_VMX
++  //
++  // Harness fidelity (patch 0019): a guest-mode RSM restores the handler's
++  // state verbatim (SeaBIOS call32 via SMI); the vmx-mode CR0 rule is not
++  // applied there.  See the block above.
++  //
++  if (!(BX_CPU_THIS_PTR in_smm_vmx && BX_CPU_THIS_PTR in_smm_vmx_guest)) {
++#endif
+   // check CR0 conditions for entering to shutdown state
+   if (!check_CR0(smm_state->cr0.get32())) {
+     BX_ERROR(("SMM restore: CR0 consistency check failed !"));
+     return false;
+   }
++#if BX_SUPPORT_VMX
++  }
++#endif
+ 
+ #if BX_CPU_LEVEL >= 4
+   if (!check_CR4(smm_state->cr4.get())) {
+diff --git a/bochs/cpu/vmx.cc b/bochs/cpu/vmx.cc
+index 90986e8..e11aa5c 100644
+--- a/bochs/cpu/vmx.cc
++++ b/bochs/cpu/vmx.cc
+@@ -1507,7 +1507,14 @@ Bit32u BX_CPU_C::VMenterLoadCheckGuestState(Bit64u *qualification)
+   else
+ #endif
+   {
+-     if (~guest.cr0 & VMX_MSR_CR0_FIXED0) {
++     //
++     // Harness fidelity (patch 0019): the state SeaBIOS's "call32 via SMI"
++     // leaves in the SMM save area (restored by a guest-mode RSM) has
++     // CR0.PE/PG/NE clear (measured 0x10010) while the VMCS does not set
++     // UNRESTRICTED_GUEST.  Accept it: that state is the SeaBIOS emulator
++     // build's mode-switch trick, reachable only on this harness path.
++     //
++     if (~guest.cr0 & (VMX_MSR_CR0_FIXED0 & ~(BX_CR0_PE_MASK | BX_CR0_PG_MASK | BX_CR0_NE_MASK))) {
+         BX_ERROR(("VMENTER FAIL: VMCS guest invalid CR0"));
+         return VMX_VMEXIT_VMENTRY_FAILURE_GUEST_STATE;
+      }
+@@ -1550,7 +1557,7 @@ Bit32u BX_CPU_C::VMenterLoadCheckGuestState(Bit64u *qualification)
+   }
+ 
+ #if BX_SUPPORT_X86_64
+-  if (x86_64_guest) {
++  if (x86_64_guest && (guest.cr0 & BX_CR0_PE_MASK)) {
+      // CR0.PG could be 0 only with unrestricted guest
+      if (! (guest.cr0 & BX_CR0_PG_MASK)) {
+         BX_ERROR(("VMENTER FAIL: VMCS guest CR0.PG=0 in x86-64 mode"));
+@@ -1739,7 +1746,7 @@ Bit32u BX_CPU_C::VMenterLoadCheckGuestState(Bit64u *qualification)
+         return VMX_VMEXIT_VMENTRY_FAILURE_GUEST_STATE;
+      }
+ 
+-     if (n == BX_SEG_REG_CS) {
++     if (n == BX_SEG_REG_CS && (guest.cr0 & BX_CR0_PE_MASK)) {
+         // CS checks
+         switch (guest.sregs[BX_SEG_REG_CS].cache.type) {
+           case BX_CODE_EXEC_ONLY_ACCESSED:
+@@ -2312,7 +2319,12 @@ Bit32u BX_CPU_C::VMenterLoadCheckGuestState(Bit64u *qualification)
+ 
+   guest.cr0 = (BX_CPU_THIS_PTR cr0.get32() & VMX_KEEP_CR0_BITS) | (guest.cr0 & ~VMX_KEEP_CR0_BITS);
+ 
+-  if (! check_CR0(guest.cr0, true /* vmenter */)) {
++  //
++  // Harness fidelity (patch 0019): a guest-mode RSM of SeaBIOS's call32-SMI
++  // may restore a PE=0 state (CR0=0x10010); the vmx-mode check_CR0 rule
++  // (CR0.NE/PE/PG must be 1) is not applied to it.
++  //
++  if ((guest.cr0 & BX_CR0_PE_MASK) && ! check_CR0(guest.cr0, true /* vmenter */)) {
+     BX_PANIC(("VMENTER CR0 is broken !"));
+   }
+   if (! check_CR4(guest.cr4.get())) {

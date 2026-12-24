@@ -251,13 +251,6 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE
 
-  #
-  # Launch point: TRUE = launch at driver entry (default; the thunk mode
-  # emulation handles the firmware's own mode switches, entry-time boot reaches
-  # the boot menu and bootmgfw).  FALSE = defer the launch to ExitBootServices
-  # (v57-ebs).  The EBS wrapper is installed in both modes.
-  #
-  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|TRUE
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|TRUE
   #
   # Graphics-mode panic screen.  Always compiled in and enabled: it is

@@ -31,13 +31,12 @@ than a lost round.
   overlays, APIC/MADT/S3 policy and toolchain are shared; only the container
   changes (`docs/SVM_DESIGN.md` §3).
 - The BSP is launched at driver entry on both back-ends: VT-x with `VMLAUNCH`,
-  AMD-V with `VMRUN` (`PcdSse42HvLaunchAtEntry=TRUE`, the shipped default), so
-  the firmware and the Windows boot loader run as guests with the emulator
-  active from the first instruction.  `PcdSse42HvLaunchAtEntry=FALSE` keeps the
-  older design: native through the firmware boot, launched at the loader's
-  `ExitBootServices` through a wrapper on `gBS->ExitBootServices`
-  (`hw/platform/DxeMain.c`).  The APs are virtualized at driver entry either
-  way.
+  AMD-V with `VMRUN`, so the firmware and the Windows boot loader run as guests
+  with the emulator active from the first instruction.  There is no deferred
+  launch: the old `PcdSse42HvLaunchAtEntry` PCD and the `-DeferredLaunch` test
+  build are removed; the gBS->ExitBootServices wrapper only records the handoff
+  and runs the post-EBS bookkeeping (`hw/platform/DxeMain.c`).  The APs are
+  virtualized at driver entry too.
 - **Three different things, and they are named separately:** what *ships* (in the
   image), what is *proved in Bochs* (the model is named), and what has *actually
   run on the board*.  The board has run the driver entry, the KAT gate and the
@@ -264,13 +263,17 @@ are history, and a moved file's name alone identifies it.
 
 - Bochs' USB BOT model stalls, so the full `[U]` deep rescan cannot run there
   (`hw/duet/README.md`; `docs/CAPABILITIES.md`, "the `usbswap` race").
-- Bochs' SMM/RSM VMX-restore path kills the USB boot path with an entry-time
-  launch (the RSM restore enables "VMX host mode" and then fails its CR0
-  check); the same driver/image pass with an ATA disk (`README.md` §8).  The
-  CI OHCI-USB arms (`phase0-usb`, `swap-forward`, `swap-reverse` of
-  `bootmenu-gpt`) therefore boot the prod driver built with
-  `build-profiles.ps1 -DeferredLaunch` (`PcdSse42HvLaunchAtEntry=FALSE`); every
-  ATA and OVMF arm keeps the shipped entry-time default.
+- Bochs' SMM/RSM VMX-restore path used to kill the USB boot path with an
+  entry-time launch (the RSM restore enabled "VMX host mode" and failed its CR0
+  check).  Harness patch 0019 (`cpu/smm.cc` + `cpu/vmx.cc`) makes a guest-mode
+  RSM restore the SMM save state exactly as the handler left it - no
+  CR0.PE/NE/PG forcing, no vmx-mode check_CR0 - and relaxes the VMENTER
+  guest-state checks for that PE=0 restart state, because SeaBIOS's emulator
+  build switches between 16- and 32-bit mode by SMM save-state manipulation
+  ("call32 via SMI").  The SeaBIOS USB-legacy SMIs are then handled and the CI OHCI-USB
+  arms (`phase0-usb`, `swap-forward`, `swap-reverse` of `bootmenu-gpt`) boot
+  the shipped entry-time driver like every other arm.  There is no
+  `-DeferredLaunch` build.
 - Bochs stores reserved ICR bits where silicon reads them as zero
   (`docs/SVM_ICR_READBACK.md`); mask before comparing.
 - Bochs 3.1 has no NVMe model upstream; **patch 0017** adds a small one and

@@ -3825,17 +3825,14 @@ Sse42HvArmExitBootServicesHook (
   if (mOriginalExitBootServices == NULL) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] gBS->ExitBootServices is NULL - cannot install the "
-            "deferred-launch hook; falling back to the EBS notification\n"));
+            "handoff wrapper; falling back to the EBS notification\n"));
     return EFI_NOT_READY;
   }
   gBS->ExitBootServices = Sse42HvExitBootServicesHook;
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] gBS->ExitBootServices hooked (original 0x%lx) - launch "
-          "point: %a\n",
-          (UINT64)(UINTN)mOriginalExitBootServices,
-          FeaturePcdGet (PcdSse42HvLaunchAtEntry)
-            ? "driver entry (launched already), wrapper records the handoff"
-            : "this ExitBootServices call (deferred)"));
+          "point: driver entry (launched already), wrapper records the handoff\n",
+          (UINT64)(UINTN)mOriginalExitBootServices));
   return EFI_SUCCESS;
 }
 
@@ -3870,18 +3867,18 @@ Sse42HvExitBootServicesBookkeeping (
 }
 
 /**
-  gBS->ExitBootServices wrapper (v0.57).
+  gBS->ExitBootServices wrapper.
 
-  The OS loader's final boot-service call.  In the PcdSse42HvLaunchAtEntry=TRUE
-  (default) mode the launch already happened at driver entry and this wrapper
-  only records the handoff after calling the firmware implementation.  In the
-  deferred mode it runs the allocation-free launch first (all boot services,
-  including the caller's memory-map key, are still valid), then hands the call
-  to the firmware's own ExitBootServices.
+  The OS loader's final boot-service call.  The launch already happened at
+  driver entry on both back-ends, so this wrapper does NOT launch: it calls the
+  firmware implementation and then runs the post-handoff work (exit summary,
+  x2APIC platform lock; on AMD-V also the MADT CPU-set pin, the AP park and
+  the S3 finalize) inside the guest.
 
   Re-entrancy: winload (and other loaders) re-fire ExitBootServices when the
-  memory-map key changed between GetMemoryMap and the call.  The launch is
-  one-shot (mDeferredLaunchAttempted); a retry only re-enters the firmware
+  memory-map key changed between GetMemoryMap and the call.  The post-handoff
+  work only runs after the original ExitBootServices returns success and the
+  bookkeeping is idempotent; a retry only re-enters the firmware
   implementation, exactly as it would without this wrapper.
 **/
 STATIC
@@ -3933,15 +3930,6 @@ Sse42HvExitBootServicesHook (
   SvmGifEbsProbe ();
 #endif
 
-  if (!mDeferredLaunchAttempted) {
-    Status = Sse42HvDeferredLaunch (TRUE);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] ExitBootServices: deferred launch FAILED: %r - the "
-              "OS will boot on bare metal\n", Status));
-    }
-  }
-
   if (mOriginalExitBootServices == NULL) {
     //
     // Cannot happen on the install path (the pointer is saved before the hook
@@ -3960,9 +3948,9 @@ Sse42HvExitBootServicesHook (
     // notification (CpuDxe's MpInitChangeApLoopCallback) has already completed
     // its INIT-SIPI handshake with the still-native APs.  That is the only
     // safe point to park them: parking before it would swallow the firmware's
-    // INIT and the handshake would never finish.  If the deferred SVM launch
-    // succeeded this code is running as the launch guest - SvmApParkAfterEbs
-    // uses no boot services and never executes STGI.
+    // INIT and the handshake would never finish.  The SVM launch happened at
+    // driver entry, so this code is running as the launch guest -
+    // SvmApParkAfterEbs uses no boot services and never executes STGI.
     //
     // ONE IMAGE, BOTH BACK-ENDS: this block is compiled in every image, so it
     // MUST also check that AMD-V is the selected backend.  Without the check a
@@ -3973,25 +3961,22 @@ Sse42HvExitBootServicesHook (
     // "the SVM path does not execute on Intel" true for this hook.
     //
     if ((gSse42HvBackend == Sse42HvBackendSvm) && mDeferredLaunchSucceeded) {
-      if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
-        //
-        // Entry-time launch: the MADT CPU-set pin could not run at driver
-        // entry - the firmware publishes the ACPI tables only during BDS - so
-        // it runs here, in the launch guest, before the original
-        // ExitBootServices hands the machine to the OS loader.  The AP
-        // invariant follows it.  A failure halts: the guest already runs
-        // under the CPUID overlay, and a MADT naming a CPU this VMM does not
-        // run would be a split machine.
-        //
-        Status = SvmEntryLaunchPinGuestCpuSet ();
-        if (EFI_ERROR (Status)) {
-          DEBUG ((DEBUG_ERROR,
-                  "[Sse42Hv] SVM: entry-time CPU-set pin FAILED (%r) at "
-                  "ExitBootServices - halting (fail closed)\n", Status));
-          DisableInterrupts ();
-          for ( ; ; ) {
-            CpuDeadLoop ();
-          }
+      //
+      // The MADT CPU-set pin could not run at driver entry - the firmware
+      // publishes the ACPI tables only during BDS - so it runs here, in the
+      // launch guest, before the original ExitBootServices hands the machine
+      // to the OS loader.  The AP invariant follows it.  A failure halts: the
+      // guest already runs under the CPUID overlay, and a MADT naming a CPU
+      // this VMM does not run would be a split machine.
+      //
+      Status = SvmEntryLaunchPinGuestCpuSet ();
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: entry-time CPU-set pin FAILED (%r) at "
+                "ExitBootServices - halting (fail closed)\n", Status));
+        DisableInterrupts ();
+        for ( ; ; ) {
+          CpuDeadLoop ();
         }
       }
       SvmApParkAfterEbs ();
@@ -4014,9 +3999,9 @@ Sse42HvExitBootServicesHook (
 // Standard ExitBootServices notification.  On firmware that dispatches it
 // synchronously (an OS loader calling EBS at TPL_APPLICATION - CoreReleaseEventLock
 // restores TPL_APPLICATION and CoreRestoreTpl then runs the queued notify),
-// this is the point where the driver records the handoff.  The launch itself
-// has already been done by the hook above; if the hook was never installed
-// this callback is the fallback trigger.  It is idempotent.
+// this callback records the handoff in case the gBS->ExitBootServices wrapper
+// was never reached.  The launch itself happened at driver entry; there is no
+// launch fallback here.  It is idempotent.
 //
 STATIC
 VOID
@@ -4026,23 +4011,12 @@ Sse42HvExitBootServicesCallback (
   IN VOID       *Context
   )
 {
-  EFI_STATUS  Status;
-
   // v13: an unconditional trace so a queued-but-never-dispatched EBS event is
   // visible.  EDK2 queues ExitBootServices notifications and dispatches them
   // only on TPL unwind, so this line NOT appearing is itself the diagnosis.
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ExitBootServices callback FIRED (launched=%u)\n",
           (UINT64)(mDeferredLaunchAttempted ? 1 : 0)));
-
-  if (!mDeferredLaunchAttempted && (mOriginalExitBootServices == NULL)) {
-    Status = Sse42HvDeferredLaunch (FALSE);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] ExitBootServices: deferred launch FAILED: %r - the "
-              "OS will boot on bare metal\n", Status));
-    }
-  }
 
   Sse42HvExitBootServicesBookkeeping ();
 }
@@ -5316,11 +5290,9 @@ Sse42HvDxeEntryFromCopy (
     // usable and before any AP is parked.  Everything below this point is the
     // VT-x machine model (VmxHostPrepare, VMCS host fields, VMXON/VMLAUNCH, the
     // AP SIPI machine, VmxTeardown); none of it may execute on a K8/K10, and a
-    // VMX instruction there would be a #UD at best.  With
-    // PcdSse42HvLaunchAtEntry=TRUE (the default) the guest is launched HERE, at
-    // driver entry, through the shared Sse42HvDeferredLaunch() SVM branch (the
-    // same launch point as VT-x); with FALSE it stays the ExitBootServices
-    // capture.
+    // VMX instruction there would be a #UD at best.  The guest is launched
+    // HERE, at driver entry, through the shared Sse42HvDeferredLaunch() SVM
+    // branch (the same launch point as VT-x); there is no deferred launch.
     //
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] entry: AMD-V (SVM) backend installed - returning before "
@@ -5346,36 +5318,31 @@ Sse42HvDxeEntryFromCopy (
     }
     Sse42HvHwConsole (
       L"Sse42Hv: AMD-V (SVM) backend selected - driver installed\r\n");
-    if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
-      //
-      // ENTRY-TIME LAUNCH on the AMD-V backend: the same launch point as
-      // VT-x, and the shipped default.  No Windows code (the boot manager,
-      // winload) may execute in host mode, where no instruction emulation is
-      // active, so the BSP becomes an SVM guest here, at driver entry.  SVM
-      // runs the firmware's real-mode and protected-mode phases natively as a
-      // guest (unlike VT-x, no VM86 thunk model is needed).  The launch is the
-      // shared Sse42HvDeferredLaunch() SVM branch (capture context, VMRUN);
-      // the ExitBootServices wrapper stays installed and, inside the guest,
-      // runs the post-handoff work (MADT CPU pin, AP park, S3 finalize).
-      //
-      //
-      // Boot-menu evidence, before the launch: record the CPUID.01H:ECX a
-      // guest reads for the menu's [D] page.  Must run in host mode (the
-      // guest word is computed from the host CPUID plus the overlay; the
-      // helper's VmxGetGuestCr4View() path is guarded off outside VT-x), and
-      // it must be the FIRST call: after VMRUN the bookkeeping at
-      // ExitBootServices would otherwise call the runtime SetVariable from the
-      // guest (measured: #UD in the firmware runtime service).  VT-x's
-      // entry-time branch does the same before its VMLAUNCH.
-      //
-      CpuidLogGuestLeaf1 ();
-      Sse42HvHwConsole (
-        L"Sse42Hv: SVM guest launch at driver entry\r\n");
-      (VOID)Sse42HvDeferredLaunch (TRUE);
-      return EFI_SUCCESS;
-    }
+    //
+    // ENTRY-TIME LAUNCH on the AMD-V backend: the same launch point as VT-x.
+    // No Windows code (the boot manager, winload) may execute in host mode,
+    // where no instruction emulation is active, so the BSP becomes an SVM
+    // guest here, at driver entry.  SVM runs the firmware's real-mode and
+    // protected-mode phases natively as a guest (unlike VT-x, no VM86 thunk
+    // model is needed).  The launch is the shared Sse42HvDeferredLaunch() SVM
+    // branch (capture context, VMRUN); the ExitBootServices wrapper stays
+    // installed and, inside the guest, runs the post-handoff work (MADT CPU
+    // pin, AP park, S3 finalize).  There is no deferred launch path.
+    //
+    //
+    // Boot-menu evidence, before the launch: record the CPUID.01H:ECX a
+    // guest reads for the menu's [D] page.  Must run in host mode (the
+    // guest word is computed from the host CPUID plus the overlay; the
+    // helper's VmxGetGuestCr4View() path is guarded off outside VT-x), and
+    // it must be the FIRST call: after VMRUN the bookkeeping at
+    // ExitBootServices would otherwise call the runtime SetVariable from the
+    // guest (measured: #UD in the firmware runtime service).  VT-x's
+    // entry-time branch does the same before its VMLAUNCH.
+    //
+    CpuidLogGuestLeaf1 ();
     Sse42HvHwConsole (
-      L"Sse42Hv: SVM guest launch deferred to ExitBootServices\r\n");
+      L"Sse42Hv: SVM guest launch at driver entry\r\n");
+    (VOID)Sse42HvDeferredLaunch (TRUE);
     return EFI_SUCCESS;
   }
 
@@ -6599,27 +6566,22 @@ Sse42HvDxeEntryFromCopy (
   }
 
   //
-  // v0.58: launch here or defer, per PcdSse42HvLaunchAtEntry.
-  //
-  // FALSE (shipped default): keep this CPU in VMX root (CR4.VMXE clear) and
-  // launch from the gBS->ExitBootServices wrapper below (the v57-ebs design).
-  // Every firmware thunk stays native, the EBS path is allocation-free and
-  // memory-map-key neutral (audited), and it is the only design that works on
-  // firmware whose BIOS thunks do their own protected-mode switch (SeaBIOS).
-  //
-  // TRUE (experimental): launch NOW, at entry.  The VM86 HLT no-op fix makes
-  // the first post-VMLAUNCH thunk HLT retire, but the DUET+CSM SeaBIOS INT 13h
-  // then enters its own protected mode (LIDT/LGDT/mov cr0), which the VM86
-  // thunk model cannot express; measured to panic Bochs instead of loading
-  // bootmgfw.  Kept for firmware whose thunks are VM86-clean.
+  // LAUNCH AT DRIVER ENTRY - the only launch point.  No firmware or OS-loader
+  // code may run in VMX root: the guest is the firmware from the instruction
+  // after VMLAUNCH on, so every real-mode/protected-mode thunk the firmware
+  // runs (DUET+CSM SeaBIOS INT 10h/13h included: the thunk mode model handles
+  // their LGDT/LIDT/mov cr0) and the OS loader itself execute under emulation.
+  // The old v57-ebs "launch from gBS->ExitBootServices" design is removed: a
+  // boot loader running natively sees the real CPUID and can execute the very
+  // instructions the overlay is meant to supply.
   //
   // The launch gate below stays at entry: a refused launch must not install
   // the wrapper, and the image must stay resident.  All callbacks/hooks point
   // into the relocated copy (which survives an image unload), but returning an
   // error from the entry point makes EDK2 unload the original image and tear
   // down the protocols installed under its image handle; the honest native
-  // fallback therefore returns SUCCESS.  The deferred launch re-runs the gate
-  // on the FINAL MADT before VMLAUNCH.
+  // fallback therefore returns SUCCESS.  The launch gate runs on the FINAL
+  // MADT/AP state before VMLAUNCH.
   //
   //
   // V38A (H-03) / v42: final launch gate, evaluated BEFORE the root-mode
@@ -6682,28 +6644,21 @@ Sse42HvDxeEntryFromCopy (
   mLaunchNumCpus   = NumCpus;
   mLaunchNumFwCpus = NumFwCpus;
 
-  if (FeaturePcdGet (PcdSse42HvLaunchAtEntry) &&
-      gSse42HvBackend == Sse42HvBackendVmx) {
+  if (gSse42HvBackend == Sse42HvBackendVmx) {
     //
-    // ENTRY-TIME LAUNCH (PcdSse42HvLaunchAtEntry=TRUE, the default): VT-x ONLY.
+    // ENTRY-TIME LAUNCH: VT-x.  (The AMD-V backend launched in its own block
+    // above and returned; only a VT-x machine reaches this code.)
     //
     // The BSP is launched here, at driver entry, so the firmware's real-mode
-    // BIOS thunks (DUET+CSM INT 10h / INT 13h / ...) run as guests.  Their own
-    // mode switches - LGDT/LIDT, `mov cr0` to 32-bit protected mode, paging on,
-    // back to real mode - are handled by the thunk mode model in VmxExit.c (see
-    // the README's "Firmware thunks" section).
-    //
-    // The AMD-V backend is deliberately excluded: its launch is the
-    // ExitBootServices capture (SvmDeferredLaunch) whose S3/SIPI state is built
-    // for that handoff, and its guest does not virtualise the firmware's own
-    // protected-mode thunk phases.  An AMD part therefore falls through to the
-    // deferred path below and keeps the proven launch point.
+    // BIOS thunks (DUET+CSM INT 10h / INT 13h / ...) and the OS loader run as
+    // guests.  The thunk's own mode switches - LGDT/LIDT, `mov cr0` to 32-bit
+    // protected mode, paging on, back to real mode - are handled by the thunk
+    // mode model in VmxExit.c (see the README's "Firmware thunks" section).
+    // There is no deferred launch path: no boot code may run in VMX root.
     //
     // The gBS->ExitBootServices wrapper installed above stays in place only to
     // record the handoff (mExitBootServicesSeen + boot-services bookkeeping,
-    // including the Clover table repair); Sse42HvDeferredLaunch is one-shot,
-    // so the wrapper cannot launch a second time.
-    //
+    // including the Clover table repair) and run the post-handoff work.
     //
     // Boot menu evidence, not launch state: record the CPUID.01H:ECX a guest
     // reads so the menu's [D] page can print the measured guest word instead of
@@ -6723,21 +6678,15 @@ Sse42HvDxeEntryFromCopy (
     return EFI_SUCCESS;
   }
 
-  Sse42HvHwConsole (
-    L"Sse42Hv: firmware runs natively - VMLAUNCH deferred to ExitBootServices\r\n");
-
   //
-  // Same evidence, emitted before VMLAUNCH on purpose: the [D] page is shown by
-  // the boot menu that loaded this image, i.e. before the deferred launch ever
-  // runs, and with no VMCS current the guest CR4 view is the architectural
-  // reset value - which is the same OSXSAVE=0 the measured guest word
-  // (0x8498639D on the board) has.  Nothing here touches VMX state.
+  // Unreachable: the CPU gate installs exactly one back-end (VT-x or AMD-V)
+  // and both launch at driver entry above.  Return success so the firmware
+  // keeps native control; there is no launch left to defer.
   //
-  CpuidLogGuestLeaf1 ();
-
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the "
-          "OS loader's ExitBootServices call\n"));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] entry: no back-end reached its driver-entry launch - "
+          "continuing natively (defect: the gate accepted a machine with no "
+          "back-end)\n"));
   return EFI_SUCCESS;
 }
 
@@ -6789,11 +6738,11 @@ Sse42HvDxeEntry (
 }
 
 /**
-  BSP launch: entry-time (PcdSse42HvLaunchAtEntry=TRUE) or deferred to
-  gBS->ExitBootServices (FALSE, the shipped default), as required by the one-shot
-  state.  Called from
-  the driver entry point, the gBS->ExitBootServices wrapper, or the EBS
-  notification fallback.  One-shot: a second ExitBootServices call (the winload
+  BSP launch.  Called at driver entry by the selected back-end's gate: the
+  VT-x branch of Sse42HvDxeEntryFromCopy (VMLAUNCH) or the AMD-V block of
+  ShouldRunHereAmd() (the SVM branch below, VMRUN).  The guest runs from the
+  instruction after the launch, so the firmware and the OS loader execute
+  under emulation.  One-shot: a second ExitBootServices call (the winload
   map-key retry) re-enters the firmware implementation only.
 **/
 STATIC
@@ -6809,12 +6758,12 @@ Sse42HvDeferredLaunch (
   UINTN       Drift;
 
   //
-  // The AMD bring-up path owns the launch when it armed one.  Everything below
-  // this block is the VT-x machine model (VMCS host fields, MADT truncation,
-  // AP teardown, S3) and none of it applies to a K8: the SVM launch installs its
-  // own identity map and captures the running context instead of building a
-  // VMCS.  The trigger is shared - this function - so "at ExitBootServices"
-  // means the same thing for both backends.
+  // The AMD-V gate owns the launch when it armed one (the AMD block of
+  // Sse42HvDxeEntryFromCopy calls this function at driver entry).  Everything
+  // below this block is the VT-x machine model (VMCS host fields, MADT
+  // truncation, AP teardown, S3) and none of it applies to a K8: the SVM
+  // launch installs its own identity map and captures the running context
+  // instead of building a VMCS.
   //
   if (SvmDeferredLaunchArmed ()) {
     SVM_DEFERRED_LAUNCH_FN  LaunchFn;
@@ -6863,28 +6812,17 @@ Sse42HvDeferredLaunch (
     LaunchFn = (SVM_DEFERRED_LAUNCH_FN)(UINTN)
                  SvmHostRelocated ((UINTN)SvmDeferredLaunch);
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, "
+            "[Sse42Hv] SVM: driver-entry launch - copy-sync drift=0, "
             "calling SvmDeferredLaunch through the relocated address 0x%Lx "
             "(DXE image 0x%Lx, copy base 0x%Lx)\n",
             (UINT64)(UINTN)LaunchFn, (UINT64)(UINTN)SvmDeferredLaunch,
             SvmHostImagePhysical ()));
     //
     // The guest's first instruction after SvmDeferredLaunch returns is the
-    // `gBS->RestoreTPL (OldTpl)` below.  Quiesce the firmware's periodic timer
-    // and drain pending notifications in root mode BEFORE raising TPL: the
-    // terminal driver's 20 ms TimerEvent otherwise dispatches as the guest, and
-    // an I/O intercept path slower than that period keeps CoreRestoreTpl()'s
-    // pending-event loop fed forever (section 15.12).  It belongs to the
-    // ExitBootServices handoff: with the entry-time launch
-    // (PcdSse42HvLaunchAtEntry=TRUE, the default) the guest already runs the
-    // firmware from driver entry with the firmware's timer still active, so
-    // this must NOT quiesce it.  It runs only for the EBS launch (PCD FALSE,
-    // or the notification fallback); BootServicesIntact tells whether boot
-    // services are usable.
+    // `gBS->RestoreTPL (OldTpl)` below.  The firmware's timer stays active:
+    // the guest is the firmware from driver entry and the boot depends on it
+    // (the old EBS-deferred launch quiesced it; that path is gone).
     //
-    if (!FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
-      SvmLaunchQuiesceTimer (BootServicesIntact);
-    }
     OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
     Status = LaunchFn (BootServicesIntact);
     gBS->RestoreTPL (OldTpl);
@@ -7092,7 +7030,7 @@ Sse42HvDeferredLaunch (
     return EFI_SECURITY_VIOLATION;
   }
 
-  DEBUG ((SSE42HV_DEBUG_MILESTONE, "[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...\n"));
+  DEBUG ((SSE42HV_DEBUG_MILESTONE, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
 
   //
   // Exit-path benchmark calibration (measurement builds only; a no-op unless

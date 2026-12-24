@@ -1837,10 +1837,10 @@ SvmHostCheckCopySync (
 
 /**
   Number of CPUs the guest is told it has, or 0 before the launch pin ran.
-  The deferred launch virtualizes CPU0 only, so SvmPinGuestCpuSet() (SvmHost.c)
-  clears the Enabled flag of every other MADT processor entry and this returns
-  1; Svm.c's CPUID handler then reports the same count in the topology leaves.
-  Every earlier SVM test guest runs with 0 and sees the hardware values.
+  SvmPinGuestCpuSet() (SvmHost.c) pins the MADT processor entries to the CPUs
+  this backend runs and this returns that count; Svm.c's CPUID handler then
+  reports the same count in the topology leaves.  Every earlier SVM test guest
+  runs with 0 and sees the hardware values.
 **/
 UINT32
 SvmHostGuestCpuCount (
@@ -1848,9 +1848,9 @@ SvmHostGuestCpuCount (
   );
 
 /**
-  Entry-time launch (PcdSse42HvLaunchAtEntry=TRUE): pin the guest-visible CPU
-  set and enforce the AP invariant at ExitBootServices, in the launch guest,
-  because the MADT does not exist yet at driver entry.  Idempotent.
+  Pin the guest-visible CPU set and enforce the AP invariant at
+  ExitBootServices, in the launch guest, because the MADT does not exist yet
+  at driver entry (the launch itself is at driver entry).  Idempotent.
 **/
 EFI_STATUS
 SvmEntryLaunchPinGuestCpuSet (
@@ -1858,9 +1858,9 @@ SvmEntryLaunchPinGuestCpuSet (
   );
 
 /**
-  Arm the deferred launch: prepare the BSP's VMCB/HSAVE/bitmaps and remember
-  that ExitBootServices must launch.  Allocation happens HERE (at driver entry),
-  never at ExitBootServices.
+  Arm the launch: prepare the BSP's VMCB/HSAVE/bitmaps at driver entry and
+  record that the AMD-V gate may launch.  The launch itself is the next step
+  of the gate (Sse42HvDeferredLaunch -> SvmDeferredLaunch, VMRUN).
 **/
 EFI_STATUS
 SvmArmDeferredLaunch (
@@ -1912,20 +1912,6 @@ SvmPagingStateProviderOff (
   );
 
 /**
-  Stop the firmware's periodic timer and drain its pending notifications before
-  the capture launch.  The launch runs inside the ExitBootServices wrapper with
-  the TPL raised, so the guest's first instruction is the caller's
-  `gBS->RestoreTPL`: without this the terminal driver's 20 ms TimerEvent is
-  dispatched as the guest, and an I/O intercept path slower than 20 ms makes
-  CoreRestoreTpl()'s pending-event loop unbounded.  Root-mode drain only; a
-  no-op when the fallback path runs after boot services may be gone.
-**/
-VOID
-SvmLaunchQuiesceTimer (
-  IN BOOLEAN  BootServicesIntact
-  );
-
-/**
   Reset the per-CPU exit counters immediately before VMRUN so the launch's
   evidence (and the M3 summary) describes the launch alone, not the M2/M3c
   tests that ran before it.
@@ -1936,18 +1922,16 @@ SvmLaunchResetCounters (
   );
 
 /**
-  The launch itself, from the gBS->ExitBootServices wrapper: allocation-free,
-  boot services untouched, TPL raised by the caller.  Captures the calling
-  context as the guest (the firmware and the payload that called
-  ExitBootServices become the guest), installs this backend's identity map as
-  the host CR3, enables SVM, and VMRUNs.  It returns only when the guest stops
-  (HLT or an exit the dispatcher cannot handle) or when the launch failed, so a
-  successful launch turns the caller into a guest and the EBS wrapper below it
+  The launch itself, called at driver entry from the AMD-V gate:
+  allocation-free, boot services untouched, TPL raised by the caller.  Captures
+  the calling context as the guest (the firmware and the OS loader become the
+  guest), installs this backend's identity map as the host CR3, enables SVM,
+  and VMRUNs.  It returns only when the guest stops (HLT or an exit the
+  dispatcher cannot handle) or when the launch failed, so a successful launch
+  turns the caller into a guest and the rest of the driver entry / EBS wrapper
   keeps running in non-root.
 
-  @param[in] BootServicesIntact  TRUE from the EBS wrapper (boot services are
-                                 still usable by the caller), FALSE from the
-                                 notification fallback.
+  @param[in] BootServicesIntact  TRUE: boot services are usable by the caller.
 **/
 EFI_STATUS
 SvmDeferredLaunch (
