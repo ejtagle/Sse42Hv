@@ -1,3 +1,38 @@
+diff --git a/bochs/cpu/event.cc b/bochs/cpu/event.cc
+index a3bcba8..5b4734d 100644
+--- a/bochs/cpu/event.cc
++++ b/bochs/cpu/event.cc
+@@ -296,7 +296,29 @@ bool BX_CPU_C::handleAsyncEvent(void)
+   //   STOPCLK
+   //   SMI
+   //   INIT
+-  if (is_unmasked_event_pending(BX_EVENT_SMI) && SVM_GIF)
++  //
++  // Harness fidelity (patch 0019): deliver SMI in VMX root only.
++  //
++  // An SMI taken in VMX non-root enters SMM and RSM must return to the guest
++  // with CR0.PE/NE/PG forced to 1 (SDM Vol. 3C, RSM).  Bochs's SMM save state
++  // records the guest's "real-mode view" CR0 (measured: CR0=0x10010 with
++  // PE=PG=NE=0 while the VM86/real-mode thunk was running) and its RSM restore
++  // cannot rebuild that view: forcing PE/PG/NE=1 puts the resumed guest into
++  // protected mode with a 16-bit CS and the real-mode IVT, so the first
++  // exception is undeliverable ("gate descriptor is not valid sys seg") and the
++  // CPU runs off; leaving CR0 alone panics in check_CR0 ("attempt to clear
++  // CR0.NE in vmx mode !").  On silicon an SMI in non-root is transparent to
++  // the guest (SMM saves and restores the guest state).  Bochs can model that
++  // only in root: leave the SMI pending while in_vmx_guest and take it at the
++  // next root window (a VM exit) or when the host runs; SMM/RSM in root works
++  // (measured on the host-mode SMI at 31.69 s of the GPT/ESP swap probe), and
++  // the guest never observes it.
++  //
++  if (is_unmasked_event_pending(BX_EVENT_SMI) && SVM_GIF
++#if BX_SUPPORT_VMX
++      && !BX_CPU_THIS_PTR in_vmx_guest
++#endif
++     )
+   {
+ #if BX_SUPPORT_SVM
+     if (BX_CPU_THIS_PTR in_svm_guest) {
 diff --git a/bochs/cpu/smm.cc b/bochs/cpu/smm.cc
 index 5705bec..524e7c2 100644
 --- a/bochs/cpu/smm.cc
