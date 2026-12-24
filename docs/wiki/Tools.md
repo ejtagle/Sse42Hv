@@ -85,7 +85,7 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a **nineteen-patch series** against
+3.1.devel**.  The source edits are carried as an **eighteen-patch series** against
 a pinned upstream commit, so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
@@ -310,7 +310,7 @@ Notes moved from the body:
 ### Provenance moved out of the body
 
 * `bios_extract` is pinned to upstream commit `0a7bc1d` (full: `0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0`) plus three committed patches.
-* The Bochs nineteen-patch series applies to upstream commit `8012eb41ac32fbab381307a0f2debe75a59902d9`.
+* The Bochs eighteen-patch series applies to upstream commit `8012eb41ac32fbab381307a0f2debe75a59902d9`.
 * The DUET thirteen-patch series applies to `edk2-stable201808` at upstream commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`.
 
 | Date | Revision | What changed |

@@ -15,11 +15,11 @@ Wolfdale has none of them
 [`README.md` §3](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#3-what-it-does)).
 
 There are **two backends**.  The **Intel VT-x** backend is the shipping one:
-VMCS, `VMXON`/`VMLAUNCH`, shadow paging with the `CR0.PG` illusion, the
-driver-entry launch and the whole boot/install chain.  The **AMD-V (SVM)** backend for K8/K10
+VMCS, `VMXON`/`VMLAUNCH`, shadow paging with the `CR0.PG` illusion, the deferred
+launch and the whole boot/install chain.  The **AMD-V (SVM)** backend for K8/K10
 is **Bochs-only and runtime-selected**: one image carries both back-ends and the CPU gate installs SVM on a usable AMD-V part.  The VMCB/`VMRUN` scaffold,
 the HSAVE page, the exit trampoline, M2/M3a/M3b, the MSR/I/O permission maps,
-the driver-entry launch and the OS-AP CPU-set pin are merged and run in Bochs; the
+the deferred launch and the OS-AP CPU-set pin are merged and run in Bochs; the
 launch reaches the payload marker on **1 and 2 CPUs** (`launch exits=809`; 2-CPU
 `=1171`).
 `MpInitChangeApLoopCallback() done!` and `M2: PASS on 2 CPU(s)` hold.  **The
@@ -70,8 +70,8 @@ decide it; none of them is a hardware result.
 | What | Status | Authority |
 |---|---|---|
 | The driver compiles as five profiles, warning-free, on Windows | green in CI (`build.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| The driver boots under OVMF/Bochs, KAT `269/0`, VMLAUNCH fires at driver entry | green in CI (`rig.yml`); the KAT total is measured, floor 265 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| Repository invariants: 19-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| The driver boots under OVMF/Bochs, KAT `269/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 265 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| Repository invariants: 18-patch Bochs series, 13-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 | Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the gating CI 2-CPU arm is green | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | AMD-V (SVM) | **Bochs-only, runtime-selected**: one image carries it (the AMD-V back-end is compiled in unconditionally) and the CPU gate installs it on a usable AMD-V part (8 SVM instructions in the shipped image); M2/M3a/M3b, the OS-AP CPU-set pin and the M3 marker on 1 and 2 CPUs (809; 2-CPU 1171) in Bochs; the launch VMCB intercepts `#UD`, so the emulator is active on the OS-facing CPU (`popcnt=13`, `crc32c=0x92A950E4`, `AP proof PASS`); the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required; no board | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs; **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
@@ -90,11 +90,11 @@ decide it; none of them is a hardware result.
 | Page | What it covers |
 |---|---|
 | [Booting under the hypervisor](Booting-under-the-hypervisor) | the boot screenshots, each with its rig, run tag and a "what this proves" caption |
-| [Architecture](Architecture) | how the hypervisor works: first-gen VT-x, shadow paging, the two images, the driver-entry launch, the thunk model, the KAT gates, and the SVM/VMCB contrast |
+| [Architecture](Architecture) | how the hypervisor works: first-gen VT-x, shadow paging, the two images, the deferred launch, the thunk model, the KAT gates, and the SVM/VMCB contrast |
 | [Emulated instructions](Emulated-instructions) | the instruction set as a table by encoding, what the KAT pins, and the KAT parity status per backend |
 | [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, the INT 13h path, native USB on request and the SPI reader rungs |
 | [Installing](Installing) | the install flow summarised, with a link to the authoritative procedure |
-| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 19-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
+| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 18-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
 | [Verification](Verification) | what CI proves, which job covers which risk, the corpus and SPI results, and the known gaps |
 | [Limitations](Limitations) | the honest list: what has not run, what is emulated, and what the design cannot do |
 | [FAQ](FAQ) | CPUs, S3, VT-enable, virtual TPM/Secure Boot, EPT, blank disks, Windows updates, disk safety |

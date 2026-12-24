@@ -43,7 +43,17 @@ param(
     # -SvmLaunch spelling is kept as an alias for the old bring-up switch.
     #
     [switch]$SvmSelftest,
-    [switch]$SvmLaunch
+    [switch]$SvmLaunch,
+    #
+    # TEST/RIG ONLY (the Bochs OHCI-USB arms): force the ExitBootServices
+    # launch (PcdSse42HvLaunchAtEntry=FALSE) for a prod build.  Bochs's RSM
+    # cannot restore an SMM entered from VMX guest mode (it restores "VMX host
+    # mode" and then panics with "attempt to clear CR0.NE in vmx mode"), and
+    # SeaBIOS's USB-legacy INT 13h path takes SMIs, so the USB-boot arms run
+    # this build.  Every shipped image, and every ATA/OVMF arm, keeps the
+    # shipped entry-time default.  Never used for a release.
+    #
+    [switch]$DeferredLaunch
 )
 
 $ErrorActionPreference = "Stop"
@@ -236,10 +246,15 @@ function Get-ProfileDsc {
     $txt = [regex]::Replace($txt, "(PcdDebugPropertyMask\|)0x[0-9A-Fa-f]+", ('${1}' + $prop))
     # The rig profiles keep the shipped values for everything that is not the
     # subject of the profile.  Explicit rewrites make the image independent of
-    # any stale value left in a working copy.  There is no launch-point switch:
-    # every profile launches at driver entry (the old -DeferredLaunch test
-    # build and the PcdSse42HvLaunchAtEntry PCD are gone).
+    # any stale value left in a working copy.
     #
+    # -DeferredLaunch is the TEST-ONLY Bochs OHCI-USB workaround (see the
+    # parameter comment): it forces the EBS launch for that one rig build.
+    # Without it the DSC's shipped default (entry-time launch, TRUE) is kept.
+    #
+    if ($DeferredLaunch) {
+        $txt = [regex]::Replace($txt, "(PcdSse42HvLaunchAtEntry\|)(TRUE|FALSE)", '${1}FALSE')
+    }
     $txt = [regex]::Replace($txt, "(PcdSse42HvVm86GpHalt\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvTestTriggerS3\|)(TRUE|FALSE)", '${1}FALSE')

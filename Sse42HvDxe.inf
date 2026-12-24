@@ -158,6 +158,11 @@
   # reset is PCD-gated (default FALSE).
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset
+  #
+  # Launch point: FALSE (default) = ExitBootServices, TRUE = driver entry.
+  # The DEC/DSC set FALSE; see Sse42HvDxe.dec / DxeMain.c's launch-point comment.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse

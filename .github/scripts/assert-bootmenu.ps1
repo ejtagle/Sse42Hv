@@ -157,7 +157,7 @@ if ($volumes.Count -lt 2) {
 Need "the shipped backend attribution line"    $com2 '\[Sse42Hv\] backend: .*SELECTED=VMX'
 Need "the shipped KAT summary"                 $com2 '\[KAT\] === Summary: [0-9]+ passed, 0 failed ==='
 Need "the shipped VMX init milestone"          $com2 '\[Sse42Hv\] initialising VMX'
-Need "the shipped launch milestone"            $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH\)'
+Need "the shipped launch milestone"            $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
 Need "guest exit summary why=ebs"              $com2 'exit-summary why=ebs'
 Need "a VM exit at ExitBootServices"           $com2 '\[Sse42Hv\] exit-summary why=ebs'
 

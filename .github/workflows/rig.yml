@@ -99,7 +99,7 @@ jobs:
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 19 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 18 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -165,7 +165,7 @@ jobs:
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 19 || { echo "expected 19 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 18 || { echo "expected 18 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -224,7 +224,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 19 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 18 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -952,7 +952,7 @@ jobs:
           has() {
             if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
           }
-          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
@@ -1229,7 +1229,7 @@ jobs:
           Need $i2 'Intel: the launch is VT-x'          '\[Sse42Hv\] backend: launch SELECTED=VMX'
           Need $i2 'Intel: KAT battery completed'       '\[KAT\] === Summary: \d+ passed, 0 failed ==='
           Need $i2 'Intel: VMX initialisation'          '\[Sse42Hv\] initialising VMX'
-          Need $i2 'Intel: launch at driver entry'       'launching BSP guest \(VMLAUNCH\)'
+          Need $i2 'Intel: deferred VMLAUNCH'           'launching BSP guest \(VMLAUNCH, deferred\)'
           Need $i2 'Intel: ExitBootServices bookkeeping' 'ExitBootServices: host state is in reserved memory'
           Need $i1 'Intel: guest workload finished'     'CI-LAUNCHER: guest workload done'
           Need $i2 'Intel: SVM entry counter is zero'    'SELECTED=VMX VMX-entry-calls=\d+ SVM-entry-calls=0'
@@ -1264,7 +1264,7 @@ jobs:
           Need $a2 'AMD: the backend installed'         'the SVM backend is INSTALLED'
           Need $a2 'AMD: deferred launch armed'         'SVM: deferred launch ARMED'
           Need $a2 'AMD: host identity map proved'      'SVM identity map: PASS'
-          Need $a2 'AMD: ExitBootServices handoff'      'exit-summary why=ebs'
+          Need $a2 'AMD: ExitBootServices handoff'      'SVM: ExitBootServices handoff'
           # WHY NOT "SVM: deferred launch returned SUCCESS": on the AMD path the
           # guest IS the launcher.  hw/ci/launcher/CiLauncher.c prints "guest
           # workload done - halting" and then CpuDeadLoop()s, and this arm kills
@@ -1574,7 +1574,7 @@ jobs:
           has() {
             if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
           }
-          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
@@ -2046,7 +2046,7 @@ jobs:
           has() {
             if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
           }
-          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
@@ -2166,7 +2166,7 @@ jobs:
           has() {
             if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
           }
-          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
@@ -2290,7 +2290,7 @@ jobs:
           has() {
             if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
           }
-          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
@@ -2593,6 +2593,27 @@ jobs:
             -OutDir out/gate-fail-efi -Profiles prod `
             -OutputDirName Sse42HvGateFail -CpuGateFault 1
 
+      # ------------------------------------------------------------------
+      # TEST ONLY: the same prod profile with PcdSse42HvLaunchAtEntry=FALSE
+      # (the ExitBootServices launch).  Bochs's RSM cannot restore an SMM
+      # entered from VMX guest mode: it enables "VMX host mode" and then
+      # panics with "attempt to clear CR0.NE in vmx mode".  SeaBIOS's
+      # USB-legacy INT 13h path takes SMIs, so the OHCI-USB arms of the
+      # GPT/ESP job (phase0-usb and the two USB backing-file swap probes)
+      # boot this deferred-launch build - the configuration Bochs can model.
+      # The ATA arms of that job, and every other job, boot the shipped
+      # entry-time default.  This is never a shipped image.
+      # ------------------------------------------------------------------
+      - name: Build the Bochs-USB deferred-launch driver (TEST ONLY)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/deferred-efi -Profiles prod -DeferredLaunch `
+            -OutputDirName Sse42HvDeferred
+
       - name: Build the boot manager
         shell: pwsh
         run: |
@@ -2692,8 +2713,8 @@ jobs:
         run: |
           $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           ./.github/scripts/assert-isa.ps1 `
-            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi","out/gate-fail-efi/Sse42HvDxe_prod.efi" `
-            -MapRoot "out/release-efi","out/bootusb","out/gate-fail-efi" `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi","out/gate-fail-efi/Sse42HvDxe_prod.efi","out/deferred-efi/Sse42HvDxe_prod.efi" `
+            -MapRoot "out/release-efi","out/bootusb","out/gate-fail-efi","out/deferred-efi" `
             -GuestProbes
 
       - name: Assemble and verify the release-candidate image
@@ -2790,6 +2811,7 @@ jobs:
             out/bootusb_verify.json
             out/release-efi/
             out/gate-fail-efi/
+            out/deferred-efi/
             out/bootusb/
             out/gpt-autotest1/
             out/gpt-autotest2/
@@ -3698,16 +3720,15 @@ jobs:
           set -euo pipefail
           DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
           #
-          # Bochs's SMM/RSM VMX-restore path is fixed by harness patch 0019
-          # (a guest-mode RSM restores the SMM save state exactly as the
-          # handler left it - SeaBIOS's emulator build does its call32 mode
-          # switch by SMM save-state manipulation; Bochs used to panic on a
-          # guest-mode RSM, which is every SeaBIOS USB-legacy SMI once the
-          # guest is the firmware from driver entry).  The OHCI-USB arms
-          # therefore boot the shipped entry-time driver, the same bytes as
-          # the ATA arms: there is no deferred build.
+          # Bochs cannot restore an SMM entered from VMX guest mode, and
+          # SeaBIOS's USB-legacy INT 13h path takes SMIs.  The OHCI-USB arms
+          # of this job (phase0-usb and the two backing-file swap probes) boot
+          # the prod driver built with PcdSse42HvLaunchAtEntry=FALSE - the
+          # deferred launch the emulator can model (bootmenu-image job,
+          # -DeferredLaunch).  The ATA arms of this job boot the shipped
+          # entry-time default.
           #
-          USB_DRIVER="$DRIVER"
+          USB_DRIVER=rig/bootusb/deferred-efi/Sse42HvDxe_prod.efi
           MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
           mkdir -p rig/gpt
           python3 hw/install/mkgptdisk.py --out rig/gpt/esp32.img \
@@ -3802,9 +3823,9 @@ jobs:
         run: |
           set -euo pipefail
           DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
-          # The OHCI-USB swap arms run the same shipped entry-time prod driver
-          # (the Bochs SMM/RSM patch-0019 reason is in the GPT disks step).
-          USB_DRIVER="$DRIVER"
+          # The OHCI-USB swap arms run the deferred-launch prod driver (the
+          # Bochs SMM/RSM reason is in the GPT disks step above).
+          USB_DRIVER=rig/bootusb/deferred-efi/Sse42HvDxe_prod.efi
           MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
           PAYLOAD=rig/bootusb/bootusb/Sse42HvProbePayload.efi
           mkdir -p rig/swap
