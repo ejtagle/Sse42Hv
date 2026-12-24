@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-47 files changed, 7369 insertions(+), 15 deletions(-)
+48 files changed, 8001 insertions(+), 22 deletions(-)
 ```
 
-That is 40 existing files plus 7 new ones.  The first five patches account for
+That is 41 existing files plus 7 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -95,8 +95,12 @@ and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP
 (the virtio-gpu 2D device) adds 2 new files - `iodev/virtio_gpu.{cc,h}`, 1736
 lines - and edits `iodev/devices.cc`, `iodev/Makefile.in`, `plugin.h` and the
 `vs2019` `iodev.vcxproj`, 18 insertions across the four; the series total is
-1754/0 for that patch.  The totals above are the full series applied to the
-pinned baseline.
+1754/0 for that patch.  Patch 0019 (the SMM/RSM VMX restore fix: `cpu/smm.cc`
+only, 24/7) changes the RSM CR0 handling so that a return from SMM in VMX
+operation sets CR0.PE, CR0.NE and CR0.PG to 1 for a guest-mode RSM too, as the
+SDM requires; Bochs used to panic there ("attempt to clear CR0.NE in vmx mode")
+on every SeaBIOS USB-legacy SMI once the guest is the firmware from driver
+entry.  The totals above are the full series applied to the pinned baseline.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -130,7 +134,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all eighteen patches is the 7369/15 above.
+ for all nineteen patches is the 8001/22 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -950,9 +954,9 @@ CPUID fidelity, not a single different code path; it is left as a future
 harness addition and recorded here so the choice is visible.
 
 **Verified.**  The series applies to a clean pinned baseline with
-`git -c core.autocrlf=false apply -p1` and produces **47 files changed,
-7369 insertions(+), 15 deletions(-)** (40 modified + 7 added), recomputed for
-the eighteen-patch series.  A local MSVC
+`git -c core.autocrlf=false apply -p1` and produces **48 files changed,
+8001 insertions(+), 22 deletions(-)** (41 modified + 7 added), recomputed for
+the nineteen-patch series.  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **does not set the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1259,7 +1263,7 @@ NVMe marker - the must-fail.
 **Files.**  New `iodev/nvme.cc` (1293 lines) and `iodev/nvme.h` (128);
 `iodev/Makefile.in` (+9), `iodev/devices.cc` (+4), `plugin.h` (+2) and the
 upstream `vs2019` `iodev.vcxproj` (+2).  The patch changes 6 files, 1438
-insertions and no deletions.  The full 18-patch series is 47 files, 7369/15
+insertions and no deletions.  The full 19-patch series is 48 files, 8001/22
 when applied to the pinned baseline.
 
 **Specification.**  NVMe 1.3: section 3 and figures 39-45 (register model,
@@ -1396,13 +1400,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All eighteen patches were verified to apply, in order, to a fresh **git
+All nineteen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 47 files (40 modified + 7 added) and the same 7369/15 as
+result is the same 48 files (41 modified + 7 added) and the same 8001/22 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same forty modified files result on both platforms. (A *zip
+the same forty-one modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
@@ -1681,7 +1685,7 @@ terms.
   `0x03 + address` pre-op header into `SPID`; patch 0009's model accepted that
   sequence, so the round-trip arm passed before the reader was corrected
   against `flashrom/ichspi.c:ich7_run_opcode()`.
-* The eighteen-patch totals apply to
+* The nineteen-patch totals apply to
   `8012eb41ac32fbab381307a0f2debe75a59902d9`; the baseline hash is the one
   verified by `git apply`.  The SVM measurement is from 2026-12-09
   (`turion64_tyler`, 2 CPUs, OVMF rig); the NVMe rig measurement is from

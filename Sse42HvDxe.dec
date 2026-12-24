@@ -228,18 +228,10 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE|BOOLEAN|0x00000028
 
-  #
-  # LAUNCH POINT.  TRUE (default): launch the BSP at driver entry - the
-  # historical arming model.  The firmware's real-mode INT 10h/INT 13h thunks
-  # that switch modes themselves are handled by the thunk mode emulation
-  # (real-mode VM86, 32-bit protected unpaged/paged, long mode), so the
-  # DUET+CSM SeaBIOS INT 13h path runs from the start: entry-time boot reaches
-  # the boot menu and bootmgfw.
-  #
-  # FALSE: defer the BSP launch to the OS loader's ExitBootServices call (the
-  # v57-ebs design; allocation-free EBS path).  Kept as an option.
-  #
-  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|TRUE|BOOLEAN|0x0000002A
+  # (The launch is always at driver entry on both back-ends; the old
+  # PcdSse42HvLaunchAtEntry (token 0x0000002A) that could defer the launch to
+  # ExitBootServices is retired, as is the v57-ebs launch path it selected.)
+
   #
   # Nested protected mode inside a firmware thunk: the thunk guest may leave
   # VM86 for its own 32-bit protected mode (PE=1, PG=0, then paged), with the

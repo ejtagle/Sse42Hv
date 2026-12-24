@@ -1,0 +1,43 @@
+diff --git a/bochs/cpu/smm.cc b/bochs/cpu/smm.cc
+index 5705bec..524e7c2 100644
+--- a/bochs/cpu/smm.cc
++++ b/bochs/cpu/smm.cc
+@@ -718,14 +718,31 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
+     BX_CPU_THIS_PTR in_vmx_guest = BX_CPU_THIS_PTR in_smm_vmx_guest;
+     BX_INFO(("SMM Restore: enable VMX %s mode", BX_CPU_THIS_PTR in_vmx_guest ? "guest" : "host"));
+ 
++    //
++    // Harness fidelity (patch 0019): RSM in VMX operation sets CR0.PE,
++    // CR0.NE and CR0.PG to 1.
++    //
++    // Intel SDM Vol. 3C, "RSM":
++    //   IF internal storage indicates that the logical processor had been
++    //   in VMX operation (root or non-root) THEN
++    //     enter VMX operation (root or non-root);
++    //     restore VMX-critical state;
++    //     set CR0.PE, CR0.NE, and CR0.PG to 1;
++    //   FI;
++    //
++    // Bochs did that only for RSM back to VMX root ("host mode") and even
++    // panicked there; for a guest-mode RSM it left the saved CR0 as it was
++    // and then failed its own check_CR0() consistency check (measured: an SMI
++    // taken while the guest was in a firmware VM86 thunk saved CR0=0x10010
++    // (PE=PG=NE=0) -> "check_CR0(0x00010010): attempt to clear CR0.NE in vmx
++    // mode !" -> ">>PANIC<< RSM: Incorrect state when restoring CPU state").
++    // With the entry-time launch every SeaBIOS USB-legacy SMI happens in VMX
++    // non-root, so the guest-mode path is the common one.
++    //
+     if (!smm_state->cr0.get_PG() || !smm_state->cr0.get_NE() || !smm_state->cr0.get_PE()) {
+-      if (! BX_CPU_THIS_PTR in_vmx_guest) {
+-        BX_PANIC(("SMM restore: CR0 state is corrupted in restore image !"));
+-
+-        smm_state->cr0.set_PG(1); // set CR0.PG, CR0.NE and CR0.PE
+-        smm_state->cr0.set_NE(1);
+-        smm_state->cr0.set_PE(1);
+-      }
++      smm_state->cr0.set_PG(1); // set CR0.PG, CR0.NE and CR0.PE
++      smm_state->cr0.set_NE(1);
++      smm_state->cr0.set_PE(1);
+     }
+ 
+     smm_state->cr4.set_VMXE(1);
