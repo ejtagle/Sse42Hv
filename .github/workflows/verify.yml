@@ -102,9 +102,10 @@ jobs:
           # iodev/virtio_gpu.h) and edits four existing files (iodev/devices.cc,
           # iodev/Makefile.in, plugin.h, the MSVC iodev project), so it
           # contributes two (devices.cc, Makefile.in) and adds two; patch
-          # 0019 changes only cpu/smm.cc (31/2: a guest-mode RSM restores the
-          # SMM save state as the handler left it - SeaBIOS's call32 via SMI),
-          # one more existing file.  The two
+          # 0019 changes cpu/smm.cc (31/2: a guest-mode RSM restores the
+          # SMM save state as the handler left it - SeaBIOS's call32 via SMI)
+          # and cpu/vmx.cc (10/3: the VMENTER guest-state checks accept that
+          # PE=0 restart state).  The two
           # counts
           # are asserted separately because `git diff`
           # does not list untracked files: a patch that silently stops adding,

@@ -265,11 +265,12 @@ are history, and a moved file's name alone identifies it.
   (`hw/duet/README.md`; `docs/CAPABILITIES.md`, "the `usbswap` race").
 - Bochs' SMM/RSM VMX-restore path used to kill the USB boot path with an
   entry-time launch (the RSM restore enabled "VMX host mode" and failed its CR0
-  check).  Harness patch 0019 (`cpu/smm.cc` only) makes a guest-mode RSM
-  restore the SMM save state exactly as the handler left it - no CR0.PE/NE/PG
-  forcing, no vmx-mode check_CR0 - because SeaBIOS's emulator build switches
-  between 16- and 32-bit mode by SMM save-state manipulation ("call32 via
-  SMI").  The SeaBIOS USB-legacy SMIs are then handled and the CI OHCI-USB
+  check).  Harness patch 0019 (`cpu/smm.cc` + `cpu/vmx.cc`) makes a guest-mode
+  RSM restore the SMM save state exactly as the handler left it - no
+  CR0.PE/NE/PG forcing, no vmx-mode check_CR0 - and relaxes the VMENTER
+  guest-state checks for that PE=0 restart state, because SeaBIOS's emulator
+  build switches between 16- and 32-bit mode by SMM save-state manipulation
+  ("call32 via SMI").  The SeaBIOS USB-legacy SMIs are then handled and the CI OHCI-USB
   arms (`phase0-usb`, `swap-forward`, `swap-reverse` of `bootmenu-gpt`) boot
   the shipped entry-time driver like every other arm.  There is no
   `-DeferredLaunch` build.
