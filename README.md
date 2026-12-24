@@ -738,18 +738,17 @@ post-EBS bookkeeping inside the guest; it never launches.  The old
 `PcdSse42HvLaunchAtEntry` PCD and the `-DeferredLaunch` test build are gone.
 
 On real silicon an SMI taken in VMX non-root is handled by SMM and RSM returns
-to the guest transparently.  Bochs cannot model that: its SMM save state records
-the guest's real-mode-view CR0 and its RSM restore cannot rebuild the view (it
-panicked with `attempt to clear CR0.NE in vmx mode`; forcing PE/NE/PG per the
-SDM resumes a 16-bit CS with the real-mode IVT and the first exception is
-undeliverable).  Harness patch 0019 handles it (`hw/bochs/README.md` section 2):
-`cpu/smm.cc` sets CR0.PE/NE/PG for a guest-mode RSM as the SDM requires, and
-`cpu/event.cc` delivers an SMI in VMX root only - left pending while
-`in_vmx_guest`, taken at the next root window.  SMM/RSM then sees the root
-context, which is transparent to the guest (measured on the host-mode SMI at
-31.69 s of the GPT/ESP swap probe), so the SeaBIOS USB-legacy SMIs are handled
-and the OHCI-USB rig arms boot the shipped entry-time driver like every other
-arm (`README.md` section 2.5).
+to the guest transparently.  In Bochs, SeaBIOS's emulator build uses SMIs for
+its "call32 via SMI" mode switch (the SMM handler copies a prepared state over
+the save area and sets RIP to the target), so the guest-mode RSM must restore
+the state the handler installed exactly.  Harness patch 0019 (`cpu/smm.cc`,
+`hw/bochs/README.md` section 2) does that: a guest-mode RSM restores the save
+state verbatim - no CR0.PE/NE/PG forcing, no vmx-mode `check_CR0` (Bochs used
+to panic with `attempt to clear CR0.NE in vmx mode`; the SDM's forced bits
+resume a state SeaBIOS did not ask for and its first exception is
+undeliverable).  The host-mode RSM branch is unchanged.  The SeaBIOS USB-legacy
+SMIs are then handled and the OHCI-USB rig arms boot the shipped entry-time
+driver like every other arm (`README.md` section 2.5).
 
 ### 4.5 Boot chain
 
@@ -1568,7 +1567,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
-| 2026-12-24 | task/no-ebs-launch | The ExitBootServices-deferred launch is removed: both back-ends launch at driver entry as the only launch point (the `PcdSse42HvLaunchAtEntry` PCD, its EBS launch trigger, the EBS notification fallback and the SVM timer quiesce are gone; the gBS->ExitBootServices wrapper only records the handoff and runs the post-EBS bookkeeping).  Bochs harness patch 0019 (`cpu/smm.cc` + `cpu/event.cc`) sets CR0.PE/NE/PG on a guest-mode RSM (SDM Vol. 3C) and delivers an SMI in VMX root only, so the SeaBIOS USB-legacy SMIs are handled and the OHCI-USB rig arms boot the shipped entry-time driver - the `-DeferredLaunch` test build is gone (series 18 -> 19 patches, 49 files, 8024/23).  WinPE AMD-V cells time their post-EBS grace from the real `exit-summary why=ebs` and get 2700 s / a 70 min budget / 240 min job timeout (entry-time SVM boots the whole firmware as a guest: 7.5 M exits). |
+| 2026-12-24 | task/no-ebs-launch | The ExitBootServices-deferred launch is removed: both back-ends launch at driver entry as the only launch point (the `PcdSse42HvLaunchAtEntry` PCD, its EBS launch trigger, the EBS notification fallback and the SVM timer quiesce are gone; the gBS->ExitBootServices wrapper only records the handoff and runs the post-EBS bookkeeping).  Bochs harness patch 0019 (`cpu/smm.cc` only) makes a guest-mode RSM restore the SMM save state exactly as the handler left it (no CR0.PE/NE/PG forcing, no vmx-mode check_CR0: SeaBIOS's emulator build does its call32 mode switch by SMM save-state manipulation), so the SeaBIOS USB-legacy SMIs are handled and the OHCI-USB rig arms boot the shipped entry-time driver - the `-DeferredLaunch` test build is gone (series 18 -> 19 patches, 48 files, 8008/17).  WinPE AMD-V cells time their post-EBS grace from the real `exit-summary why=ebs` and get 2700 s / a 70 min budget / 240 min job timeout (entry-time SVM boots the whole firmware as a guest: 7.5 M exits). |
 | 2026-12-24 | task/svm-entry | AMD-V entry-time launch: the SVM backend launches the BSP at driver entry like VT-x (`PcdSse42HvLaunchAtEntry=TRUE`), so the firmware and the Windows boot loader run as SVM guests with the emulator active from the first instruction - no Windows code in host mode.  The SVM launch VMCB takes the caller's own IDTR (`mSvmHostNmiSavedIdtr`), not the host NMI-gate table (which is the HOST IDT; the first guest timer interrupt had hit its `cli; hlt`).  The MADT CPU-set pin and the AP invariant run at ExitBootServices in the guest (`SvmEntryLaunchPinGuestCpuSet`; the MADT does not exist at driver entry), `SvmLaunchQuiesceTimer` only for the deferred (PCD FALSE) launch, and the guest-CPUID evidence is logged before the launch (so the EBS bookkeeping does not call the runtime SetVariable from the guest).  The AMD-V rig arms (Linux, Linux S3, two-model) are green; VT-x unchanged. |
 | 2026-12-23 | feature/entry-time-launch | Entry-time launch is the shipped default (`PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`, VT-x backend; the AMD-V backend keeps the ExitBootServices launch): the thunk guest models VM86 real mode and nested 32-bit protected mode, unpaged then paged (a `PG=1` transition commits the guest's own CR3 and CR4.PAE, and `PG=0` re-arms the illusion); the thunk-return RFLAGS is the guest's own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; the DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`.  The S3 PI resume and SVM rig arms stay green with the flip (guest init drains its console before S3; the S3 assertion takes the per-cycle ring-0 far-jump handover as the FACS-transfer evidence, because the 16-bit marker can interleave with the AP's UART output). |
 | 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |

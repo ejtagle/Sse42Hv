@@ -76,8 +76,8 @@ jobs:
             git -C "$work/bochs" -c core.autocrlf=false apply -p1 "$repo_root/hw/bochs/patches/$patch"
           done
 
-          # hw/bochs/README.md section 2 documents the whole series as 49
-          # files: 42 existing files modified and 7 files added.  The first
+          # hw/bochs/README.md section 2 documents the whole series as 48
+          # files: 41 existing files modified and 7 files added.  The first
           # five patches touch 10 modified files and add nothing.  Patch 0006
           # adds the Merom model (three new files: .cc/.h/.txt) and edits four
           # existing files (cpudb.h, cpu/cpudb/Makefile.in, both MSVC project
@@ -102,9 +102,9 @@ jobs:
           # iodev/virtio_gpu.h) and edits four existing files (iodev/devices.cc,
           # iodev/Makefile.in, plugin.h, the MSVC iodev project), so it
           # contributes two (devices.cc, Makefile.in) and adds two; patch
-          # 0019 changes cpu/smm.cc (24/7: RSM in VMX operation sets
-          # CR0.PE/NE/PG for a guest too) and cpu/event.cc (23/1: SMI is
-          # delivered in VMX root only), two more existing files.  The two
+          # 0019 changes only cpu/smm.cc (31/2: a guest-mode RSM restores the
+          # SMM save state as the handler left it - SeaBIOS's call32 via SMI),
+          # one more existing file.  The two
           # counts
           # are asserted separately because `git diff`
           # does not list untracked files: a patch that silently stops adding,
@@ -112,9 +112,9 @@ jobs:
           # minutes later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
-          test "$changed" -eq 42 || { echo "patched tree changes $changed files, expected 42"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$changed" -eq 41 || { echo "patched tree changes $changed files, expected 41"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 7 || { echo "patched tree adds $added files, expected 7"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 19/19 applied, 42 source files changed, 7 added (49 files, README section 2)"
+          echo "Bochs patch series: 19/19 applied, 41 source files changed, 7 added (48 files, README section 2)"
 
       - name: DUET patches (13 of 13) apply to edk2-stable201808 cb5f4f45
         run: |

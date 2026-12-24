@@ -3699,11 +3699,13 @@ jobs:
           DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
           #
           # Bochs's SMM/RSM VMX-restore path is fixed by harness patch 0019
-          # (RSM in VMX operation sets CR0.PE/NE/PG for a guest as the SDM
-          # says; Bochs used to panic on a guest-mode RSM, which is every
-          # SeaBIOS USB-legacy SMI once the guest is the firmware from driver
-          # entry).  The OHCI-USB arms therefore boot the shipped entry-time
-          # driver, the same bytes as the ATA arms: there is no deferred build.
+          # (a guest-mode RSM restores the SMM save state exactly as the
+          # handler left it - SeaBIOS's emulator build does its call32 mode
+          # switch by SMM save-state manipulation; Bochs used to panic on a
+          # guest-mode RSM, which is every SeaBIOS USB-legacy SMI once the
+          # guest is the firmware from driver entry).  The OHCI-USB arms
+          # therefore boot the shipped entry-time driver, the same bytes as
+          # the ATA arms: there is no deferred build.
           #
           USB_DRIVER="$DRIVER"
           MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi

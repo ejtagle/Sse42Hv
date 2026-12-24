@@ -2373,25 +2373,28 @@ extra `.efi` files are added to the same artifact).
 **Bochs SMM/RSM from a VMX guest: harness patch 0019 fixes it, so the three USB
 arms boot the shipped entry-time driver.**  The driver launches the BSP at
 driver entry on both back-ends and there is no deferred build (`README.md`
-§4.4).  SeaBIOS's USB-legacy INT 13h path takes SMIs; an SMI taken in VMX
-non-root enters SMM, and RSM must return to VMX operation with CR0.PE/NE/PG set
-(SDM Vol. 3C, RSM).  Bochs used to restore "VMX host mode" for a guest-mode RSM
-and then panic (`check_CR0(0x00010010): attempt to clear CR0.NE in vmx mode !`);
-measured on the swap probe: the guest wedged at 56 s with `VOLDIAG handles` as
-the last COM1 line and the emulator spun on `NOGUI ips = ~2.5G`.  Setting the
-three CR0 bits on a guest-mode RSM (patch 0019, `cpu/smm.cc`) is not enough:
-the SMM save state records the guest's real-mode-view CR0, so the resumed
-16-bit CS meets the real-mode IVT and the first exception is undeliverable
-(`gate descriptor is not valid sys seg (vector=0x0e)`), after which the CPU
-runs off and a later `mov cr0` trips `check_CR0(0x00010030): attempt to clear
-CR0.PE/CR0.PG in vmx mode`.  The same patch makes Bochs deliver an SMI in VMX
-root only (`cpu/event.cc`: left pending while `in_vmx_guest`, taken at the next
-root window, e.g. the exit handler's root context) - on silicon an SMI in
-non-root is transparent to the guest, and SMM/RSM in root works (measured on
-the host-mode SMI at 31.69 s of that probe).  The three OHCI-USB arms
-(`phase0-usb`, `swap-forward`, `swap-reverse`) therefore boot the same
-`out/release-efi/` shipped entry-time driver as the ATA arms.  On silicon
-SMM/RSM is coherent; the patch is Bochs-only fidelity.
+§4.4).  SeaBIOS's USB-legacy INT 13h path takes SMIs.  In its emulator build
+SeaBIOS also switches between 16- and 32-bit mode by SMM save-state
+manipulation ("call32 via SMI", `src/fw/smm.c`: the handler copies a prepared
+state over the save area and sets RIP to the target), so what the guest-mode
+RSM restores must be exactly what the handler installed.  Bochs used to restore
+"VMX host mode" for a guest-mode RSM and then panic
+(`check_CR0(0x00010010): attempt to clear CR0.NE in vmx mode !`); measured on
+the swap probe: the guest wedged at 56 s with `VOLDIAG handles` as the last COM1
+line and the emulator spun on `NOGUI ips = ~2.5G`.  Forcing the SDM's
+CR0.PE/NE/PG on the guest-mode RSM is not enough - the save state records the
+guest's real-mode-view CR0, so the resumed 16-bit CS meets the real-mode IVT
+and the first exception is undeliverable (`gate descriptor is not valid sys
+seg (vector=0x0e)`), after which the CPU runs off and a later `mov cr0` trips
+`check_CR0(0x00010030): attempt to clear CR0.PE/CR0.PG in vmx mode`; making Bochs
+deliver SMI in root instead breaks the call32 handshake (the SMM handler then
+reads the root's registers: no switch, HLT loop).  Patch 0019 (`cpu/smm.cc`
+only) therefore makes a guest-mode RSM restore the save state verbatim: no
+CR0.PE/NE/PG forcing and no vmx-mode check_CR0 (the host-mode branch is
+unchanged).  The three OHCI-USB arms (`phase0-usb`, `swap-forward`,
+`swap-reverse`) then boot the same `out/release-efi/` shipped entry-time driver
+as the ATA arms.  On silicon SMM/RSM is coherent; the patch is Bochs-only
+fidelity.
 
 The job is gating with no `continue-on-error`: a failure fails the required
 `rig` gate.  The arm timings on a green tip: phase0 ATA 25.4 s, phase0 USB
