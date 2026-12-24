@@ -55,7 +55,7 @@ index 5705bec..d1001af 100644
  #if BX_CPU_LEVEL >= 4
    if (!check_CR4(smm_state->cr4.get())) {
 diff --git a/bochs/cpu/vmx.cc b/bochs/cpu/vmx.cc
-index 90986e8..6afb436 100644
+index 90986e8..e11aa5c 100644
 --- a/bochs/cpu/vmx.cc
 +++ b/bochs/cpu/vmx.cc
 @@ -1507,7 +1507,14 @@ Bit32u BX_CPU_C::VMenterLoadCheckGuestState(Bit64u *qualification)
@@ -92,3 +92,17 @@ index 90986e8..6afb436 100644
          // CS checks
          switch (guest.sregs[BX_SEG_REG_CS].cache.type) {
            case BX_CODE_EXEC_ONLY_ACCESSED:
+@@ -2312,7 +2319,12 @@ Bit32u BX_CPU_C::VMenterLoadCheckGuestState(Bit64u *qualification)
+ 
+   guest.cr0 = (BX_CPU_THIS_PTR cr0.get32() & VMX_KEEP_CR0_BITS) | (guest.cr0 & ~VMX_KEEP_CR0_BITS);
+ 
+-  if (! check_CR0(guest.cr0, true /* vmenter */)) {
++  //
++  // Harness fidelity (patch 0019): a guest-mode RSM of SeaBIOS's call32-SMI
++  // may restore a PE=0 state (CR0=0x10010); the vmx-mode check_CR0 rule
++  // (CR0.NE/PE/PG must be 1) is not applied to it.
++  //
++  if ((guest.cr0 & BX_CR0_PE_MASK) && ! check_CR0(guest.cr0, true /* vmenter */)) {
+     BX_PANIC(("VMENTER CR0 is broken !"));
+   }
+   if (! check_CR4(guest.cr4.get())) {

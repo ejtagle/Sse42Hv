@@ -104,7 +104,7 @@ jobs:
           # contributes two (devices.cc, Makefile.in) and adds two; patch
           # 0019 changes cpu/smm.cc (31/2: a guest-mode RSM restores the
           # SMM save state as the handler left it - SeaBIOS's call32 via SMI)
-          # and cpu/vmx.cc (10/3: the VMENTER guest-state checks accept that
+          # and cpu/vmx.cc (20/4: the VMENTER guest-state checks accept that
           # PE=0 restart state).  The two
           # counts
           # are asserted separately because `git diff`

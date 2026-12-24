@@ -2393,8 +2393,8 @@ only) therefore makes a guest-mode RSM restore the save state verbatim: no
 CR0.PE/NE/PG forcing and no vmx-mode check_CR0 (the host-mode branch is
 unchanged).  The VMENTER guest-state checks are then relaxed for that PE=0
 restart state (`cpu/vmx.cc`: the CR0.FIXED0 rule drops PE/PG/NE, the x86-64
-CR0.PG/CR4.PAE checks and the CS-type rule are skipped while CR0.PE=0).  The
-three OHCI-USB arms (`phase0-usb`, `swap-forward`, `swap-reverse`) then boot
+CR0.PG/CR4.PAE checks, the CS-type rule and the vmx-mode check_CR0 rule are
+skipped while CR0.PE=0).  The three OHCI-USB arms (`phase0-usb`, `swap-forward`, `swap-reverse`) then boot
 the same `out/release-efi/` shipped entry-time driver as the ATA arms.  On
 silicon SMM/RSM is coherent; the patch is Bochs-only fidelity.
 
