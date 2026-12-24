@@ -93,7 +93,7 @@ called from `Sse42HvDxeEntry`):
 2. walks the PE base-relocation directory and applies the delta to every
    absolute address in the copy;
 3. tail-jumps to the copied entry point.  The CPU gate, KATs, protocol
-   installs, event registration, AP bring-up, the deferred launch and every VM
+   installs, event registration, AP bring-up, the launch at driver entry and every VM
    exit then run from the copy; the original image is never executed again.
 
 ```
@@ -159,35 +159,31 @@ UEFI boot time is full of real-mode BIOS callbacks: CloverEFI's video/disk
 thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
 issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
 transitions cannot be represented in a VMX guest, so the driver emulates the
-thunk guest's modes itself (§6).  With `PcdSse42HvLaunchAtEntry=TRUE` (the
-default) and `PcdSse42HvThunkNestedPm=TRUE` the BSP is launched at driver entry;
-the DUET+CSM boot reaches the boot menu and `bootmgfw.efi`.  The AMD-V backend
-uses the same launch point: its gate calls the SVM capture at driver entry and
-`VMRUN`s there.  The AMD-V guest runs the firmware's real-mode and
-protected-mode phases natively (AMD-V has no Unrestricted Guest restriction),
-so the VM86/nested-PM model is the VT-x counterpart only; the shared emulator
-is active from the first guest instruction.  On AMD-V the MADT CPU-set pin and
-the AP invariant run at ExitBootServices, in the guest, because the ACPI
-tables do not exist at driver entry.
+thunk guest's modes itself (§6).  With `PcdSse42HvThunkNestedPm=TRUE` the BSP
+is launched at driver entry; the DUET+CSM boot reaches the boot menu and
+`bootmgfw.efi`.  The AMD-V backend uses the same launch point: its gate calls
+the SVM capture at driver entry and `VMRUN`s there.  The AMD-V guest runs the
+firmware's real-mode and protected-mode phases natively (AMD-V has no
+Unrestricted Guest restriction), so the VM86/nested-PM model is the VT-x
+counterpart only; the shared emulator is active from the first guest
+instruction.  On AMD-V the MADT CPU-set pin and the AP invariant run at
+ExitBootServices, in the guest, because the ACPI tables do not exist at driver
+entry.
 
-`PcdSse42HvLaunchAtEntry=FALSE` keeps the earlier design for both back-ends:
-the BSP stays in VMX root (or SVM host) through the firmware boot and is
-launched when the OS loader calls `ExitBootServices`.  The standard ExitBootServices *notification* is not
-sufficient: EDK2 queues it at `TPL_CALLBACK` and dispatches it only when the
-TPL unwinds below that level, which does not happen on every
-firmware/loader combination.  The driver instead installs a thin wrapper in the
-`gBS->ExitBootServices` pointer: it runs the deferred launch first (VMX
-instructions only - no allocation, no protocol call, no memory-map key change)
-and then calls the firmware's own implementation.  The APs are brought up and
-parked in VMX non-root at driver entry; the BSP joins them at this point.  The
-wrapper is installed in both modes and is one-shot.
+Entry-time launch is the **only** launch point on both back-ends: the old
+`PcdSse42HvLaunchAtEntry=FALSE` deferred design (BSP native through the
+firmware boot, launched from a wrapper on `gBS->ExitBootServices`) is removed,
+because a boot loader running outside the guest sees the real CPUID and can
+execute the instructions the emulator is meant to supply.  The
+`gBS->ExitBootServices` wrapper remains installed on both back-ends, but it
+never launches: it calls the firmware implementation and then runs the
+post-handoff bookkeeping inside the guest (on AMD-V also the MADT CPU-set pin,
+the AP park and the S3 finalize).  The APs are brought up and parked in VMX
+non-root at driver entry, as before.
 
-The edge this leaves open is named in
-[`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status):
-a loader that never calls `ExitBootServices` leaves a split machine - native
-BSP, virtualized APs.  If a launch is *refused* after APs are already in
-non-root, `Sse42HvRefuseOrFailStop` tears them down and POST-halts (0xE3) rather
-than returning a split machine.
+If a launch is *refused* after APs are already in non-root,
+`Sse42HvRefuseOrFailStop` tears them down and POST-halts (0xE3) rather than
+returning a split machine.
 
 ## 6. Firmware thunks: VM86 and the nested 32-bit protected-mode phases
 

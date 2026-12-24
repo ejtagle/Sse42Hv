@@ -86,7 +86,7 @@ safe.  The chain is
 ```
 BIOS -> MBR -> FAT32 boot sector -> EFILDR20 (patched DUET, our firmware) ->
 Sse42Hv Boot Manager (\EFI\BOOT\BOOTX64.EFI) -> loads \Sse42HvDxe.efi FIRST ->
-the boot loader you select -> its ExitBootServices -> deferred VMLAUNCH
+VMLAUNCH / VMRUN at driver entry -> the boot loader you select -> its ExitBootServices
 ```
 
 The boot manager refuses to boot anything if the hypervisor does not come up
@@ -111,7 +111,7 @@ done yet:
 
 | Component | Shipping | Emulation-proven | Unproven on hardware |
 |---|---|---|---|
-| Intel VT-x backend | **yes** (all five profiles) | KAT `269/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
+| Intel VT-x backend | **yes** (all five profiles) | KAT `269/0`, VMLAUNCH at driver entry, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **partly**: the board ran the driver and the VT-x path, and reached Windows' boot logo, then hung (`§8`, board-observed).  No completed OS boot |
 | AMD-V (SVM) backend | **Bochs-only, runtime-selected**: one image carries it (the AMD-V back-end is compiled in unconditionally; no supported build omits it); the CPU gate installs it on a usable AMD-V part | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder, CR policy, MSR/I/O policy and the M3 marker on 1 and 2 CPUs (`launch exits=809`; 2-CPU `=1171`) in Bochs; the launch VMCB intercepts `#UD` (`BIT6`), so the guest-side proof gets `enabled=1 of 2` MADT entries, `SSE4.2=0`, `popcnt=13`, `crc32c=0x92A950E4` and `AP proof PASS` from the emulator; the required `boot-linux-amd` / `boot-linux-amd-s3` arms boot Linux 6.10.14 to `/init` with 2 CPUs and complete an S3 cycle; the WinPE S3 / AMD-V cell is required | NMI/SMI delivery beyond the measured timer path, a fourth suspend/resume cycle, the VT-x LAPIC-base assumption, no K8/K10 board |
 | Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | **partly**: the KAT ran on the board and caught a bad vector (`XSAVE_LEGACY_FDP`, `V60`); the guest path's use on silicon is not independently captured |
 | Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, and the installer has not run on the board; the **menu** has, and the reported screen is analysed in `INT13_BOARD_PROBE.md` (its `[D]` page has not been photographed) |
@@ -680,7 +680,7 @@ called from `Sse42HvDxeEntry`):
 3. tail-jumps to the copied entry point.
 
 Everything that follows — CPU gate, KATs, protocol installs, event registration,
-AP bring-up, the deferred launch and every VM exit — runs from the copy.  There
+AP bring-up, the launch and every VM exit — runs from the copy.  There
 is no second copy and no snapshot to synchronize: a global or callback
 registered after the jump already holds the copy's address.  The few values
 captured before the copy (the original image base/size) are mapped by
@@ -715,46 +715,36 @@ issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
 transitions cannot be represented in a VMX guest, so the driver emulates the
 thunk guest's modes itself (see "Firmware thunks" above): VM86 real mode, then
 32-bit protected mode with paging off and on, and back; the caller's own CR0
-restores its long-mode state.  `PcdSse42HvLaunchAtEntry=TRUE` (default) and
-`PcdSse42HvThunkNestedPm=TRUE` (default) launch the BSP at driver entry; the
-DUET+CSM boot reaches the boot menu and `bootmgfw.efi`
-(`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`).
+restores its long-mode state.  `PcdSse42HvThunkNestedPm=TRUE` (default) lets
+the thunk guest enter its own protected mode; the DUET+CSM boot reaches the
+boot menu and `bootmgfw.efi` (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`).
 
-Entry-time launch is the default for **both** back-ends.  On VT-x the BSP's
-`VMLAUNCH` runs at driver entry; on AMD-V the same launch point is the SVM
-capture (`SvmDeferredLaunch`, `VMRUN`) called from the AMD gate at driver
-entry.  The AMD-V guest runs the firmware's real-mode and protected-mode phases
+Entry-time launch is the **only** launch point, for both back-ends.  On VT-x
+the BSP's `VMLAUNCH` runs at driver entry; on AMD-V the same launch point is the
+SVM capture (`SvmDeferredLaunch`, `VMRUN`) called from the AMD gate at driver
+entry.  There is no deferred / ExitBootServices option: a boot loader or
+installer running in VMX root or SVM host sees the real CPUID (no
+SSE4.2/POPCNT overlay) and can execute the very instructions the emulator is
+meant to supply, so no firmware or OS-loader code may run outside the guest.
+The AMD-V guest runs the firmware's real-mode and protected-mode phases
 natively (AMD-V has no Unrestricted Guest restriction), so the VT-x
 VM86/nested-PM thunk model has no AMD-V counterpart; the shared emulator
 (SSE4.1/SSE4.2/POPCNT/XSAVE) is active from the first guest instruction.  The
 AMD-V-specific handoff work stays at ExitBootServices, inside the guest: the
 MADT CPU-set pin (`SvmEntryLaunchPinGuestCpuSet` - the ACPI tables do not exist
-at driver entry), the AP park and the S3 finalize.
+at driver entry), the AP park and the S3 finalize.  The gBS->ExitBootServices
+wrapper is installed in both back-ends only to record the handoff and run the
+post-EBS bookkeeping inside the guest; it never launches.  The old
+`PcdSse42HvLaunchAtEntry` PCD and the `-DeferredLaunch` test build are gone.
 
 On real silicon an SMI taken in VMX non-root is handled by SMM and RSM returns
-to the guest.  **Bochs cannot model that**: its RSM restore for an SMM entered
-from a VMX guest enables "VMX host mode" and then panics on its own CR0 check
-(`attempt to clear CR0.NE in vmx mode`).  SeaBIOS's USB-legacy INT 13h path
-takes SMIs, so the Bochs OHCI-USB rig arms (one `phase0-usb` probe and the two
-USB backing-file swap probes of the GPT/ESP job) boot a prod build with the
-launch deferred (`build-profiles.ps1 -DeferredLaunch`), while every ATA arm,
-the S3 arms and the local entry-time probes boot the shipped default.  Entry-
-time launch **over a USB disk is therefore not exercised in Bochs**; it is
-unproven until the board run (the emulator limitation is listed under "Known
-limitations" in section 8).
-
-`PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design for both back-ends:
-the BSP stays in VMX root (or SVM host) through the firmware boot and launches
-when the OS loader calls `ExitBootServices`.  The standard ExitBootServices
-notification is not sufficient: EDK2 queues it and dispatches it only when the
-TPL unwinds below `TPL_CALLBACK`, which does not happen on every
-firmware/loader combination.  The driver installs a thin wrapper in the
-`gBS->ExitBootServices` pointer, runs the deferred launch first — it is VMX
-instructions or the SVM capture, with no allocation, protocol call or
-memory-map key change — and then calls the firmware's own implementation.  The
-APs are brought up and parked in VMX non-root at driver entry; the BSP joins
-them at this point (`hw/platform/DxeMain.c`).  The EBS wrapper is installed in
-both modes and is one-shot: it never launches a second time.
+to the guest.  Bochs's RSM restore for an SMM entered from a VMX guest used to
+panic on its own CR0 check (`attempt to clear CR0.NE in vmx mode`): it left the
+saved CR0 as it was instead of setting CR0.PE/NE/PG like the SDM requires for a
+return to VMX operation.  Harness patch 0019 (`cpu/smm.cc`) fixes that
+(`hw/bochs/README.md` section 2), so the SeaBIOS USB-legacy SMIs are handled
+and the OHCI-USB rig arms boot the shipped entry-time driver like every other
+arm (`README.md` section 2.5).
 
 ### 4.5 Boot chain
 
@@ -773,9 +763,7 @@ BIOS POST
                       truncation, S3 arming, wrapper on gBS->ExitBootServices
   ->                bootmgfw.efi -> winload -> ntoskrnl
                       VMLAUNCH / VMRUN happens at driver entry on both
-                      back-ends (or inside the ExitBootServices wrapper with
-                      LaunchAtEntry=FALSE); everything from here on runs as a
-                      guest
+                      back-ends; everything from here on runs as a guest
 ```
 
 The DUET variant replaces the Clover stages with the DUET firmware volume and a
@@ -1099,7 +1087,7 @@ row can be Bochs-green and board-red (the boot KAT is `269/0` in Bochs and
 
 | What | Proven in emulation | Also on the board? |
 |---|---|---|
-| Intel VT-x boot: driver entry, KAT, deferred VMLAUNCH, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **partly** - driver entry and the KAT gate ran (`V60`); the launch is board-observed (†) |
+| Intel VT-x boot: driver entry, KAT, VMLAUNCH at driver entry, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **partly** - driver entry and the KAT gate ran (`V60`); the launch is board-observed (†) |
 | Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 269 passed / 0 failed, floor 265; guest self-test 15/0 in VMX non-root | **partly** - the KAT ran on the board and found the bad vector (`V60`) |
 | Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs and the required CI arms: Linux on both backends (`boot-linux-2cpu`, `boot-linux-amd`) and the 2-CPU Linux S3 arms (`boot-linux-s3`, `boot-linux-amd-s3`); the WinPE 25H2 2-CPU console + ladder passes all five stages on **both** WinPE cells.  The 2-CPU Linux arm is required | **no** |
 | GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** - no real ESP, and the installer has not run on the board |
@@ -1141,7 +1129,7 @@ Merom, where every SSE4.1/SSE4.2/POPCNT/XSAVE
 probe is emulated.  The verbose guest self-test runs in VMX non-root (its
 CPUID.0BH.1 expectation is derived from the published vCPU set - one vCPU
 means shift 0 - not hard-coded to 4), as do
-the deferred VMLAUNCH, the launcher's `Sse42HvDxe` CPUID vendor leaf and the
+the VMLAUNCH at driver entry, the launcher's `Sse42HvDxe` CPUID vendor leaf and the
 no-crash check.
 
 The root-mode busy-wait budgets (AP teardown, S3 park, ICR handshakes) calibrate
@@ -1197,7 +1185,7 @@ required `boot-linux-2cpu` job boots a real Linux 6.10.14 guest on 2 vCPUs.
 | DUET+CSM ATA probe, entry-time launch (the default) | the boot menu runs the BIOS INT 10h/INT 13h thunks as guests; `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
 | CPU-gate fault injection (`PcdSse42HvCpuGateFault` = 1..4) | each refusal/degrade branch executes; refusals show no VMXON, no VMCS, no KAT, no launch |
 | Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
-| Deferred-gate failtest (`PcdSse42HvTestForceRefuse=TRUE`, OVMF 2-vCPU) | the deferred final gate runs the fail-stop: `FAIL-CLOSED (deferred launch gate refused (final machine description))`, AP1 `leaving VMX operation (VMXOFF)`, `every launched AP left VMX`, BSP `POST 0xE3`; the launcher never gets control back (audit N-3) |
+| Launch-gate failtest (`PcdSse42HvTestForceRefuse=TRUE`, OVMF 2-vCPU) | the final launch gate runs the fail-stop: `FAIL-CLOSED (deferred launch gate refused (final machine description))`, AP1 `leaving VMX operation (VMXOFF)`, `every launched AP left VMX`, BSP `POST 0xE3`; the launcher never gets control back (audit N-3) |
 
 The `171/0` rows are the last recorded full-battery figures from the
 `fin`/`v57` runs; they are kept as history.  The current tree measures
@@ -1323,32 +1311,15 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   exposure in `hw/guest/Msr.c` and accepted on this CPU class.
 * **No VPID.**  Guest translations are not tagged; CR3 load/store exiting is
   requested, so every address-space switch is a VM exit (`hw/vmx/Vmx.c`).
-* **The half-armed edge if `ExitBootServices` is never called** (the
-  `PcdSse42HvLaunchAtEntry=FALSE` path only: with the shipped entry-time
-  default the BSP is already a guest).  The APs are already in VMX non-root at
-  driver entry, while the BSP is still native.  A loader that never calls
-  `ExitBootServices` leaves a split machine: native BSP, virtualized APs.  This
-  is fail-open and cannot be detected by a timer; it is documented in
-  `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
-* **Bochs cannot model SMM/RSM from a VMX guest.**  An SMI taken in VMX non-root
-  enters SMM and RSM restores the guest on silicon; Bochs's RSM enables "VMX
-  host mode" and then fails its own CR0 consistency check.  SeaBIOS's USB-legacy
-  INT 13h path takes SMIs, so a USB-disk boot with the entry-time launch wedges
-  in Bochs (the first SMM after VMLAUNCH; measured on the GPT/ESP swap probe).
-  The Bochs OHCI-USB rig arms therefore boot a prod build with the launch
-  deferred (`-DeferredLaunch`, `PcdSse42HvLaunchAtEntry=FALSE`); the shipped
-  default is unchanged and **entry-time launch + USB is unproven until the
-  board** (`README.md` §4.4).
-* **A refused/failed deferred launch is not the same edge.**  If the launch
-  fails (or a gate refuses) and any AP is already virtualized,
-  `Sse42HvRefuseOrFailStop` tears the APs down and POST-halts (0xE3) rather than
-  returning a split machine; only a machine with no AP launched continues
-  natively.  The final gate inside `Sse42HvDeferredLaunch` calls
-  `Sse42HvRefuseOrFailStop` itself, so an AP-virtualized machine POST-halts on
-  either refusal point.  The test-only `PcdSse42HvTestForceRefuse` injects
-  at the deferred gate (the entry-time gate does not shadow it) and the failtest
-  image proves the AP teardown + POST 0xE3 there; the shipped PCD value stays
-  FALSE.
+* **A refused/failed launch is not the same edge.**  If the launch fails (or a
+  gate refuses) and any AP is already virtualized, `Sse42HvRefuseOrFailStop`
+  tears the APs down and POST-halts (0xE3) rather than returning a split
+  machine; only a machine with no AP launched continues natively.  The final
+  gate inside `Sse42HvDeferredLaunch` calls `Sse42HvRefuseOrFailStop` itself,
+  so an AP-virtualized machine POST-halts on either refusal point.  The
+  test-only `PcdSse42HvTestForceRefuse` injects at the final gate and the
+  failtest image proves the AP teardown + POST 0xE3 there; the shipped PCD
+  value stays FALSE.
 * **Graphics-mode panic is best effort.**  The VBE query describes the mode the
   OS selected only when the firmware's real-mode BIOS is still callable; the GOP
   cache describes the mode at entry/ReadyToBoot and can be stale if the loader
@@ -1592,6 +1563,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-24 | task/no-ebs-launch | The ExitBootServices-deferred launch is removed: both back-ends launch at driver entry as the only launch point (the `PcdSse42HvLaunchAtEntry` PCD, its EBS launch trigger, the EBS notification fallback and the SVM timer quiesce are gone; the gBS->ExitBootServices wrapper only records the handoff and runs the post-EBS bookkeeping).  Bochs harness patch 0019 (`cpu/smm.cc`) makes RSM in VMX operation set CR0.PE/NE/PG for a guest-mode RSM too (SDM Vol. 3C), so the SeaBIOS USB-legacy SMIs no longer panic Bochs and the OHCI-USB rig arms boot the shipped entry-time driver - the `-DeferredLaunch` test build is gone (series 18 -> 19 patches, 48 files, 8001/22).  WinPE AMD-V cells time their post-EBS grace from the real `exit-summary why=ebs` and get 2700 s / a 70 min budget / 240 min job timeout (entry-time SVM boots the whole firmware as a guest: 7.5 M exits). |
 | 2026-12-24 | task/svm-entry | AMD-V entry-time launch: the SVM backend launches the BSP at driver entry like VT-x (`PcdSse42HvLaunchAtEntry=TRUE`), so the firmware and the Windows boot loader run as SVM guests with the emulator active from the first instruction - no Windows code in host mode.  The SVM launch VMCB takes the caller's own IDTR (`mSvmHostNmiSavedIdtr`), not the host NMI-gate table (which is the HOST IDT; the first guest timer interrupt had hit its `cli; hlt`).  The MADT CPU-set pin and the AP invariant run at ExitBootServices in the guest (`SvmEntryLaunchPinGuestCpuSet`; the MADT does not exist at driver entry), `SvmLaunchQuiesceTimer` only for the deferred (PCD FALSE) launch, and the guest-CPUID evidence is logged before the launch (so the EBS bookkeeping does not call the runtime SetVariable from the guest).  The AMD-V rig arms (Linux, Linux S3, two-model) are green; VT-x unchanged. |
 | 2026-12-23 | feature/entry-time-launch | Entry-time launch is the shipped default (`PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`, VT-x backend; the AMD-V backend keeps the ExitBootServices launch): the thunk guest models VM86 real mode and nested 32-bit protected mode, unpaged then paged (a `PG=1` transition commits the guest's own CR3 and CR4.PAE, and `PG=0` re-arms the illusion); the thunk-return RFLAGS is the guest's own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; the DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`.  The S3 PI resume and SVM rig arms stay green with the flip (guest init drains its console before S3; the S3 assertion takes the per-cycle ring-0 far-jump handover as the FACS-transfer evidence, because the 16-bit marker can interleave with the AP's UART output). |
 | 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |

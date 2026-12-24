@@ -2370,21 +2370,19 @@ The autotest builds are **test-only**: the release image is built without
 `NvfAutotest()`, and the job's `bootmenu-image` half is unchanged by them (the
 extra `.efi` files are added to the same artifact).
 
-**Bochs cannot model SMM/RSM from a VMX guest, so the three USB arms boot a
-deferred-launch driver.**  The shipped default launches the BSP at driver entry
-(`PcdSse42HvLaunchAtEntry=TRUE`, `README.md` §4.4).  SeaBIOS's USB-legacy INT
-13h path takes SMIs; an SMI taken in VMX non-root makes Bochs's RSM restore
-enable "VMX host mode" and then panic (`check_CR0(0x00010010): attempt to clear
-CR0.NE in vmx mode !`).  Measured on the swap probe: the guest wedges at 56 s
-with `VOLDIAG handles` as the last COM1 line, the emulator spins on
-`NOGUI ips = ~2.5G`, and no budget increase helps.  On silicon SMM/RSM is
-coherent, but the emulator cannot exercise it.  The three OHCI-USB arms
-(`phase0-usb`, `swap-forward`, `swap-reverse`) therefore boot the prod driver
-built by `build-profiles.ps1 -DeferredLaunch` (`out/deferred-efi/`, a
-**test-only** artifact, `PcdSse42HvLaunchAtEntry=FALSE`); the ATA arms of this
-job (and every other job) boot the shipped entry-time build, and the deferred
-image is the same source with that one PCD flipped.  **Entry-time launch over a
-USB disk is unproven** - it needs the board run.
+**Bochs SMM/RSM from a VMX guest: harness patch 0019 fixes it, so the three USB
+arms boot the shipped entry-time driver.**  The driver launches the BSP at
+driver entry on both back-ends and there is no deferred build (`README.md`
+§4.4).  SeaBIOS's USB-legacy INT 13h path takes SMIs; an SMI taken in VMX
+non-root enters SMM, and RSM must return to VMX operation with CR0.PE/NE/PG set
+(SDM Vol. 3C, RSM).  Bochs used to restore "VMX host mode" for a guest-mode RSM
+and then panic (`check_CR0(0x00010010): attempt to clear CR0.NE in vmx mode !`);
+measured on the swap probe: the guest wedged at 56 s with `VOLDIAG handles` as
+the last COM1 line and the emulator spun on `NOGUI ips = ~2.5G`.  Patch 0019
+(`cpu/smm.cc`) sets the three CR0 bits for a guest-mode RSM too, so the three
+OHCI-USB arms (`phase0-usb`, `swap-forward`, `swap-reverse`) boot the same
+`out/release-efi/` shipped entry-time driver as the ATA arms.  On silicon
+SMM/RSM is coherent; the patch is Bochs-only fidelity.
 
 The job is gating with no `continue-on-error`: a failure fails the required
 `rig` gate.  The arm timings on a green tip: phase0 ATA 25.4 s, phase0 USB
