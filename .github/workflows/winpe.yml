@@ -392,10 +392,13 @@ jobs:
     name: build WinPE from the ADK and boot it in Bochs (Windows, in-job only)
     needs: [bochs, firmware, bootmenu-image]
     runs-on: windows-2025
-    # Two boots now: the OVMF WinPE arm (budget 35 min by default) and the
-    # boot-menu arm (budget 25 min by default).  120 min leaves room for the
-    # ADK install, the media build and both budgets.
-    timeout-minutes: 120
+    # Four required WinPE cells (VT-x + AMD-V, ramdisk + flat).  With the
+    # entry-time launch (no EBS deferral) the AMD-V cells run the whole firmware
+    # and boot manager as SVM guests in Bochs: ~7.5 M #VMEXITs, measured 1530 s
+    # just to reach the kernel, so their post-EBS grace is 2700 s and the 2-CPU
+    # budget 70 min.  240 min leaves room for the ADK install, the media build
+    # and the four cells.
+    timeout-minutes: 240
 
     env:
       # Everything the image touches lives under the job's temp dir and is
@@ -433,7 +436,7 @@ jobs:
       # vCPU; 30 min covers boot + the post-EBS console grace, and the job's
       # 120-minute timeout is the hard cap.  Both merged cells are REQUIRED: a
       # timeout fails the cell, it is never skipped.
-      WINPE_2CPU_BUDGET_MINUTES: '30'
+      WINPE_2CPU_BUDGET_MINUTES: '45'
       # The virtio-gpu S3 device (patch 0018 + the viogpudo vendor driver),
       # enabled in both merged WinPE S3 cells with BX_VIRTIO_GPU=1.  The ISO is
       # the kubevirt-pinned virtio-win 0.1.266 build on the GCS mirror; the
@@ -447,7 +450,7 @@ jobs:
       # SetSuspendState) needs minutes more; 20 min is the ceiling for the
       # ladder's share of the merged cell's budget, and the guest's own markers
       # are the stop evidence.
-      WINPE_VGPU_BUDGET_MINUTES: '20'
+      WINPE_VGPU_BUDGET_MINUTES: '25'
 
     steps:
       - name: Check out the pushed commit
@@ -3222,16 +3225,22 @@ jobs:
                -PassThru -WindowStyle Hidden
           $stopWhy = 'budget'
           $poll = 0
-          # The driver's EBS/handoff line ('SVM: ExitBootServices handoff') is
-          # launch evidence, NOT a stop condition: the guest keeps running for
-          # minutes after EBS and the ladder needs the whole post-EBS window for
-          # its three S3 cycles.  Stop at the END of the ladder -
-          # VGPU-LADDER-DONE, or the cycle-3 VGPU-AFTER-SLEEP fallback, from
-          # COM2 OR the disk journal (the primary channel; COM2 is best-effort
-          # on this media) - a definitive boot death, the widened post-EBS
-          # grace, or the budget.  The guest's disk marker is ASSERTION
-          # evidence only: it is written BEFORE the ladder, so stopping on it
-          # would cut the S3 cycles off (same rule as the VT-x merged cell).
+          # The EBS marker is 'exit-summary why=ebs' - the bookkeeping line the
+          # gBS->ExitBootServices wrapper prints at the REAL handoff (the same
+          # marker the VT-x cells use).  'SVM: ExitBootServices handoff' is the
+          # launch-evidence line: with the entry-time launch it is printed at
+          # DRIVER ENTRY, so using it as the EBS marker started the grace timer
+          # at driver entry and cut the boot at 1500 s while the guest was still
+          # booting (measured 2026-12-24: kernel first #UD at +1388 s, cut at
+          # +1531 s).  The guest keeps running for minutes after EBS and the
+          # ladder needs the whole post-EBS window for its three S3 cycles.
+          # Stop at the END of the ladder - VGPU-LADDER-DONE, or the cycle-3
+          # VGPU-AFTER-SLEEP fallback, from COM2 OR the disk journal (the
+          # primary channel; COM2 is best-effort on this media) - a definitive
+          # boot death, the widened post-EBS grace, or the budget.  The guest's
+          # disk marker is ASSERTION evidence only: it is written BEFORE the
+          # ladder, so stopping on it would cut the S3 cycles off (same rule as
+          # the VT-x merged cell).
           $ebsAt   = $null
           $ladderDone = $false
           $lateAt = $null
@@ -3244,7 +3253,7 @@ jobs:
             $elapsed = [int]$sw.Elapsed.TotalSeconds
             if ($elapsed -ge $budget) { $stopWhy = 'budget'; break }
             $c2 = Read-Shared $com2
-            if ($null -eq $ebsAt -and $c2 -match 'SVM: ExitBootServices handoff') {
+            if ($null -eq $ebsAt -and $c2 -match 'exit-summary why=ebs') {
               $ebsAt  = $sw.Elapsed.TotalSeconds
               Write-Output ("+{0:N0} s: 2-CPU SVM EBS handoff seen - running out the console grace" -f $sw.Elapsed.TotalSeconds)
             }
@@ -3884,7 +3893,7 @@ jobs:
             if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
             # Post-handoff grace, widened for the ladder (a real SetSuspendState
             # needs minutes; the old separate arm budgeted 20 min for it alone).
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 1500)) { $stopWhy = "ebs+1500s"; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 2700)) { $stopWhy = "ebs+2700s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
@@ -4372,7 +4381,7 @@ jobs:
             if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
             # Post-handoff grace, widened for the ladder (a real SetSuspendState
             # needs minutes; the old separate arm budgeted 20 min for it alone).
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 1500)) { $stopWhy = "ebs+1500s"; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 2700)) { $stopWhy = "ebs+2700s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
