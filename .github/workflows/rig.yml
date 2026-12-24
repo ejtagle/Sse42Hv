@@ -1229,7 +1229,7 @@ jobs:
           Need $i2 'Intel: the launch is VT-x'          '\[Sse42Hv\] backend: launch SELECTED=VMX'
           Need $i2 'Intel: KAT battery completed'       '\[KAT\] === Summary: \d+ passed, 0 failed ==='
           Need $i2 'Intel: VMX initialisation'          '\[Sse42Hv\] initialising VMX'
-          Need $i2 'Intel: deferred VMLAUNCH'           'launching BSP guest \(VMLAUNCH, deferred\)'
+          Need $i2 'Intel: launch at driver entry'       'launching BSP guest \(VMLAUNCH\)'
           Need $i2 'Intel: ExitBootServices bookkeeping' 'ExitBootServices: host state is in reserved memory'
           Need $i1 'Intel: guest workload finished'     'CI-LAUNCHER: guest workload done'
           Need $i2 'Intel: SVM entry counter is zero'    'SELECTED=VMX VMX-entry-calls=\d+ SVM-entry-calls=0'
@@ -1264,7 +1264,7 @@ jobs:
           Need $a2 'AMD: the backend installed'         'the SVM backend is INSTALLED'
           Need $a2 'AMD: deferred launch armed'         'SVM: deferred launch ARMED'
           Need $a2 'AMD: host identity map proved'      'SVM identity map: PASS'
-          Need $a2 'AMD: ExitBootServices handoff'      'SVM: ExitBootServices handoff'
+          Need $a2 'AMD: ExitBootServices handoff'      'exit-summary why=ebs'
           # WHY NOT "SVM: deferred launch returned SUCCESS": on the AMD path the
           # guest IS the launcher.  hw/ci/launcher/CiLauncher.c prints "guest
           # workload done - halting" and then CpuDeadLoop()s, and this arm kills
