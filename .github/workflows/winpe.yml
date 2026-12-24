@@ -3388,7 +3388,7 @@ jobs:
             if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED|CPU0 guest SHUTDOWN') { $stopWhy = 'boot-death'; break }
             # Post-handoff grace, widened for the ladder (a real SetSuspendState
             # needs minutes).
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 1500)) { $stopWhy = "ebs+1500s"; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 2700)) { $stopWhy = "ebs+2700s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU SVM booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
@@ -3893,7 +3893,7 @@ jobs:
             if ($c2 -match 'STOP-UNWIND REFUSED|FAIL-CLOSED') { $stopWhy = 'boot-death'; break }
             # Post-handoff grace, widened for the ladder (a real SetSuspendState
             # needs minutes; the old separate arm budgeted 20 min for it alone).
-            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 2700)) { $stopWhy = "ebs+2700s"; break }
+            if (($null -ne $ebsAt) -and (($sw.Elapsed.TotalSeconds - $ebsAt) -ge 1500)) { $stopWhy = "ebs+1500s"; break }
             if ((($poll % 12) -eq 0)) {
               Write-Output ("+{0:N0} s: 2-CPU VT-x booting, COM2={1} B, stop={2}" -f `
                 $sw.Elapsed.TotalSeconds, $(if (Test-Path $com2) { (Get-Item $com2).Length } else { 0 }), $stopWhy)
