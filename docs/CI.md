@@ -2347,7 +2347,7 @@ on ATA and then through an OHCI USB disk:
 | arm | configuration | what it asserts |
 |---|---|---|
 | Phase 0, ATA | GPT image with a FAT32 ESP as `ata0-master` (drive `0x80`), `slot1=pcivga` | `SSE42HV-BOOTMENU: begin`, `driver ACTIVE - KAT passed`: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> the menu, with **no stick** |
-| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers **through the other transport**.  The `bochs` job now builds UHCI/OHCI/EHCI and proves the models in the binary at startup, so this arm runs without `--allow-skip`: if the image cannot boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs exit code and the USB/log lines it did see - never a pass and never a silent skip.  Measured. |
+| Phase 0, USB | an image with the same ESP content (`esp32-usb.img`) built with the **deferred-launch** prod driver (`-DeferredLaunch`, see below) as an **OHCI USB disk**, both ATA channels disabled | the same two markers **through the other transport**.  The `bochs` job now builds UHCI/OHCI/EHCI and proves the models in the binary at startup, so this arm runs without `--allow-skip`: if the image cannot boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs exit code and the USB/log lines it did see - never a pass and never a silent skip.  Measured. |
 | install | the release-candidate stick (a **test-only** build with `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`) as the boot disk, a GPT disk whose ESP is ready but whose MBR code area is zeroes on `ata1-master` | `autotest install verified=1`; the scan refuses the stick (MBR) and installs to the GPT disk |
 | structural | `mkgptdisk.py --verify --require installed` | the firmware wrote the **committed** 446 stage-1 bytes, the ESP VBR with `BPB_HiddSec == StartLBA`, and the four files; the GPT CRCs still verify |
 | installed boot | the installed disk alone as `ata0-master` | `begin` + `driver ACTIVE - KAT passed` + `stage1=0 vbr=0 files=0`: the disk boots the chain **and** the installer is idempotent |
@@ -2369,6 +2369,22 @@ The autotest builds are **test-only**: the release image is built without
 `-Defines`, so it does not contain `InstallAutotest()`, `ConfigAutotest()` or
 `NvfAutotest()`, and the job's `bootmenu-image` half is unchanged by them (the
 extra `.efi` files are added to the same artifact).
+
+**Bochs cannot model SMM/RSM from a VMX guest, so the three USB arms boot a
+deferred-launch driver.**  The shipped default launches the BSP at driver entry
+(`PcdSse42HvLaunchAtEntry=TRUE`, `README.md` §4.4).  SeaBIOS's USB-legacy INT
+13h path takes SMIs; an SMI taken in VMX non-root makes Bochs's RSM restore
+enable "VMX host mode" and then panic (`check_CR0(0x00010010): attempt to clear
+CR0.NE in vmx mode !`).  Measured on the swap probe: the guest wedges at 56 s
+with `VOLDIAG handles` as the last COM1 line, the emulator spins on
+`NOGUI ips = ~2.5G`, and no budget increase helps.  On silicon SMM/RSM is
+coherent, but the emulator cannot exercise it.  The three OHCI-USB arms
+(`phase0-usb`, `swap-forward`, `swap-reverse`) therefore boot the prod driver
+built by `build-profiles.ps1 -DeferredLaunch` (`out/deferred-efi/`, a
+**test-only** artifact, `PcdSse42HvLaunchAtEntry=FALSE`); the ATA arms of this
+job (and every other job) boot the shipped entry-time build, and the deferred
+image is the same source with that one PCD flipped.  **Entry-time launch over a
+USB disk is unproven** - it needs the board run.
 
 The job is gating with no `continue-on-error`: a failure fails the required
 `rig` gate.  The arm timings on a green tip: phase0 ATA 25.4 s, phase0 USB
@@ -2530,7 +2546,9 @@ release-candidate bytes and the same `bochs-patched` artifact):
 
 Both images are built by `mk_bootusb.py` to the **same geometry** (same size,
 same partition start), so the only thing changing under the guest is content;
-the arm checks that equality.
+the arm checks that equality.  They embed the deferred-launch prod driver
+(`-DeferredLaunch`) for the Bochs SMM/RSM reason given in "The GPT/ESP install
+arm" above.
 
 After the deep rescan (Windows host, release-candidate menu, profile
 `core2_penryn_t9600`):

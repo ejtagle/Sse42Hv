@@ -725,6 +725,18 @@ the ExitBootServices wrapper below (`SvmDeferredLaunch`): its launch, S3 and
 SIPI state is built for that handoff.  On an AuthenticAMD CPU the same image
 therefore keeps the deferred launch even with the PCD TRUE.
 
+On real silicon an SMI taken in VMX non-root is handled by SMM and RSM returns
+to the guest.  **Bochs cannot model that**: its RSM restore for an SMM entered
+from a VMX guest enables "VMX host mode" and then panics on its own CR0 check
+(`attempt to clear CR0.NE in vmx mode`).  SeaBIOS's USB-legacy INT 13h path
+takes SMIs, so the Bochs OHCI-USB rig arms (one `phase0-usb` probe and the two
+USB backing-file swap probes of the GPT/ESP job) boot a prod build with the
+launch deferred (`build-profiles.ps1 -DeferredLaunch`), while every ATA arm,
+the S3 arms and the local entry-time probes boot the shipped default.  Entry-
+time launch **over a USB disk is therefore not exercised in Bochs**; it is
+unproven until the board run (the emulator limitation is listed under "Known
+limitations" in section 8).
+
 `PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design: the BSP stays in VMX
 root through the firmware boot and launches when the OS loader calls
 `ExitBootServices`.  The standard ExitBootServices notification is not
@@ -1305,11 +1317,22 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   exposure in `hw/guest/Msr.c` and accepted on this CPU class.
 * **No VPID.**  Guest translations are not tagged; CR3 load/store exiting is
   requested, so every address-space switch is a VM exit (`hw/vmx/Vmx.c`).
-* **The half-armed edge if `ExitBootServices` is never called.**  The APs are
-  already in VMX non-root at driver entry, while the BSP is still native.  A
-  loader that never calls `ExitBootServices` leaves a split machine: native BSP,
-  virtualized APs.  This is fail-open and cannot be detected by a timer; it is
-  documented in `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
+* **The half-armed edge if `ExitBootServices` is never called** (the
+  `PcdSse42HvLaunchAtEntry=FALSE` path only: with the shipped entry-time
+  default the BSP is already a guest).  The APs are already in VMX non-root at
+  driver entry, while the BSP is still native.  A loader that never calls
+  `ExitBootServices` leaves a split machine: native BSP, virtualized APs.  This
+  is fail-open and cannot be detected by a timer; it is documented in
+  `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
+* **Bochs cannot model SMM/RSM from a VMX guest.**  An SMI taken in VMX non-root
+  enters SMM and RSM restores the guest on silicon; Bochs's RSM enables "VMX
+  host mode" and then fails its own CR0 consistency check.  SeaBIOS's USB-legacy
+  INT 13h path takes SMIs, so a USB-disk boot with the entry-time launch wedges
+  in Bochs (the first SMM after VMLAUNCH; measured on the GPT/ESP swap probe).
+  The Bochs OHCI-USB rig arms therefore boot a prod build with the launch
+  deferred (`-DeferredLaunch`, `PcdSse42HvLaunchAtEntry=FALSE`); the shipped
+  default is unchanged and **entry-time launch + USB is unproven until the
+  board** (`README.md` §4.4).
 * **A refused/failed deferred launch is not the same edge.**  If the launch
   fails (or a gate refuses) and any AP is already virtualized,
   `Sse42HvRefuseOrFailStop` tears the APs down and POST-halts (0xE3) rather than

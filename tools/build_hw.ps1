@@ -34,10 +34,9 @@ param(
     [string]$Repo = "C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\Sse42HvDxe_hw",
     [switch]$SkipBusyCheck,
     #
-    # 2026-12-06: nested protected mode inside the firmware thunk
-    # (PcdSse42HvThunkNestedPm) and the entry-time launch it is meant to make
-    # possible.  Both default FALSE so every existing profile builds exactly
-    # what it built before; the DUET+CSM entry probe passes both.
+    # Compatibility switches from the 2026-12-06 bring-up.  PcdSse42HvThunkNestedPm
+    # and PcdSse42HvLaunchAtEntry are TRUE in the shipped defaults now (entry-time
+    # launch on the VT-x backend), so these switches no longer change the PCDs.
     #
     [switch]$NestedPm,
     [switch]$EntryLaunch

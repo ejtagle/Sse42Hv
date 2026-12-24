@@ -2593,6 +2593,27 @@ jobs:
             -OutDir out/gate-fail-efi -Profiles prod `
             -OutputDirName Sse42HvGateFail -CpuGateFault 1
 
+      # ------------------------------------------------------------------
+      # TEST ONLY: the same prod profile with PcdSse42HvLaunchAtEntry=FALSE
+      # (the ExitBootServices launch).  Bochs's RSM cannot restore an SMM
+      # entered from VMX guest mode: it enables "VMX host mode" and then
+      # panics with "attempt to clear CR0.NE in vmx mode".  SeaBIOS's
+      # USB-legacy INT 13h path takes SMIs, so the OHCI-USB arms of the
+      # GPT/ESP job (phase0-usb and the two USB backing-file swap probes)
+      # boot this deferred-launch build - the configuration Bochs can model.
+      # The ATA arms of that job, and every other job, boot the shipped
+      # entry-time default.  This is never a shipped image.
+      # ------------------------------------------------------------------
+      - name: Build the Bochs-USB deferred-launch driver (TEST ONLY)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/deferred-efi -Profiles prod -DeferredLaunch `
+            -OutputDirName Sse42HvDeferred
+
       - name: Build the boot manager
         shell: pwsh
         run: |
@@ -2692,8 +2713,8 @@ jobs:
         run: |
           $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           ./.github/scripts/assert-isa.ps1 `
-            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi","out/gate-fail-efi/Sse42HvDxe_prod.efi" `
-            -MapRoot "out/release-efi","out/bootusb","out/gate-fail-efi" `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi","out/gate-fail-efi/Sse42HvDxe_prod.efi","out/deferred-efi/Sse42HvDxe_prod.efi" `
+            -MapRoot "out/release-efi","out/bootusb","out/gate-fail-efi","out/deferred-efi" `
             -GuestProbes
 
       - name: Assemble and verify the release-candidate image
@@ -2790,6 +2811,7 @@ jobs:
             out/bootusb_verify.json
             out/release-efi/
             out/gate-fail-efi/
+            out/deferred-efi/
             out/bootusb/
             out/gpt-autotest1/
             out/gpt-autotest2/
@@ -3697,10 +3719,22 @@ jobs:
         run: |
           set -euo pipefail
           DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
+          #
+          # Bochs cannot restore an SMM entered from VMX guest mode, and
+          # SeaBIOS's USB-legacy INT 13h path takes SMIs.  The OHCI-USB arms
+          # of this job (phase0-usb and the two backing-file swap probes) boot
+          # the prod driver built with PcdSse42HvLaunchAtEntry=FALSE - the
+          # deferred launch the emulator can model (bootmenu-image job,
+          # -DeferredLaunch).  The ATA arms of this job boot the shipped
+          # entry-time default.
+          #
+          USB_DRIVER=rig/bootusb/deferred-efi/Sse42HvDxe_prod.efi
           MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
           mkdir -p rig/gpt
           python3 hw/install/mkgptdisk.py --out rig/gpt/esp32.img \
             --driver "$DRIVER" --bootmenu "$MENU" --json rig/gpt/esp32.json
+          python3 hw/install/mkgptdisk.py --out rig/gpt/esp32-usb.img \
+            --driver "$USB_DRIVER" --bootmenu "$MENU" --json rig/gpt/esp32-usb.json
           python3 hw/install/mkgptdisk.py --out rig/gpt/target.img \
             --driver "$DRIVER" --bootmenu "$MENU" --zero-stage1 --json rig/gpt/target.json
           python3 hw/install/mkgptdisk.py --out rig/gpt/target16.img --fat16 \
@@ -3789,16 +3823,19 @@ jobs:
         run: |
           set -euo pipefail
           DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
+          # The OHCI-USB swap arms run the deferred-launch prod driver (the
+          # Bochs SMM/RSM reason is in the GPT disks step above).
+          USB_DRIVER=rig/bootusb/deferred-efi/Sse42HvDxe_prod.efi
           MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
           PAYLOAD=rig/bootusb/bootusb/Sse42HvProbePayload.efi
           mkdir -p rig/swap
           # The "hypervisor stick": the shipped image shape, whose only EFI
           # file is the menu itself (the menu skips that as self, entries=0).
-          python3 hw/release/mk_bootusb.py --driver "$DRIVER" --bootmenu "$MENU" \
+          python3 hw/release/mk_bootusb.py --driver "$USB_DRIVER" --bootmenu "$MENU" \
             --label SSE42HV --out rig/swap/stick-empty.img --json rig/swap/stick-empty.json
           # The "installer/payload stick": one extra root candidate
           # (\shellx64.efi), which the menu lists as entry 1.
-          python3 hw/release/mk_bootusb.py --driver "$DRIVER" --bootmenu "$MENU" \
+          python3 hw/release/mk_bootusb.py --driver "$USB_DRIVER" --bootmenu "$MENU" \
             --label INSTALL --extra "\shellx64.efi=$PAYLOAD" \
             --out rig/swap/stick-payload.img --json rig/swap/stick-payload.json
           # Same geometry is part of the experiment: the USB disk's size must
@@ -3860,7 +3897,7 @@ jobs:
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
-            --stick rig/gpt/esp32.img --usb \
+            --stick rig/gpt/esp32-usb.img --usb \
             --out-dir rig/gpt --tag phase0-usb --seconds 300 \
             --stop-on 'no bootable media' \
             --require 'SSE42HV-BOOTMENU: begin' \
