@@ -992,9 +992,26 @@ SvmLaunchGuestPrepare (
   AsmReadGdtr (&Descriptor);
   Vmcb->Save.Gdtr.Limit = Descriptor.Limit;
   Vmcb->Save.Gdtr.Base  = Descriptor.Base;
-  AsmReadIdtr (&Descriptor);
-  Vmcb->Save.Idtr.Limit = Descriptor.Limit;
-  Vmcb->Save.Idtr.Base  = Descriptor.Base;
+  //
+  // The guest IDTR is the IDT the caller was running on - NOT the host NMI
+  // gate table SvmHostInstallNmiGate() loaded into the live IDTR just before
+  // this capture.  The gate table is the HOST IDT (HSAVE.IDTR at VMRUN) and
+  // every vector in it but NMI is the fail-closed halt gate, so a guest that
+  // took an interrupt on it would execute cli; hlt at
+  // AsmSvmHostUnexpectedGate instead of the firmware's handler (measured on
+  // the entry-time AMD launch: the first #VMEXIT was an HLT at the unexpected
+  // gate, right after the firmware's first timer interrupt).  Restore the
+  // pre-gate IDTR SvmHostInstallNmiGate() saved.  When the gate could not be
+  // installed the live IDTR is the caller's and is used as it is.
+  //
+  if (mSvmHostNmiReady) {
+    Vmcb->Save.Idtr.Limit = mSvmHostNmiSavedIdtr.Limit;
+    Vmcb->Save.Idtr.Base  = mSvmHostNmiSavedIdtr.Base;
+  } else {
+    AsmReadIdtr (&Descriptor);
+    Vmcb->Save.Idtr.Limit = Descriptor.Limit;
+    Vmcb->Save.Idtr.Base  = Descriptor.Base;
+  }
 
   TrSelector = AsmReadTr ();
   {
