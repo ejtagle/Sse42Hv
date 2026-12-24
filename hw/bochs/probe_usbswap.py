@@ -455,6 +455,7 @@ def main(argv=None):
     boot_seen = False
     failures = []
     attempt = 0
+    swap_wait_s = 0.0
 
     with open(stdout, "w", encoding="utf-8") as out_handle, \
             open(stderr, "w", encoding="utf-8") as err_handle:

@@ -17128,6 +17128,56 @@ VmxExitDispatch (
   {
     EXIT_ACTION  Action;
     BOOLEAN      EntryInfoArmedThisExit = FALSE;
+    BOOLEAN      ThunkRsmRecovered = FALSE;
+
+    //
+    // A guest-mode RSM can restore a 16-bit real-mode context.  SeaBIOS's
+    // call32_smm RETURNID does exactly that: the SMM handler copies the
+    // backup2 state it saved at ENTERID and points EIP at the 16-bit epilogue.
+    // Bochs resumes it with CR0.PE=0, but the hypervisor's ThunkPm flag still
+    // describes the nested protected-mode phase that was interrupted.  The
+    // first VM exit after RSM would therefore be decoded as a protected-mode
+    // fault and re-enter the same loop (measured: repeated #DE at 0xDAA6).
+    //
+    // Detect that mode change on the first exit and re-enter the outer thunk
+    // as VM86 at the restored CS:IP.  VmxReenterThunkVm86 is the same routine
+    // the CR0 handler uses for nested-PM -> VM86; here the transition happened
+    // inside SMM, so no CR0 VM exit announced it.  Retrying the faulting
+    // instruction in VM86 lets the normal VM86 exception path service it.
+    //
+    {
+      UINTN            RsmCpu = VmxGetCurrentCpuIndex ();
+
+      if (RsmCpu < SSE42HV_MAX_VCPU) {
+        VMX_CPU_CONTEXT  *RsmCtx = &gVmxContext[RsmCpu];
+        UINTN             RsmCr0 = 0;
+
+        if (RsmCtx->ThunkGuest && RsmCtx->ThunkPm &&
+            !RsmCtx->GuestVm86Mode &&
+            (VmxRead (VMCS_GUEST_CR0, &RsmCr0) == EFI_SUCCESS) &&
+            ((RsmCr0 & CR0_PE) == 0)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] thunk: RSM returned to real mode at rip=0x%lx "
+                  "(cr0=0x%lx, reason=%u) - re-entering VM86\n",
+                  (UINT64)gGuestCurrent->OrigRip, (UINT64)RsmCr0,
+                  (UINT32)Basic));
+          if (EFI_ERROR (VmxReenterThunkVm86 (
+                           RsmCpu, (UINT64)gGuestCurrent->OrigRip,
+                           (UINT64)RsmCr0))) {
+            VmxThunkRejectLoud (RsmCpu,
+                                "RSM return to real mode is not representable "
+                                "in VM86",
+                                gGuestCurrent->OrigRip, (UINT64)RsmCr0);
+            Action = ExitActionHalt;
+          } else {
+            Action = ExitActionResume;
+          }
+          ThunkRsmRecovered = TRUE;
+        }
+      }
+    }
+
+    if (!ThunkRsmRecovered) {
 
     //
     // GPR bracket (campaign "impossible 0xFF"): snapshot all guest GPRs and the
@@ -17600,6 +17650,7 @@ VmxExitDispatch (
         break;
     }
     VMX_BENCH_STOP (VmxBenchSlotHandler);
+    }
 
     //
     // Single write-back point for guest RIP/RFLAGS/RSP (V30-F invariant).
@@ -18027,4 +18078,3 @@ VmxExitDispatch (
     return Action;
   }
 }
-
