@@ -1,8 +1,43 @@
 diff --git a/bochs/cpu/smm.cc b/bochs/cpu/smm.cc
-index 5705bec..d1001af 100644
+index 5705bec..d195411 100644
 --- a/bochs/cpu/smm.cc
 +++ b/bochs/cpu/smm.cc
-@@ -718,8 +718,26 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
+@@ -29,6 +29,9 @@
+ #if BX_SUPPORT_SVM
+ #include "svm.h"
+ #endif
++#if BX_SUPPORT_VMX
++#include "vmx.h"
++#endif
+ 
+ #if BX_CPU_LEVEL >= 3
+ 
+@@ -95,6 +98,24 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RSM(bxInstruction_c *i)
+     shutdown();
+   }
+ 
++#if BX_SUPPORT_VMX
++  //
++  // A guest-mode RSM can return to real mode while the VMM's software thunk
++  // state still describes the interrupted nested protected-mode phase.
++  // Force one VM exit at the restored RIP before executing anything, so the
++  // VMM can re-enter VM86 at the correct continuation point.  The VMM treats
++  // this synthetic VMCALL as an internal notification: the VMCALL #UD path
++  // is never entered when the real-mode return is detected.
++  //
++  if (BX_CPU_THIS_PTR in_vmx && BX_CPU_THIS_PTR in_vmx_guest &&
++      !BX_CPU_THIS_PTR cr0.get_PE()) {
++    BX_INFO(("RSM: guest returned to real mode at rip=0x%llx - forcing a VM exit",
++             (unsigned long long) RIP));
++    BX_CPU_THIS_PTR prev_rip = RIP;
++    VMexit(VMX_VMEXIT_VMCALL, 0);
++  }
++#endif
++
+   // debug(RIP);
+ 
+   BX_NEXT_TRACE(i);
+@@ -718,8 +739,26 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
      BX_CPU_THIS_PTR in_vmx_guest = BX_CPU_THIS_PTR in_smm_vmx_guest;
      BX_INFO(("SMM Restore: enable VMX %s mode", BX_CPU_THIS_PTR in_vmx_guest ? "guest" : "host"));
  
@@ -31,7 +66,7 @@ index 5705bec..d1001af 100644
          BX_PANIC(("SMM restore: CR0 state is corrupted in restore image !"));
  
          smm_state->cr0.set_PG(1); // set CR0.PG, CR0.NE and CR0.PE
-@@ -742,11 +760,22 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
+@@ -742,11 +781,22 @@ bool BX_CPU_C::resume_from_system_management_mode(BX_SMM_State *smm_state)
    BX_CPU_THIS_PTR efer.set32(smm_state->efer.get32());
  #endif
  

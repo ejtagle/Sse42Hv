@@ -17151,11 +17151,13 @@ VmxExitDispatch (
       if (RsmCpu < SSE42HV_MAX_VCPU) {
         VMX_CPU_CONTEXT  *RsmCtx = &gVmxContext[RsmCpu];
         UINTN             RsmCr0 = 0;
+        UINTN             RsmRsp = 0;
 
         if (RsmCtx->ThunkGuest && RsmCtx->ThunkPm &&
             !RsmCtx->GuestVm86Mode &&
             (VmxRead (VMCS_GUEST_CR0, &RsmCr0) == EFI_SUCCESS) &&
             ((RsmCr0 & CR0_PE) == 0)) {
+          (VOID)VmxRead (VMCS_GUEST_RSP, &RsmRsp);
           DEBUG ((DEBUG_ERROR,
                   "[Sse42Hv] thunk: RSM returned to real mode at rip=0x%lx "
                   "(cr0=0x%lx, reason=%u) - re-entering VM86\n",
@@ -17170,6 +17172,16 @@ VmxExitDispatch (
                                 gGuestCurrent->OrigRip, (UINT64)RsmCr0);
             Action = ExitActionHalt;
           } else {
+            //
+            // The SMM context is real-mode code compiled with 32-bit stack
+            // arithmetic: ESP was flattened with SS<<4 at SMI entry, so its
+            // high 16 bits are part of the address.  VmxReenterThunkVm86 is
+            // written for an ordinary firmware thunk (16-bit SP) and masks
+            // RSP to 0xffff.  Preserve the restored flat ESP here.
+            //
+            RsmRsp &= ~(UINTN)1;
+            (VOID)VmxWrite (VMCS_GUEST_RSP, RsmRsp);
+            gGuestCurrent->OrigRsp = (UINT64)RsmRsp;
             Action = ExitActionResume;
           }
           ThunkRsmRecovered = TRUE;
