@@ -1357,9 +1357,16 @@ SvmEntryLaunchPinGuestCpuSet (
 }
 
 /**
-  The deferred launch.  Called from the gBS->ExitBootServices wrapper with boot
-  services still usable, or from the notification fallback after they are not:
-  nothing here allocates, opens a protocol or calls a boot service.
+  The SVM capture-and-launch.  Called from the gBS->ExitBootServices wrapper
+  with boot services still usable, or from the notification fallback after they
+  are not: nothing here allocates, opens a protocol or calls a boot service.
+
+  With the shipped default (PcdSse42HvLaunchAtEntry=TRUE) it is called at
+  driver entry instead, from the AMD-V gate, so the guest starts at the
+  instruction after the call and the firmware (and the OS loader) runs under
+  SVM from the first instruction.  The MADT CPU-set pin and the AP invariant
+  then cannot run here (the ACPI tables are published later by BDS): they run
+  at ExitBootServices, in the guest (SvmEntryLaunchPinGuestCpuSet).
 **/
 EFI_STATUS
 SvmDeferredLaunch (

@@ -5316,8 +5316,11 @@ Sse42HvDxeEntryFromCopy (
     // usable and before any AP is parked.  Everything below this point is the
     // VT-x machine model (VmxHostPrepare, VMCS host fields, VMXON/VMLAUNCH, the
     // AP SIPI machine, VmxTeardown); none of it may execute on a K8/K10, and a
-    // VMX instruction there would be a #UD at best.  The guest is launched from
-    // the shared ExitBootServices trigger, exactly like VT-x.
+    // VMX instruction there would be a #UD at best.  With
+    // PcdSse42HvLaunchAtEntry=TRUE (the default) the guest is launched HERE, at
+    // driver entry, through the shared Sse42HvDeferredLaunch() SVM branch (the
+    // same launch point as VT-x); with FALSE it stays the ExitBootServices
+    // capture.
     //
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] entry: AMD-V (SVM) backend installed - returning before "
