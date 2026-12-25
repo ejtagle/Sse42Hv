@@ -1,0 +1,37 @@
+name: seabios-nosmm-test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch and build SeaBIOS 1.16 without the SMM call32 trampoline
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch rel-1.16.0 https://github.com/coreboot/seabios.git seabios-src
+          test "$(git -C seabios-src rev-parse HEAD)" = "d239552ce7220e448ae81f41515138f7b9e3c4db"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("seabios-src/src/Kconfig")
+          s = p.read_text()
+          old = "    config CALL32_SMM\n        bool\n        depends on USE_SMM\n        default y\n"
+          new = "    config CALL32_SMM\n        bool\n        depends on USE_SMM\n        default n\n"
+          if s.count(old) != 1:
+              raise SystemExit("CALL32_SMM Kconfig block was not unique")
+          p.write_text(s.replace(old, new))
+          PY
+          make -C seabios-src -j"$(nproc)"
+          mkdir -p seabios-nosmm
+          cp seabios-src/out/bios.bin seabios-nosmm/bios.bin
+          ls -l seabios-nosmm/bios.bin
+          sha256sum seabios-nosmm/bios.bin
+
+      - name: Upload the test ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: seabios-nosmm
+          path: seabios-nosmm/bios.bin
+          if-no-files-found: error
