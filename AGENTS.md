@@ -264,13 +264,17 @@ are history, and a moved file's name alone identifies it.
 
 - Bochs' USB BOT model stalls, so the full `[U]` deep rescan cannot run there
   (`hw/duet/README.md`; `docs/CAPABILITIES.md`, "the `usbswap` race").
-- Bochs' SMM/RSM VMX-restore path kills the USB boot path with an entry-time
-  launch (the RSM restore enables "VMX host mode" and then fails its CR0
-  check); the same driver/image pass with an ATA disk (`README.md` §8).  The
-  CI OHCI-USB arms (`phase0-usb`, `swap-forward`, `swap-reverse` of
-  `bootmenu-gpt`) therefore boot the prod driver built with
-  `build-profiles.ps1 -DeferredLaunch` (`PcdSse42HvLaunchAtEntry=FALSE`); every
-  ATA and OVMF arm keeps the shipped entry-time default.
+- Bochs RSM/VMX restore is non-conformant for a guest without Unrestricted
+  Guest: it skips fixed CR0.NE and PE/PG required by Intel SDM Vol. 3C
+  26.7/26.8/34.14.2.  Stock SeaBIOS 1.16's USB-legacy INT 13h takes its SMM
+  call32 path and hits this defect.  The release probe rebuilds SeaBIOS
+  1.16.0 from pinned source with `CONFIG_CALL32_SMM=n`, uses the direct
+  transition path, and preserves the full 32-bit ESP on the VMM's nested-PM
+  to VM86 return.  That exercises entry-time launch over USB.  The
+  `bootmenu-gpt` OHCI arms (`phase0-usb`, `swap-forward`, `swap-reverse`)
+  still boot the test-only `-DeferredLaunch` prod driver
+  (`PcdSse42HvLaunchAtEntry=FALSE`); ATA and OVMF arms keep the shipped
+  entry-time default.
 - Bochs stores reserved ICR bits where silicon reads them as zero
   (`docs/SVM_ICR_READBACK.md`); mask before comparing.
 - Bochs 3.1 has no NVMe model upstream; **patch 0017** adds a small one and
@@ -345,6 +349,7 @@ the reader to reconstruct the state themselves; that is unacceptable.  Rules:
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-25 | release/entry-time-usb-probe | Bochs RSM is non-conformant for non-UG VMX guests; the release probe avoids its stock SeaBIOS SMM call32 path with a source-built CONFIG_CALL32_SMM=n ROM and preserves full 32-bit ESP on the nested-PM to VM86 return. |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
 | 2026-12-22 | docs/strict-current-state | Stricter body rule: no project dates, commit hashes, run IDs or "first/since" milestone prose in the body — they belong only in the history section (or a milestone record). Policy examples made generic; the "(2026-12-12)" stamp removed from the body. |
 | 2026-12-22 | docs/current-state-cleanup | Removed remaining flag-history and first-run/milestone notes from the current-state text; the events remain in the rows below; no behaviour change. |

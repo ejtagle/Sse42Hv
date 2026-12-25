@@ -732,16 +732,20 @@ MADT CPU-set pin (`SvmEntryLaunchPinGuestCpuSet` - the ACPI tables do not exist
 at driver entry), the AP park and the S3 finalize.
 
 On real silicon an SMI taken in VMX non-root is handled by SMM and RSM returns
-to the guest.  **Bochs cannot model that**: its RSM restore for an SMM entered
-from a VMX guest enables "VMX host mode" and then panics on its own CR0 check
-(`attempt to clear CR0.NE in vmx mode`).  SeaBIOS's USB-legacy INT 13h path
-takes SMIs, so the Bochs OHCI-USB rig arms (one `phase0-usb` probe and the two
-USB backing-file swap probes of the GPT/ESP job) boot a prod build with the
-launch deferred (`build-profiles.ps1 -DeferredLaunch`), while every ATA arm,
-the S3 arms and the local entry-time probes boot the shipped default.  Entry-
-time launch **over a USB disk is therefore not exercised in Bochs**; it is
-unproven until the board run (the emulator limitation is listed under "Known
-limitations" in section 8).
+to the guest.  Bochs's pinned RSM restore does not follow the architectural
+VMX rule for a guest without Unrestricted Guest: it skips forcing the fixed
+CR0.NE bit (and the PE/PG fixed bits) required by Intel SDM Vol. 3C sections
+26.7, 26.8 and 34.14.2, then panics on its own consistency check.  Stock
+SeaBIOS 1.16 uses an SMM call32 trampoline for USB-legacy INT 13h and hits that
+emulator defect.  The release probe builds SeaBIOS 1.16.0 from pinned source
+with `CONFIG_CALL32_SMM=n` and boots the shipped entry-time image through its
+conformant direct 16/32-bit path.  On the nested-PM return to VM86 the VMM
+preserves the full 32-bit ESP (as a CR0.PE clear does architecturally), so
+SeaBIOS's `call16` stack-segment adjustment does not underflow.  The exact
+release image therefore exercises entry-time launch over an OHCI USB disk in
+Bochs; see `docs/CI.md`.  The GPT/ESP rig's three OHCI arms still use the
+test-only deferred prod driver (`build-profiles.ps1 -DeferredLaunch`); its
+other arms and the OVMF probes boot the shipped default.
 
 `PcdSse42HvLaunchAtEntry=FALSE` keeps the previous design for both back-ends:
 the BSP stays in VMX root (or SVM host) through the firmware boot and launches
@@ -1255,10 +1259,10 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   Bochs on the reconstructed Merom model (`boot-merom`), but no 65 nm part
   has run this driver, and the model is not silicon.  **NetBurst** has had no
   execution at all; it is implemented and KAT-covered only.
-* **The USB boot path with entry-time launch under Bochs.**  It dies inside
-  Bochs's SMM/RSM VMX-restore path, not in driver code; the same driver and
-  image pass with an ATA boot disk (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`
-  §5).  That attribution is an A/B on the emulator, not a hardware measurement.
+* **Entry-time launch over USB on real hardware.**  The exact release image is
+  exercised in Bochs with the source-built no-SMM SeaBIOS (`docs/CI.md`); the
+  board still has no recorded USB boot.  The emulator proof is not a hardware
+  measurement.
 * **Real-hardware validation of anything.**  The project's rule is that an
   unverified claim is named as unverified; this section is that rule applied.
 * **The VT-enable flow on a board.**  No CMOS write and no `rdmsr` confirmation
@@ -1330,15 +1334,14 @@ parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
   `ExitBootServices` leaves a split machine: native BSP, virtualized APs.  This
   is fail-open and cannot be detected by a timer; it is documented in
   `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
-* **Bochs cannot model SMM/RSM from a VMX guest.**  An SMI taken in VMX non-root
-  enters SMM and RSM restores the guest on silicon; Bochs's RSM enables "VMX
-  host mode" and then fails its own CR0 consistency check.  SeaBIOS's USB-legacy
-  INT 13h path takes SMIs, so a USB-disk boot with the entry-time launch wedges
-  in Bochs (the first SMM after VMLAUNCH; measured on the GPT/ESP swap probe).
-  The Bochs OHCI-USB rig arms therefore boot a prod build with the launch
-  deferred (`-DeferredLaunch`, `PcdSse42HvLaunchAtEntry=FALSE`); the shipped
-  default is unchanged and **entry-time launch + USB is unproven until the
-  board** (`README.md` §4.4).
+* **Bochs RSM/VMX restore is non-conformant for a guest without Unrestricted
+  Guest.**  It skips fixed CR0.NE and PE/PG that Intel SDM Vol. 3C 26.7/26.8
+  and 34.14.2 require RSM to force.  Stock SeaBIOS 1.16 uses that SMM call32
+  path for USB-legacy INT 13h; the release probe avoids it by building pinned
+  SeaBIOS with `CONFIG_CALL32_SMM=n`, which uses the conformant direct
+  transitions.  The GPT/ESP rig's three OHCI-USB arms still boot a deferred
+  prod build (`-DeferredLaunch`, `PcdSse42HvLaunchAtEntry=FALSE`); entry-time
+  USB is covered by the release probe and remains unproven on the board.
 * **A refused/failed deferred launch is not the same edge.**  If the launch
   fails (or a gate refuses) and any AP is already virtualized,
   `Sse42HvRefuseOrFailStop` tears the APs down and POST-halts (0xE3) rather than
@@ -1592,6 +1595,7 @@ Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-25 | release/entry-time-usb-probe | Release probe builds SeaBIOS 1.16.0 from pinned source with CONFIG_CALL32_SMM=n and passes entry-time USB; the VMM preserves full 32-bit ESP on the nested-PM to VM86 return. The Bochs RSM defect is recorded as a model limitation and no longer blocks the probe. |
 | 2026-12-24 | task/svm-entry | AMD-V entry-time launch: the SVM backend launches the BSP at driver entry like VT-x (`PcdSse42HvLaunchAtEntry=TRUE`), so the firmware and the Windows boot loader run as SVM guests with the emulator active from the first instruction - no Windows code in host mode.  The SVM launch VMCB takes the caller's own IDTR (`mSvmHostNmiSavedIdtr`), not the host NMI-gate table (which is the HOST IDT; the first guest timer interrupt had hit its `cli; hlt`).  The MADT CPU-set pin and the AP invariant run at ExitBootServices in the guest (`SvmEntryLaunchPinGuestCpuSet`; the MADT does not exist at driver entry), `SvmLaunchQuiesceTimer` only for the deferred (PCD FALSE) launch, and the guest-CPUID evidence is logged before the launch (so the EBS bookkeeping does not call the runtime SetVariable from the guest).  The AMD-V rig arms (Linux, Linux S3, two-model) are green; VT-x unchanged. |
 | 2026-12-23 | feature/entry-time-launch | Entry-time launch is the shipped default (`PcdSse42HvLaunchAtEntry=TRUE`, `PcdSse42HvThunkNestedPm=TRUE`, VT-x backend; the AMD-V backend keeps the ExitBootServices launch): the thunk guest models VM86 real mode and nested 32-bit protected mode, unpaged then paged (a `PG=1` transition commits the guest's own CR3 and CR4.PAE, and `PG=0` re-arms the illusion); the thunk-return RFLAGS is the guest's own flags at the `mov cr0`, the `popfq` window stays interrupt-disabled, and a VM86 POPF writes VIF; the DUET+CSM entry-time boot reaches the boot menu and `bootmgfw.efi`.  The S3 PI resume and SVM rig arms stay green with the flip (guest init drains its console before S3; the S3 assertion takes the per-cycle ring-0 far-jump handover as the FACS-transfer evidence, because the 16-bit marker can interleave with the AP's UART output). |
 | 2026-12-23 | docs/board-memtest-note | A UEFI memtest86 stick booted through the menu with the hypervisor active; whether it calls `ExitBootServices` is not recorded. |

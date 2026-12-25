@@ -11937,9 +11937,19 @@ VmxReenterThunkVm86 (
     VmxRefreshEferMsrList (Ctx);
   }
 
+  //
+  // Keep the full 32-bit ESP on the PM -> VM86 return.  A CR0.PE clear does
+  // not truncate the stack pointer: SeaBIOS's call16 continuation executes
+  // `sub esp, stackseg<<4` before its first 16-bit stack operation.  At this
+  // transition ESP=PmRsp is still the flat linear address, so masking it to
+  // 16 bits makes that subtraction underflow (observed: 0xEAD24 & 0xFFFE =
+  // 0xAD24; 0xAD24 - 0xDB000 = 0xFFF2FD24) and the first [esp+...] faults.
+  // VM86 permits the upper half of ESP to be non-zero; SP is used only for
+  // stack operations whose stack-address size is 16, not as the whole RSP.
+  //
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, 0x20002)) ||        // VM=1, IF=0
       EFI_ERROR (VmxWrite (VMCS_GUEST_RIP, (UINTN)(RipAfterMov & 0xFFFF))) ||
-      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFE)))) {
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFFFFFF)))) {
     return EFI_DEVICE_ERROR;
   }
   (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
@@ -11960,7 +11970,7 @@ VmxReenterThunkVm86 (
   }
 
   gGuestCurrent->OrigRip    = (UINT64)(RipAfterMov & 0xFFFF);
-  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFE);
+  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFFFFFF);
   gGuestCurrent->OrigRflags = 0x20002;
 
   Ctx->GuestVm86Mode    = TRUE;
@@ -18027,4 +18037,3 @@ VmxExitDispatch (
     return Action;
   }
 }
-

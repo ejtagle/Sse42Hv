@@ -857,34 +857,32 @@ jobs:
           cp bochs-src/bochs/bochs bochs-bin/bochs
           cp bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin bochs-bin/
           cp bochs-src/bochs/bios/BIOS-bochs-latest bochs-bin/ || true
-          # The SeaBIOS the probe boots is part of the pinned Bochs tree.  Using
-          # it (instead of whatever /usr/share/seabios/bios.bin the runner image
-          # ships that week) removes the only unpinned input from the probe: a
-          # distro SeaBIOS with a different size or boot behaviour changes the
-          # ROM mapping and the boot path under the image, which surfaced as a
-          # silent 240 s timeout in the USB arm, not as an image failure.
+          # Cache the stock Bochs SeaBIOS as the baseline.  The next step
+          # replaces it with a deterministic source build whose SMM call32
+          # trampoline is disabled for the non-unrestricted-guest VMX model.
           if [ -f bochs-src/bochs/bios/SeaBIOS/bios.bin-1.16.0 ]; then
             cp bochs-src/bochs/bios/SeaBIOS/bios.bin-1.16.0 bochs-bin/
           fi
           chmod +x bochs-bin/bochs
           ( cd bochs-bin && sha256sum bochs > SHA256SUMS && cat SHA256SUMS )
 
+      - name: Build the pinned SeaBIOS without its non-architectural SMM call32 trampoline
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/build-seabios-nosmm.sh
+          .github/scripts/build-seabios-nosmm.sh "$PWD/bochs-bin/bios.bin-1.16.0"
+
       - name: Prove the OHCI USB controller and the VMX model are compiled in
         run: |
           set -euo pipefail
           chmod +x bochs-bin/bochs
-          # The firmware is pinned: the Bochs tree ships SeaBIOS 1.16.0 (the
-          # image the local green probe used).  Only fall back to the
-          # distribution copy - and say so - when the cache predates the pin.
-          if [ -f bochs-bin/bios.bin-1.16.0 ]; then
-            bios="$PWD/bochs-bin/bios.bin-1.16.0"
-            echo "PROBE_BIOS=$bios" >> "$GITHUB_ENV"
-            echo "SeaBIOS: pinned Bochs tree copy"
-          else
-            bios=/usr/share/seabios/bios.bin
-            echo "PROBE_BIOS=$bios" >> "$GITHUB_ENV"
-            echo "SeaBIOS: distribution copy (pinned Bochs tree copy absent)"
-          fi
+          # The previous step builds the pinned SeaBIOS source with
+          # CONFIG_CALL32_SMM=n.  Refuse to fall back to any stock ROM: both
+          # the exact image and the emulator firmware are part of the probe.
+          bios="$PWD/bochs-bin/bios.bin-1.16.0"
+          test -f "$bios"
+          echo "PROBE_BIOS=$bios" >> "$GITHUB_ENV"
+          echo "SeaBIOS: source-built 1.16.0 (CONFIG_CALL32_SMM=n)"
           size=$(stat -c%s "$bios")
           echo "PROBE_BIOS_BYTES=$size" >> "$GITHUB_ENV"
           echo "probe firmware: $bios  $size bytes  sha256=$(sha256sum "$bios" | cut -d' ' -f1)"
