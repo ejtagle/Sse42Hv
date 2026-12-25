@@ -11161,14 +11161,6 @@ VmxEnterVm86RealMode (
       EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0))) {
     return EFI_DEVICE_ERROR;
   }
-  //
-  // The dispatcher's Orig* shadow is the value every VM86 handler reads and
-  // the tail publishes back after a handler stops being a VM86 guest.  Keep
-  // the same low-16-bit RSP here that was just written to the VMCS; leaving
-  // the long-mode RSP in the shadow made the first VM86 #GP report (and any
-  // handler that consumes OrigRsp) see stack bits the VM86 guest cannot use.
-  //
-  gGuestCurrent->OrigRsp = (UINT64)(Ctx->Vm86SavedRsp & 0xFFFE);
 
   //
   // #GP interception is per-VMCS: enable it only while this CPU is in VM86.
@@ -11224,14 +11216,12 @@ VmxEnterVm86RealMode (
     (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &EntryCsLim);
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] thunk: ENTER VM86 #%lu at %04x:%04x cs.ar=0x%lx "
-            "cs.lim=0x%lx cs.base=0x%lx rsp.saved=0x%lx rsp.masked=0x%lx "
-            "cr0.real=0x%lx cr0.view=0x%lx "
+            "cs.lim=0x%lx cs.base=0x%lx cr0.real=0x%lx cr0.view=0x%lx "
             "shadowPaging=%u cr3=0x%lx efer=0x%lx - nested PM %a\n",
             (UINT64)Ctx->ThunkVm86Entries,
             (UINT32)((Ctx->Vm86SavedCsBase >> 4) & 0xFFFF),
             (UINT32)(Ctx->Vm86SavedRip & 0xFFFF),
             (UINT64)EntryCsAr, (UINT64)EntryCsLim, Ctx->Vm86SavedCsBase,
-            (UINT64)Ctx->Vm86SavedRsp, (UINT64)(Ctx->Vm86SavedRsp & 0xFFFE),
             Ctx->Vm86SavedCr0, Ctx->Vm86SavedGuestCr0,
             (UINT32)(Ctx->ShadowPaging ? 1 : 0), Ctx->Vm86SavedCr3,
             Ctx->Vm86SavedEfer,
@@ -11947,9 +11937,19 @@ VmxReenterThunkVm86 (
     VmxRefreshEferMsrList (Ctx);
   }
 
+  //
+  // Keep the full 32-bit ESP on the PM -> VM86 return.  A CR0.PE clear does
+  // not truncate the stack pointer: SeaBIOS's call16 continuation executes
+  // `sub esp, stackseg<<4` before its first 16-bit stack operation.  At this
+  // transition ESP=PmRsp is still the flat linear address, so masking it to
+  // 16 bits makes that subtraction underflow (observed: 0xEAD24 & 0xFFFE =
+  // 0xAD24; 0xAD24 - 0xDB000 = 0xFFF2FD24) and the first [esp+...] faults.
+  // VM86 permits the upper half of ESP to be non-zero; SP is used only for
+  // stack operations whose stack-address size is 16, not as the whole RSP.
+  //
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, 0x20002)) ||        // VM=1, IF=0
       EFI_ERROR (VmxWrite (VMCS_GUEST_RIP, (UINTN)(RipAfterMov & 0xFFFF))) ||
-      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFE)))) {
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFFFFFF)))) {
     return EFI_DEVICE_ERROR;
   }
   (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
@@ -11970,7 +11970,7 @@ VmxReenterThunkVm86 (
   }
 
   gGuestCurrent->OrigRip    = (UINT64)(RipAfterMov & 0xFFFF);
-  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFE);
+  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFFFFFF);
   gGuestCurrent->OrigRflags = 0x20002;
 
   Ctx->GuestVm86Mode    = TRUE;
@@ -11981,10 +11981,9 @@ VmxReenterThunkVm86 (
   if ((Ctx->ThunkVm86Returns <= 8) || ((Ctx->ThunkVm86Returns % 1024) == 0)) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] thunk: nested 32-bit PM -> VM86 at %04x:%04x "
-            "(cr0=0x%lx, rsp.read=0x%lx rsp.masked=0x%lx, %lu VM86 returns)\n",
+            "(cr0=0x%lx, %lu VM86 returns)\n",
             (UINT32)(CsBase >> 4), (UINT32)(RipAfterMov & 0xFFFF),
-            RequestedCr0, (UINT64)Rsp, (UINT64)(Rsp & 0xFFFE),
-            (UINT64)Ctx->ThunkVm86Returns));
+            RequestedCr0, (UINT64)Ctx->ThunkVm86Returns));
   }
   return EFI_SUCCESS;
 }
