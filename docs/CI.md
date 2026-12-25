@@ -2370,21 +2370,24 @@ The autotest builds are **test-only**: the release image is built without
 `NvfAutotest()`, and the job's `bootmenu-image` half is unchanged by them (the
 extra `.efi` files are added to the same artifact).
 
-**Bochs cannot model SMM/RSM from a VMX guest, so the three USB arms boot a
-deferred-launch driver.**  The shipped default launches the BSP at driver entry
-(`PcdSse42HvLaunchAtEntry=TRUE`, `README.md` §4.4).  SeaBIOS's USB-legacy INT
-13h path takes SMIs; an SMI taken in VMX non-root makes Bochs's RSM restore
-enable "VMX host mode" and then panic (`check_CR0(0x00010010): attempt to clear
-CR0.NE in vmx mode !`).  Measured on the swap probe: the guest wedges at 56 s
-with `VOLDIAG handles` as the last COM1 line, the emulator spins on
-`NOGUI ips = ~2.5G`, and no budget increase helps.  On silicon SMM/RSM is
-coherent, but the emulator cannot exercise it.  The three OHCI-USB arms
-(`phase0-usb`, `swap-forward`, `swap-reverse`) therefore boot the prod driver
-built by `build-profiles.ps1 -DeferredLaunch` (`out/deferred-efi/`, a
-**test-only** artifact, `PcdSse42HvLaunchAtEntry=FALSE`); the ATA arms of this
-job (and every other job) boot the shipped entry-time build, and the deferred
-image is the same source with that one PCD flipped.  **Entry-time launch over a
-USB disk is unproven** - it needs the board run.
+**Bochs RSM/VMX restore is non-conformant for a guest without Unrestricted
+Guest.**  It skips fixed CR0.NE and PE/PG required by Intel SDM Vol. 3C
+26.7/26.8 and 34.14.2.  Stock SeaBIOS 1.16 uses that SMM call32 path for
+USB-legacy INT 13h.  The release probe in `release.yml` therefore builds
+SeaBIOS 1.16.0 from pinned source with `CONFIG_CALL32_SMM=n` using
+`.github/scripts/build-seabios-nosmm.sh`, then boots the shipped entry-time
+driver through SeaBIOS's conformant direct 16/32-bit transitions.  The VMM
+preserves the full 32-bit ESP on the nested-PM-to-VM86 return, so SeaBIOS's
+`call16` stack-segment adjustment does not underflow.
+
+The release USB arm exercises that path and requires `volume 0 label=SSE42HV
+hd0p1`, `entries=0` and `no bootable media - the timeout expired`.
+The three OHCI-USB arms of `bootmenu-gpt` (`phase0-usb`, `swap-forward`,
+`swap-reverse`) still boot the prod driver built by `build-profiles.ps1
+-DeferredLaunch` (`out/deferred-efi/`, a **test-only** artifact,
+`PcdSse42HvLaunchAtEntry=FALSE`), because that rig uses the stock SeaBIOS;
+the ATA arms of that job (and every other job) boot the shipped entry-time
+build.  Entry-time USB on the board remains unproven.
 
 The job is gating with no `continue-on-error`: a failure fails the required
 `rig` gate.  The arm timings on a green tip: phase0 ATA 25.4 s, phase0 USB
@@ -2547,8 +2550,9 @@ release-candidate bytes and the same `bochs-patched` artifact):
 Both images are built by `mk_bootusb.py` to the **same geometry** (same size,
 same partition start), so the only thing changing under the guest is content;
 the arm checks that equality.  They embed the deferred-launch prod driver
-(`-DeferredLaunch`) for the Bochs SMM/RSM reason given in "The GPT/ESP install
-arm" above.
+(`-DeferredLaunch`) because this rig uses the stock SeaBIOS; the release
+probe's source-built no-SMM SeaBIOS covers entry-time USB (`README.md`
+section 4.4).
 
 After the deep rescan (Windows host, release-candidate menu, profile
 `core2_penryn_t9600`):
@@ -5088,6 +5092,7 @@ cover the tokens that were removed in place (not carried by a moved paragraph).
 
 | Date | Revision | What changed |
 |---|---|---|
+| 2026-12-25 | release/entry-time-usb-probe | The release probe builds SeaBIOS 1.16.0 from pinned source without CONFIG_CALL32_SMM and exercises the shipped entry-time driver over OHCI USB; the nested-PM to VM86 return preserves full 32-bit ESP. |
 | 2026-12-22 | rig/x2apic-linux-s3 | x2APIC Linux arm fixed (guest MADT entry offset 44) and promoted to required; new required x2APIC+S3 Linux arm; docs updated. |
 | 2026-12-22 | svm/unflag-always-on | Always-on switches removed: SSE42HV_SHADOW_PAGING, SSE42HV_SIPI_VM86, SSE42HV_SIPI_SENDER_LAUNCH and SSE42HV_VM86_REALMODE_THUNKS are gone (the paths are unconditional); PcdSse42HvS3WakeChain, PcdSse42HvPanicScreen and PcdSse42HvPanicGfx are gone (their features are always compiled in and enabled). |
 | 2026-12-22 | svm/remove-launch-flag | SSE42HV_SVM_LAUNCH removed: the AMD-V backend is compiled in unconditionally and there is no build switch for it. |
