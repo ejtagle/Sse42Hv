@@ -2440,6 +2440,13 @@ typedef struct {
   UINT64      SecondUdRip;
   UINT64      OtherExitCode;
   UINT64      LastUdRip;
+  //
+  // The most recent distinct #UD RIPs, newest first: the entry-time WinPE
+  // AMD-V cell ends in a #UD storm whose instruction the first-two lines do
+  // not name; the storm sample below prints this ring.
+  //
+  UINT64      UdRecentRip[6];
+  UINT32      UdNoMap;
   BOOLEAN     Faulted;
   UINT64      FaultVector;
   UINT64      FaultCr2;
@@ -4946,6 +4953,90 @@ SvmExitDispatch (
     //
     Stats->UdExits++;
     Stats->LastUdRip = Guest->OrigRip;
+    if (Stats->UdRecentRip[0] != Guest->OrigRip) {
+      UINTN  UdSlot;
+
+      for (UdSlot = 5; UdSlot > 0; UdSlot--) {
+        Stats->UdRecentRip[UdSlot] = Stats->UdRecentRip[UdSlot - 1];
+      }
+      Stats->UdRecentRip[0] = Guest->OrigRip;
+    }
+    //
+    // Bounded #UD-storm sample (2026-12-24).  A Windows guest runs thousands
+    // of emulated instructions a second, so the first-#UD lines above name
+    // only the first of them.  Every 250 000 #UD exits print where the storm
+    // is, and the counter state tells whether its emulation is injecting
+    // page faults (the entry-time WinPE AMD-V cell ends in a page-by-page
+    // scan of kernel VAs whose emulated reads the walker cannot map:
+    // "emu: guest-memory read failed No mapping at 0xFFFFFD0C...").
+    //
+    if ((Stats->UdExits % 250000) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u #UD storm exits=%lu emulated=%lu "
+              "injected=%lu faulted=%u vec=%u cr2=0x%Lx recent=%Lx %Lx %Lx "
+              "%Lx %Lx %Lx\n",
+              (UINT64)CpuIndex, (UINT64)Stats->UdExits,
+              (UINT64)Stats->Emulated, (UINT64)Stats->Injected,
+              (UINT32)Stats->Faulted, (UINT32)Stats->FaultVector,
+              (UINT64)Stats->FaultCr2, (UINT64)Stats->UdRecentRip[0],
+              (UINT64)Stats->UdRecentRip[1], (UINT64)Stats->UdRecentRip[2],
+              (UINT64)Stats->UdRecentRip[3], (UINT64)Stats->UdRecentRip[4],
+              (UINT64)Stats->UdRecentRip[5]));
+      {
+        UINT8   StormBytes[32];
+        UINT64  StormLinear;
+        UINT64  StormMinRip;
+        UINTN   StormSlot;
+
+        StormMinRip = Stats->UdRecentRip[0];
+        for (StormSlot = 1; StormSlot < 6; StormSlot++) {
+          if ((Stats->UdRecentRip[StormSlot] != 0) &&
+              (Stats->UdRecentRip[StormSlot] < StormMinRip)) {
+            StormMinRip = Stats->UdRecentRip[StormSlot];
+          }
+        }
+        StormLinear = Vmcb->Save.Cs.Base + StormMinRip;
+        if (!SvmGuestIs64Bit (Vmcb)) {
+          StormLinear &= 0xFFFFFFFFULL;
+        }
+        ZeroMem (StormBytes, sizeof (StormBytes));
+        (VOID)SvmReadGuestLinear (Vmcb, StormLinear, StormBytes,
+                                  sizeof (StormBytes), TRUE, NULL, NULL);
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u #UD storm code@0x%Lx %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                (UINT64)CpuIndex, StormMinRip, (UINT32)StormBytes[0],
+                (UINT32)StormBytes[1], (UINT32)StormBytes[2],
+                (UINT32)StormBytes[3], (UINT32)StormBytes[4],
+                (UINT32)StormBytes[5], (UINT32)StormBytes[6],
+                (UINT32)StormBytes[7], (UINT32)StormBytes[8],
+                (UINT32)StormBytes[9], (UINT32)StormBytes[10],
+                (UINT32)StormBytes[11], (UINT32)StormBytes[12],
+                (UINT32)StormBytes[13], (UINT32)StormBytes[14],
+                (UINT32)StormBytes[15]));
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u #UD storm code+16 %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                (UINT64)CpuIndex, (UINT32)StormBytes[16],
+                (UINT32)StormBytes[17], (UINT32)StormBytes[18],
+                (UINT32)StormBytes[19], (UINT32)StormBytes[20],
+                (UINT32)StormBytes[21], (UINT32)StormBytes[22],
+                (UINT32)StormBytes[23], (UINT32)StormBytes[24],
+                (UINT32)StormBytes[25], (UINT32)StormBytes[26],
+                (UINT32)StormBytes[27], (UINT32)StormBytes[28],
+                (UINT32)StormBytes[29], (UINT32)StormBytes[30],
+                (UINT32)StormBytes[31]));
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u #UD storm regs rax=%Lx rbx=%Lx rcx=%Lx "
+                "rdx=%Lx rsi=%Lx rdi=%Lx r8=%Lx r9=%Lx\n",
+                (UINT64)CpuIndex, Guest->Rax, Guest->Rbx, Guest->Rcx,
+                Guest->Rdx, Guest->Rsi, Guest->Rdi, Guest->R8, Guest->R9));
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u #UD storm regs r10=%Lx r11=%Lx r12=%Lx "
+                "r13=%Lx r14=%Lx r15=%Lx rbp=%Lx rsp=%Lx rflags=%Lx\n",
+                (UINT64)CpuIndex, Guest->R10, Guest->R11, Guest->R12,
+                Guest->R13, Guest->R14, Guest->R15, Guest->Rbp,
+                Guest->OrigRsp, Guest->OrigRflags));
+      }
+    }
     if (Stats->UdExits == 1) {
       UINT8   UdBytes[4];
       UINT64  UdLinear;
@@ -5000,6 +5091,16 @@ SvmExitDispatch (
               "[Sse42Hv] SVM: CPU%u #UD emulation failed status=0x%Lx at "
               "rip=0x%Lx (first #UD)\n",
               (UINT64)CpuIndex, (UINT64)Status, Guest->OrigRip));
+    }
+    if (Status == EFI_NO_MAPPING) {
+      Stats->UdNoMap++;
+      if ((Stats->UdNoMap <= 5) || ((Stats->UdNoMap % 400) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%u #UD NO_MAPPING at rip=0x%Lx fault=0x%Lx "
+                "(no-map #%lu, ud exits=%lu)\n",
+                (UINT64)CpuIndex, Guest->OrigRip, FaultLinear,
+                (UINT64)Stats->UdNoMap, (UINT64)Stats->UdExits));
+      }
     }
 
     //
