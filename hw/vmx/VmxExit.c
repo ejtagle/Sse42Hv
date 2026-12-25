@@ -11161,6 +11161,14 @@ VmxEnterVm86RealMode (
       EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0))) {
     return EFI_DEVICE_ERROR;
   }
+  //
+  // The dispatcher's Orig* shadow is the value every VM86 handler reads and
+  // the tail publishes back after a handler stops being a VM86 guest.  Keep
+  // the same low-16-bit RSP here that was just written to the VMCS; leaving
+  // the long-mode RSP in the shadow made the first VM86 #GP report (and any
+  // handler that consumes OrigRsp) see stack bits the VM86 guest cannot use.
+  //
+  gGuestCurrent->OrigRsp = (UINT64)(Ctx->Vm86SavedRsp & 0xFFFE);
 
   //
   // #GP interception is per-VMCS: enable it only while this CPU is in VM86.
@@ -18027,4 +18035,3 @@ VmxExitDispatch (
     return Action;
   }
 }
-
